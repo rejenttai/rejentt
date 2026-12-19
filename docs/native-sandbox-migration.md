@@ -52,22 +52,28 @@ license and must ship with the corresponding source and notices.
 | macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Prior macOS fixtures are older-head evidence and do not close this checkpoint. |
 | Windows | The pinned implementation uses `windows-sandbox-rs` and `mxc-sandbox` with process identity, filesystem ACL, network enforcement and setup/provisioning components. Rejentt currently has Job Object lifecycle supervision but no Windows workspace filesystem/network backend. Codex's setup source includes privileged setup and firewall integration; do not invoke that setup or change host policy without authorization. The Windows sandbox checkpoint remains open until an allowed implementation and native test path are established. |
 
-## Current exact-head evidence
+## Verification evidence and open acceptance
 
-At head `13998e0473aa1b4119552df456b06cf2507dad78`, Audit, Coverage and MSRV
-passed. The Linux native filesystem fixture failed because the forced-bundled
-helper was not staged beside Cargo's generated `build/.../out` test executable;
-the result was `SandboxUnavailable`, correctly counted as failure. The CI
-harness is being updated to stage the pinned helper beside that test executable
-and run the native fixture directly. The package rehearsal also found that its
-bare Connect smoke compared the home directory against an empty state even
-though opening the retained Core chat creates its empty session at startup; the
-smoke is being corrected to compare against the pre-menu startup snapshot.
+At `95dd67aa4beff0657c1d35a4870d2b1d0b8b29f8`, the native macOS Seatbelt
+filesystem/network fixture passed, while the extracted-package PTY rehearsal
+failed because its cancellation assertion rejected retained Core chat state.
+The assertion was corrected to allow the expected session directory while
+requiring connection settings to remain absent. The Ubuntu package rehearsal
+passed at `a2b672304de900755737b03754ee4da2e3ab7015` after that correction.
 
-The PR Verify matrix's Windows checks exercise process and terminal lifecycle,
-not Windows sandbox confinement. Standard PR Verify pauses macOS; exact-head
-macOS evidence requires the manual full-platform Verify workflow. A previous
-macOS 15 fixture pass exists at an older head and cannot satisfy this migration.
-No exact-head Windows sandbox pass or direct matched-host Codex comparison has
-been recorded. Do not describe this migration as complete until the fixed
-acceptance endpoint above passes.
+At `a2b672304de900755737b03754ee4da2e3ab7015`, the Linux native filesystem
+fixture staged and launched the pinned bundled Bubblewrap helper, but Bubblewrap
+failed before payload start with `bwrap: setting up uid map: Permission denied`.
+This is a failure, not `SandboxUnavailable` or a pass. No host security setting
+was changed. The available development host is not qualified for the documented
+Linux fixture: its system Bubblewrap is older than the supported 0.10.0 baseline
+and the required offline toolchain/registry roots are not provisioned. No
+authorized Linux host endpoint was available in this run.
+
+The normal Verify matrix's Windows checks exercise process and terminal
+lifecycle, not sandbox confinement. Its macOS job is paused by repository CI
+policy; use the manual full-platform Verify workflow for native macOS evidence.
+No Windows filesystem/network boundary pass or matched-host comparison against
+the pinned Codex execution has been recorded. Keep each such item open until it
+passes on one exact PR head; never convert unavailable, setup-failed or skipped
+fixtures into passes.

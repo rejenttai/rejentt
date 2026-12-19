@@ -15,6 +15,23 @@ frontends. Source inspection is not native execution evidence.
 | Modes and policy | Read-only and workspace-write control filesystem access; network restrictions are independent; Full Access is explicit; external sandbox assumes a caller-provided outer boundary. | Read-only, workspace-write and explicitly authorized danger-full-access are present. External-sandbox is not exposed. Approval is separate from sandbox selection. | Verify read-only, workspace-write, explicit Full Access and external-sandbox effects. External-sandbox must verify and report a caller-owned boundary; it cannot mean ordinary host execution. |
 | Packaging and license | Codex supports a compatible system helper and pinned bundled components on supported platforms. | Linux bundles the adapted Bubblewrap source, executable, digest and notices. No Codex installation or runtime dependency is used. Linux/macOS/Windows package acceptance is not yet closed. | Install and execute each supported native package without Codex installed. Verify helper identity, tamper rejection, runtime prerequisites, dependency pins, Apache-2.0 notices and Bubblewrap LGPL source/license obligations. |
 
+## Verification evidence and remaining gaps
+
+- The native macOS Seatbelt filesystem/network fixture passed at
+  `95dd67aa4beff0657c1d35a4870d2b1d0b8b29f8`. That full-platform run then
+  failed its extracted-package PTY smoke because a cancellation assertion
+  rejected retained Core chat state. The assertion was corrected without
+  allowing connection settings to be written before confirmation.
+- The Ubuntu extracted-install rehearsal passed at
+  `a2b672304de900755737b03754ee4da2e3ab7015`. At that same head the forced-
+  bundled Linux native fixture reached Bubblewrap, then failed before payload
+  execution because the hosted runner denied UID-map setup
+  (`bwrap: setting up uid map: Permission denied`). No host policy was changed.
+- Exact-head full-platform verification after the PTY correction, Windows
+  filesystem/network confinement, matched-host execution against pinned Codex,
+  and complete standalone package/license checks remain open. Existing Windows
+  process-lifecycle tests do not establish sandbox boundaries.
+
 ## Fixed completion point
 
 This work is complete only when all of the following hold on one exact PR
