@@ -1077,11 +1077,14 @@ pub struct SandboxRunRequest {
 }
 
 /// The action supplied by Sandbox to start its already-constructed payload command.
-pub type SpawnAction = Box<dyn FnOnce(Command) -> io::Result<Child>>;
+///
+/// Most backends return a `std::process::Child`. Native session backends may return their own
+/// process handle while still using the same Rejentt authorization gate.
+pub type SpawnAction<T = Child> = Box<dyn FnOnce(Command) -> io::Result<T>>;
 
 /// Product-owned authority callback invoked at the final payload effect boundary.
-pub type SpawnAuthorizationGate =
-    Box<dyn FnOnce(Command, SpawnAction) -> Result<Child, SpawnGateError>>;
+pub type SpawnAuthorizationGate<T = Child> =
+    Box<dyn FnOnce(Command, SpawnAction<T>) -> Result<T, SpawnGateError>>;
 
 /// Distinguishes an authorization denial from a host spawn failure.
 pub enum SpawnGateError {

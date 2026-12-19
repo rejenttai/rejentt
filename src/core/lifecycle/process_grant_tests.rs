@@ -1235,6 +1235,78 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
 }
 
 #[test]
+fn sandboxed_exec_gate_can_authorize_a_native_process_session_handle() {
+    #[derive(Debug, Eq, PartialEq)]
+    struct NativeSessionHandle(u8);
+
+    let workspace = TempDir::with_prefix("sandboxed-native-session-gate-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("sandboxed native session gate").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+        )
+        .unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+        "native-session-probe".into(),
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    session
+        .authorize_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_revision_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
+    let (generation, cancellation) = session
+        .consume_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .unwrap();
+
+    let gate = sandboxed_exec_command_spawn_gate::<NativeSessionHandle>(
+        SandboxedExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&session.permission_modes),
+            task_id,
+            turn_id,
+            generation,
+            request: request.clone(),
+            workspace_identity,
+            workspace_revision,
+            cancellation,
+        },
+    );
+    let spawn_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawn_called_by_action = Arc::clone(&spawn_called);
+    let result = gate(
+        std::process::Command::new("native-session-probe"),
+        Box::new(move |_command| {
+            spawn_called_by_action.store(true, Ordering::SeqCst);
+            Ok(NativeSessionHandle(7))
+        }),
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => panic!("a current sandbox grant must authorize its native process session"),
+    };
+
+    assert_eq!(result, NativeSessionHandle(7));
+    assert!(spawn_called.load(Ordering::SeqCst));
+}
+
+#[test]
 fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
     let workspace = TempDir::with_prefix("sandboxed-exec-command-grant-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();

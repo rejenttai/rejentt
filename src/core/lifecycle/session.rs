@@ -1556,9 +1556,9 @@ struct SandboxedExecCommandSpawnGateContext {
     cancellation: Arc<AtomicBool>,
 }
 
-fn sandboxed_exec_command_spawn_gate(
+fn sandboxed_exec_command_spawn_gate<T: 'static>(
     context: SandboxedExecCommandSpawnGateContext,
-) -> SpawnAuthorizationGate {
+) -> SpawnAuthorizationGate<T> {
     let SandboxedExecCommandSpawnGateContext {
         permission_modes,
         task_id,
