@@ -669,7 +669,10 @@ class StatusRow:
                 if first_cell_colors is not None:
                     actual = self.foreground_rows[row][:len(first_cell_colors)]
                     colors = f"; expected foreground {first_cell_colors}, saw {actual}"
-                raise RuntimeError(f"wanted row {row}: {expected!r}, saw {cells!r}{colors}")
+                state = {index: bytes(value).rstrip() for index, value in self.rows.items()}
+                raise RuntimeError(
+                    f"wanted row {row}: {expected!r}, saw {cells!r}{colors}; screen={state!r}"
+                )
             data = os.read(fd, 4096)
             if not data:
                 raise RuntimeError("terminal closed before expected status")
