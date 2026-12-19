@@ -269,6 +269,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + argument, type=Path, required=True)
     parser.add_argument("--packaged-binary", type=Path, required=True)
     parser.add_argument("--windows-target-dir", type=Path)
+    parser.add_argument("--windows-link-trace", type=Path)
     parser.add_argument("--experimental-darwin-witnesses", action="store_true")
     args = parser.parse_args()
     host = platform.system()
@@ -302,15 +303,22 @@ if __name__ == "__main__":
     if host == "Windows":
         from opentui_msvc_link_evidence import msvc_public_diagnostics, verified_member
 
+        trace = None
+        if args.windows_link_trace and args.windows_link_trace.is_file():
+            if args.windows_link_trace.stat().st_size <= 1024 * 1024:
+                trace = args.windows_link_trace.read_text(encoding="utf-8", errors="replace")
+
         def verified(owner, symbol):
             if args.windows_target_dir is None:
                 return None
             return verified_member(owner, symbol, native_archive=args.archive,
-                                   target_dir=args.windows_target_dir, archive_sha256=report["archive_sha256"])
+                                   target_dir=args.windows_target_dir, archive_sha256=report["archive_sha256"],
+                                   trace=trace)
 
         diagnostics = msvc_public_diagnostics(args.link_map.read_text(encoding="utf-8", errors="replace"),
                                              args.packaged_binary, archive_sha256=report["archive_sha256"],
                                              trusted_path=verified)
+        report["msvc_private_link_trace_captured"] = bool(trace)
         report["msvc_public_diagnostics"] = diagnostics
         for symbol, record in diagnostics.items():
             if "member_sha256" in record:

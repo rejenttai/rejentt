@@ -1,6 +1,7 @@
 """Sanitized MSVC public-map evidence, with optional exact input binding."""
 import hashlib
-from pathlib import Path
+import json
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -82,21 +83,66 @@ def msvc_public_diagnostics(text, binary, *, archive_sha256, trusted_path=None):
         trusted_name = "rejentt_opentui_novideo_" + archive_sha256
         if re.search(r"(?:^|[\\/])" + re.escape(trusted_name) + r"(?:\.lib)?:[^:]+$", owner, flags=re.I):
             record["owner_format"] = "pinned-archive-name-sha"
-            if trusted_path is not None:
-                provenance = trusted_path(owner, name)
-                if provenance:
-                    record["member_sha256"] = provenance
         elif re.fullmatch(r"(?:[A-Za-z]:[\\/]|\\\\).+\.(?:lib|rlib):.+", owner, flags=re.I):
             record["owner_format"] = "absolute-archive-member"
         elif re.fullmatch(r"[^:/\\]+\.(?:lib|rlib):.+", owner, flags=re.I):
             record["owner_format"] = "archive-basename-member"
         else:
             record["owner_format"] = "other"
+        if trusted_path is not None:
+            provenance = trusted_path(owner, name)
+            if provenance:
+                record["member_sha256"] = provenance
     return diagnostics
 
-def verified_member(owner, symbol, *, native_archive, target_dir, archive_sha256):
-    """Bind only a fully named actual archive to verified native object bytes."""
+
+def actual_archive_input(trace, owner):
+    """Recognize ordinary quoted Rust Debug arguments, never shell syntax."""
+    raw, separator, member = owner.rpartition(":")
+    label = PureWindowsPath(raw)
+    if not separator or not label.name:
+        return None
+    quoted = r'"(?:[^"\\\r\n]|\\.)*"'
+    command = trace.strip()
+    if not re.fullmatch(quoted + rf'(?:[ \t]+{quoted})+', command):
+        return None
+    try:
+        program, *args = [json.loads(entry) for entry in re.findall(quoted, command)]
+    except ValueError:
+        return None
+    if PureWindowsPath(program).name.casefold() not in {"link.exe", "lld-link.exe"}:
+        return None
+    if any(arg.startswith("@") for arg in args):
+        return None
+    candidates = []
+    for arg in args:
+        # Count ambiguous positional and explicitly named default-library inputs,
+        # even if a candidate is relative or outside the qualification target.
+        defaultlib = arg.casefold().startswith("/defaultlib:")
+        path = PureWindowsPath(arg.partition(":")[2] if defaultlib else arg)
+        if path.suffix.casefold() not in {".lib", ".rlib"} and not (defaultlib and not path.suffix):
+            continue
+        if label.is_absolute():
+            match = label == path
+        else:
+            match = (label == PureWindowsPath(label.name)
+                     and label.name.casefold() in {path.name.casefold(), path.stem.casefold()})
+        if match:
+            candidates.append((path, defaultlib))
+    if len(candidates) != 1:
+        return None
+    path, defaultlib = candidates[0]
+    if defaultlib or not path.is_absolute():
+        return None
+    return str(path), member
+
+
+def verified_member(owner, symbol, *, native_archive, target_dir, archive_sha256, trace=None):
+    """Bind an actual archive to unique, exact native object bytes."""
+    actual = actual_archive_input(trace, owner) if trace else None
     raw_path, sep, obj = owner.rpartition(":")
+    if actual is not None:
+        raw_path, obj = actual
     if not sep or not re.fullmatch(r"[A-Za-z0-9_.+-]+\.(?:o|obj)", obj, flags=re.I):
         return None
     try:
@@ -105,8 +151,12 @@ def verified_member(owner, symbol, *, native_archive, target_dir, archive_sha256
             return None
         path = path.resolve(strict=True)
         root = target_dir.resolve(strict=True)
-        if (not path.is_relative_to(root) or
-                path.name.lower() != f"rejentt_opentui_novideo_{archive_sha256}.lib"):
+        if not path.is_relative_to(root):
+            return None
+        direct = path.name.lower() == f"rejentt_opentui_novideo_{archive_sha256}.lib"
+        bundled = actual is not None and re.fullmatch(
+            r"librejentt_opentui_sys_no_video-[a-f0-9]{16}\.rlib", path.name.lower())
+        if not direct and not bundled:
             return None
         ar, nm = shutil.which("llvm-ar"), shutil.which("llvm-nm")
         if not ar or not nm:
@@ -115,9 +165,10 @@ def verified_member(owner, symbol, *, native_archive, target_dir, archive_sha256
         def tool(exe, *args):
             return subprocess.check_output([exe, *map(str, args)], stderr=subprocess.DEVNULL, timeout=45)
 
-        with path.open("rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != archive_sha256:
-                return None
+        if direct:
+            with path.open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != archive_sha256:
+                    return None
         for archive in (path, native_archive):
             if tool(ar, "t", archive).decode("utf-8").splitlines().count(obj) != 1:
                 return None

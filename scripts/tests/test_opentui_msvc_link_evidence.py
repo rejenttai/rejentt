@@ -1,4 +1,5 @@
 import hashlib
+import json
 import pathlib
 import struct
 import sys
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from opentui_msvc_link_evidence import msvc_public_diagnostics, verified_member
+from opentui_msvc_link_evidence import actual_archive_input, msvc_public_diagnostics, verified_member
 
 
 class MsvcDiagnostics(unittest.TestCase):
@@ -75,3 +76,53 @@ class MsvcDiagnostics(unittest.TestCase):
                 self.assertIsNone(verify(f"{linked}:../webp_dec.obj"))
                 linked.write_bytes(b"different native archive")
                 self.assertIsNone(verify(f"{linked}:webp_dec.obj"))
+
+    def test_trace_resolves_unique_explicit_input_without_guessing(self):
+        link = r"C:\VS Tools\link.exe"
+        lib = r"C:\Build Files\target\librejentt_opentui_sys_no_video-0123456789abcdef.rlib"
+        owner = "librejentt_opentui_sys_no_video-0123456789abcdef:candidate.obj"
+
+        def trace(*args):
+            return " ".join(json.dumps(arg) for arg in (link, *args))
+
+        self.assertEqual(actual_archive_input(trace("/NOLOGO", lib), owner), (lib, "candidate.obj"))
+        for args in (
+            (lib, lib),
+            (lib, r"C:\Other\librejentt_opentui_sys_no_video-0123456789abcdef.rlib"),
+            (lib, "/DEFAULTLIB:librejentt_opentui_sys_no_video-0123456789abcdef"),
+            ("librejentt_opentui_sys_no_video-0123456789abcdef.rlib",),
+            (lib, "@hidden.rsp"),
+        ):
+            self.assertIsNone(actual_archive_input(trace(*args), owner))
+        self.assertIsNone(actual_archive_input(trace(lib) + " unrecognized", owner))
+
+    def test_bundled_archive_requires_matching_native_member_and_symbol(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            native = root / "opentui-static.lib"
+            native.write_bytes(b"native source archive")
+            wrapped = root / "librejentt_opentui_sys_no_video-0123456789abcdef.rlib"
+            wrapped.write_bytes(b"different archive format, same native object")
+            digest = hashlib.sha256(native.read_bytes()).hexdigest()
+            owner = wrapped.stem + ":candidate.obj"
+            matching = True
+
+            def output(args, **unused):
+                if args[:2] == ["llvm-ar", "t"]:
+                    return b"candidate.obj\n"
+                if args[:2] == ["llvm-ar", "p"]:
+                    return b"same object" if matching or args[2] == str(native) else b"modified object"
+                if args[:3] == ["llvm-nm", "-P", "--defined-only"]:
+                    return b"WebPGetInfo T 0 10\n"
+                raise AssertionError(args[0])
+
+            with patch("opentui_msvc_link_evidence.shutil.which", side_effect=lambda name: name), \
+                 patch("opentui_msvc_link_evidence.subprocess.check_output", side_effect=output), \
+                 patch("opentui_msvc_link_evidence.actual_archive_input",
+                       return_value=(str(wrapped), "candidate.obj")):
+                def verify():
+                    return verified_member(owner, "WebPGetInfo", native_archive=native,
+                                           target_dir=root, archive_sha256=digest, trace="captured")
+                self.assertEqual(verify(), hashlib.sha256(b"same object").hexdigest())
+                matching = False
+                self.assertIsNone(verify())

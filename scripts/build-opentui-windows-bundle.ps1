@@ -53,9 +53,10 @@ try {
     if ($evidence) {
         if (Test-Path -LiteralPath $evidence) { throw 'Choose a new linkage evidence file.' }
         $map = Join-Path $stage 'renderer.map'
+        $linkTrace = Join-Path $stage 'link-private.txt'
         # Pass Cargo's separator as data, not as PowerShell wrapper-call syntax.
         $mapArgs = @('rustc', '--locked', '--target', $target, '--manifest-path', $shell, '--features', 'runtime-host') +
-            $release + @('--bin', 'rejentt-opentui-shell', '--', '-C', "link-arg=/MAP:$map")
+            $release + @('--bin', 'rejentt-opentui-shell', '--', "--print=link-args=$linkTrace", '-C', "link-arg=/MAP:$map")
         & cargo.exe $toolchain @mapArgs
         if ($LASTEXITCODE -ne 0) { throw "Cargo exited with $LASTEXITCODE" }
     } else {
@@ -75,7 +76,7 @@ try {
         $report = & python.exe (Join-Path $root 'scripts/opentui_elf_link_evidence.py') `
             --link-map $map --archive (Join-Path $native 'opentui-static.lib') `
             --link-cwd (Split-Path -Parent $shell) --binary (Join-Path $built 'rejentt-opentui-shell.exe') `
-            --packaged-binary (Join-Path $out 'rejentt-tui.exe') --windows-target-dir $env:CARGO_TARGET_DIR
+            --packaged-binary (Join-Path $out 'rejentt-tui.exe') --windows-target-dir $env:CARGO_TARGET_DIR --windows-link-trace $linkTrace
         if ($LASTEXITCODE -ne 0) { throw 'OpenTUI linkage evidence generation failed.' }
         $report | Out-File -LiteralPath $evidence -Encoding utf8 -NoClobber
     }
