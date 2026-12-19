@@ -450,7 +450,6 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 #[cfg(feature = "tui")]
                 reasoning: None,
                 auto_workspace_build: false,
-                frontend_full_access_confirmed: false,
                 workspace_build_prompt: None,
                 pinned_session: Some(session),
                 retained_chat: None,

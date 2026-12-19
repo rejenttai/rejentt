@@ -55,8 +55,10 @@ pub enum ProcessExecutionProfile {
     RestrictedEgressReadOnlyExecV1,
     /// Offline direct argv with writes confined to a disposable workspace copy.
     OfflineBoundedWorkspaceExecV1,
-    /// Direct host process execution after task-level Full Access confirmation.
-    FullAccessHostProcessV1,
+    /// `exec_command` launched without filesystem/network sandboxing after explicit task consent.
+    DangerFullAccessExecCommandV1,
+    /// General command execution within a selected native sandbox profile.
+    SandboxedExecCommandV1,
 }
 
 impl ProcessExecutionProfile {
@@ -167,9 +169,9 @@ impl ProcessResult {
 
     pub(crate) fn denied_host_process() -> Self {
         let mut result = Self::empty(ProcessOutcome::Denied);
-        result.profile = ProcessExecutionProfile::FullAccessHostProcessV1;
+        result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic =
-            Some("host execution requires an explicitly confirmed Full Access task".into());
+            Some("host execution requires the trusted host to select danger-full-access".into());
         result
     }
 
@@ -183,9 +185,31 @@ impl ProcessResult {
         result
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn sandbox_exec_unavailable(diagnostic: impl Into<String>) -> Self {
+        let mut result = Self::empty_for_profile(
+            ProcessOutcome::SandboxUnavailable,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.diagnostic = Some(diagnostic.into());
+        result
+    }
+
+    pub(crate) fn denied_sandbox_exec_command() -> Self {
+        let mut result = Self::empty_for_profile(
+            ProcessOutcome::Denied,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.diagnostic = Some(
+            "exec_command requires a current, exact, one-shot sandbox grant for this task and turn"
+                .into(),
+        );
+        result
+    }
+
     pub(crate) fn empty_host_process(outcome: ProcessOutcome) -> Self {
         let mut result = Self::empty(outcome);
-        result.profile = ProcessExecutionProfile::FullAccessHostProcessV1;
+        result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic = Some(
             "direct host execution has no Rejentt sandbox, workspace fence, or egress restriction; process-group cleanup covers only the original group and captured pipes, so escaped descendants may remain undetected; outer OS policy still applies".into(),
         );
@@ -193,10 +217,17 @@ impl ProcessResult {
     }
 
     /// Reports whether the direct process completed successfully and profile-specific cleanup
-    /// was verified. Full Access cannot establish that a process did not escape its process group.
+    /// was verified. Truncated captured output is nonfatal for `exec_command`, matching the
+    /// command contract; other process profiles must produce complete output. Full Access cannot
+    /// establish that a process did not escape its process group.
     pub fn succeeded(&self) -> bool {
         self.outcome == ProcessOutcome::Exited(0)
-            && !self.truncated
+            && (!self.truncated
+                || matches!(
+                    self.profile,
+                    ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                        | ProcessExecutionProfile::SandboxedExecCommandV1
+                ))
             && self.cleanup_confirmed
             && !self.recovery_hold
     }
@@ -223,5 +254,36 @@ pub(crate) fn direct_exec_profile(
         ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
     } else {
         read_only_profile_for_network(requirements.network())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+
+    #[test]
+    fn exec_command_output_capture_truncation_does_not_change_successful_exit() {
+        for profile in [
+            ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        ] {
+            let mut result = ProcessResult::empty_for_profile(ProcessOutcome::Exited(0), profile);
+            result.truncated = true;
+
+            assert!(
+                result.succeeded(),
+                "{profile:?} must treat truncation as capture-only"
+            );
+        }
+
+        let mut offline_process = ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(0),
+            ProcessExecutionProfile::OfflineCargoTest,
+        );
+        offline_process.truncated = true;
+        assert!(
+            !offline_process.succeeded(),
+            "offline test evidence remains incomplete when its output is truncated"
+        );
     }
 }

@@ -35,6 +35,18 @@ name = "foldhash"
 version = "=0.2.0"
 allow = ["Zlib"]
 
+# The isolated OpenTUI qualification example is not shipped with Rejentt.
+[[licenses.exceptions]]
+name = "opentui-sys"
+version = "=0.9.18"
+allow = ["LGPL-2.1-or-later"]
+
+# Codex-derived Linux Bubblewrap helper; the full upstream source and license are retained.
+[[licenses.exceptions]]
+name = "rejentt-bwrap"
+version = "=0.0.0-dev.1"
+allow = ["Apache-2.0", "LGPL-2.0-or-later"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

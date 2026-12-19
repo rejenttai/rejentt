@@ -39,8 +39,11 @@ fn process_result_summary(result: &crate::ProcessResult) -> String {
         crate::contracts::process_execution::ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1 => {
             format!("offline temporary-workspace process {:?}", result.outcome)
         }
-        crate::contracts::process_execution::ProcessExecutionProfile::FullAccessHostProcessV1 => {
-            format!("Full Access host process {:?}", result.outcome)
+        crate::contracts::process_execution::ProcessExecutionProfile::DangerFullAccessExecCommandV1 => {
+            format!("danger-full-access command {:?}", result.outcome)
+        }
+        crate::contracts::process_execution::ProcessExecutionProfile::SandboxedExecCommandV1 => {
+            format!("sandboxed command {:?}", result.outcome)
         }
     }
 }
@@ -667,7 +670,7 @@ mod offline_read_only_exec_approval_tests {
         let toolchain = crate::test_support::TempDir::with_prefix("direct-exec-cancel-toolchain-");
         let (session, task_id, turn_id) = running_turn(workspace.path());
         session
-            .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+            .set_task_permission_mode(task_id, PermissionMode::Ask)
             .expect("permission mode");
         let task_cancellation = session
             .task_cancellation_flag(task_id)
@@ -1206,15 +1209,12 @@ mod offline_profile_permission_tests {
             request: direct_request(),
         };
         let mut decisions = |_: &str, _: &[WorkspaceObservation]| action.clone();
-        let prompt_calls = Cell::new(0);
-        let mut prompt = |_, _, _: &WorkspaceAction| {
-            prompt_calls.set(prompt_calls.get() + 1);
-            Ok(true)
-        };
-        let mut gate = ActionPermissionGate::with_offline_policy(
-            PermissionMode::FullAccess,
+        let mut gate = ActionPermissionGate::with_offline_execution_policy(
+            crate::tools::permission_policy::TaskExecutionPolicy::danger_full_access(
+                crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+            ),
             &policy,
-            Some(&mut prompt),
+            None,
         );
 
         let result = run_goal_turn_with_budget_and_permission_gate(
@@ -1229,10 +1229,9 @@ mod offline_profile_permission_tests {
 
         assert!(matches!(
             result,
-            Err(GoalTurnError::PermissionUnavailable {
+            Err(GoalTurnError::PermissionPromptUnavailable {
                 action: "offline_read_only_exec"
             })
         ));
-        assert_eq!(prompt_calls.get(), 0);
     }
 }

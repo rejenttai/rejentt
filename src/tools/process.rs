@@ -18,6 +18,7 @@ mod host_fixtures;
 mod tests;
 
 // Keep the historical module paths available to internal callers.
+pub(crate) use self::host::run_sandboxed_exec_command_observed;
 pub use self::host::HostProcessRequest;
 #[allow(dead_code, unused_imports)]
 pub(crate) use self::host::{run as run_host_process, run_observed as run_host_process_observed};

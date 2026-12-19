@@ -4,8 +4,8 @@
 use crate::Shell;
 use opentui::prelude::*;
 use rejentt::cli::{
-    configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
-    TuiWorkMode, TuiWorkspacePermission,
+    configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiApprovalMode,
+    TuiGranularApprovals, TuiReasoning, TuiSandboxScope, TuiWorkMode,
 };
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
@@ -24,8 +24,8 @@ use std::rc::{Rc, Weak};
 const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
 const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
-const FULL_NOTICE_ROWS: u16 = 5;
-const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
+const FULL_NOTICE_ROWS: u16 = 6;
+const FULL_NOTICE: &str = "Danger Full Access: no sandbox.\nHost files, env and network.\nOutput may reach the active provider.\nEnds when permission or model\nchanges, or this session closes.";
 
 fn menu_hints_fit(cols: u16, rows: u16) -> bool {
     cols >= 25 && rows >= 10
@@ -196,16 +196,18 @@ pub(crate) enum Command {
     Mode,
     Reasoning,
     Permissions,
+    Sandbox,
 }
 
 impl Command {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
         Self::Mode,
         Self::Reasoning,
         Self::Permissions,
+        Self::Sandbox,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -215,6 +217,7 @@ impl Command {
             Self::Mode => "/mode",
             Self::Reasoning => "/reasoning",
             Self::Permissions => "/permissions",
+            Self::Sandbox => "/sandbox",
             Self::Settings => "/settings",
         }
     }
@@ -226,6 +229,7 @@ impl Command {
             Self::Mode => "Mode",
             Self::Reasoning => "Reasoning",
             Self::Permissions => "Permissions",
+            Self::Sandbox => "Sandbox",
             Self::Settings => "Open settings",
         }
     }
@@ -256,6 +260,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Mode,
             Command::Reasoning,
             Command::Permissions,
+            Command::Sandbox,
         ]
     };
     order
@@ -276,7 +281,8 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
                     Command::Models => "Choose a model",
                     Command::Mode => "Switch between Plan and Build",
                     Command::Reasoning => "Choose model reasoning",
-                    Command::Permissions => "Choose Build access",
+                    Command::Permissions => "Choose approval policy",
+                    Command::Sandbox => "Choose sandbox scope",
                     Command::Settings => "Choose follow-up behavior",
                 }
             }
@@ -316,7 +322,8 @@ enum Target {
     FollowUp(FollowUpBehavior),
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
-    WorkspacePermission(TuiWorkspacePermission),
+    ApprovalMode(TuiApprovalMode),
+    SandboxScope(TuiSandboxScope),
 }
 
 #[derive(Clone)]
@@ -335,19 +342,34 @@ impl Row {
             Target::Command(Command::Settings) => "Open session preferences.",
             Target::Command(Command::Mode) => "Switch between Build and Plan.",
             Target::Command(Command::Reasoning) => "See model-supported reasoning.",
-            Target::Command(Command::Permissions) => "Set when Build asks for approval.",
+            Target::Command(Command::Permissions) => "Choose an approval policy.",
+            Target::Command(Command::Sandbox) => "Choose the sandbox scope.",
             Target::Connect => "Find a provider to connect.",
             Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
             Target::WorkMode(TuiWorkMode::Build) => "Use your Build permission.",
             Target::WorkMode(TuiWorkMode::Plan) => "Plan without editing files.",
-            Target::WorkspacePermission(TuiWorkspacePermission::Ask) => "Ask before file edits.",
-            Target::WorkspacePermission(TuiWorkspacePermission::Auto) => "Edit here; ask on risk.",
-            Target::WorkspacePermission(TuiWorkspacePermission::FullAccess) => {
-                "Run unsandboxed for this session."
+            Target::ApprovalMode(TuiApprovalMode::Untrusted) => {
+                "Ask before effects in an untrusted project."
             }
-            Target::WorkspacePermission(TuiWorkspacePermission::ReadOnly) => {
-                "Read without editing."
+            Target::ApprovalMode(TuiApprovalMode::OnRequest) => {
+                "Ask before commands in restricted filesystem sandboxes."
+            }
+            Target::ApprovalMode(TuiApprovalMode::Granular) => {
+                "Use the granular approval categories."
+            }
+            Target::ApprovalMode(TuiApprovalMode::GranularCategories(_)) => {
+                "Configure which granular approval categories can prompt."
+            }
+            Target::ApprovalMode(TuiApprovalMode::Never) => {
+                "Never prompt; the sandbox still applies."
+            }
+            Target::SandboxScope(TuiSandboxScope::DangerFullAccess) => {
+                "Run without a sandbox after explicitly selecting this scope."
+            }
+            Target::SandboxScope(TuiSandboxScope::ReadOnly) => "Read files without changes.",
+            Target::SandboxScope(TuiSandboxScope::Workspace) => {
+                "Write inside the workspace sandbox."
             }
             Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
             Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
@@ -386,10 +408,7 @@ struct Browser {
 impl Browser {
     fn show_full_notice(&self, cols: u16, rows: u16) -> bool {
         self.full_disclosure
-            && self.selected_target
-                == Some(Target::WorkspacePermission(
-                    TuiWorkspacePermission::FullAccess,
-                ))
+            && self.selected_target == Some(Target::SandboxScope(TuiSandboxScope::DangerFullAccess))
             && full_notice_fits(cols, rows)
     }
 
@@ -422,8 +441,7 @@ impl Browser {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                full_fit
-                    || row.target != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+                full_fit || row.target != Target::SandboxScope(TuiSandboxScope::DangerFullAccess)
             })
             .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
             .collect();
@@ -526,12 +544,10 @@ impl Browser {
                     if browser.generation != generation {
                         return;
                     }
-                    // Clicking directly on Full first reveals the disclosure
+                    // Clicking directly on Danger Full Access first reveals the disclosure
                     // rather than activating an option still unseen.
                     let reveal_first = browser.selected(index)
-                        == Some(Target::WorkspacePermission(
-                            TuiWorkspacePermission::FullAccess,
-                        ))
+                        == Some(Target::SandboxScope(TuiSandboxScope::DangerFullAccess))
                         && !browser.show_full_notice(cx.app().size().0, cx.app().size().1);
                     browser.select(cx.app(), &scroll, index);
                     (!reveal_first)
@@ -834,7 +850,7 @@ enum Page {
     Browse,
     Endpoint(String),
     AzureMapping(String),
-    Review(PendingCatalogProfile),
+    Review(Box<PendingCatalogProfile>),
     Info,
     BuildApproval,
     ReasoningWait,
@@ -849,7 +865,8 @@ pub(crate) enum MenuAction {
     ApproveBuild(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
-    SetWorkspacePermission(TuiWorkspacePermission),
+    SetApprovalMode(TuiApprovalMode),
+    SetSandboxScope(TuiSandboxScope),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -862,6 +879,7 @@ enum BrowseView {
     Mode,
     Reasoning,
     Permissions,
+    Sandbox,
 }
 
 impl BrowseView {
@@ -875,6 +893,7 @@ impl BrowseView {
             Self::Mode => "Search modes",
             Self::Reasoning => "Search reasoning options",
             Self::Permissions => "Search permissions",
+            Self::Sandbox => "Search sandbox scopes",
         }
     }
 }
@@ -907,7 +926,8 @@ pub(crate) struct ProviderMenu {
     active_model: Option<SessionModelRoute>,
     follow_up: FollowUpBehavior,
     work_mode: TuiWorkMode,
-    build_permission: TuiWorkspacePermission,
+    build_approval: TuiApprovalMode,
+    build_sandbox: TuiSandboxScope,
     full_access_available: bool,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
@@ -1032,7 +1052,8 @@ impl ProviderMenu {
             active_model: None,
             follow_up: FollowUpBehavior::default(),
             work_mode: TuiWorkMode::Plan,
-            build_permission: TuiWorkspacePermission::Ask,
+            build_approval: TuiApprovalMode::OnRequest,
+            build_sandbox: TuiSandboxScope::Workspace,
             full_access_available: false,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
@@ -1260,6 +1281,7 @@ impl ProviderMenu {
             Command::Models => self.open_models(app, None),
             Command::Mode => self.open_mode(app),
             Command::Permissions => self.open_permissions(app),
+            Command::Sandbox => self.open_sandbox(app),
             Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
@@ -1274,8 +1296,12 @@ impl ProviderMenu {
         self.work_mode = mode;
     }
 
-    pub(crate) fn set_build_permission(&mut self, permission: TuiWorkspacePermission) {
-        self.build_permission = permission;
+    pub(crate) fn set_build_approval(&mut self, approval: TuiApprovalMode) {
+        self.build_approval = approval;
+    }
+
+    pub(crate) fn set_build_sandbox(&mut self, sandbox: TuiSandboxScope) {
+        self.build_sandbox = sandbox;
     }
 
     pub(crate) fn set_full_access_available(&mut self, available: bool) {
@@ -1284,39 +1310,142 @@ impl ProviderMenu {
 
     fn open_permissions(&mut self, app: &App) {
         let choices = [
-            TuiWorkspacePermission::Ask,
-            TuiWorkspacePermission::Auto,
-            TuiWorkspacePermission::FullAccess,
+            TuiApprovalMode::Untrusted,
+            TuiApprovalMode::OnRequest,
+            TuiApprovalMode::Granular,
+            TuiApprovalMode::Never,
+        ];
+        let current_categories = match self.build_approval {
+            TuiApprovalMode::Granular => TuiGranularApprovals {
+                sandbox_approval: true,
+                rules: true,
+                skill_approval: true,
+                request_permissions: true,
+                mcp_elicitations: true,
+            },
+            TuiApprovalMode::GranularCategories(settings) => settings,
+            _ => TuiGranularApprovals::default(),
+        };
+        let mut rows: Vec<_> = choices
+            .iter()
+            .copied()
+            .map(|approval| Row {
+                label: if approval == self.build_approval {
+                    format!("✓ {}", approval.label())
+                } else {
+                    approval.label().into()
+                },
+                description: match approval {
+                    TuiApprovalMode::Untrusted => "Ask before each effect unless allowed by a rule",
+                    TuiApprovalMode::OnRequest => {
+                        "Ask before commands in restricted filesystem sandboxes"
+                    }
+                    TuiApprovalMode::Granular => "Enable each granular approval category",
+                    TuiApprovalMode::GranularCategories(_) => {
+                        unreachable!("granular category switches are appended separately")
+                    }
+                    TuiApprovalMode::Never => "Never prompt; sandbox restrictions remain",
+                }
+                .into(),
+                category: "Approval".into(),
+                target: Target::ApprovalMode(approval),
+            })
+            .collect();
+        if matches!(self.build_approval, TuiApprovalMode::GranularCategories(_)) {
+            rows.push(Row {
+                label: "✓ Granular categories".into(),
+                description: "Use the category switches below.".into(),
+                category: "Approval".into(),
+                target: Target::ApprovalMode(TuiApprovalMode::GranularCategories(
+                    current_categories,
+                )),
+            });
+        }
+        for (name, enabled, mut next) in [
+            (
+                "Sandbox approval",
+                current_categories.sandbox_approval,
+                current_categories,
+            ),
+            ("Rules", current_categories.rules, current_categories),
+            (
+                "Skill approval",
+                current_categories.skill_approval,
+                current_categories,
+            ),
+            (
+                "Permission requests",
+                current_categories.request_permissions,
+                current_categories,
+            ),
+            (
+                "MCP elicitations",
+                current_categories.mcp_elicitations,
+                current_categories,
+            ),
+        ] {
+            match name {
+                "Sandbox approval" => next.sandbox_approval = !enabled,
+                "Rules" => next.rules = !enabled,
+                "Skill approval" => next.skill_approval = !enabled,
+                "Permission requests" => next.request_permissions = !enabled,
+                "MCP elicitations" => next.mcp_elicitations = !enabled,
+                _ => unreachable!("all granular categories are listed above"),
+            }
+            rows.push(Row {
+                label: format!("{} {name}", if enabled { "✓" } else { "□" }),
+                description: if enabled {
+                    "Disable this approval category"
+                } else {
+                    "Enable this approval category"
+                }
+                .into(),
+                category: "Granular approval".into(),
+                target: Target::ApprovalMode(TuiApprovalMode::GranularCategories(next)),
+            });
+        }
+        self.show_rows(app, BrowseView::Permissions, rows);
+        let mut browser = self.browser.borrow_mut();
+        if let Some(chosen) = browser.matches.iter().position(|&index| {
+            browser.rows[index].target == Target::ApprovalMode(self.build_approval)
+        }) {
+            browser.select(app, &self.list, chosen);
+        }
+    }
+
+    fn open_sandbox(&mut self, app: &App) {
+        let choices = [
+            TuiSandboxScope::ReadOnly,
+            TuiSandboxScope::Workspace,
+            TuiSandboxScope::DangerFullAccess,
         ];
         let (cols, height) = app.size();
         let show_full = self.full_access_available;
-        let choices = &choices[..if show_full { 3 } else { 2 }];
         let rows = choices
-            .iter()
-            .copied()
-            .map(|permission| Row {
-                label: if permission == self.build_permission {
-                    format!("✓ {}", permission.label())
+            .into_iter()
+            .filter(|scope| *scope != TuiSandboxScope::DangerFullAccess || show_full)
+            .map(|scope| Row {
+                label: if scope == self.build_sandbox {
+                    format!("✓ {}", scope.label())
                 } else {
-                    permission.label().into()
+                    scope.label().into()
                 },
-                description: match permission {
-                    TuiWorkspacePermission::Ask => "Confirm each file edit",
-                    TuiWorkspacePermission::Auto => "Ask on risky edits",
-                    TuiWorkspacePermission::FullAccess => "Allow for this session",
-                    TuiWorkspacePermission::ReadOnly => "",
+                description: match scope {
+                    TuiSandboxScope::ReadOnly => "Read files without changes",
+                    TuiSandboxScope::Workspace => "Write inside the workspace sandbox",
+                    TuiSandboxScope::DangerFullAccess => "Disable sandbox for this session",
                 }
                 .into(),
-                category: "Build approval preference".into(),
-                target: Target::WorkspacePermission(permission),
+                category: "Sandbox".into(),
+                target: Target::SandboxScope(scope),
             })
             .collect();
-        self.show_rows(app, BrowseView::Permissions, rows);
+        self.show_rows(app, BrowseView::Sandbox, rows);
         self.browser.borrow_mut().full_disclosure = show_full;
         self.resize(cols, height);
         let mut browser = self.browser.borrow_mut();
         if let Some(chosen) = browser.matches.iter().position(|&index| {
-            browser.rows[index].target == Target::WorkspacePermission(self.build_permission)
+            browser.rows[index].target == Target::SandboxScope(self.build_sandbox)
         }) {
             browser.select(app, &self.list, chosen);
         }
@@ -1432,7 +1561,7 @@ impl ProviderMenu {
         self.show_form(
             app,
             Page::BuildApproval,
-            "Approve workspace change?",
+            "Approve this action?",
             preview,
             "Type approve · Esc denies",
         );
@@ -1712,16 +1841,21 @@ impl ProviderMenu {
                             return MenuAction::SetReasoning(choice);
                         }
                     }
-                    Some(Target::WorkspacePermission(permission)) => {
+                    Some(Target::ApprovalMode(approval)) => {
+                        if !self.busy {
+                            return MenuAction::SetApprovalMode(approval);
+                        }
+                    }
+                    Some(Target::SandboxScope(scope)) => {
                         if !self.busy
-                            && (permission != TuiWorkspacePermission::FullAccess
+                            && (scope != TuiSandboxScope::DangerFullAccess
                                 || (self.full_access_available
                                     && self.full_disclosure.is_visible()
                                     && self.full_disclosure.rect().height
                                         >= f32::from(FULL_NOTICE_ROWS)
                                     && full_notice_fits(app.size().0, app.size().1)))
                         {
-                            return MenuAction::SetWorkspacePermission(permission);
+                            return MenuAction::SetSandboxScope(scope);
                         }
                     }
                     Some(Target::WorkMode(mode)) => {
@@ -1806,7 +1940,7 @@ impl ProviderMenu {
                 match pending {
                     Ok(pending) => self.show_form(
                         app,
-                        Page::Review(pending),
+                        Page::Review(Box::new(pending)),
                         "Trust this destination?",
                         "",
                         "Type YES and Enter to save",
@@ -1903,7 +2037,7 @@ impl ProviderMenu {
         match PendingCatalogProfile::prepare_fresh(catalog, endpoint) {
             Ok(pending) => self.show_form(
                 app,
-                Page::Review(pending),
+                Page::Review(Box::new(pending)),
                 "Trust this destination?",
                 "",
                 "Type YES and Enter to save",
@@ -2211,7 +2345,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 6);
+        assert_eq!(menu.browser.borrow().rows.len(), 7);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -2221,7 +2355,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 6);
+        assert_eq!(menu.browser.borrow().rows.len(), 7);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -2257,26 +2391,116 @@ mod tests {
     }
 
     #[test]
-    fn permissions_are_the_only_build_access_picker() {
+    fn permissions_picker_exposes_the_selected_build_access() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
-        menu.set_build_permission(TuiWorkspacePermission::Auto);
-        menu.set_full_access_available(true);
+        menu.set_build_approval(TuiApprovalMode::Granular);
         menu.open_permissions(&app);
         let frame = app.render().text();
-        assert!(frame.contains("✓ Auto"));
-        assert!(frame.contains("Full Access"));
-        assert!(!frame.contains("Workspace"));
+        assert!(frame.contains("✓ Granular"));
+        assert!(frame.contains("Never"));
+        assert!(!frame.contains("Danger Full Access"));
         assert!(matches!(
             menu.activate(&app),
-            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::Auto)
+            MenuAction::SetApprovalMode(TuiApprovalMode::Granular)
         ));
+        menu.set_build_approval(TuiApprovalMode::Never);
+        menu.open_permissions(&app);
+        assert!(menu.browser.borrow().rows.iter().any(|row| {
+            row.target == Target::ApprovalMode(TuiApprovalMode::Never)
+                && row.description == "Never prompt; sandbox restrictions remain"
+        }));
         assert_eq!(Command::parse("/permissions"), Some(Command::Permissions));
-        assert_eq!(Command::parse("/sandbox"), None);
-        assert!(!command_rows(false, false)
+        assert_eq!(Command::parse("/sandbox"), Some(Command::Sandbox));
+        assert!(command_rows(false, false)
             .iter()
             .any(|row| row.label == "Sandbox"));
+    }
+
+    #[test]
+    fn permissions_picker_exposes_each_granular_category_switch() {
+        let app = TestApp::new(88, 30);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_build_approval(TuiApprovalMode::Granular);
+        menu.open_permissions(&app);
+
+        let rows = menu.browser.borrow().rows.clone();
+        let categories = [
+            "Sandbox approval",
+            "Rules",
+            "Skill approval",
+            "Permission requests",
+            "MCP elicitations",
+        ];
+        for category in categories {
+            assert!(rows.iter().any(|row| {
+                row.label == format!("✓ {category}")
+                    && row.category == "Granular approval"
+                    && matches!(
+                        row.target,
+                        Target::ApprovalMode(TuiApprovalMode::GranularCategories(_))
+                    )
+            }));
+        }
+
+        let sandbox_disable = rows
+            .iter()
+            .find(|row| row.label == "✓ Sandbox approval")
+            .expect("sandbox approval switch");
+        assert_eq!(
+            sandbox_disable.target,
+            Target::ApprovalMode(TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+                sandbox_approval: false,
+                rules: true,
+                skill_approval: true,
+                request_permissions: true,
+                mcp_elicitations: true,
+            }))
+        );
+
+        menu.set_build_approval(TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+            sandbox_approval: false,
+            rules: true,
+            skill_approval: false,
+            request_permissions: false,
+            mcp_elicitations: false,
+        }));
+        menu.open_permissions(&app);
+        let rows = menu.browser.borrow().rows.clone();
+        assert!(rows.iter().any(|row| row.label == "✓ Granular categories"));
+        assert!(rows.iter().any(|row| row.label == "□ Sandbox approval"));
+        assert!(rows.iter().any(|row| row.label == "✓ Rules"));
+        assert!(rows.iter().any(|row| row.label == "□ Skill approval"));
+    }
+
+    #[test]
+    fn approval_and_sandbox_pickers_change_separate_runtime_axes() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_build_approval(TuiApprovalMode::Untrusted);
+        menu.set_build_sandbox(TuiSandboxScope::Workspace);
+        menu.set_full_access_available(true);
+
+        menu.open_permissions(&app);
+        menu.move_selection(&app, true);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetApprovalMode(TuiApprovalMode::OnRequest)
+        ));
+        assert_eq!(menu.build_sandbox, TuiSandboxScope::Workspace);
+        menu.set_build_approval(TuiApprovalMode::OnRequest);
+
+        menu.open_sandbox(&app);
+        menu.navigate_list(&app, "end");
+        app.render();
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetSandboxScope(TuiSandboxScope::DangerFullAccess)
+        ));
+        assert_eq!(menu.build_approval, TuiApprovalMode::OnRequest);
     }
 
     #[test]
@@ -2369,7 +2593,6 @@ mod tests {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
-        menu.set_full_access_available(true);
         menu.open_permissions(&app);
         app.render();
         let search = menu.input.rect().screen_y;
@@ -2377,12 +2600,18 @@ mod tests {
         assert!(search < menu.list.rect().screen_y);
         let frame = app.render().text();
         assert!(!frame.contains("Permissions"));
-        assert!(frame.contains("Ask before file edits."));
-        assert!(!frame.contains("Edit here; ask on risk."));
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::ApprovalMode(TuiApprovalMode::OnRequest))
+        );
         assert!(!menu.full_disclosure.is_visible());
         menu.move_selection(&app, false);
         app.render();
-        assert!(menu.list.rect().screen_y < menu.full_disclosure.rect().screen_y);
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::ApprovalMode(TuiApprovalMode::Untrusted))
+        );
+        assert!(!menu.full_disclosure.is_visible());
         assert!(menu.input.is_focused());
         menu.open_mode(&app);
         app.render();
@@ -2401,16 +2630,11 @@ mod tests {
         menu.set_full_access_available(true);
         menu.open_permissions(&app);
         let frame = app.render().text();
-        assert!(frame.contains("Ask before file edits."));
-        assert!(
-            menu.browser
-                .borrow()
-                .items
-                .iter()
-                .filter(|row| row.detail.is_visible())
-                .count()
-                <= 1
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::ApprovalMode(TuiApprovalMode::OnRequest))
         );
+        assert!(!frame.contains("Danger Full Access"));
         assert_eq!(
             menu.browser
                 .borrow()
@@ -2421,19 +2645,20 @@ mod tests {
             1
         );
         menu.move_selection(&app, true);
-        let frame = app.render().text();
-        assert!(!frame.contains("Ask before file edits."));
-        assert!(frame.contains("Edit here; ask on risk."));
-        assert!(!frame.contains("Full runs without a sandbox."));
-        let compact_height = menu.panel.rect().height;
-        menu.move_selection(&app, true);
-        let frame = app.render().text();
-        assert!(frame.contains("Full runs without a sandbox."));
-        assert!(frame.contains("changes, or this session closes."));
-        assert!(menu.panel.rect().height > compact_height);
-        menu.move_selection(&app, false);
-        assert!(!app.render().text().contains("Full runs without a sandbox."));
-        assert_eq!(menu.panel.rect().height, compact_height);
+        app.render();
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::ApprovalMode(TuiApprovalMode::Granular))
+        );
+        assert_eq!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2480,14 +2705,16 @@ mod tests {
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         let frame = app.render().text();
         assert!(frame.contains("Search permissions"));
-        assert!(frame.contains("Ask before file edits."));
         assert!(!frame.contains("Search commands"));
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::ApprovalMode(TuiApprovalMode::OnRequest))
+        );
 
         menu.move_selection(&app, true);
         let frame = app.render().text();
-        assert!(frame.contains("Edit here; ask on risk."));
-        assert!(frame.contains("✓ Ask"));
-        assert_eq!(menu.build_permission, TuiWorkspacePermission::Ask);
+        assert!(frame.contains("Use the granular approval categories."));
+        assert_eq!(menu.build_approval, TuiApprovalMode::OnRequest);
 
         app.paste("zzzz");
         let frame = app.render().text();
@@ -2556,35 +2783,38 @@ mod tests {
     }
 
     #[test]
-    fn full_access_choice_discloses_scope_and_refuses_hidden_disclosure() {
+    fn danger_full_access_choice_discloses_scope_and_refuses_hidden_disclosure() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
-        menu.open_permissions(&app);
-        assert!(!app.render().text().contains("Full Access"));
+        menu.open_sandbox(&app);
+        assert!(!app.render().text().contains("Danger Full Access"));
         menu.set_full_access_available(true);
-        menu.set_build_permission(TuiWorkspacePermission::FullAccess);
-        menu.open_permissions(&app);
+        menu.set_build_sandbox(TuiSandboxScope::DangerFullAccess);
+        menu.open_sandbox(&app);
         let frame = app.render().text();
-        assert!(frame.contains("Full Access"));
-        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("Danger Full Access"));
+        assert!(frame.contains("Danger Full Access: no sandbox."));
         assert!(frame.contains("changes, or this session closes."));
         app.resize(44, 15);
         menu.resize_with_app(&app, 44, 15);
-        assert!(!app.render().text().contains("Full runs without a sandbox."));
+        assert!(!app
+            .render()
+            .text()
+            .contains("Danger Full Access: no sandbox."));
         assert!(menu.browser.borrow().matches.iter().all(|&index| {
             menu.browser.borrow().rows[index].target
-                != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+                != Target::SandboxScope(TuiSandboxScope::DangerFullAccess)
         }));
         app.resize(44, 16);
         menu.resize_with_app(&app, 44, 16);
         menu.navigate_list(&app, "end");
         let frame = app.render().text();
-        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("Danger Full Access: no sandbox."));
         assert!(frame.contains("changes, or this session closes."));
         assert!(matches!(
             menu.activate(&app),
-            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::FullAccess)
+            MenuAction::SetSandboxScope(TuiSandboxScope::DangerFullAccess)
         ));
     }
 

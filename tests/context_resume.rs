@@ -143,7 +143,7 @@ fn check_request(
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Permission mode: Ask"));
+    assert!(stderr.contains("Approval policy: on-request"));
     let terminal: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(terminal["type"], "task_outcome");
     assert_eq!(terminal["outcome"], "succeeded");

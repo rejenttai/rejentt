@@ -225,7 +225,7 @@ fn task_event_failure_does_not_panic_when_stderr_is_disconnected() {
         .expect("read human output");
     let status = child.wait().expect("wait for Rejentt");
     assert_eq!(status.code(), Some(1), "{status}");
-    assert!(stdout.contains("Permission mode:"));
+    assert!(stdout.contains("Approval policy:"));
     assert!(
         checkpoint.exists(),
         "checkpoint must outlive stream failure"

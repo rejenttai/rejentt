@@ -19,7 +19,7 @@ opentui = "=0.9.18"
 time = { version = "=0.3.55", features = ["local-offset"], optional = true }
 # Reuse the existing authorized frontend host. The old renderer is not
 # launched. This remains an isolated, opt-in qualification executable.
-rejentt = { path = "../..", features = ["tui"], optional = true }
+rejentt = { version = "=0.0.0-dev.1", path = "../..", features = ["tui"], optional = true }
 
 [patch.crates-io]
 crossterm = { path = "../../vendor/crossterm-0.29.0" }

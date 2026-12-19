@@ -701,7 +701,15 @@ pub(super) fn run_task_turns(
         if stream_events_jsonl && !usage_stream_damaged {
             // Reuse the authoritative metadata-only positions. Do not project
             // raw model deltas, tool arguments, or workspace observations.
-            let positions = crate::streaming::snapshot_positions(session);
+            // This invocation's event stream is bound to the task being run.
+            // A retained chat session may contain earlier completed tasks;
+            // emitting their positions here makes single-task frontend
+            // readers reject the stream before its current TaskOutcome.
+            let current_task_id = task_id.to_string();
+            let positions = crate::streaming::snapshot_positions(session)
+                .into_iter()
+                .filter(|position| position.task_id == current_task_id)
+                .collect::<Vec<_>>();
             for position in &positions {
                 if last_stream_positions
                     .iter()
@@ -2072,7 +2080,7 @@ mod text_stream_tests {
                 (id, turn)
             };
             session
-                .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+                .set_task_permission_mode(task_id, PermissionMode::Ask)
                 .unwrap();
             let flag = session.task_cancellation_flag(task_id).unwrap();
             let mut prompts = 0;

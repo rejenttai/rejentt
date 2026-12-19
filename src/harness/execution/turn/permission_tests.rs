@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_loop::WorkspaceAction;
 use crate::brain::provider_bridge::ExtensionTool;
 use crate::brain::WorkspacePlan;
 use crate::brain::WorkspacePlanError;
@@ -11,7 +12,9 @@ use crate::tools::capability_policy::{CapabilityContext, CapabilityGrant};
 use crate::tools::extension_contract::{
     ExtensionAuthority, ExtensionDescriptor, ExtensionEffect, EXTENSION_CONTRACT_VERSION,
 };
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::{
+    ApprovalPolicy, PermissionMode, SandboxMode, TaskExecutionPolicy,
+};
 use serde_json::{json, Value};
 use std::cell::Cell;
 
@@ -145,6 +148,33 @@ fn ask_and_risk_based_allow_existing_bounded_workspace_actions_without_prompting
         let mut gate = ActionPermissionGate::new(mode, false, None);
         assert_eq!(gate.authorize(task_id, turn_id, &action, None), Ok(()));
     }
+}
+
+#[test]
+fn explicit_read_only_sandbox_denies_workspace_mutations_even_with_legacy_approval() {
+    let task_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    let action = WorkspaceAction::CreateFile {
+        path: "blocked.txt".into(),
+        contents: "blocked".into(),
+    };
+    let policy = TaskExecutionPolicy {
+        sandbox: SandboxMode::ReadOnly,
+        ..TaskExecutionPolicy::from_legacy_mode(PermissionMode::Ask)
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy_preserving_legacy_approval(
+        policy,
+        PermissionMode::Ask,
+        false,
+        None,
+    );
+
+    assert!(matches!(
+        gate.authorize(task_id, turn_id, &action, None),
+        Err(GoalTurnError::PermissionDenied {
+            action: "create_file"
+        })
+    ));
 }
 
 #[test]
@@ -344,17 +374,22 @@ fn unconfigured_fixed_process_is_unavailable_before_prompt_or_b4_dispatch() {
 }
 
 #[test]
-fn unconfirmed_full_access_action_is_unavailable() {
+fn exec_command_without_host_selected_full_access_is_unavailable() {
     let (mut session, _workspace, task_id, turn_id) = running_turn();
-    let request = crate::tools::process::HostProcessRequest::new(
-        "/bin/true".into(),
-        Vec::new(),
-        "/tmp".into(),
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "true".into(),
+        Some("/tmp".into()),
+        Some("/bin/sh".into()),
+        Some(false),
     )
-    .expect("host process request");
-    let action = super::super::WorkspaceAction::FullAccessHostProcess { request };
+    .expect("shell request");
+    let action = super::super::WorkspaceAction::ExecCommand { request };
     let mut decide = |_: &str, _: &[WorkspaceObservation]| action.clone();
-    let mut gate = ActionPermissionGate::new(PermissionMode::FullAccess, false, None);
+    let mut gate = ActionPermissionGate::with_execution_policy(
+        TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+        false,
+        None,
+    );
 
     let result = run_goal_turn_with_budget_and_permission_gate(
         &mut session,
@@ -369,9 +404,111 @@ fn unconfirmed_full_access_action_is_unavailable() {
     assert!(matches!(
         result,
         Err(GoalTurnError::PermissionUnavailable {
-            action: "full_access_host_process"
+            action: "exec_command"
         })
     ));
+}
+
+#[test]
+fn shell_command_uses_host_selected_full_access_and_task_session() {
+    let (mut session, workspace, task_id, turn_id) = running_turn();
+    session
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+        )
+        .expect("host-selected Full Access mode");
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'task-shell:%s' 'confirmed'".into(),
+        None,
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .expect("valid shell request");
+    let action = super::super::WorkspaceAction::ExecCommand { request };
+    let mut decide = |_: &str, _: &[WorkspaceObservation]| action.clone();
+    let mut gate = ActionPermissionGate::with_execution_policy(
+        TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+        false,
+        None,
+    );
+
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "Run a confirmed shell command",
+        1,
+        &mut decide,
+        &mut gate,
+    )
+    .expect("the confirmed shell action completes");
+    let process = result
+        .observations()
+        .iter()
+        .find_map(|observation| match observation {
+            WorkspaceObservation::ProcessFinished { result } => Some(result),
+            _ => None,
+        })
+        .expect("shell process result");
+
+    assert_eq!(process.outcome, crate::ProcessOutcome::Exited(0));
+    assert_eq!(process.stdout, "task-shell:confirmed");
+    assert!(process.cleanup_confirmed, "{process:?}");
+    assert!(process.succeeded());
+    assert!(workspace.path().is_dir());
+}
+
+#[test]
+fn untrusted_shell_command_requires_approval_and_never_uses_a_host_bypass() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
+    let (mut session, workspace, task_id, turn_id) = running_turn();
+    let policy = TaskExecutionPolicy {
+        approval: ApprovalPolicy::UnlessTrusted,
+        sandbox: SandboxMode::WorkspaceWrite,
+        network: NetworkPolicy::Restricted,
+        resources: ProcessResourcePolicy::ReferenceDefaults,
+    };
+    session
+        .set_task_execution_policy(task_id, policy)
+        .expect("untrusted policy");
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "touch must-not-exist".into(),
+        None,
+        None,
+        None,
+    )
+    .expect("valid shell request");
+    let action = super::super::WorkspaceAction::ExecCommand { request };
+    let mut decide = |_: &str, _: &[WorkspaceObservation]| action.clone();
+    let prompt_calls = Cell::new(0);
+    let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+        prompt_calls.set(prompt_calls.get() + 1);
+        Ok(false)
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "Do not execute host shell commands in Ask mode",
+        1,
+        &mut decide,
+        &mut gate,
+    );
+
+    assert!(matches!(
+        result,
+        Err(GoalTurnError::PermissionDenied {
+            action: "exec_command"
+        })
+    ));
+    assert_eq!(prompt_calls.get(), 1);
+    assert!(!workspace.path().join("must-not-exist").exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -385,16 +522,20 @@ fn full_access_cancellation_stops_the_turn_after_reaping_the_host_process() {
     let directory = tempfile::tempdir().expect("host fixture directory");
     let descendant_file = directory.path().join("descendant.pid");
     let script = format!("sleep 30 & echo $! > '{}'; wait", descendant_file.display());
-    let request = crate::tools::process::HostProcessRequest::new(
-        "/bin/sh".into(),
-        vec!["-c".into(), script],
-        directory.path().to_string_lossy().into_owned(),
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        script,
+        Some(directory.path().to_string_lossy().into_owned()),
+        Some("/bin/sh".into()),
+        Some(false),
     )
-    .expect("direct host request");
+    .expect("shell request");
     let (mut session, _workspace, task_id, turn_id) = running_turn();
     session
-        .set_task_permission_mode(task_id, PermissionMode::FullAccess, true)
-        .expect("confirmed Full Access mode");
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+        )
+        .expect("host-selected Full Access mode");
     let cancellation = session
         .task_cancellation_flag(task_id)
         .expect("task cancellation flag");
@@ -407,13 +548,17 @@ fn full_access_cancellation_stops_the_turn_after_reaping_the_host_process() {
         cancellation.store(true, Ordering::SeqCst);
     });
 
-    let action = crate::harness::execution::WorkspaceAction::FullAccessHostProcess { request };
+    let action = crate::harness::execution::WorkspaceAction::ExecCommand { request };
     let mut decisions = 0;
     let mut decide = |_: &str, _: &[WorkspaceObservation]| {
         decisions += 1;
         action.clone()
     };
-    let mut gate = ActionPermissionGate::new(PermissionMode::FullAccess, false, None);
+    let mut gate = ActionPermissionGate::with_execution_policy(
+        TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+        false,
+        None,
+    );
     let result = run_goal_turn_with_budget_and_permission_gate(
         &mut session,
         task_id,

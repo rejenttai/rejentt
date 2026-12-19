@@ -227,8 +227,8 @@ pub enum TurnActivityAction {
     OfflineReadOnlyExec,
     /// An offline process using a disposable workspace copy.
     OfflineBoundedWorkspaceExec,
-    /// A direct host process requested under Full Access.
-    FullAccessHostProcess,
+    /// An `exec_command` request under the task's selected sandbox mode.
+    ExecCommand,
     /// A workspace file read failed.
     ReadFile,
     /// A bounded workspace file range read failed.

@@ -26,6 +26,7 @@ const MFD_CLOEXEC: libc::c_uint = 0x0001;
 const MFD_ALLOW_SEALING: libc::c_uint = 0x0002;
 
 pub(super) struct SandboxLaunch<'a> {
+    pub(super) bubblewrap_executable: &'a Path,
     pub(super) group: &'a Path,
     pub(super) cpu_budget_usec: u64,
     pub(super) filter: &'a [u8],
@@ -43,6 +44,7 @@ pub(super) fn sandbox(
     evidence: &mut SandboxIsolationEvidence,
 ) -> io::Result<Command> {
     let SandboxLaunch {
+        bubblewrap_executable,
         group,
         cpu_budget_usec,
         filter,
@@ -140,7 +142,7 @@ pub(super) fn sandbox(
         .write(true)
         .open(group.join("cgroup.procs"))?;
     let isolated_loopback = requirements.uses_isolated_loopback();
-    let mut command = crate::host::host_command("/usr/bin/bwrap");
+    let mut command = crate::host::host_command(bubblewrap_executable.as_os_str());
     evidence.request(SandboxControl::SandboxRuntime);
     command.stderr(Stdio::piped());
     push_control_args(
@@ -704,6 +706,7 @@ mod tests {
             &directories,
             &ValidatedExecutionRequirements::offline_cargo_test(),
             SandboxLaunch {
+                bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
                 group: &group,
                 cpu_budget_usec: crate::RunLimits::offline_cargo_test().cpu_budget_usec,
                 filter: &filter,
@@ -789,6 +792,7 @@ mod tests {
         )
         .unwrap();
         let launch = |runner, handshake| SandboxLaunch {
+            bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
             group: &group,
             cpu_budget_usec: requirements.profile_limits().cpu_ms * 1_000,
             filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],
@@ -909,6 +913,7 @@ mod tests {
             &directories,
             &requirements,
             SandboxLaunch {
+                bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
                 group: &group,
                 cpu_budget_usec: requirements.profile_limits().cpu_ms * 1_000,
                 filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],

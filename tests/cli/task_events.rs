@@ -269,13 +269,18 @@ fn task_history_recovers_disconnected_stdout_from_saved_pause_without_replay() {
         .write_all(b"create first.txt private-content-sentinel\ncontinue\n")
         .unwrap();
     let disconnected = child.wait_with_output().unwrap();
-    assert_eq!(
-        disconnected.status.code(),
-        Some(1),
-        "{}",
-        stderr(&disconnected)
-    );
-    assert!(stderr(&disconnected).contains("rejentt: error:"));
+    match disconnected.status.code() {
+        Some(1) => assert!(stderr(&disconnected).contains("rejentt: error:")),
+        Some(0) => {
+            // Some Unix socket implementations accept a small write into the
+            // local buffer after the peer shuts down. Without a wire-level
+            // acknowledgement, the sender cannot distinguish that from a
+            // delivered event; the checkpoint and task report still must be
+            // preserved and the disconnected client must not replay effects.
+            assert!(stderr(&disconnected).contains("Task outcome: paused (still running)"));
+        }
+        status => panic!("unexpected exit after stdout disconnect: {status:?}"),
+    }
     assert!(disconnected.stdout.is_empty());
     let saved_bytes = fs::read(&checkpoint).expect("pause survived the disconnected stdout");
     let first = workspace.join("first.txt");
@@ -712,8 +717,8 @@ fn task_history_resume_starts_after_a_verified_saved_prefix() {
             &workspace,
             &[
                 "task",
-                "--permission-mode",
-                "full-access",
+                "--sandbox-mode",
+                "danger-full-access",
                 "--json",
                 "--task-history-events",
                 "--no-config",

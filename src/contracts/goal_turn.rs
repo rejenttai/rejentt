@@ -146,8 +146,8 @@ pub enum WorkspaceAction {
     OfflineBoundedWorkspaceExec {
         request: rejentt_sandbox::OfflineBoundedWorkspaceExecRequest,
     },
-    /// Run one exact direct-argv host process for a task confirmed for Full Access.
-    FullAccessHostProcess {
+    /// Run one shell command under the task's explicitly host-selected Full Access sandbox mode.
+    ExecCommand {
         request: crate::tools::process::HostProcessRequest,
     },
     /// Read one UTF-8 file under the task's workspace safety policy.
@@ -216,7 +216,7 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         }
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
-        WorkspaceAction::FullAccessHostProcess { .. } => "full_access_host_process",
+        WorkspaceAction::ExecCommand { .. } => "exec_command",
         WorkspaceAction::ReadFile { .. } => "read_file",
         WorkspaceAction::ReadRange { .. } => "read_range",
         WorkspaceAction::ListDirectory { .. } => "list_directory",
@@ -517,7 +517,7 @@ pub enum GoalTurnError {
     PermissionUnavailable { action: &'static str },
     /// The selected mode requires confirmation, but no trusted prompt channel is available.
     PermissionPromptUnavailable { action: &'static str },
-    /// The trusted confirmation callback failed; the action was not dispatched.
+    /// The trusted approval callback failed; the action was not dispatched.
     PermissionPromptFailed { action: &'static str },
     /// The decision source requested an unsupported action.
     UnsupportedAction { action: String },
@@ -728,9 +728,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                 WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => {
                     TurnActivityAction::OfflineBoundedWorkspaceExec
                 }
-                WorkspaceAction::FullAccessHostProcess { .. } => {
-                    TurnActivityAction::FullAccessHostProcess
-                }
+                WorkspaceAction::ExecCommand { .. } => TurnActivityAction::ExecCommand,
                 WorkspaceAction::ReadFile { .. } => TurnActivityAction::ReadFile,
                 WorkspaceAction::ReadRange { .. } => TurnActivityAction::ReadRange,
                 WorkspaceAction::ListDirectory { .. } => TurnActivityAction::ListDirectory,

@@ -2,8 +2,11 @@ use super::super::{workspace_action_name, GoalTurnError, WorkspaceAction};
 use super::TurnExtensions;
 use crate::task_lifecycle::TaskSession;
 use crate::tools::permission_policy::{
-    classify_registered_operation, decide, EffectClass, PermissionDecision, PermissionMode,
+    classify_registered_operation, decide_exec_command_with_execution_policy,
+    decide_with_execution_policy, EffectClass, PermissionDecision, TaskExecutionPolicy,
 };
+#[cfg(test)]
+use crate::tools::permission_policy::{decide, PermissionMode};
 use std::any::Any;
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -27,51 +30,98 @@ pub(crate) type ProcessInterruptRegistrar<'a> =
 /// has provisioned the inputs used by the offline profiles; TaskSession remains the final grant
 /// authority for each process request.
 pub(crate) struct ActionPermissionGate<'a> {
-    mode: PermissionMode,
+    policy: TaskExecutionPolicy,
+    /// Compatibility coverage for the superseded Rejentt approval presets.
+    #[cfg(test)]
+    legacy_mode: Option<PermissionMode>,
     offline_process_available: bool,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
     workspace_build_prompt: Option<&'a mut PermissionPrompt<'a>>,
+    workspace_build_uses_shared_prompt: bool,
     offline_policy: Option<&'a crate::OfflineCargoPolicy>,
     prompt: Option<&'a mut PermissionPrompt<'a>>,
     interrupt_registrar: Option<&'a mut ProcessInterruptRegistrar<'a>>,
 }
 
 impl<'a> ActionPermissionGate<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         mode: PermissionMode,
         offline_process_available: bool,
         prompt: Option<&'a mut PermissionPrompt<'a>>,
     ) -> Self {
+        let mut gate = Self::with_execution_policy(
+            TaskExecutionPolicy::from_legacy_mode(mode),
+            offline_process_available,
+            prompt,
+        );
+        gate.legacy_mode = Some(mode);
+        gate
+    }
+
+    /// Construct the action gate from the same independent approval, sandbox, network and
+    /// resource policy installed in TaskSession and consumed by the process backend.
+    pub(crate) fn with_execution_policy(
+        policy: TaskExecutionPolicy,
+        offline_process_available: bool,
+        prompt: Option<&'a mut PermissionPrompt<'a>>,
+    ) -> Self {
         Self {
-            mode,
+            policy,
+            #[cfg(test)]
+            legacy_mode: None,
             offline_process_available,
             workspace_reads_only: false,
             auto_workspace_build: false,
             workspace_build_prompt: None,
+            workspace_build_uses_shared_prompt: false,
             offline_policy: None,
             prompt,
             interrupt_registrar: None,
         }
     }
 
+    /// Apply only the new sandbox/network axes while preserving the legacy approval preset until
+    /// the caller explicitly selects an approval policy.
+    #[cfg(test)]
+    pub(crate) fn with_execution_policy_preserving_legacy_approval(
+        policy: TaskExecutionPolicy,
+        legacy_mode: PermissionMode,
+        offline_process_available: bool,
+        prompt: Option<&'a mut PermissionPrompt<'a>>,
+    ) -> Self {
+        let mut gate = Self::with_execution_policy(policy, offline_process_available, prompt);
+        gate.legacy_mode = Some(legacy_mode);
+        gate
+    }
+
     /// Build the CLI gate around a captured host policy. It forks that immutable template into a
     /// new one-shot grant only after each process action passes this gate.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_offline_policy(
         mode: PermissionMode,
         offline_policy: &'a crate::OfflineCargoPolicy,
         prompt: Option<&'a mut PermissionPrompt<'a>>,
     ) -> Self {
-        Self {
-            mode,
-            offline_process_available: true,
-            workspace_reads_only: false,
-            auto_workspace_build: false,
-            workspace_build_prompt: None,
-            offline_policy: Some(offline_policy),
+        let mut gate = Self::with_offline_execution_policy(
+            TaskExecutionPolicy::from_legacy_mode(mode),
+            offline_policy,
             prompt,
-            interrupt_registrar: None,
-        }
+        );
+        gate.legacy_mode = Some(mode);
+        gate
+    }
+
+    /// Build a gate around the shared execution policy and captured offline profile.
+    pub(crate) fn with_offline_execution_policy(
+        policy: TaskExecutionPolicy,
+        offline_policy: &'a crate::OfflineCargoPolicy,
+        prompt: Option<&'a mut PermissionPrompt<'a>>,
+    ) -> Self {
+        let mut gate = Self::with_execution_policy(policy, true, prompt);
+        gate.offline_policy = Some(offline_policy);
+        gate
     }
 
     /// Further restrict an embedding to task control and registered workspace reads.
@@ -80,11 +130,13 @@ impl<'a> ActionPermissionGate<'a> {
         self.workspace_reads_only = true;
         self.auto_workspace_build = false;
         self.workspace_build_prompt = None;
+        self.workspace_build_uses_shared_prompt = false;
         self
     }
 
     /// Keep the pinned workspace restriction, permitting only explicitly approved
     /// registered file mutations. Never enables process execution or extensions.
+    #[cfg(test)]
     pub(crate) fn with_approved_workspace_build(
         mut self,
         prompt: &'a mut PermissionPrompt<'a>,
@@ -92,11 +144,23 @@ impl<'a> ActionPermissionGate<'a> {
         self.workspace_reads_only = true;
         self.auto_workspace_build = false;
         self.workspace_build_prompt = Some(prompt);
+        self.workspace_build_uses_shared_prompt = false;
+        self
+    }
+
+    /// Restrict workspace authority to approved build edits while routing
+    /// process and edit approvals through one frontend-owned callback.
+    pub(crate) fn with_approved_workspace_build_shared_prompt(mut self) -> Self {
+        self.workspace_reads_only = true;
+        self.auto_workspace_build = false;
+        self.workspace_build_prompt = None;
+        self.workspace_build_uses_shared_prompt = true;
         self
     }
 
     /// Allow the existing bounded file operations without the frontend
     /// approval prompt. Everything else retains pinned read-only limits.
+    #[cfg(test)]
     pub(crate) fn with_auto_workspace_build(
         mut self,
         prompt: Option<&'a mut PermissionPrompt<'a>>,
@@ -104,11 +168,23 @@ impl<'a> ActionPermissionGate<'a> {
         self.workspace_reads_only = true;
         self.auto_workspace_build = true;
         self.workspace_build_prompt = prompt;
+        self.workspace_build_uses_shared_prompt = false;
+        self
+    }
+
+    /// Use the shared approval callback for higher-risk edits in the
+    /// bounded automatic build lane.
+    pub(crate) fn with_auto_workspace_build_shared_prompt(mut self) -> Self {
+        self.workspace_reads_only = true;
+        self.auto_workspace_build = true;
+        self.workspace_build_prompt = None;
+        self.workspace_build_uses_shared_prompt = true;
         self
     }
 
     pub(super) fn uses_workspace_build_approval(&self, action: &WorkspaceAction) -> bool {
-        self.workspace_build_prompt.is_some()
+        (self.workspace_build_prompt.is_some()
+            || (self.workspace_build_uses_shared_prompt && self.prompt.is_some()))
             && matches!(
                 crate::tools::registry::effect_class_for(workspace_action_name(action)),
                 Some(crate::tools::registry::EffectClass::WorkspaceMutation)
@@ -149,17 +225,33 @@ impl<'a> ActionPermissionGate<'a> {
         action: &WorkspaceAction,
         extensions: Option<&TurnExtensions<'_>>,
     ) -> Result<Option<Box<dyn Any>>, GoalTurnError> {
-        if let WorkspaceAction::FullAccessHostProcess { .. } = action {
-            if self.mode != PermissionMode::FullAccess
-                || !session.task_has_confirmed_full_access(task_id)
+        if session
+            .task_execution_policy(task_id)
+            .is_some_and(|task_policy| task_policy != self.policy)
+        {
+            return Err(GoalTurnError::PermissionUnavailable {
+                action: workspace_action_name(action),
+            });
+        }
+        if let WorkspaceAction::ExecCommand { request } = action {
+            if session.task_sandbox_mode(task_id)
+                == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess)
             {
-                return Err(GoalTurnError::PermissionUnavailable {
-                    action: "full_access_host_process",
-                });
+                return self
+                    .authorize(task_id, turn_id, action, extensions)
+                    .map(|()| None);
             }
-            return self
-                .authorize(task_id, turn_id, action, extensions)
-                .map(|()| None);
+            let operation = workspace_action_name(action);
+            self.authorize_decision(task_id, turn_id, action)?;
+            session
+                .authorize_sandboxed_exec_command_once(
+                    task_id,
+                    turn_id,
+                    request.clone(),
+                    OFFLINE_PROCESS_APPROVAL_LIFETIME,
+                )
+                .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
+            return self.register_interrupt_for_sandboxed_exec_command(session, task_id, operation);
         }
         match action {
             WorkspaceAction::OfflineReadOnlyExec { request } => {
@@ -266,6 +358,28 @@ impl<'a> ActionPermissionGate<'a> {
         }
     }
 
+    fn register_interrupt_for_sandboxed_exec_command(
+        &mut self,
+        session: &TaskSession,
+        task_id: Uuid,
+        action: &'static str,
+    ) -> Result<Option<Box<dyn Any>>, GoalTurnError> {
+        let Some(registrar) = self.interrupt_registrar.as_mut() else {
+            return Ok(None);
+        };
+        let Some(cancellation) = session.sandboxed_exec_command_cancellation(task_id) else {
+            session.revoke_sandboxed_exec_command(task_id);
+            return Err(GoalTurnError::PermissionUnavailable { action });
+        };
+        match registrar(Arc::clone(&cancellation)) {
+            Ok(registration) => Ok(Some(registration)),
+            Err(_) => {
+                session.revoke_sandboxed_exec_command(task_id);
+                Err(GoalTurnError::PermissionUnavailable { action })
+            }
+        }
+    }
+
     fn authorize_decision(
         &mut self,
         task_id: Uuid,
@@ -305,14 +419,9 @@ impl<'a> ActionPermissionGate<'a> {
                         action: action_name,
                     });
                 }
-                match decide(self.mode, classify_registered_operation(action_name)) {
+                match self.decide(classify_registered_operation(action_name)) {
                     PermissionDecision::Deny => {
                         return Err(GoalTurnError::PermissionDenied {
-                            action: action_name,
-                        });
-                    }
-                    PermissionDecision::Unavailable => {
-                        return Err(GoalTurnError::PermissionUnavailable {
                             action: action_name,
                         });
                     }
@@ -321,7 +430,12 @@ impl<'a> ActionPermissionGate<'a> {
                     }
                     PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
-                if let Some(prompt) = self.workspace_build_prompt.as_deref_mut() {
+                let prompt = self.workspace_build_prompt.as_deref_mut().or_else(|| {
+                    self.workspace_build_uses_shared_prompt
+                        .then_some(self.prompt.as_deref_mut())
+                        .flatten()
+                });
+                if let Some(prompt) = prompt {
                     return match prompt(task_id, turn_id, action) {
                         Ok(true) => Ok(true),
                         Ok(false) => Err(GoalTurnError::PermissionDenied {
@@ -354,25 +468,23 @@ impl<'a> ActionPermissionGate<'a> {
             _ => classify_registered_operation(action_name),
         };
 
-        if (effect == EffectClass::FixedOfflineProcess
-            || matches!(
-                action,
-                WorkspaceAction::OfflineReadOnlyExec { .. }
-                    | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
-            ))
-            && !self.offline_process_available
+        if (matches!(
+            effect,
+            EffectClass::FixedOfflineProcess | EffectClass::SandboxedOfflineProcess
+        ) || matches!(
+            action,
+            WorkspaceAction::OfflineReadOnlyExec { .. }
+                | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
+        )) && !self.offline_process_available
         {
             return Err(GoalTurnError::PermissionUnavailable {
                 action: action_name,
             });
         }
 
-        match decide(self.mode, effect) {
+        match self.decide_action(action, effect) {
             PermissionDecision::Allow => Ok(false),
             PermissionDecision::Deny => Err(GoalTurnError::PermissionDenied {
-                action: action_name,
-            }),
-            PermissionDecision::Unavailable => Err(GoalTurnError::PermissionUnavailable {
                 action: action_name,
             }),
             PermissionDecision::Ask => {
@@ -392,6 +504,43 @@ impl<'a> ActionPermissionGate<'a> {
                 }
             }
         }
+    }
+
+    fn decide(&self, effect: EffectClass) -> PermissionDecision {
+        #[cfg(test)]
+        if let Some(mode) = self.legacy_mode {
+            if effect == EffectClass::WorkspaceMutation
+                && self.policy.sandbox == crate::tools::permission_policy::SandboxMode::ReadOnly
+            {
+                return PermissionDecision::Deny;
+            }
+            return match effect {
+                EffectClass::ProcessExecution => decide(mode, effect),
+                EffectClass::SandboxedOfflineProcess
+                | EffectClass::SandboxEscalation
+                | EffectClass::RulePrompt
+                | EffectClass::SkillScript
+                | EffectClass::PermissionRequest
+                | EffectClass::McpElicitation => decide_with_execution_policy(self.policy, effect),
+                _ => decide(mode, effect),
+            };
+        }
+        decide_with_execution_policy(self.policy, effect)
+    }
+
+    fn decide_action(&self, action: &WorkspaceAction, effect: EffectClass) -> PermissionDecision {
+        #[cfg(test)]
+        if self.legacy_mode.is_some() {
+            return self.decide(effect);
+        }
+
+        if let WorkspaceAction::ExecCommand { request } = action {
+            return decide_exec_command_with_execution_policy(
+                self.policy,
+                request.has_dangerous_or_unclassified_command(),
+            );
+        }
+        self.decide(effect)
     }
 }
 
@@ -480,6 +629,223 @@ fn workspace_edit_risk(action: &WorkspaceAction) -> AutoWorkspaceEditRisk {
 #[cfg(test)]
 mod work_mode_tests {
     use super::*;
+    use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_request_authorizes_confined_exec_without_a_per_command_prompt() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode,
+        };
+
+        let workspace = tempfile::tempdir().expect("workspace fixture");
+        let mut session =
+            TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+        let task_id = session.create_task("sandboxed command authorization").id();
+        let turn_id = {
+            let task = session.get_task_mut(task_id).expect("task");
+            task.transition(TaskState::Running).expect("running task");
+            let turn_id = task.create_turn().expect("turn");
+            task.transition_turn(turn_id, TurnState::Running)
+                .expect("running turn");
+            turn_id
+        };
+        let policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+        session
+            .set_task_execution_policy(task_id, policy)
+            .expect("on-request policy");
+        let action = WorkspaceAction::ExecCommand {
+            request: crate::tools::process::HostProcessRequest::new_shell(
+                "true".into(),
+                None,
+                None,
+                Some(false),
+            )
+            .expect("shell request"),
+        };
+        let prompt_calls = std::cell::Cell::new(0);
+        let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+            prompt_calls.set(prompt_calls.get() + 1);
+            Ok(true)
+        };
+        let mut gate =
+            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+
+        let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(prompt_calls.get(), 0);
+        assert!(session
+            .sandboxed_exec_command_cancellation(task_id)
+            .is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn codex_approval_modes_control_sandboxed_exec_before_one_shot_grant() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
+            SandboxMode,
+        };
+
+        let cases = [
+            (ApprovalPolicy::UnlessTrusted, true, true),
+            (ApprovalPolicy::OnRequest, true, false),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..GranularApprovalPolicy::default()
+                }),
+                true,
+                false,
+            ),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                true,
+                false,
+            ),
+            (ApprovalPolicy::Never, true, false),
+        ];
+
+        for (approval, expected_allow, expect_prompt) in cases {
+            let workspace = tempfile::tempdir().expect("workspace fixture");
+            let mut session =
+                TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+            let task_id = session.create_task("approval policy command").id();
+            let turn_id = {
+                let task = session.get_task_mut(task_id).expect("task");
+                task.transition(TaskState::Running).expect("running task");
+                let turn_id = task.create_turn().expect("turn");
+                task.transition_turn(turn_id, TurnState::Running)
+                    .expect("running turn");
+                turn_id
+            };
+            let policy = TaskExecutionPolicy {
+                approval,
+                sandbox: SandboxMode::WorkspaceWrite,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            };
+            session
+                .set_task_execution_policy(task_id, policy)
+                .expect("install approval policy");
+            let action = WorkspaceAction::ExecCommand {
+                request: crate::tools::process::HostProcessRequest::new_shell(
+                    "true".into(),
+                    None,
+                    None,
+                    Some(false),
+                )
+                .expect("shell request"),
+            };
+            let prompt_calls = std::cell::Cell::new(0);
+            let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+                prompt_calls.set(prompt_calls.get() + 1);
+                Ok(true)
+            };
+            let mut gate =
+                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+
+            let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+
+            assert_eq!(matches!(result, Ok(None)), expected_allow, "{approval:?}");
+            assert_eq!(prompt_calls.get() == 1, expect_prompt, "{approval:?}");
+            assert_eq!(
+                session
+                    .sandboxed_exec_command_cancellation(task_id)
+                    .is_some(),
+                expected_allow,
+                "only an allowed decision receives an exact sandbox grant: {approval:?}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn codex_dangerous_command_review_runs_before_full_access_dispatch() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
+            SandboxMode,
+        };
+
+        let cases = [
+            (ApprovalPolicy::UnlessTrusted, true, true),
+            (ApprovalPolicy::OnRequest, true, true),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..GranularApprovalPolicy::default()
+                }),
+                true,
+                true,
+            ),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                true,
+                true,
+            ),
+            (ApprovalPolicy::Never, false, false),
+        ];
+
+        for (approval, expected_allow, expect_prompt) in cases {
+            let workspace = tempfile::tempdir().expect("workspace fixture");
+            let mut session =
+                TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+            let task_id = session.create_task("dangerous command review").id();
+            let turn_id = {
+                let task = session.get_task_mut(task_id).expect("task");
+                task.transition(TaskState::Running).expect("running task");
+                let turn_id = task.create_turn().expect("turn");
+                task.transition_turn(turn_id, TurnState::Running)
+                    .expect("running turn");
+                turn_id
+            };
+            let policy = TaskExecutionPolicy {
+                approval,
+                sandbox: SandboxMode::DangerFullAccess,
+                network: NetworkPolicy::Enabled,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            };
+            session
+                .set_task_execution_policy(task_id, policy)
+                .expect("install approval policy");
+            let action = WorkspaceAction::ExecCommand {
+                request: crate::tools::process::HostProcessRequest::new_shell(
+                    "rm -f /tmp/rejentt-classifier-fixture".into(),
+                    None,
+                    Some("bash".into()),
+                    Some(false),
+                )
+                .expect("shell request"),
+            };
+            let prompt_calls = std::cell::Cell::new(0);
+            let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+                prompt_calls.set(prompt_calls.get() + 1);
+                Ok(true)
+            };
+            let mut gate =
+                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+
+            let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+
+            assert_eq!(matches!(result, Ok(None)), expected_allow, "{approval:?}");
+            assert_eq!(prompt_calls.get() == 1, expect_prompt, "{approval:?}");
+            assert!(
+                session
+                    .sandboxed_exec_command_cancellation(task_id)
+                    .is_none(),
+                "full access uses its separately host-selected route"
+            );
+        }
+    }
 
     #[test]
     fn plan_declines_mutation_and_keeps_reads() {
@@ -498,6 +864,43 @@ mod work_mode_tests {
             Err(GoalTurnError::PermissionDenied { .. })
         ));
         assert!(!gate.allows_automatic_project_guidance());
+    }
+
+    #[test]
+    fn shared_execution_policy_blocks_escalation_when_approval_is_never() {
+        let task_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let action = WorkspaceAction::OfflineCargoTest { test_filter: None };
+        let policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::Never,
+            sandbox: crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+        let mut gate = ActionPermissionGate::with_execution_policy(policy, true, None);
+
+        assert!(matches!(
+            gate.authorize(task_id, turn_id, &action, None),
+            Err(GoalTurnError::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn sandbox_override_preserves_the_saved_legacy_approval_profile() {
+        let task_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let action = WorkspaceAction::OfflineCargoTest { test_filter: None };
+        let mut policy = TaskExecutionPolicy::from_legacy_mode(PermissionMode::RiskBased);
+        policy.sandbox = crate::tools::permission_policy::SandboxMode::ReadOnly;
+        policy.network = NetworkPolicy::Enabled;
+        let mut gate = ActionPermissionGate::with_execution_policy_preserving_legacy_approval(
+            policy,
+            PermissionMode::RiskBased,
+            true,
+            None,
+        );
+
+        assert_eq!(gate.authorize(task_id, turn_id, &action, None), Ok(()));
     }
 
     #[test]

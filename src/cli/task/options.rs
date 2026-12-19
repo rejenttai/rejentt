@@ -3,7 +3,7 @@ use super::verified_task::normalize_verification_path;
 use crate::brain::{provider_descriptor, ModelProvider, OpenAiCompatibleProvider};
 use crate::harness::context::MAX_OBSERVATION_BYTES;
 use crate::harness::verification::MAX_COMPLETION_CHECKS;
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, PermissionMode, SandboxMode};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -14,6 +14,9 @@ pub(super) struct TaskArguments {
     pub(super) model: Option<String>,
     pub(super) provider: Option<ProviderSelection>,
     pub(super) requested_permission_mode: Option<PermissionMode>,
+    pub(super) requested_approval_policy: Option<ApprovalPolicy>,
+    pub(super) requested_sandbox_mode: Option<SandboxMode>,
+    pub(super) requested_network_policy: Option<NetworkPolicy>,
     pub(super) sandbox_profile_offline: bool,
     pub(super) workspace: Option<PathBuf>,
     pub(super) checkpoint_out: Option<PathBuf>,
@@ -97,6 +100,9 @@ pub(super) fn parse_task_arguments(
     let mut model = None;
     let mut provider = None::<ProviderSelection>;
     let mut requested_permission_mode = None;
+    let mut requested_approval_policy = None;
+    let mut requested_sandbox_mode = None;
+    let mut requested_network_policy = None;
     let mut sandbox_profile_offline = false;
     let mut workspace = None;
     let mut checkpoint_out = None;
@@ -129,14 +135,50 @@ pub(super) fn parse_task_arguments(
                     return Err(Cow::Borrowed("--permission-mode may be provided only once"));
                 }
                 let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
-                    return Err(Cow::Borrowed(
-                        "--permission-mode needs ask, risk-based, or full-access",
-                    ));
+                    return Err(Cow::Borrowed("--permission-mode needs ask or risk-based"));
                 };
                 requested_permission_mode = match PermissionMode::parse(value) {
                     Ok(mode) => Some(mode),
                     Err(message) => return Err(Cow::Borrowed(message)),
                 };
+                position += 1;
+            }
+            "--approval-policy" => {
+                if requested_approval_policy.is_some() {
+                    return Err(Cow::Borrowed("--approval-policy may be provided only once"));
+                }
+                let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
+                    return Err(Cow::Borrowed(
+                        "--approval-policy needs untrusted, on-request, granular[:CATEGORIES], or never",
+                    ));
+                };
+                requested_approval_policy =
+                    Some(ApprovalPolicy::parse(value).map_err(Cow::Borrowed)?);
+                position += 1;
+            }
+            "--sandbox-mode" => {
+                if requested_sandbox_mode.is_some() {
+                    return Err(Cow::Borrowed("--sandbox-mode may be provided only once"));
+                }
+                let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
+                    return Err(Cow::Borrowed(
+                        "--sandbox-mode needs read-only, workspace-write, or danger-full-access",
+                    ));
+                };
+                requested_sandbox_mode = Some(SandboxMode::parse(value).map_err(Cow::Borrowed)?);
+                position += 1;
+            }
+            "--network-policy" => {
+                if requested_network_policy.is_some() {
+                    return Err(Cow::Borrowed("--network-policy may be provided only once"));
+                }
+                let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
+                    return Err(Cow::Borrowed(
+                        "--network-policy needs restricted or enabled",
+                    ));
+                };
+                requested_network_policy =
+                    Some(NetworkPolicy::parse(value).map_err(Cow::Borrowed)?);
                 position += 1;
             }
             "--sandbox-profile" => {
@@ -477,6 +519,9 @@ pub(super) fn parse_task_arguments(
         model,
         provider,
         requested_permission_mode,
+        requested_approval_policy,
+        requested_sandbox_mode,
+        requested_network_policy,
         sandbox_profile_offline,
         workspace,
         checkpoint_out,
@@ -503,6 +548,65 @@ pub(super) fn parse_task_arguments(
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[test]
+    fn task_parser_keeps_approval_sandbox_and_network_choices_independent() {
+        let args = [
+            "--approval-policy",
+            "never",
+            "--sandbox-mode",
+            "danger-full-access",
+            "--network-policy",
+            "enabled",
+        ]
+        .map(OsString::from);
+
+        let parsed = parse_task_arguments(&args).expect("valid independent policy axes");
+
+        assert_eq!(
+            parsed.requested_approval_policy,
+            Some(ApprovalPolicy::Never)
+        );
+        assert_eq!(
+            parsed.requested_sandbox_mode,
+            Some(SandboxMode::DangerFullAccess)
+        );
+        assert_eq!(
+            parsed.requested_network_policy,
+            Some(NetworkPolicy::Enabled)
+        );
+    }
+
+    #[test]
+    fn task_parser_rejects_duplicate_policy_axes_and_invalid_modes() {
+        for args in [
+            vec![
+                "--approval-policy",
+                "on-request",
+                "--approval-policy",
+                "never",
+            ],
+            vec![
+                "--sandbox-mode",
+                "read-only",
+                "--sandbox-mode",
+                "workspace-write",
+            ],
+            vec![
+                "--network-policy",
+                "enabled",
+                "--network-policy",
+                "restricted",
+            ],
+            vec!["--sandbox-mode", "full-access"],
+            vec!["--permission-mode", "full-access"],
+        ] {
+            assert!(
+                parse_task_arguments(&args.iter().map(OsString::from).collect::<Vec<_>>()).is_err(),
+                "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn advisory_usage_route_does_not_require_the_cli_opt_in() {

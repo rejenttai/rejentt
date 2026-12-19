@@ -3,7 +3,7 @@ use super::{
     write_private_file_with_outcome, PrivateFileWriteError, PrivatePermissionsError,
     SettingsIoAction,
 };
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::ApprovalPolicy;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -92,16 +92,18 @@ impl std::error::Error for PermissionModeSettingsError {
     }
 }
 
-/// Load the permission preference from its dedicated per-user file.
+/// Load the approval preference from its dedicated per-user file.
 ///
 /// This deliberately does not use `REJENTT_CONFIG`, which may point into a
-/// project. A missing file means the conservative Ask mode.
+/// project. A missing file uses the Codex-compatible on-request default.
 pub(in crate::cli) fn load_permission_mode(
     path: &Path,
-) -> Result<PermissionMode, PermissionModeSettingsError> {
+) -> Result<ApprovalPolicy, PermissionModeSettingsError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(PermissionMode::Ask),
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+            return Ok(ApprovalPolicy::OnRequest)
+        }
         Err(cause) => {
             return Err(PermissionModeSettingsError::io(
                 SettingsIoAction::Inspect,
@@ -133,7 +135,14 @@ pub(in crate::cli) fn load_permission_mode(
     let value = std::str::from_utf8(&bytes)
         .map_err(|_| PermissionModeSettingsError::InvalidUtf8(path.to_owned()))?
         .trim();
-    PermissionMode::parse(value).map_err(|reason| PermissionModeSettingsError::InvalidValue {
+    let approval = match value {
+        // Read settings written by earlier Rejentt releases without preserving
+        // their non-reference permission presets as active Runtime behavior.
+        "ask" => Ok(ApprovalPolicy::OnRequest),
+        "risk-based" => Ok(ApprovalPolicy::ALL[2]),
+        _ => ApprovalPolicy::parse(value),
+    };
+    approval.map_err(|reason| PermissionModeSettingsError::InvalidValue {
         path: path.to_owned(),
         reason,
     })
@@ -141,9 +150,9 @@ pub(in crate::cli) fn load_permission_mode(
 
 pub(in crate::cli) fn save_permission_mode(
     path: &Path,
-    mode: PermissionMode,
+    mode: ApprovalPolicy,
 ) -> Result<(), PermissionModeSettingsError> {
-    let contents = format!("{}\n", mode.as_str());
+    let contents = format!("{}\n", mode.setting_value());
     write_private_file_with_outcome(
         path,
         contents.as_bytes(),

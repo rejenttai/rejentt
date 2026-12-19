@@ -55,6 +55,7 @@ fn verify_sandbox_setup(active: &mut ActiveRun) -> io::Result<bool> {
     let PreparedRun {
         evidence,
         directories,
+        bubblewrap_executable,
         requirements,
         limits,
         runner,
@@ -72,6 +73,7 @@ fn verify_sandbox_setup(active: &mut ActiveRun) -> io::Result<bool> {
         directories,
         requirements,
         SandboxLaunch {
+            bubblewrap_executable,
             group: active.supervisor.group(),
             cpu_budget_usec: limits.cpu_budget_usec,
             filter,
@@ -96,6 +98,7 @@ fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
     let PreparedRun {
         evidence,
         directories,
+        bubblewrap_executable,
         landlock_requirement,
         requirements,
         test_filter,
@@ -134,6 +137,7 @@ fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
         directories,
         requirements,
         SandboxLaunch {
+            bubblewrap_executable,
             group: active.supervisor.group(),
             cpu_budget_usec: limits.cpu_budget_usec,
             filter,

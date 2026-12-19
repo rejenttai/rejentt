@@ -8,12 +8,15 @@ decision-source boundary in `src/brain/` is implemented; broader **Core** and
 **Brain** layout remains proposed.
 
 Process access is enforced by registered Tools and TaskSession profiles. The
-Linux CLI also supports a separately confirmed Full Access direct-argv action,
-which runs with the host user's environment, filesystem and network, without a
-Rejentt sandbox, workspace boundary or egress restriction. Rejentt does not
-implicitly invoke a shell or parse a shell command string. A shell can still
-be selected explicitly in this host-confirmed mode; direct argv is not a
-restriction on the capabilities of the approved process. See the
+Linux and macOS CLI also support Full Access direct-argv and `exec_command`
+shell actions after trusted task confirmation. They run with the host user's
+environment, filesystem and network, without a Rejentt sandbox, workspace
+boundary or egress restriction. Direct argv remains literal; shell parsing is
+explicitly selected through the shell-command action. This shell action is
+synchronous and does not yet support PTY or resumable process sessions. Linux
+and macOS also support sandboxed general `exec_command` under read-only and
+workspace-write policies through Bubblewrap and Seatbelt respectively. Windows
+general filesystem/network sandboxing remains unavailable. See the
 [process-execution safety record](docs/process-execution-safety.md) and
 [profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
 
@@ -23,10 +26,11 @@ Linux and macOS have supported workspace-containment backends in
 `src/tools/workspace_safety/platform/`. The Unix syscall boundary owns native
 descriptors, metadata structures, modes, path encoding, and durability calls;
 callers above it use `DirHandle`, `FileIdentity`, `FileKind`, `CreateMode`, and
-portable path components. Linux also provides the verified bwrap/cgroup Cargo
-sandbox. macOS keeps that capability unavailable and returns
-`ProcessOutcome::SandboxUnavailable`; MCP stdio remains available through its
-POSIX process-group and nonblocking-pipe implementation.
+portable path components. Linux also provides the bwrap/cgroup Cargo sandbox.
+The separate Linux and macOS general `exec_command` sandboxes use Bubblewrap and
+Seatbelt. macOS does not provide the Linux-only Cargo sandbox and returns
+`ProcessOutcome::SandboxUnavailable` for that profile; MCP stdio remains
+available through its POSIX process-group and nonblocking-pipe implementation.
 
 Windows workspace operations remain unavailable: its workspace backend is a
 typed stub, `TaskSession::new_in_workspace` reports
@@ -38,8 +42,9 @@ process supervision require a separate reviewed port.
 
 The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native
-tests remain intact but current native verification is NOT_RUN unless a
-manual Verify run explicitly requests `full_platforms: true`. Restore the
+tests remain intact; a manual Verify run explicitly requesting
+`full_platforms: true` passed the native Seatbelt fixture on implementation
+head `1aca2f3198fd156e0ad4c363c6147aedebbf36d6`. Restore the
 full three-platform matrix for PRs and main pushes through the reviewed
 workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
 Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,

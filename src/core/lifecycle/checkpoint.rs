@@ -275,7 +275,8 @@ enum CheckpointActivityAction {
     OfflineCargoTest,
     OfflineReadOnlyExec,
     OfflineBoundedWorkspaceExec,
-    FullAccessHostProcess,
+    #[serde(alias = "full_access_host_process")]
+    ExecCommand,
     ReadFile,
     ReadRange,
     ListDirectory,
@@ -293,7 +294,7 @@ impl From<TurnActivityAction> for CheckpointActivityAction {
             TurnActivityAction::OfflineCargoTest => Self::OfflineCargoTest,
             TurnActivityAction::OfflineReadOnlyExec => Self::OfflineReadOnlyExec,
             TurnActivityAction::OfflineBoundedWorkspaceExec => Self::OfflineBoundedWorkspaceExec,
-            TurnActivityAction::FullAccessHostProcess => Self::FullAccessHostProcess,
+            TurnActivityAction::ExecCommand => Self::ExecCommand,
             TurnActivityAction::ReadFile => Self::ReadFile,
             TurnActivityAction::ReadRange => Self::ReadRange,
             TurnActivityAction::ListDirectory => Self::ListDirectory,
@@ -315,7 +316,7 @@ impl From<CheckpointActivityAction> for TurnActivityAction {
             CheckpointActivityAction::OfflineBoundedWorkspaceExec => {
                 Self::OfflineBoundedWorkspaceExec
             }
-            CheckpointActivityAction::FullAccessHostProcess => Self::FullAccessHostProcess,
+            CheckpointActivityAction::ExecCommand => Self::ExecCommand,
             CheckpointActivityAction::ReadFile => Self::ReadFile,
             CheckpointActivityAction::ReadRange => Self::ReadRange,
             CheckpointActivityAction::ListDirectory => Self::ListDirectory,

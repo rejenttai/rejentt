@@ -63,9 +63,9 @@ pub(super) fn execute_action_with_revision(
                 ActionExecution::Failed { observation, error }
             })
         }
-        WorkspaceAction::FullAccessHostProcess { request } => {
+        WorkspaceAction::ExecCommand { request } => {
             let result = session
-                .run_full_access_host_process(task_id, turn_id, request)
+                .run_exec_command(task_id, turn_id, request)
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::Process(result.outcome);
             let succeeded = result.succeeded();

@@ -30,7 +30,7 @@ pub(crate) fn activity_dot(
         let intensity = light_band((center - 10.0).abs() / 5.0);
         let (fg, bg) = colors.unwrap_or((Color::rgb(128, 128, 128), Color::rgb(255, 255, 255)));
         Span::styled("• ", Style::new().fg(blend(bg, fg, 0.9 * intensity)).bold())
-    } else if (elapsed.as_millis() / BLINK_HALF_MS) % 2 == 0 {
+    } else if (elapsed.as_millis() / BLINK_HALF_MS).is_multiple_of(2) {
         Span::raw("• ")
     } else {
         Span::styled("◦ ", Style::new().dim())

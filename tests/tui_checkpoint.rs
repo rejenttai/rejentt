@@ -354,7 +354,7 @@ mod supported {
 
         let cli = Path::new(env!("CARGO_BIN_EXE_rejentt"));
         let fallback = renderer_free_cli(cli);
-        let saved = run(cli, &["setup", "--permission-mode", "risk-based"]);
+        let saved = run(cli, &["setup", "--approval-policy", "granular:rules"]);
         assert!(saved.status.success(), "{:?}", saved.stderr);
         let preference = config.join("rejentt/permission-mode");
         let preference_bytes = fs::read(&preference).unwrap();
@@ -381,11 +381,11 @@ mod supported {
         );
         assert!(status.status.success(), "{:?}", status.stderr);
         let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert_eq!(status["permission_mode"], "risk-based");
+        assert_eq!(status["approval_policy"], "granular:rules");
         assert_eq!(fs::read(&preference).unwrap(), preference_bytes);
         if fallback.is_some() {
             println!(
-                "Renderer-free CLI read the unchanged permission preference after TUI inspection"
+                "Renderer-free CLI read the unchanged approval preference after TUI inspection"
             );
         }
     }

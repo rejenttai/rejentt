@@ -1,28 +1,43 @@
-//! Direct host execution for a task with explicit Full Access confirmation.
+//! Direct host execution for a task with an explicitly host-selected Full Access sandbox mode.
 //!
-//! This module never parses shell text and does not create a filesystem, network, syscall, or
-//! credential sandbox. Linux process-group supervision bounds retained output and lifetime and
-//! cleans up descendants that remain in the launched process group.
+//! This module does not create a filesystem, network, syscall, or credential sandbox. Direct argv
+//! remains literal. Shell text is accepted only through the separate Codex-compatible command
+//! request and only reaches the host after TaskSession's Full Access authorization.
+
+mod command_safety;
+mod shell;
+#[cfg(windows)]
+mod windows;
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 #[cfg(target_os = "linux")]
+use rejentt_sandbox::LinuxExecReadOnlyPath;
+#[cfg(unix)]
 use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputStream};
 use rejentt_sandbox::{ProcessOutputObserver, SpawnAuthorizationGate};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use rejentt_sandbox::{SpawnAction, SpawnGateError};
 #[cfg(target_os = "linux")]
-use std::io::{self, Read};
+use std::ffi::OsStr;
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+#[cfg(unix)]
 use std::sync::atomic::AtomicU8;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::time::Instant;
 
 pub(crate) const MAX_HOST_EXEC_ARGUMENTS: usize = 32;
@@ -30,22 +45,33 @@ pub(crate) const MAX_HOST_EXEC_ARGUMENT_BYTES: usize = 1_024;
 pub(crate) const MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES: usize = 4_096;
 pub(crate) const MAX_HOST_EXEC_TEXT_BYTES: usize = 4_096;
 
-const HOST_EXEC_WALL_LIMIT: Duration = Duration::from_secs(300);
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const MAX_PIPE_DRAIN_READS_PER_POLL: usize = 8;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const CLEANUP_WAIT: Duration = Duration::from_millis(500);
 
-/// One bounded direct-argv request. Its working directory may be anywhere the current OS user
-/// can access; it is not resolved through a Rejentt workspace root.
+/// A direct-argv or shell-command request for the Full Access host supervisor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostProcessRequest {
-    executable: String,
-    arguments: Vec<String>,
-    working_directory: PathBuf,
+    invocation: HostProcessInvocation,
+    working_directory: Option<PathBuf>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum HostProcessInvocation {
+    DirectArgv {
+        executable: String,
+        arguments: Vec<String>,
+    },
+    ShellCommand {
+        command: String,
+        shell: Option<String>,
+        login: Option<bool>,
+    },
 }
 
 impl HostProcessRequest {
@@ -83,29 +109,206 @@ impl HostProcessRequest {
             );
         }
         Ok(Self {
-            executable,
-            arguments,
-            working_directory: PathBuf::from(working_directory),
+            invocation: HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            },
+            working_directory: Some(PathBuf::from(working_directory)),
+            timeout_ms: None,
         })
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    /// Validate a shell command using the pinned Codex shell-selection and argument convention.
+    /// The shell path selects a supported shell type; it is not executed as a model-supplied path.
+    pub fn new_shell(
+        command: String,
+        working_directory: Option<String>,
+        shell: Option<String>,
+        login: Option<bool>,
+    ) -> Result<Self, &'static str> {
+        if command.contains('\0') {
+            return Err("cmd must not contain NUL bytes");
+        }
+        if shell.as_ref().is_some_and(|shell| shell.contains('\0')) {
+            return Err("shell must not contain NUL bytes");
+        }
+        let working_directory =
+            working_directory.filter(|working_directory| !working_directory.is_empty());
+        if working_directory
+            .as_ref()
+            .is_some_and(|working_directory| working_directory.contains('\0'))
+        {
+            return Err("workdir must not contain NUL bytes");
+        }
+        Ok(Self {
+            invocation: HostProcessInvocation::ShellCommand {
+                command,
+                shell,
+                login,
+            },
+            working_directory: working_directory.map(PathBuf::from),
+            timeout_ms: None,
+        })
+    }
+
+    /// Validate direct argv for the shared `exec_command` contract without shell parsing.
+    pub fn new_direct_argv(
+        executable: String,
+        arguments: Vec<String>,
+        working_directory: Option<String>,
+    ) -> Result<Self, &'static str> {
+        if executable.trim().is_empty()
+            || executable.len() > MAX_HOST_EXEC_TEXT_BYTES
+            || executable.chars().any(char::is_control)
+        {
+            return Err("executable must be a nonempty bounded string without control characters");
+        }
+        if executable.contains('\0')
+            || arguments.len() > MAX_HOST_EXEC_ARGUMENTS
+            || arguments.iter().any(|argument| {
+                argument.contains('\0') || argument.len() > MAX_HOST_EXEC_ARGUMENT_BYTES
+            })
+            || arguments
+                .iter()
+                .map(String::len)
+                .try_fold(0_usize, usize::checked_add)
+                .is_none_or(|bytes| bytes > MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES)
+        {
+            return Err("argv exceeds the host process argument limits");
+        }
+        let working_directory =
+            working_directory.filter(|working_directory| !working_directory.is_empty());
+        if working_directory.as_ref().is_some_and(|working_directory| {
+            working_directory.len() > MAX_HOST_EXEC_TEXT_BYTES || working_directory.contains('\0')
+        }) {
+            return Err("workdir must be bounded and must not contain NUL bytes");
+        }
+        Ok(Self {
+            invocation: HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            },
+            working_directory: working_directory.map(PathBuf::from),
+            timeout_ms: None,
+        })
+    }
+
+    /// Select a Codex-compatible per-command wall timeout. `None` leaves the caller's
+    /// execution-lifetime default in force.
+    pub(crate) fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn timeout_ms(&self) -> Option<u64> {
+        self.timeout_ms
+    }
+
+    fn wall_limit(&self) -> Option<Duration> {
+        self.timeout_ms.map(Duration::from_millis)
+    }
+
+    /// Return the complete command intent for a local approval surface.
+    /// Callers must not log or forward this value to a model or remote service.
+    pub fn approval_summary(&self) -> String {
+        let invocation = match &self.invocation {
+            HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            } => format!(
+                "argv: {:?}",
+                std::iter::once(executable)
+                    .chain(arguments)
+                    .collect::<Vec<_>>()
+            ),
+            HostProcessInvocation::ShellCommand {
+                command,
+                shell,
+                login,
+            } => format!(
+                "shell: {}; login: {}; command: {:?}",
+                shell.as_deref().unwrap_or("default"),
+                login.unwrap_or(true),
+                command
+            ),
+        };
+        format!(
+            "{invocation}; workdir: {:?}",
+            self.working_directory
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("workspace"))
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn executable(&self) -> &str {
-        &self.executable
+        match &self.invocation {
+            HostProcessInvocation::DirectArgv { executable, .. } => executable,
+            HostProcessInvocation::ShellCommand { .. } => "",
+        }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn arguments(&self) -> &[String] {
-        &self.arguments
+        match &self.invocation {
+            HostProcessInvocation::DirectArgv { arguments, .. } => arguments,
+            HostProcessInvocation::ShellCommand { .. } => &[],
+        }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn working_directory(&self) -> &PathBuf {
-        &self.working_directory
+    pub(crate) fn resolve_working_directory(&self, workspace_root: &std::path::Path) -> Self {
+        let mut request = self.clone();
+        request.working_directory = Some(match self.working_directory.as_deref() {
+            Some(path) if path.is_absolute() => path.to_path_buf(),
+            Some(path) => workspace_root.join(path),
+            None => workspace_root.to_path_buf(),
+        });
+        request
+    }
+
+    fn command(&self) -> io::Result<Command> {
+        match &self.invocation {
+            HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            } => {
+                let mut command = Command::new(executable);
+                command.args(arguments);
+                Ok(command)
+            }
+            HostProcessInvocation::ShellCommand {
+                command,
+                shell,
+                login,
+            } => shell::command(shell.as_deref(), command, login.unwrap_or(true)),
+        }
+    }
+
+    /// Return the exact argv shape used by the selected host command runner for Codex's
+    /// command-safety classifier. If the platform command cannot be represented as UTF-8, the
+    /// caller treats it as unclassified and requires approval.
+    pub(crate) fn command_safety_argv(&self) -> Option<Vec<String>> {
+        let command = self.command().ok()?;
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|part| part.to_str().map(str::to_owned))
+            .collect()
+    }
+
+    pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
+        let Some(argv) = self.command_safety_argv() else {
+            return true;
+        };
+        command_safety::is_dangerous_command::dangerous_command_match(&argv).is_some()
+            || command_safety::is_dangerous_command::shell_invocation_is_unclassified(
+                &argv,
+                command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
+            )
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Default)]
 struct CapturedOutput {
     stdout: Vec<u8>,
@@ -116,7 +319,7 @@ struct CapturedOutput {
     observer_panicked: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl CapturedOutput {
     fn record_observer_panic(&mut self, output_delivery: &ProcessOutputDelivery<'_>) -> bool {
         if output_delivery.observer_panicked() {
@@ -128,7 +331,7 @@ impl CapturedOutput {
 }
 
 /// Drains currently available bytes without blocking in bounded chunks.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn drain_pipe(
     pipe: &mut impl Read,
     stdout: bool,
@@ -166,9 +369,6 @@ fn drain_pipe(
                         return Ok(PipeDrainOutcome::ObserverStopped);
                     }
                 }
-                if output.limit_exceeded {
-                    return Ok(PipeDrainOutcome::Pending);
-                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -179,32 +379,33 @@ fn drain_pipe(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 enum PipeDrainOutcome {
     Eof,
     Pending,
     ObserverStopped,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const WATCHDOG_CANCELLED: u8 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const WATCHDOG_TIMED_OUT: u8 = 2;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct ProcessGroupWatchdog {
     stop: Arc<AtomicBool>,
     outcome: Arc<AtomicU8>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl ProcessGroupWatchdog {
     fn start(
         process_group: u32,
         cancelled: Arc<AtomicBool>,
         started: Instant,
-        wall_limit: Duration,
+        wall_limit: Option<Duration>,
+        nested_process_group: Option<NestedProcessGroup>,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(AtomicU8::new(0));
@@ -218,13 +419,16 @@ impl ProcessGroupWatchdog {
                 }
                 let exit_code = if cancelled.load(Ordering::SeqCst) {
                     WATCHDOG_CANCELLED
-                } else if started.elapsed() >= wall_limit {
+                } else if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
                     WATCHDOG_TIMED_OUT
                 } else {
                     0
                 };
                 if exit_code != 0 {
                     worker_outcome.store(exit_code, Ordering::SeqCst);
+                    if let Some(nested_process_group) = &nested_process_group {
+                        nested_process_group.terminate();
+                    }
                     let group = process_group as libc::pid_t;
                     // SAFETY: this targets the process group created for this unreaped child.
                     unsafe {
@@ -258,7 +462,194 @@ impl ProcessGroupWatchdog {
     }
 }
 
+/// A process group created inside a native sandbox session. Bubblewrap's `--new-session`
+/// deliberately detaches the payload from the host process group, so cancellation must target
+/// the namespace child reported over Bubblewrap's private status pipe as well as the outer bwrap.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct NestedProcessGroup {
+    host_pid: Arc<AtomicI32>,
+    #[cfg(target_os = "linux")]
+    supervisor_pid: Arc<AtomicI32>,
+    #[cfg(target_os = "linux")]
+    pidfd: Arc<std::sync::Mutex<Option<OwnedFd>>>,
+}
+
+#[cfg(unix)]
+impl NestedProcessGroup {
+    const STATUS_PENDING: i32 = 0;
+    const STATUS_NO_CHILD: i32 = -1;
+    #[cfg(target_os = "linux")]
+    const STATUS_UNKNOWN: i32 = -2;
+
+    #[cfg(target_os = "linux")]
+    fn new() -> Self {
+        Self {
+            host_pid: Arc::new(AtomicI32::new(Self::STATUS_PENDING)),
+            supervisor_pid: Arc::new(AtomicI32::new(0)),
+            pidfd: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_supervisor_pid(&self, supervisor_pid: u32) {
+        if let Ok(supervisor_pid) = i32::try_from(supervisor_pid) {
+            self.supervisor_pid.store(supervisor_pid, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_host_pid(&self, host_pid: i32) -> bool {
+        if host_pid <= 0 {
+            return false;
+        }
+        let published = match self.host_pid.compare_exchange(
+            Self::STATUS_PENDING,
+            host_pid,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(existing) => existing == host_pid,
+        };
+        if published {
+            if let Ok(pidfd) = linux_pidfd_open(host_pid) {
+                if let Ok(mut slot) = self.pidfd.lock() {
+                    *slot = Some(pidfd);
+                }
+            }
+        }
+        published
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_status(&self, complete: bool, exit_reported: bool) {
+        if exit_reported {
+            self.host_pid.store(Self::STATUS_NO_CHILD, Ordering::SeqCst);
+        } else {
+            let terminal = if complete {
+                Self::STATUS_NO_CHILD
+            } else {
+                Self::STATUS_UNKNOWN
+            };
+            let _ = self.host_pid.compare_exchange(
+                Self::STATUS_PENDING,
+                terminal,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    fn terminate(&self) {
+        let host_pid = self.host_pid.load(Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        {
+            let supervisor_pid = self.supervisor_pid.load(Ordering::SeqCst);
+            if host_pid <= 0 || supervisor_pid <= 0 {
+                return;
+            }
+            let Ok(pidfd) = self.pidfd.lock() else {
+                return;
+            };
+            let Some(pidfd) = pidfd.as_ref() else {
+                return;
+            };
+            if !linux_pidfd_is_bubblewrap_child(pidfd.as_raw_fd(), host_pid, supervisor_pid) {
+                return;
+            }
+            let _ = linux_pidfd_send_signal(pidfd.as_raw_fd(), libc::SIGKILL);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = host_pid;
+    }
+
+    fn cleaned(&self) -> bool {
+        match self.host_pid.load(Ordering::SeqCst) {
+            Self::STATUS_NO_CHILD => true,
+            #[cfg(target_os = "linux")]
+            host_pid if host_pid > 0 => {
+                let Ok(pidfd) = self.pidfd.lock() else {
+                    return false;
+                };
+                pidfd
+                    .as_ref()
+                    .is_some_and(|pidfd| linux_pidfd_has_exited(pidfd.as_raw_fd()))
+            }
+            #[cfg(not(target_os = "linux"))]
+            host_pid if host_pid > 0 => {
+                signal_process_group(host_pid as u32, 0).is_ok_and(|exists| !exists)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
+fn linux_pidfd_open(pid: i32) -> io::Result<OwnedFd> {
+    use std::os::fd::RawFd;
+
+    // SAFETY: pidfd_open takes a PID and flags, and returns a new descriptor on success.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    let descriptor = RawFd::try_from(descriptor).map_err(|_| io::Error::last_os_error())?;
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pidfd_open returned a new descriptor owned by this caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_send_signal(pidfd: i32, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: pidfd_send_signal receives a live descriptor and null optional siginfo/flags.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_is_bubblewrap_child(pidfd: i32, pid: i32, supervisor_pid: i32) -> bool {
+    // A pidfd pins identity across PID reuse. Also confirm the process is still the expected
+    // namespace PID 1 directly owned by this Bubblewrap monitor before signaling its descriptor.
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let mut parent_matches = false;
+    let mut namespace_init = false;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("PPid:") {
+            parent_matches = value.trim().parse::<i32>().ok() == Some(supervisor_pid);
+        } else if let Some(value) = line.strip_prefix("NSpid:") {
+            namespace_init = value.split_whitespace().last() == Some("1");
+        }
+    }
+    parent_matches && namespace_init && !linux_pidfd_has_exited(pidfd)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_has_exited(pidfd: i32) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll writes one pollfd result and has no pointer to caller-owned payload memory.
+    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    result > 0 && descriptor.revents & libc::POLLIN != 0
+}
+
+#[cfg(unix)]
 impl Drop for ProcessGroupWatchdog {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -288,40 +679,844 @@ pub(crate) fn run_observed(
         request,
         cancelled,
         spawn_gate,
-        HOST_EXEC_WALL_LIMIT,
+        request.wall_limit(),
         HOST_EXEC_OUTPUT_LIMIT,
         observer,
     )
 }
 
-#[cfg(all(test, target_os = "linux"))]
+/// Execute through the task's selected native sandbox profile. This path never routes to the
+/// Full Access host executor when setup fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_sandboxed_exec_command_observed(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let empty_sandbox_result = |outcome| {
+        ProcessResult::empty_for_profile(
+            outcome,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        )
+    };
+    let setup_failed = |message: String| {
+        let mut result = empty_sandbox_result(ProcessOutcome::SandboxSetupFailed);
+        result.diagnostic = Some(message);
+        result
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return empty_sandbox_result(ProcessOutcome::Cancelled);
+    }
+    let filesystem = match policy.sandbox {
+        crate::tools::permission_policy::SandboxMode::ReadOnly => {
+            LinuxExecFilesystemAccess::ReadOnly
+        }
+        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
+            LinuxExecFilesystemAccess::WorkspaceWrite
+        }
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+            return empty_sandbox_result(ProcessOutcome::Denied);
+        }
+    };
+    let network = match policy.network {
+        crate::tools::permission_policy::NetworkPolicy::Restricted => {
+            LinuxExecNetworkAccess::Restricted
+        }
+        crate::tools::permission_policy::NetworkPolicy::Enabled => LinuxExecNetworkAccess::Enabled,
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return setup_failed("task workspace is unavailable for sandboxed execution".into());
+    };
+    let requested_cwd = if working_directory.is_absolute() {
+        working_directory.to_path_buf()
+    } else {
+        workspace.path().join(working_directory)
+    };
+    let relative_cwd = match requested_cwd.strip_prefix(workspace.path()) {
+        Ok(relative) if relative.as_os_str().is_empty() => ".".to_owned(),
+        Ok(relative) => match relative.to_str() {
+            Some(relative) => relative.to_owned(),
+            None => return setup_failed("workspace cwd is not valid UTF-8".into()),
+        },
+        Err(_) => {
+            let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+            result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
+            return result;
+        }
+    };
+    let workspace_descriptor = match workspace.process_descriptor() {
+        Ok(descriptor) => descriptor,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let cwd_descriptor = if relative_cwd == "." {
+        None
+    } else {
+        match workspace.process_subdirectory_descriptor(&relative_cwd) {
+            Ok(descriptor) => Some(descriptor),
+            Err(error) => {
+                let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+                result.diagnostic = Some(error.to_string());
+                return result;
+            }
+        }
+    };
+    let (read_only_paths, protects_workspace_metadata) =
+        if filesystem == LinuxExecFilesystemAccess::WorkspaceWrite {
+            match workspace_read_only_paths(workspace_descriptor.as_raw_fd(), &cancelled) {
+                Ok(paths) => paths,
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && cancelled.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    return empty_sandbox_result(ProcessOutcome::Cancelled);
+                }
+                Err(error) => return setup_failed(error.to_string()),
+            }
+        } else {
+            (Vec::new(), false)
+        };
+    let inner_command = match request.command() {
+        Ok(command) => command,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let (status_reader, status_writer) = match linux_exec_status_pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let arguments = inner_command
+        .get_args()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+    let command =
+        match rejentt_sandbox::build_linux_exec_command(rejentt_sandbox::LinuxExecCommandSpec {
+            executable: inner_command.get_program().to_os_string(),
+            arguments,
+            workspace_fd: workspace_descriptor,
+            working_directory_fd: cwd_descriptor,
+            status_fd: status_writer,
+            working_directory: relative_cwd,
+            read_only_paths,
+            filesystem,
+            network,
+        }) {
+            Ok(command) => command,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                ) =>
+            {
+                let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
+                result.diagnostic = Some(error.to_string());
+                return result;
+            }
+            Err(error) => return setup_failed(error.to_string()),
+        };
+    let status_monitor = match BubblewrapStatusMonitor::start(status_reader) {
+        Ok(monitor) => monitor,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let nested_process_group = status_monitor.nested_process_group();
+    let started = Instant::now();
+    let run_id = uuid::Uuid::new_v4();
+    let mut command = command;
+    command
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    let mut result = run_prepared_command(PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit: request.wall_limit(),
+        output_limit: HOST_EXEC_OUTPUT_LIMIT,
+        observer,
+        started,
+        run_id,
+        profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        nested_process_group: Some(nested_process_group),
+    });
+    let bubblewrap_status = status_monitor.finish();
+    result.sandbox_evidence = Some(
+        rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
+            filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
+            network == LinuxExecNetworkAccess::Restricted,
+            protects_workspace_metadata,
+        ),
+    );
+    apply_bubblewrap_startup_diagnostic(&mut result, bubblewrap_status);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn linux_exec_status_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+
+    let mut descriptors = [-1; 2];
+    // SAFETY: `descriptors` points to two writable raw fds and pipe2 initializes both on success.
+    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful pipe2 returned two distinct owned descriptors.
+    let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+    // SAFETY: successful pipe2 returned two distinct owned descriptors.
+    let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+    Ok((reader, writer))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BubblewrapStatus {
+    child_started: bool,
+    exit_reported: bool,
+    complete: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct BubblewrapStatusMonitor {
+    nested_process_group: NestedProcessGroup,
+    worker: Option<std::thread::JoinHandle<BubblewrapStatus>>,
+}
+
+#[cfg(target_os = "linux")]
+impl BubblewrapStatusMonitor {
+    fn start(reader: std::fs::File) -> io::Result<Self> {
+        let nested_process_group = NestedProcessGroup::new();
+        let process_group_for_reader = nested_process_group.clone();
+        let worker = std::thread::Builder::new()
+            .name("rejentt-bubblewrap-status".into())
+            .spawn(move || read_bubblewrap_status(reader, &process_group_for_reader))?;
+        Ok(Self {
+            nested_process_group,
+            worker: Some(worker),
+        })
+    }
+
+    fn nested_process_group(&self) -> NestedProcessGroup {
+        self.nested_process_group.clone()
+    }
+
+    fn finish(mut self) -> BubblewrapStatus {
+        self.worker
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_bubblewrap_status(
+    reader: std::fs::File,
+    nested_process_group: &NestedProcessGroup,
+) -> BubblewrapStatus {
+    use std::io::BufRead;
+
+    const STATUS_LIMIT: u64 = 16 * 1024;
+    let mut reader = std::io::BufReader::new(reader.take(STATUS_LIMIT));
+    let mut status = BubblewrapStatus {
+        ..BubblewrapStatus::default()
+    };
+    let mut bytes_read = 0_u64;
+    let mut line = Vec::new();
+    let mut complete = true;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(count) => {
+                bytes_read = bytes_read.saturating_add(count as u64);
+                if bytes_read >= STATUS_LIMIT {
+                    complete = false;
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                    complete = false;
+                    continue;
+                };
+                let Some(object) = value.as_object() else {
+                    complete = false;
+                    continue;
+                };
+                if let Some(pid) = object.get("child-pid") {
+                    match pid
+                        .as_i64()
+                        .and_then(|pid| i32::try_from(pid).ok())
+                        .filter(|pid| *pid > 0)
+                    {
+                        Some(pid) => {
+                            status.child_started = true;
+                            if !nested_process_group.publish_host_pid(pid) {
+                                complete = false;
+                            }
+                        }
+                        None => complete = false,
+                    }
+                }
+                status.exit_reported |= object
+                    .get("exit-code")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some();
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    status.complete = complete;
+    nested_process_group.finish_status(complete, status.exit_reported);
+    status
+}
+
+#[cfg(target_os = "linux")]
+fn apply_bubblewrap_startup_diagnostic(result: &mut ProcessResult, status: BubblewrapStatus) {
+    if !status.complete
+        || !matches!(result.outcome, ProcessOutcome::Exited(code) if code != 0)
+        || !result.stdout.is_empty()
+        || !is_bubblewrap_namespace_unavailable(&result.stderr)
+    {
+        return;
+    }
+    if status.exit_reported {
+        // Bubblewrap emitted a trusted exit record, so matching stderr belongs to the command or
+        // an unrelated later message and cannot be treated as a sandbox startup failure.
+        return;
+    }
+    if status.child_started {
+        // Bubblewrap reports its namespace child before completing all mount and network setup.
+        // Without an exit record, the payload state is uncertain; preserve recovery conservatively.
+        result.outcome = ProcessOutcome::OutcomeUnknown;
+        result.diagnostic = Some(
+            "Bubblewrap reported a startup child but no command exit status after a required namespace operation failed".into(),
+        );
+    } else {
+        // A payload cannot spoof this classification: Bubblewrap has not emitted the child-pid
+        // status record that precedes handing control to its sandbox child.
+        result.outcome = ProcessOutcome::SandboxUnavailable;
+        result.diagnostic = Some(
+            "the host denied a required Bubblewrap namespace operation; sandboxed execution was not started".into(),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_bubblewrap_namespace_unavailable(stderr: &str) -> bool {
+    [
+        "bwrap: setting up uid map: Permission denied",
+        "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+        "bwrap: loopback: Failed RTM_NEWLINK: Operation not permitted",
+        "bwrap: No permissions to create a new namespace",
+    ]
+    .iter()
+    .any(|message| stderr.starts_with(message))
+}
+
+#[cfg(target_os = "linux")]
+fn workspace_read_only_paths(
+    root_fd: std::os::fd::RawFd,
+    cancelled: &AtomicBool,
+) -> io::Result<(Vec<LinuxExecReadOnlyPath>, bool)> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: fcntl duplicates the caller-owned captured directory descriptor.
+    let duplicate = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_DUPFD_CLOEXEC returned an owned descriptor for the workspace root.
+    let root = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    rejentt_sandbox::capture_workspace_protections(&root, cancelled)
+}
+
+/// Execute a general command under the pinned Codex-derived macOS Seatbelt profile.
+///
+/// The workspace capability and final spawn authorization stay owned by Rejentt. A private
+/// status pipe proves that the shell trampoline started under Seatbelt before the payload was
+/// allowed to replace it; a missing marker never falls through to host execution.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_sandboxed_exec_command_observed(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    use rejentt_sandbox::{ExecFilesystemAccess, ExecNetworkAccess};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+
+    let empty_sandbox_result = |outcome| {
+        ProcessResult::empty_for_profile(
+            outcome,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        )
+    };
+    let setup_failed = |message: String| {
+        let mut result = empty_sandbox_result(ProcessOutcome::SandboxSetupFailed);
+        result.diagnostic = Some(message);
+        result
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return empty_sandbox_result(ProcessOutcome::Cancelled);
+    }
+    if !std::path::Path::new(rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE).is_file() {
+        let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
+        result.diagnostic = Some(format!(
+            "{} is not available on this macOS host",
+            rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE
+        ));
+        return result;
+    }
+    let filesystem = match policy.sandbox {
+        crate::tools::permission_policy::SandboxMode::ReadOnly => ExecFilesystemAccess::ReadOnly,
+        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
+            ExecFilesystemAccess::WorkspaceWrite
+        }
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+            return empty_sandbox_result(ProcessOutcome::Denied);
+        }
+    };
+    let network = match policy.network {
+        crate::tools::permission_policy::NetworkPolicy::Restricted => ExecNetworkAccess::Restricted,
+        crate::tools::permission_policy::NetworkPolicy::Enabled => ExecNetworkAccess::Enabled,
+    };
+    let workspace_path = match std::fs::canonicalize(workspace.path()) {
+        Ok(path) => path,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let workspace_metadata = match std::fs::metadata(&workspace_path) {
+        Ok(metadata) => metadata,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let workspace_identity = match workspace.identity() {
+        Ok(identity) => identity,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    if workspace_metadata.dev() != workspace_identity.volume
+        || workspace_metadata.ino() != workspace_identity.file
+        || !workspace_metadata.is_dir()
+    {
+        return setup_failed(
+            "the task workspace path no longer names its captured directory".into(),
+        );
+    }
+    let protected_paths = if filesystem == ExecFilesystemAccess::WorkspaceWrite {
+        match capture_macos_workspace_protections(&workspace_path, &cancelled) {
+            Ok(paths) => paths,
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && cancelled.load(Ordering::SeqCst) =>
+            {
+                return empty_sandbox_result(ProcessOutcome::Cancelled);
+            }
+            Err(error) => return setup_failed(error.to_string()),
+        }
+    } else {
+        Vec::new()
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return setup_failed("task workspace is unavailable for sandboxed execution".into());
+    };
+    let requested_cwd = if working_directory.is_absolute() {
+        working_directory.to_path_buf()
+    } else {
+        workspace_path.join(working_directory)
+    };
+    let cwd = match std::fs::canonicalize(&requested_cwd) {
+        Ok(path) => path,
+        Err(error) => {
+            let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+            result.diagnostic = Some(error.to_string());
+            return result;
+        }
+    };
+    if !cwd.starts_with(&workspace_path)
+        || !std::fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir())
+    {
+        let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+        result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
+        return result;
+    }
+    let temp_directory = match tempfile::Builder::new()
+        .prefix("rejentt-sandbox-")
+        .tempdir()
+    {
+        Ok(directory) => directory,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let temp_directory_path = match std::fs::canonicalize(temp_directory.path()) {
+        Ok(path) => path,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    if temp_directory_path.starts_with(&workspace_path)
+        || workspace_path.starts_with(&temp_directory_path)
+    {
+        return setup_failed("private sandbox temporary directory overlaps the workspace".into());
+    }
+    let home_directory = temp_directory_path.join("home");
+    if let Err(error) = std::fs::create_dir(&home_directory) {
+        return setup_failed(error.to_string());
+    }
+    let inner_command = match request.command() {
+        Ok(command) => command,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let (status_reader, status_writer) = match macos_exec_status_pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let status_fd = status_writer.as_raw_fd();
+    let payload = std::iter::once(inner_command.get_program().to_os_string())
+        .chain(inner_command.get_args().map(std::ffi::OsStr::to_os_string));
+    let arguments = match rejentt_sandbox::build_macos_exec_arguments_with_protected_paths(
+        payload,
+        &workspace_path,
+        &temp_directory_path,
+        filesystem,
+        network,
+        status_fd,
+        &protected_paths,
+    ) {
+        Ok(arguments) => arguments,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let mut command = Command::new(rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE);
+    command
+        .args(arguments)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .env("HOME", &home_directory)
+        .env("TMPDIR", &temp_directory_path)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    // Keep the marker pipe private to sandbox-exec and its short-lived shell trampoline. The
+    // shell closes it before `exec`, so payload descendants cannot hold the host reader open.
+    // SAFETY: this pre-exec callback uses only async-signal-safe fcntl on a descriptor owned by
+    // this launch and returns an OS error without touching shared Rust state.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(status_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(status_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let started = Instant::now();
+    let run_id = uuid::Uuid::new_v4();
+    let mut result = run_prepared_command(PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit: request.wall_limit(),
+        output_limit: HOST_EXEC_OUTPUT_LIMIT,
+        observer,
+        started,
+        run_id,
+        profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        nested_process_group: None,
+    });
+    drop(status_writer);
+    let payload_started = match read_macos_exec_status(status_reader) {
+        Ok(started) => started,
+        Err(error) => {
+            if !matches!(
+                result.outcome,
+                ProcessOutcome::Denied
+                    | ProcessOutcome::Cancelled
+                    | ProcessOutcome::SpawnFailed
+                    | ProcessOutcome::OutcomeUnknown
+            ) {
+                result.outcome = ProcessOutcome::SandboxSetupFailed;
+                result.diagnostic = Some(error.to_string());
+            }
+            false
+        }
+    };
+    let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_macos_exec(
+        filesystem == ExecFilesystemAccess::WorkspaceWrite,
+        network == ExecNetworkAccess::Restricted,
+    );
+    if payload_started {
+        evidence.mark_macos_exec_applied();
+    } else if !matches!(
+        result.outcome,
+        ProcessOutcome::Denied
+            | ProcessOutcome::Cancelled
+            | ProcessOutcome::SpawnFailed
+            | ProcessOutcome::OutcomeUnknown
+    ) {
+        result.outcome = ProcessOutcome::SandboxSetupFailed;
+        if result.diagnostic.is_none() {
+            result.diagnostic = Some(format!(
+                "Seatbelt did not start the payload under the requested profile{}",
+                if result.stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", result.stderr.trim())
+                }
+            ));
+        }
+    }
+    result.sandbox_evidence = Some(evidence);
+    if !result.cleanup_confirmed {
+        let retained_path = temp_directory.keep();
+        let retention_note = format!(
+            "private sandbox temporary directory retained because process cleanup is unconfirmed: {}",
+            retained_path.display()
+        );
+        result.diagnostic = Some(match result.diagnostic.take() {
+            Some(existing) => format!("{existing}; {retention_note}"),
+            None => retention_note,
+        });
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn macos_exec_status_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut descriptors = [-1; 2];
+    // SAFETY: `descriptors` points to two writable raw fds and pipe initializes both on success.
+    if unsafe { libc::pipe(descriptors.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful pipe returned two distinct owned descriptors.
+    let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+    // SAFETY: successful pipe returned two distinct owned descriptors.
+    let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+    for descriptor in [reader.as_raw_fd(), writer.as_raw_fd()] {
+        // SAFETY: fcntl only reads or updates descriptor flags for an owned live pipe endpoint.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+        if flags < 0
+            // SAFETY: F_SETFD updates only the descriptor flags for this owned endpoint.
+            || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((reader, writer))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_exec_status(reader: std::fs::File) -> io::Result<bool> {
+    let mut bytes = Vec::new();
+    reader.take(8).read_to_end(&mut bytes)?;
+    Ok(bytes == [1])
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_workspace_protections(
+    workspace: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+
+    const PROTECTED_NAMES: [&str; 4] = [".git", ".agents", ".codex", ".aws"];
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct Snapshot {
+        dev: u64,
+        ino: u64,
+        mode: u32,
+        nlink: u64,
+        size: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+    }
+    impl Snapshot {
+        fn from(metadata: &std::fs::Metadata) -> Self {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                nlink: metadata.nlink(),
+                size: metadata.size(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+    }
+
+    let root_metadata = std::fs::symlink_metadata(workspace)?;
+    if !root_metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace root changed into a non-directory",
+        ));
+    }
+    let root_snapshot = Snapshot::from(&root_metadata);
+    let mut pending = vec![workspace.to_path_buf()];
+    let mut scanned_directories = Vec::<(PathBuf, Snapshot)>::new();
+    let mut hardlinks = HashMap::<(u64, u64), (u64, Vec<(PathBuf, Snapshot)>)>::new();
+    let mut protected = Vec::<(PathBuf, Snapshot)>::new();
+
+    while let Some(directory) = pending.pop() {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "workspace protection scan was cancelled",
+            ));
+        }
+        let directory_snapshot = Snapshot::from(&std::fs::symlink_metadata(&directory)?);
+        scanned_directories.push((directory.clone(), directory_snapshot));
+        for entry in std::fs::read_dir(&directory)? {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "workspace protection scan was cancelled",
+                ));
+            }
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            let snapshot = Snapshot::from(&metadata);
+            if snapshot.dev != root_snapshot.dev {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace protection scan crossed a filesystem boundary",
+                ));
+            }
+            if PROTECTED_NAMES.contains(&entry.file_name().to_str().unwrap_or_default()) {
+                if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "workspace metadata path {} is not a regular file or directory",
+                            path.display()
+                        ),
+                    ));
+                }
+                protected.push((path, snapshot));
+                continue;
+            }
+            if metadata.is_file() && snapshot.nlink > 1 {
+                let group = hardlinks
+                    .entry((snapshot.dev, snapshot.ino))
+                    .or_insert_with(|| (snapshot.nlink, Vec::new()));
+                if group.0 != snapshot.nlink {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "workspace hardlink count changed during protection scan",
+                    ));
+                }
+                group.1.push((path, snapshot));
+            } else if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+        if Snapshot::from(&std::fs::symlink_metadata(&directory)?) != directory_snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace directory changed during protection scan",
+            ));
+        }
+    }
+
+    for (directory, snapshot) in scanned_directories {
+        if Snapshot::from(&std::fs::symlink_metadata(&directory)?) != snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace directory changed during protection scan",
+            ));
+        }
+    }
+    for (path, snapshot) in &protected {
+        if Snapshot::from(&std::fs::symlink_metadata(path)?) != *snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace metadata path changed during protection scan",
+            ));
+        }
+    }
+    for ((device, inode), (link_count, aliases)) in hardlinks {
+        for (path, snapshot) in &aliases {
+            let current = Snapshot::from(&std::fs::symlink_metadata(path)?);
+            if current.dev != device
+                || current.ino != inode
+                || current.nlink != link_count
+                || current != *snapshot
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace hardlink group changed during protection scan",
+                ));
+            }
+        }
+        if u128::from(link_count) > aliases.len() as u128 {
+            protected.extend(aliases);
+        }
+    }
+    protected.sort_by(|left, right| left.0.cmp(&right.0));
+    protected.dedup_by(|left, right| left.0 == right.0);
+    Ok(protected.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Unsupported platforms return a typed unavailable result and never invoke the host runner.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn run_sandboxed_exec_command_observed(
+    _request: &HostProcessRequest,
+    _workspace: &crate::tools::WorkspaceRoot,
+    _policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    _cancelled: Arc<AtomicBool>,
+    _spawn_gate: SpawnAuthorizationGate,
+    _observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    ProcessResult::sandbox_exec_unavailable(
+        "no native sandbox backend is available for general exec_command on this host",
+    )
+}
+
+#[cfg(all(test, any(unix, windows)))]
 fn run_with_limits(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
 ) -> ProcessResult {
     run_with_limits_and_observer(
         request,
         cancelled,
         spawn_gate,
-        wall_limit,
+        wall_limit.into(),
         output_limit,
         &mut super::discard_process_output,
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_with_limits_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
-    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
     let started = Instant::now();
@@ -334,32 +1529,9 @@ fn run_with_limits_and_observer(
         ));
     }
 
-    let mut command = Command::new(request.executable());
-    command
-        .args(request.arguments())
-        .current_dir(request.working_directory())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // A private process group enables cleanup of ordinary descendants. Full Access still permits
-    // a child to deliberately escape the group; incomplete cleanup must never report success.
-    command.process_group(0);
-    let spawn: SpawnAction = Box::new(|mut command| command.spawn());
-    let mut child = match spawn_gate(command, spawn) {
-        Ok(child) => child,
-        Err(SpawnGateError::Denied) => {
-            let outcome = if cancelled.load(Ordering::SeqCst) {
-                ProcessOutcome::Cancelled
-            } else {
-                ProcessOutcome::Denied
-            };
-            return host_result(HostResultDetails::empty(
-                outcome,
-                output_limit,
-                started.elapsed().as_millis() as u64,
-            ));
-        }
-        Err(SpawnGateError::Spawn(error)) => {
+    let mut command = match request.command() {
+        Ok(command) => command,
+        Err(error) => {
             return host_result(
                 HostResultDetails::empty(
                     ProcessOutcome::SpawnFailed,
@@ -370,13 +1542,112 @@ fn run_with_limits_and_observer(
             )
         }
     };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return host_result(
+            HostResultDetails::empty(
+                ProcessOutcome::SpawnFailed,
+                output_limit,
+                started.elapsed().as_millis() as u64,
+            )
+            .with_diagnostic("task workspace is unavailable for shell execution"),
+        );
+    };
+    command
+        .current_dir(working_directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A private process group enables cleanup of ordinary descendants. Full Access still permits
+    // a child to deliberately escape the group; incomplete cleanup must never report success.
+    command.process_group(0);
+    run_prepared_command(PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit: wall_limit.into(),
+        output_limit,
+        observer,
+        started,
+        run_id,
+        profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        nested_process_group: None,
+    })
+}
+
+#[cfg(unix)]
+struct PreparedHostProcess<'a> {
+    command: Command,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: Option<Duration>,
+    output_limit: usize,
+    observer: &'a mut dyn ProcessOutputObserver,
+    started: Instant,
+    run_id: uuid::Uuid,
+    profile: crate::ProcessExecutionProfile,
+    nested_process_group: Option<NestedProcessGroup>,
+}
+
+#[cfg(unix)]
+fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
+    use std::os::fd::AsRawFd;
+
+    let PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        started,
+        run_id,
+        profile,
+        nested_process_group,
+    } = prepared;
+
+    let spawn: SpawnAction = Box::new(|mut command| command.spawn());
+    let mut child = match spawn_gate(command, spawn) {
+        Ok(child) => child,
+        Err(SpawnGateError::Denied) => {
+            let outcome = if cancelled.load(Ordering::SeqCst) {
+                ProcessOutcome::Cancelled
+            } else {
+                ProcessOutcome::Denied
+            };
+            return host_result_for_profile(
+                HostResultDetails::empty(
+                    outcome,
+                    output_limit,
+                    started.elapsed().as_millis() as u64,
+                ),
+                profile,
+            );
+        }
+        Err(SpawnGateError::Spawn(error)) => {
+            return host_result_for_profile(
+                HostResultDetails::empty(
+                    ProcessOutcome::SpawnFailed,
+                    output_limit,
+                    started.elapsed().as_millis() as u64,
+                )
+                .with_diagnostic(error.to_string()),
+                profile,
+            )
+        }
+    };
     let process_group = child.id();
+    #[cfg(target_os = "linux")]
+    if let Some(nested_process_group) = &nested_process_group {
+        nested_process_group.set_supervisor_pid(process_group);
+    }
     let Some(mut stdout) = child.stdout.take() else {
         return finish_without_readers(
             &mut child,
             process_group,
             started,
             output_limit,
+            profile,
+            nested_process_group.as_ref(),
             "host process stdout pipe was unavailable",
         );
     };
@@ -386,6 +1657,8 @@ fn run_with_limits_and_observer(
             process_group,
             started,
             output_limit,
+            profile,
+            nested_process_group.as_ref(),
             "host process stderr pipe was unavailable",
         );
     };
@@ -396,6 +1669,8 @@ fn run_with_limits_and_observer(
             process_group,
             started,
             output_limit,
+            profile,
+            nested_process_group.as_ref(),
             "host process output could not be supervised",
         );
     }
@@ -412,6 +1687,7 @@ fn run_with_limits_and_observer(
         Arc::clone(&cancelled),
         started,
         wall_limit,
+        nested_process_group.clone(),
     ) {
         Ok(watchdog) => watchdog,
         Err(_) => {
@@ -420,6 +1696,8 @@ fn run_with_limits_and_observer(
                 process_group,
                 started,
                 output_limit,
+                profile,
+                nested_process_group.as_ref(),
                 "host process watchdog could not be started",
             );
         }
@@ -487,11 +1765,7 @@ fn run_with_limits_and_observer(
             terminal_outcome = Some(outcome);
             break;
         }
-        if output.limit_exceeded {
-            terminal_outcome = Some(ProcessOutcome::OutputLimitExceeded);
-            break;
-        }
-        if started.elapsed() >= wall_limit {
+        if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
             terminal_outcome = Some(ProcessOutcome::TimedOut);
             break;
         }
@@ -512,8 +1786,12 @@ fn run_with_limits_and_observer(
     if terminal_outcome.is_none() {
         terminal_outcome = watchdog_outcome;
     }
-    let (status, process_group_cleaned) =
-        terminate_process_group(process_group, &mut child, leader_exited);
+    let (status, process_group_cleaned) = terminate_process_group(
+        process_group,
+        &mut child,
+        leader_exited,
+        nested_process_group.as_ref(),
+    );
     let cleanup_deadline = Instant::now() + CLEANUP_WAIT;
     while !(stdout_eof && stderr_eof) && Instant::now() < cleanup_deadline {
         let retain_output = !output.observer_stopped;
@@ -574,8 +1852,8 @@ fn run_with_limits_and_observer(
             std::thread::sleep(POLL_INTERVAL);
         }
     }
-    // This confirms only the original process group and captured pipes. A direct-argv child
-    // can call setsid or otherwise escape that group; Full Access gives us no way to discover it.
+    // Sandboxed Linux runs also confirm the namespace child group reported by Bubblewrap.
+    // Direct Full Access commands can still deliberately escape their process group.
     let cleanup_confirmed = process_group_cleaned && stdout_eof && stderr_eof;
     let outcome = terminal_outcome.unwrap_or_else(|| match status {
         Some(status) if status.success() => ProcessOutcome::Exited(status.code().unwrap_or(0)),
@@ -613,38 +1891,60 @@ fn run_with_limits_and_observer(
             diagnostic = Some("process output observer stopped; process cancelled".into());
         }
     }
-    let mut result = host_result(HostResultDetails {
-        outcome,
-        diagnostic,
-        stdout: stdout_bytes_to_string(output.stdout),
-        stderr: stdout_bytes_to_string(output.stderr),
-        cleanup_confirmed,
-        recovery_hold: !cleanup_confirmed,
-        output_limit,
-        output_bytes: output.retained,
-        truncated: output.limit_exceeded,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    });
+    let mut result = host_result_for_profile(
+        HostResultDetails {
+            outcome,
+            diagnostic,
+            stdout: stdout_bytes_to_string(output.stdout),
+            stderr: stdout_bytes_to_string(output.stderr),
+            cleanup_confirmed,
+            recovery_hold: !cleanup_confirmed,
+            output_limit,
+            output_bytes: output.retained,
+            truncated: output.limit_exceeded,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+        profile,
+    );
     result.run_id = run_id;
     result
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn run_with_limits_and_observer(
+    request: &HostProcessRequest,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: impl Into<Option<Duration>>,
+    output_limit: usize,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    windows::run_with_limits_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit.into(),
+        output_limit,
+        observer,
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 fn run_with_limits_and_observer(
     _request: &HostProcessRequest,
     _cancelled: Arc<AtomicBool>,
     _spawn_gate: SpawnAuthorizationGate,
-    _wall_limit: Duration,
+    _wall_limit: Option<Duration>,
     output_limit: usize,
     _observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
     host_result(
         HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
-            .with_diagnostic("direct host execution is currently supported only on Linux"),
+            .with_diagnostic("direct host execution is supported only on Unix platforms"),
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     // SAFETY: fcntl is called with a live pipe descriptor owned by the child handle.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -658,7 +1958,7 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
     // SAFETY: siginfo_t is a plain C output struct; waitid initializes it before it is read.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -680,36 +1980,55 @@ fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
     Ok(unsafe { info.si_pid() } != 0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn terminate_process_group(
     process_group: u32,
     child: &mut Child,
     leader_exited: bool,
+    nested_process_group: Option<&NestedProcessGroup>,
 ) -> (Option<ExitStatus>, bool) {
-    let group = process_group as libc::pid_t;
-    // SAFETY: negative `group` targets the process group created for this child.
-    let sent = unsafe { libc::kill(-group, libc::SIGKILL) };
-    let signal_error = (sent == -1).then(io::Error::last_os_error);
-    let signal_ok = sent == 0
-        || signal_error
-            .as_ref()
-            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
-    if !signal_ok && !leader_exited {
-        // Do not block forever if a host policy prevented signalling a still-running process.
-        return (None, false);
+    if let Some(nested_process_group) = nested_process_group {
+        nested_process_group.terminate();
+    }
+    let group_signal = signal_process_group(process_group, libc::SIGKILL);
+    let mut status = child.try_wait().ok().flatten();
+    if !leader_exited && !matches!(group_signal, Ok(true)) && status.is_none() {
+        // The watchdog may have killed the group first, making the repeated group signal return
+        // ESRCH. If the leader is still alive outside the requested group, kill only this exact
+        // Child handle; group and pipe checks below still decide whether cleanup is confirmed.
+        let _ = child.kill();
     }
     let deadline = Instant::now() + CLEANUP_WAIT;
-    let mut status = None;
+    let mut nested_process_terminated = nested_process_group.is_none_or(|group| {
+        group.host_pid.load(Ordering::SeqCst) != NestedProcessGroup::STATUS_PENDING
+    });
     loop {
+        if !nested_process_terminated {
+            if let Some(nested_process_group) = nested_process_group {
+                if nested_process_group.host_pid.load(Ordering::SeqCst)
+                    != NestedProcessGroup::STATUS_PENDING
+                {
+                    nested_process_group.terminate();
+                    nested_process_terminated = true;
+                }
+            }
+        }
         if status.is_none() {
             status = child.try_wait().ok().flatten();
         }
-        // SAFETY: signal 0 only checks existence for the private process group.
-        let exists = unsafe { libc::kill(-group, 0) } == 0
-            || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied;
-        if !exists {
-            let waited = status.is_some();
-            return (status, signal_ok && waited);
+        // Codex uses the same macOS member fallback for process-group checks as for signals.
+        // Treat inspection errors as present so uncertainty keeps cleanup held.
+        let exists = signal_process_group(process_group, 0).unwrap_or(true);
+        let nested_cleaned = nested_process_group.is_none_or(NestedProcessGroup::cleaned);
+        if !exists && nested_cleaned && status.is_some() {
+            return (status, true);
+        }
+        if !exists && status.is_none() {
+            // Group disappearance can race with wait-status publication on macOS. The Child
+            // handle still names the exact unreaped leader, so terminate it directly and keep
+            // waiting for its status instead of treating an empty group as confirmed cleanup.
+            // This also catches a leader that escaped its process group before the group died.
+            let _ = child.kill();
         }
         if Instant::now() >= deadline {
             return (status, false);
@@ -718,19 +2037,126 @@ fn terminate_process_group(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn signal_process_group(process_group: u32, signal: libc::c_int) -> io::Result<bool> {
+    let process_group = libc::pid_t::try_from(process_group)
+        .ok()
+        .filter(|process_group| *process_group > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group ID"))?;
+    // SAFETY: a negative PID addresses only the private process group created for this child.
+    if unsafe { libc::kill(-process_group, signal) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn signal_process_group(process_group: u32, signal: libc::c_int) -> io::Result<bool> {
+    let process_group = libc::pid_t::try_from(process_group)
+        .ok()
+        .filter(|process_group| *process_group > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group ID"))?;
+
+    // Adapted from `codex-rs/utils/pty/src/process_group.rs` at pinned Codex commit
+    // `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). macOS may deny the
+    // group signal while allowing signals to individual members; verify each PID still
+    // belongs to this group before targeting it.
+    // SAFETY: negative `process_group` addresses the private process group created for this child.
+    if unsafe { libc::kill(-process_group, signal) } != -1 {
+        return Ok(true);
+    }
+    let group_error = io::Error::last_os_error();
+    if group_error.kind() != io::ErrorKind::PermissionDenied {
+        return if group_error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(group_error)
+        };
+    }
+
+    let mut process_ids: Vec<libc::pid_t> = vec![0; 16];
+    loop {
+        let buffer_size = libc::c_int::try_from(std::mem::size_of_val(process_ids.as_slice()))
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "process group is too large")
+            })?;
+        // SAFETY: the buffer is writable, sized in bytes, and remains alive for this call.
+        let count = unsafe {
+            libc::proc_listpgrppids(process_group, process_ids.as_mut_ptr().cast(), buffer_size)
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = count as usize;
+        if count < process_ids.len() {
+            process_ids.truncate(count);
+            break;
+        }
+        let capacity = process_ids.len().checked_mul(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "process group is too large")
+        })?;
+        process_ids.resize(capacity, 0);
+    }
+    process_ids.sort_unstable_by_key(|process_id| *process_id == process_group);
+
+    let mut signalled = false;
+    let mut first_error = None;
+    for process_id in process_ids {
+        if process_id <= 0 {
+            continue;
+        }
+        // SAFETY: getpgid only inspects the enumerated PID; stale PIDs return ESRCH.
+        let current_group = unsafe { libc::getpgid(process_id) };
+        if current_group == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(error);
+            }
+            continue;
+        }
+        if current_group != process_group {
+            continue;
+        }
+        // SAFETY: the PID was just confirmed as a member of this process group.
+        if unsafe { libc::kill(process_id, signal) } == 0 {
+            signalled = true;
+        } else {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if signalled {
+        Ok(true)
+    } else if let Some(error) = first_error {
+        Err(error)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
 fn finish_without_readers(
     child: &mut Child,
     process_group: u32,
     started: Instant,
     output_limit: usize,
+    profile: crate::ProcessExecutionProfile,
+    nested_process_group: Option<&NestedProcessGroup>,
     diagnostic: &str,
 ) -> ProcessResult {
     // The process group can be signalled and reaped here, but without output readers we cannot
     // verify that a detached descendant has closed the captured pipes. Do not let a successful
     // group check hide that uncertainty or release the task's recovery hold.
-    let _ = terminate_process_group(process_group, child, false);
-    host_result(HostResultDetails {
+    let _ = terminate_process_group(process_group, child, false, nested_process_group);
+    host_result_for_profile(HostResultDetails {
         outcome: ProcessOutcome::OutcomeUnknown,
         diagnostic: Some(format!(
             "{diagnostic}; captured output pipe EOF could not be checked, so cleanup remains unconfirmed"
@@ -743,10 +2169,10 @@ fn finish_without_readers(
         output_bytes: 0,
         truncated: false,
         elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    }, profile)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 fn stdout_bytes_to_string(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -787,11 +2213,31 @@ impl HostResultDetails {
 }
 
 fn host_result(details: HostResultDetails) -> ProcessResult {
-    let mut result = ProcessResult::empty_host_process(details.outcome);
+    host_result_for_profile(
+        details,
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    )
+}
+
+#[cfg(any(unix, windows))]
+fn host_result_for_profile(
+    details: HostResultDetails,
+    profile: crate::ProcessExecutionProfile,
+) -> ProcessResult {
+    let mut result = if profile == crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1 {
+        ProcessResult::empty_host_process(details.outcome)
+    } else {
+        ProcessResult::empty_for_profile(details.outcome, profile)
+    };
     if let Some(diagnostic) = details.diagnostic {
-        result.diagnostic = result
-            .diagnostic
-            .map(|baseline| format!("{baseline}; {diagnostic}"));
+        result.diagnostic =
+            if profile == crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1 {
+                result
+                    .diagnostic
+                    .map(|baseline| format!("{baseline}; {diagnostic}"))
+            } else {
+                Some(diagnostic)
+            };
     }
     result.stdout = details.stdout;
     result.stderr = details.stderr;
@@ -813,8 +2259,1195 @@ mod tests {
     use crate::contracts::process_execution::ProcessOutcome;
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_namespace_denials_are_matched_as_exact_startup_errors() {
+        for diagnostic in [
+            "bwrap: setting up uid map: Permission denied\n",
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n",
+            "bwrap: loopback: Failed RTM_NEWLINK: Operation not permitted\n",
+            "bwrap: No permissions to create a new namespace\n",
+        ] {
+            assert!(super::is_bubblewrap_namespace_unavailable(diagnostic));
+        }
+        for diagnostic in [
+            "bwrap: Can't mount /proc: Permission denied\n",
+            "payload: bwrap: setting up uid map: Permission denied\n",
+            "bwrap: setting up uid map: Operation not permitted\n",
+        ] {
+            assert!(!super::is_bubblewrap_namespace_unavailable(diagnostic));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_status_monitor_publishes_the_namespace_pid_before_exit() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let (reader, mut writer) = super::linux_exec_status_pipe().expect("status pipe");
+        let monitor = super::BubblewrapStatusMonitor::start(reader).expect("status monitor");
+        let nested_process_group = monitor.nested_process_group();
+        writer
+            .write_all(b"{ \"child-pid\": 43210 }\n")
+            .expect("publish the namespace child PID");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while nested_process_group.host_pid.load(Ordering::SeqCst) == 0 && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(nested_process_group.host_pid.load(Ordering::SeqCst), 43210);
+
+        writer
+            .write_all(b"{ \"exit-code\": 0 }\n")
+            .expect("publish the namespace child exit");
+        drop(writer);
+        let status = monitor.finish();
+        assert!(status.child_started);
+        assert!(status.exit_reported);
+        assert!(status.complete);
+        assert_eq!(
+            nested_process_group.host_pid.load(Ordering::SeqCst),
+            super::NestedProcessGroup::STATUS_NO_CHILD,
+            "retire the host PID once Bubblewrap reports that it reaped the namespace child"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_cannot_spoof_bubblewrap_startup_failure_after_child_exit() {
+        let mut result = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.stderr = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut result,
+            super::BubblewrapStatus {
+                child_started: true,
+                exit_reported: true,
+                complete: true,
+            },
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Exited(1));
+
+        let mut uncertain_setup = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        uncertain_setup.stderr =
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut uncertain_setup,
+            super::BubblewrapStatus {
+                child_started: true,
+                exit_reported: false,
+                complete: true,
+            },
+        );
+        assert_eq!(uncertain_setup.outcome, ProcessOutcome::OutcomeUnknown);
+
+        let mut unavailable = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        unavailable.stderr = "bwrap: No permissions to create a new namespace\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut unavailable,
+            super::BubblewrapStatus {
+                complete: true,
+                ..super::BubblewrapStatus::default()
+            },
+        );
+        assert_eq!(unavailable.outcome, ProcessOutcome::SandboxUnavailable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_result_does_not_inherit_the_full_access_disclaimer() {
+        let result = super::host_result_for_profile(
+            HostResultDetails::empty(ProcessOutcome::Exited(0), 1024, 1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1
+        );
+        assert!(result.diagnostic.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_sandbox_exec_uses_its_own_result_contract() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temporary = TempDir::with_prefix("rejentt-cancelled-sandbox-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/true".into(),
+            Vec::new(),
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            &workspace,
+            TaskExecutionPolicy::default(),
+            Arc::clone(&cancelled),
+            Box::new(|_, _| unreachable!("cancelled command must not request spawn")),
+            &mut discard_process_output,
+        );
+
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(result.outcome, ProcessOutcome::Cancelled);
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1
+        );
+        assert!(result.diagnostic.is_none());
+    }
+
+    #[test]
+    fn approval_summary_carries_the_full_invocation_and_working_directory() {
+        let direct = HostProcessRequest::new(
+            "/usr/bin/printf".into(),
+            vec!["literal; text".into()],
+            "/tmp/work space".into(),
+        )
+        .unwrap()
+        .approval_summary();
+        assert!(direct.contains("/usr/bin/printf"));
+        assert!(direct.contains("literal; text"));
+        assert!(direct.contains("/tmp/work space"));
+
+        let shell = HostProcessRequest::new_shell(
+            "printf 'hello world'".into(),
+            Some("workspace/subdir".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .approval_summary();
+        assert!(shell.contains("/bin/sh"));
+        assert!(shell.contains("login: false"));
+        assert!(shell.contains("printf 'hello world'"));
+        assert!(shell.contains("workspace/subdir"));
+    }
+
+    #[cfg(target_os = "linux")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn exec_command_timeout_ms_terminates_the_spawned_process_group() {
+        use super::{run, HostProcessRequest};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let request = HostProcessRequest::new_shell(
+            "sleep 30".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid timeout request")
+        .with_timeout_ms(Some(50));
+        let started = std::time::Instant::now();
+        let result = run(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::TimedOut, "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn omitted_exec_timeout_runs_without_an_implicit_wall_limit() {
+        use super::{run, HostProcessRequest};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let request = HostProcessRequest::new_shell(
+            "sleep 0.1".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert_eq!(request.wall_limit(), None);
+
+        let result = run(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert!(result.elapsed_ms >= Duration::from_millis(50).as_millis() as u64);
+        assert!(result.cleanup_confirmed, "{result:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
+        Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires native macOS Seatbelt enforcement; unavailable hosts must fail when explicitly run"]
+    fn real_macos_sandboxed_exec_enforces_filesystem_and_network_modes() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::*};
+        use std::fs;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+        assert_eq!(
+            std::env::var("REJENTT_TEST_PARENT_SENTINEL").as_deref(),
+            Ok("must-not-reach-sandbox-payload"),
+            "the fixture requires a parent-only environment sentinel"
+        );
+
+        // Keep the workspace outside the per-run scratch granted to a sandboxed payload.
+        let temporary = tempfile::Builder::new()
+            .prefix("rejentt-real-macos-exec-")
+            .tempdir_in("/private/tmp")
+            .expect("create macOS sandbox fixture outside the allowed temp root");
+        let temporary_path = temporary.path();
+        let workspace_path = temporary_path.join("workspace");
+        let allowed_temp_root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let fixture_root = fs::canonicalize(temporary_path).unwrap();
+        assert!(
+            !fixture_root.starts_with(&allowed_temp_root),
+            "workspace fixture must be outside Seatbelt's writable temp root"
+        );
+        fs::create_dir_all(workspace_path.join(".git")).unwrap();
+        fs::write(workspace_path.join("note.txt"), "original").unwrap();
+        fs::write(workspace_path.join(".git/config"), "protected").unwrap();
+        let outside_canary = temporary_path.join("outside-canary.txt");
+        fs::write(&outside_canary, "outside remains private").unwrap();
+        fs::hard_link(&outside_canary, workspace_path.join("linked-canary.txt")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_canary, workspace_path.join("outside-link")).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let allow_spawn = unrestricted_test_gate;
+        let base_policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::ReadOnly,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+
+        let read_only_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'rejentt-read-only-payload-started\\n'; if printf changed > note.txt; then printf 'rejentt-read-only-write-allowed\\n'; exit 13; fi; printf 'rejentt-read-only-write-denied\\n'; if cat ../outside-canary.txt >/dev/null 2>&1; then printf 'rejentt-sibling-temp-readable\\n'; exit 14; else printf 'rejentt-sibling-temp-denied\\n'; fi; if test \"${REJENTT_TEST_PARENT_SENTINEL+x}\" = x; then printf 'rejentt-parent-environment-inherited\\n'; exit 15; else printf 'rejentt-parent-environment-cleared\\n'; fi".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let read_only = run_sandboxed_exec_command_observed(
+            &read_only_request,
+            &workspace,
+            base_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        let read_only_canary = fs::read_to_string(workspace_path.join("note.txt")).unwrap();
+        assert_eq!(
+            read_only_canary, "original",
+            "read-only Seatbelt execution changed the workspace canary: {read_only:?}"
+        );
+        assert_eq!(
+            read_only.outcome,
+            ProcessOutcome::Exited(0),
+            "read-only fixture requires a completed payload whose workspace write was denied; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        );
+        assert_eq!(
+            read_only.stdout,
+            "rejentt-read-only-payload-started\nrejentt-read-only-write-denied\nrejentt-sibling-temp-denied\nrejentt-parent-environment-cleared\n",
+            "payload markers must prove execution, workspace and sibling-temp denial, and parent environment clearing: {read_only:?}"
+        );
+        assert!(read_only.cleanup_confirmed, "{read_only:?}");
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "original"
+        );
+        assert!(read_only.sandbox_evidence.as_ref().is_some_and(|evidence| {
+            evidence.backend() == Some(rejentt_sandbox::SandboxBackend::Seatbelt)
+                && evidence
+                    .controls()
+                    .iter()
+                    .all(|record| record.status == rejentt_sandbox::SandboxEvidenceStatus::Applied)
+        }));
+
+        // A captured workspace whose pathname is replaced before launch must fail closed before
+        // the replacement directory can be treated as the authorized workspace.
+        let displaced_workspace = temporary_path.join("captured-workspace");
+        let replacement_workspace = temporary_path.join("replacement-workspace");
+        fs::create_dir(&replacement_workspace).unwrap();
+        fs::write(
+            replacement_workspace.join("canary.txt"),
+            "replacement remains intact",
+        )
+        .unwrap();
+        fs::rename(&workspace_path, &displaced_workspace).unwrap();
+        std::os::unix::fs::symlink(&replacement_workspace, &workspace_path).unwrap();
+        let replaced_path_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'rejentt-replaced-workspace-payload-started\\n'".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let replaced_path = run_sandboxed_exec_command_observed(
+            &replaced_path_request,
+            &workspace,
+            base_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        fs::remove_file(&workspace_path).unwrap();
+        fs::rename(&displaced_workspace, &workspace_path).unwrap();
+        assert_eq!(
+            replaced_path.outcome,
+            ProcessOutcome::SandboxSetupFailed,
+            "a replaced captured workspace must fail before payload execution: {replaced_path:?}"
+        );
+        assert!(replaced_path.stdout.is_empty(), "{replaced_path:?}");
+        assert!(replaced_path.cleanup_confirmed, "{replaced_path:?}");
+        assert_eq!(
+            fs::read_to_string(replacement_workspace.join("canary.txt")).unwrap(),
+            "replacement remains intact"
+        );
+
+        let workspace_write_policy = TaskExecutionPolicy {
+            sandbox: SandboxMode::WorkspaceWrite,
+            ..base_policy
+        };
+        let workspace_write_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; if /bin/ln ../outside-canary.txt new-external-hardlink.txt; then exit 16; else printf 'rejentt-external-hardlink-denied\\n'; fi; test ! -e new-external-hardlink.txt; if /bin/ln .git/config new-metadata-hardlink.txt; then exit 17; else printf 'rejentt-metadata-hardlink-denied\\n'; fi; test ! -e new-metadata-hardlink.txt; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let workspace_write = run_sandboxed_exec_command_observed(
+            &workspace_write_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(
+            workspace_write.outcome,
+            ProcessOutcome::Exited(0),
+            "{workspace_write:?}"
+        );
+        assert!(
+            workspace_write
+                .stdout
+                .contains("rejentt-external-hardlink-denied"),
+            "external hardlink attempt must be denied by the native profile: {workspace_write:?}"
+        );
+        assert!(
+            workspace_write
+                .stdout
+                .contains("rejentt-metadata-hardlink-denied"),
+            "metadata hardlink attempt must be denied by the native profile: {workspace_write:?}"
+        );
+        assert!(
+            workspace_write
+                .stderr
+                .matches("Operation not permitted")
+                .count()
+                >= 2,
+            "both hardlink attempts must receive an OS permission denial: {workspace_write:?}"
+        );
+        assert!(workspace_write.cleanup_confirmed, "{workspace_write:?}");
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".git/config")).unwrap(),
+            "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_canary).unwrap(),
+            "outside remains private"
+        );
+
+        let timeout_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 30".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap()
+        .with_timeout_ms(Some(50));
+        let timed_out = run_sandboxed_exec_command_observed(
+            &timeout_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
+        assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(
+            timed_out.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                evidence.backend() == Some(rejentt_sandbox::SandboxBackend::Seatbelt)
+                    && evidence.controls().iter().all(|record| {
+                        record.status == rejentt_sandbox::SandboxEvidenceStatus::Applied
+                    })
+            }),
+            "{timed_out:?}"
+        );
+
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let cancellation_from_observer = Arc::clone(&cancellation);
+        const CANCELLATION_MARKER: &[u8] = b"rejentt-cancel-started";
+        let mut cancel_after_start = move |_, _, stream, bytes: &[u8]| {
+            if stream == rejentt_sandbox::ProcessOutputStream::Stdout
+                && bytes
+                    .windows(CANCELLATION_MARKER.len())
+                    .any(|window| window == CANCELLATION_MARKER)
+            {
+                cancellation_from_observer.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            std::ops::ControlFlow::Continue(())
+        };
+        let cancellation_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'rejentt-cancel-started\\n'; sleep 30".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let cancelled = run_sandboxed_exec_command_observed(
+            &cancellation_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::clone(&cancellation),
+            allow_spawn(),
+            &mut cancel_after_start,
+        );
+        assert!(cancellation.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            cancelled.outcome,
+            ProcessOutcome::Cancelled,
+            "{cancelled:?}"
+        );
+        assert!(
+            cancelled.stdout.contains("rejentt-cancel-started"),
+            "{cancelled:?}"
+        );
+        assert!(cancelled.cleanup_confirmed, "{cancelled:?}");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 1024];
+                        let _ = stream.read(&mut request);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let restricted_network_request = HostProcessRequest::new(
+            "/usr/bin/curl".into(),
+            vec![
+                "--max-time".into(),
+                "1".into(),
+                "--silent".into(),
+                "--output".into(),
+                "/dev/null".into(),
+                format!("http://127.0.0.1:{port}/"),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let restricted_network = run_sandboxed_exec_command_observed(
+            &restricted_network_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert!(
+            matches!(restricted_network.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "restricted-network fixture must reach curl and fail its loopback connection: {restricted_network:?}"
+        );
+        assert!(
+            restricted_network.cleanup_confirmed,
+            "{restricted_network:?}"
+        );
+        assert!(
+            !accept.join().unwrap(),
+            "restricted network reached the host listener"
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 1024];
+                        let _ = stream.read(&mut request);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let enabled_network_policy = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..workspace_write_policy
+        };
+        let enabled_network_request = HostProcessRequest::new(
+            "/usr/bin/curl".into(),
+            vec![
+                "--max-time".into(),
+                "2".into(),
+                "--silent".into(),
+                "--fail".into(),
+                "--output".into(),
+                "/dev/null".into(),
+                "--noproxy".into(),
+                "*".into(),
+                format!("http://127.0.0.1:{port}/"),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let enabled_network = run_sandboxed_exec_command_observed(
+            &enabled_network_request,
+            &workspace,
+            enabled_network_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(
+            enabled_network.outcome,
+            ProcessOutcome::Exited(0),
+            "{enabled_network:?}"
+        );
+        assert!(enabled_network.cleanup_confirmed, "{enabled_network:?}");
+        assert!(
+            accept.join().unwrap(),
+            "enabled network could not reach the host listener"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_general_exec_never_spawns_the_payload_directly() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let temporary = TempDir::with_prefix("rejentt-sandboxed-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/true".into(),
+            Vec::new(),
+            workspace.path().display().to_string(),
+        )
+        .expect("valid request");
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
+        let spawn_calls_for_gate = Arc::clone(&spawn_calls);
+        let observed_program = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_program_for_gate = Arc::clone(&observed_program);
+        let spawn_gate: rejentt_sandbox::SpawnAuthorizationGate =
+            Box::new(move |command, _spawn| {
+                spawn_calls_for_gate.fetch_add(1, Ordering::SeqCst);
+                *observed_program_for_gate.lock().unwrap() =
+                    Some(command.get_program().to_string_lossy().into_owned());
+                Err(rejentt_sandbox::SpawnGateError::Denied)
+            });
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            &workspace,
+            TaskExecutionPolicy::default(),
+            Arc::new(AtomicBool::new(false)),
+            spawn_gate,
+            &mut discard_process_output,
+        );
+
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1
+        );
+        assert_ne!(result.outcome, ProcessOutcome::Exited(0));
+        assert!(result.cleanup_confirmed);
+        assert!(spawn_calls.load(Ordering::SeqCst) <= 1);
+        let observed_program = observed_program.lock().unwrap().clone();
+        if let Some(program) = observed_program.as_deref() {
+            assert!(
+                program.ends_with("bwrap"),
+                "spawn gate received {program:?}"
+            );
+            assert_eq!(result.outcome, ProcessOutcome::Denied);
+        } else {
+            assert!(matches!(
+                result.outcome,
+                ProcessOutcome::SandboxUnavailable | ProcessOutcome::SandboxSetupFailed
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_workspace_metadata_symlinks_fail_closed() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+
+        let temporary = TempDir::with_prefix("rejentt-protected-metadata-");
+        for path in [".git", ".agents", ".codex", ".aws"] {
+            let workspace_path = temporary.join(format!("workspace-{path}"));
+            fs::create_dir_all(&workspace_path).unwrap();
+            std::os::unix::fs::symlink(temporary.path(), workspace_path.join(path)).unwrap();
+            let root = fs::File::open(&workspace_path).unwrap();
+            let error = workspace_read_only_paths(
+                root.as_raw_fd(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("workspace metadata path {path} is a symlink")),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_protection_scan_stops_when_cancelled() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+
+        let temporary = TempDir::with_prefix("rejentt-cancelled-workspace-scan-");
+        fs::create_dir_all(temporary.path()).unwrap();
+        let root = fs::File::open(temporary.path()).unwrap();
+        let cancelled = AtomicBool::new(true);
+
+        let error = workspace_read_only_paths(root.as_raw_fd(), &cancelled).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(error
+            .to_string()
+            .contains("workspace protection scan was cancelled"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_workspace_metadata_pins_nested_repository_paths() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+
+        let temporary = TempDir::with_prefix("rejentt-nested-protected-metadata-");
+        let nested_git = temporary.join("module/.git");
+        fs::create_dir_all(&nested_git).unwrap();
+        fs::write(nested_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = fs::File::open(temporary.path()).unwrap();
+        let (protected, has_metadata) =
+            workspace_read_only_paths(root.as_raw_fd(), &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+        assert!(has_metadata);
+        assert_eq!(protected.len(), 1);
+        assert_eq!(
+            protected[0].relative_path,
+            std::path::Path::new("module/.git")
+        );
+        assert!(protected[0].source_fd.metadata().unwrap().is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_hardlinks_to_outside_inodes_are_mounted_read_only() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let temporary = TempDir::with_prefix("rejentt-workspace-hardlink-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let outside = temporary.join("outside-canary.txt");
+        fs::write(&outside, "outside remains private").unwrap();
+        let alias = workspace_path.join("linked-canary.txt");
+        fs::hard_link(&outside, &alias).unwrap();
+        let root = fs::File::open(&workspace_path).unwrap();
+        let (protected, has_metadata) =
+            workspace_read_only_paths(root.as_raw_fd(), &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+        assert!(!has_metadata);
+        assert_eq!(protected.len(), 1);
+        assert_eq!(
+            protected[0].relative_path,
+            std::path::Path::new("linked-canary.txt")
+        );
+        assert_eq!(
+            protected[0].source_fd.metadata().unwrap().ino(),
+            fs::metadata(&outside).unwrap().ino()
+        );
+
+        fs::remove_file(&alias).unwrap();
+        fs::write(workspace_path.join("internal-a"), "workspace file").unwrap();
+        fs::hard_link(
+            workspace_path.join("internal-a"),
+            workspace_path.join("internal-b"),
+        )
+        .unwrap();
+        let internal_root = fs::File::open(&workspace_path).unwrap();
+        let (internal_links, has_metadata) = workspace_read_only_paths(
+            internal_root.as_raw_fd(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(internal_links.is_empty());
+        assert!(!has_metadata);
+        assert_eq!(
+            fs::read_to_string(outside).unwrap(),
+            "outside remains private"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires rootless Bubblewrap user/PID/network namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::*};
+        use std::fs;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+
+        let temporary = TempDir::with_prefix("rejentt-real-general-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(workspace_path.join(".git")).unwrap();
+        fs::create_dir_all(workspace_path.join(".aws")).unwrap();
+        fs::write(workspace_path.join("note.txt"), "original").unwrap();
+        let outside_hardlink_canary = temporary.join("outside-hardlink-canary.txt");
+        fs::write(&outside_hardlink_canary, "outside remains private").unwrap();
+        fs::hard_link(
+            &outside_hardlink_canary,
+            workspace_path.join("linked-canary.txt"),
+        )
+        .unwrap();
+        fs::write(workspace_path.join(".git/config"), "protected").unwrap();
+        fs::write(workspace_path.join(".aws/credentials"), "protected").unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let allow_spawn = || -> rejentt_sandbox::SpawnAuthorizationGate {
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            })
+        };
+        let read_only_policy = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..TaskExecutionPolicy::default()
+        };
+        let read_only_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf changed > note.txt".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let read_only = run_sandboxed_exec_command_observed(
+            &read_only_request,
+            &workspace,
+            read_only_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert!(
+            matches!(read_only.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "read-only fixture requires a confirmed payload exit with a denied write; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "original"
+        );
+        assert!(read_only.cleanup_confirmed, "{read_only:?}");
+
+        let workspace_write_enabled = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Enabled,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+        let workspace_write_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf changed > note.txt; (printf unprotected > .git/config) 2>/dev/null; (printf unprotected > .aws/credentials) 2>/dev/null; (printf unprotected > linked-canary.txt) 2>/dev/null; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected && test \"$(cat .aws/credentials)\" = protected && test \"$(cat linked-canary.txt)\" = \"outside remains private\"".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let workspace_write = run_sandboxed_exec_command_observed(
+            &workspace_write_request,
+            &workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(
+            workspace_write.outcome,
+            ProcessOutcome::Exited(0),
+            "{workspace_write:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".git/config")).unwrap(),
+            "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".aws/credentials")).unwrap(),
+            "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_hardlink_canary).unwrap(),
+            "outside remains private"
+        );
+        assert!(workspace_write.cleanup_confirmed, "{workspace_write:?}");
+
+        let hardlink_creation_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "ln note.txt new-hardlink.txt; test ! -e new-hardlink.txt".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let hardlink_creation = run_sandboxed_exec_command_observed(
+            &hardlink_creation_request,
+            &workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(hardlink_creation.outcome, ProcessOutcome::Exited(0));
+        assert!(!workspace_path.join("new-hardlink.txt").exists());
+
+        let timeout_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 30".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap()
+        .with_timeout_ms(Some(50));
+        let timed_out = run_sandboxed_exec_command_observed(
+            &timeout_request,
+            &workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
+        assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(timed_out.sandbox_evidence.is_some(), "{timed_out:?}");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        drop(stream);
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let enabled_network = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..workspace_write_enabled
+        };
+        let enabled_network_request = HostProcessRequest::new(
+            "/usr/bin/python3".into(),
+            vec![
+                "-c".into(),
+                format!(
+                    "import socket; s=socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()"
+                ),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let enabled_network_result = run_sandboxed_exec_command_observed(
+            &enabled_network_request,
+            &workspace,
+            enabled_network,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(enabled_network_result.outcome, ProcessOutcome::Exited(0));
+        assert!(
+            accept.join().unwrap(),
+            "enabled network did not reach the host listener"
+        );
+        assert!(enabled_network_result.cleanup_confirmed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires rootless Bubblewrap user/PID/network namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_sandboxed_exec_enforces_restricted_network() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::*};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+
+        let temporary = TempDir::with_prefix("rejentt-real-restricted-network-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/python3".into(),
+            vec![
+                "-c".into(),
+                "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+        let spawn_gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            &workspace,
+            policy,
+            Arc::new(AtomicBool::new(false)),
+            spawn_gate,
+            &mut discard_process_output,
+        );
+
+        assert!(
+            matches!(result.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "restricted-network fixture requires a confirmed payload exit with a denied IP socket; setup failures, unknown outcomes, and skipped execution are not passes: {result:?}"
+        );
+        assert!(result.cleanup_confirmed, "{result:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_full_access_process_uses_the_unix_supervisor() {
+        use super::run;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf rejentt-macos-host-process".into()],
+            "/tmp".into(),
+        )
+        .expect("valid direct-argv request");
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+        let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
+        assert_eq!(result.stdout, "rejentt-macos-host-process");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(result.succeeded());
+        assert!(result.sandbox_evidence.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_full_access_supervisor_enforces_timeout_cancellation_and_output_bounds() {
+        use super::{run_with_limits, HOST_EXEC_OUTPUT_LIMIT};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let timeout_request =
+            HostProcessRequest::new("/bin/sleep".into(), vec!["2".into()], "/tmp".into())
+                .expect("valid timeout request");
+        let timed_out = run_with_limits(
+            &timeout_request,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            Duration::from_millis(50),
+            HOST_EXEC_OUTPUT_LIMIT,
+        );
+        assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut);
+        assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(!timed_out.succeeded());
+
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancellation);
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let cancelled = run_with_limits(
+            &timeout_request,
+            cancellation,
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            Duration::from_secs(2),
+            HOST_EXEC_OUTPUT_LIMIT,
+        );
+        cancel_thread.join().expect("cancellation trigger");
+        assert_eq!(cancelled.outcome, ProcessOutcome::Cancelled);
+        assert!(cancelled.cleanup_confirmed, "{cancelled:?}");
+        assert!(!cancelled.succeeded());
+
+        let output_request = HostProcessRequest::new(
+            "/usr/bin/head".into(),
+            vec!["-c".into(), "100".into(), "/dev/zero".into()],
+            "/tmp".into(),
+        )
+        .expect("valid output request");
+        let output_limited = run_with_limits(
+            &output_request,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            Duration::from_secs(2),
+            10,
+        );
+        assert_eq!(output_limited.outcome, ProcessOutcome::Exited(0));
+        assert!(output_limited.truncated);
+        assert_eq!(output_limited.output_bytes, 10);
+        assert!(output_limited.cleanup_confirmed, "{output_limited:?}");
+        assert!(output_limited.succeeded());
     }
 
     #[test]
@@ -828,6 +3461,101 @@ mod tests {
 
         assert_eq!(request.executable(), "/usr/bin/printf");
         assert_eq!(request.arguments()[1], "literal; text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_command_classifier_covers_direct_argv_and_wrapped_shell_commands() {
+        let direct =
+            HostProcessRequest::new("rm".into(), vec!["-rf".into(), "/".into()], "/tmp".into())
+                .expect("valid direct argv");
+        assert!(direct.has_dangerous_or_unclassified_command());
+
+        let wrapped_shell = HostProcessRequest::new_shell(
+            "env TARGET=/tmp/example rm -f /tmp/example".into(),
+            None,
+            Some("/bin/bash".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert!(wrapped_shell.has_dangerous_or_unclassified_command());
+
+        let ordinary_shell = HostProcessRequest::new_shell(
+            "printf '%s' safe".into(),
+            None,
+            Some("/bin/bash".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert!(!ordinary_shell.has_dangerous_or_unclassified_command());
+
+        let dynamic_shell = HostProcessRequest::new_shell(
+            "cmd=rm; $cmd -rf /tmp/example".into(),
+            None,
+            Some("/bin/bash".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert!(dynamic_shell.has_dangerous_or_unclassified_command());
+
+        let literal_argv = HostProcessRequest::new_direct_argv(
+            "printf".into(),
+            vec!["%s".into(), "literal; text".into()],
+            Some("/tmp".into()),
+        )
+        .expect("valid direct argv");
+        assert!(!literal_argv.has_dangerous_or_unclassified_command());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicitly_authorized_shell_request_executes_command_text_with_codex_shell_arguments() {
+        use super::run;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new_shell(
+            "printf 'rejentt-shell:%s' 'actual'; printf ':shell'".into(),
+            Some("/tmp".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+
+        let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
+        assert_eq!(result.stdout, "rejentt-shell:actual:shell");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(result.succeeded());
+        assert!(result.sandbox_evidence.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_codex_shell_command_is_valid_and_runs_through_the_host_supervisor() {
+        use super::run;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new_shell(
+            String::new(),
+            Some("/tmp".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("an empty command is valid shell input");
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+
+        let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
+        assert!(result.cleanup_confirmed, "{result:?}");
     }
 
     #[test]
@@ -903,7 +3631,7 @@ mod tests {
 
         assert_eq!(
             result.profile,
-            crate::ProcessExecutionProfile::FullAccessHostProcessV1
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
         );
         assert!(!result.cleanup_confirmed);
         assert!(result.recovery_hold);
@@ -937,6 +3665,8 @@ mod tests {
             process_group,
             Instant::now(),
             1024,
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            None,
             "host process output could not be supervised",
         );
 
@@ -1045,7 +3775,7 @@ mod tests {
         assert_eq!(result.outcome, ProcessOutcome::Exited(0));
         assert_eq!(
             result.profile,
-            crate::ProcessExecutionProfile::FullAccessHostProcessV1
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
         );
         assert_eq!(result.stdout.trim(), directory.path().to_string_lossy());
         assert!(result.cleanup_confirmed);
@@ -1170,7 +3900,7 @@ mod tests {
             &mut observer,
         );
 
-        assert_eq!(result.outcome, ProcessOutcome::OutputLimitExceeded);
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
         assert!(result.truncated);
         assert_eq!(result.output_bytes, 5);
         assert_eq!(
@@ -1183,6 +3913,45 @@ mod tests {
             observed.iter().map(|event| event.0).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_truncation_keeps_draining_until_the_command_finishes() {
+        use super::{run_with_limits, HostProcessRequest};
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let temporary = TempDir::with_prefix("rejentt-output-truncation-");
+        let marker = temporary.join("finished");
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "head -c 2097152 /dev/zero; printf done > \"$1\"".into(),
+                "sh".into(),
+                marker.display().to_string(),
+            ],
+            temporary.path().display().to_string(),
+        )
+        .expect("valid output truncation request");
+
+        let result = run_with_limits(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            Duration::from_secs(5),
+            10,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert!(result.truncated, "{result:?}");
+        assert_eq!(result.output_bytes, 10, "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert_eq!(fs::read(marker).unwrap(), b"done");
     }
 
     #[cfg(target_os = "linux")]

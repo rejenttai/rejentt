@@ -13,7 +13,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace]
-members = ["crates/rejentt-sandbox"]
+members = ["crates/rejentt-sandbox", "crates/rejentt-bwrap"]
 resolver = "2"
 
 [workspace.package]
@@ -68,16 +68,23 @@ rejentt-sandbox = { version = "=0.0.0-dev.1", path = "crates/rejentt-sandbox" }
 ignore = "0.4.34"
 libc = "0.2"
 ring = "0.17"
+once_cell = "=1.21.4"
+regex = "=1.12.3"
 rpassword = "7.5.5"
 base64 = "0.23"
 fs2 = "0.4"
+shlex = "=1.3.0"
 signal-hook = { version = "0.4.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2.2"
+tree-sitter = "=0.25.10"
+tree-sitter-bash = "=0.25.1"
+tree-sitter-powershell = "=0.26.4"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tempfile = "3.27"
+url = "=2.5.9"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
@@ -91,6 +98,15 @@ zbus-secret-service-keyring-store = { version = "1.0.1", default-features = fals
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 windows-native-keyring-store = "1.1.0"
 
 [dev-dependencies]

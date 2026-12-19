@@ -106,7 +106,7 @@ fn write_process_observation(
     } else {
         writeln!(
             output,
-            "Observation {number}: Full Access host process {:?}; process_group_cleanup={} recovery_hold={} truncated={}; diagnostic={:?}",
+            "Observation {number}: danger-full-access command {:?}; process_group_cleanup={} recovery_hold={} truncated={}; diagnostic={:?}",
             result.outcome,
             result.cleanup_confirmed,
             result.recovery_hold,
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn process_observations_keep_profile_labels_and_escape_output() {
         use crate::ProcessExecutionProfile::{
-            FullAccessHostProcessV1, IsolatedLoopbackReadOnlyExecV1, OfflineReadOnlyExecV1,
+            DangerFullAccessExecCommandV1, IsolatedLoopbackReadOnlyExecV1, OfflineReadOnlyExecV1,
             RestrictedEgressReadOnlyExecV1,
         };
 
@@ -317,7 +317,7 @@ mod tests {
             (OfflineReadOnlyExecV1, "offline read-only exec Denied; cleanup=true truncated=false"),
             (IsolatedLoopbackReadOnlyExecV1, "isolated-loopback read-only exec (no external network) Denied; cleanup=true truncated=false"),
             (RestrictedEgressReadOnlyExecV1, "managed CONNECT read-only exec (one approved TCP destination) Denied; cleanup=true truncated=false"),
-            (FullAccessHostProcessV1, "Full Access host process Denied; process_group_cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
+            (DangerFullAccessExecCommandV1, "danger-full-access command Denied; process_group_cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
         ] {
             let mut result = ProcessResult::denied(None);
             result.profile = profile;

@@ -28,7 +28,7 @@ pub(super) fn capture_session_turn(
 fn selected_session_dispatch_fixture() {
     let workspace = LocalReadWorkspace::capture(&std::env::current_dir().unwrap()).unwrap();
     assert_eq!(
-        crate::run_interactive(Some(crate::EventInput::SessionChat(workspace))).unwrap(),
+        crate::run_interactive(Some(crate::EventInput::SessionChatFixture(workspace))).unwrap(),
         std::process::ExitCode::SUCCESS
     );
 }
@@ -38,7 +38,7 @@ fn known_incompatible_saved_model_is_rejected_before_dispatch() {
     use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 
     let workspace = LocalReadWorkspace::capture(&std::env::current_dir().unwrap()).unwrap();
-    let task = LocalTask::SessionChat(
+    let task = LocalTask::SessionChatFixture(
         workspace,
         SessionModelSelection::new(SessionModelDefault::Manual(SessionModelRoute {
             provider: "gemini".into(),

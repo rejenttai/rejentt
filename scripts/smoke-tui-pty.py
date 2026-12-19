@@ -22,7 +22,7 @@ import time
 from tui_loopback_fixture import OllamaFixture
 
 
-def wait_for(fd, marker, timeout=12):
+def wait_for(fd, marker, timeout=12, screen=None):
     deadline = time.monotonic() + timeout
     seen = bytearray()
     while time.monotonic() < deadline:
@@ -32,11 +32,16 @@ def wait_for(fd, marker, timeout=12):
         if not data:
             break
         seen.extend(data)
+        if screen is not None:
+            screen.feed(data)
         if marker in seen:
             return bytes(seen)
         if len(seen) > 65536:
             raise RuntimeError("unexpected amount of terminal output")
-    raise RuntimeError(f"missing terminal text {marker!r}; tail={bytes(seen[-240:])!r}")
+    state = f"; screen={screen.rows!r}" if screen is not None else ""
+    raise RuntimeError(
+        f"missing terminal text {marker!r}; tail={bytes(seen[-240:])!r}{state}"
+    )
 
 
 def assert_viewer_never_toggled_paste(master, slave, output, label):
@@ -664,7 +669,10 @@ class StatusRow:
                 if first_cell_colors is not None:
                     actual = self.foreground_rows[row][:len(first_cell_colors)]
                     colors = f"; expected foreground {first_cell_colors}, saw {actual}"
-                raise RuntimeError(f"wanted row {row}: {expected!r}, saw {cells!r}{colors}")
+                state = {index: bytes(value).rstrip() for index, value in self.rows.items()}
+                raise RuntimeError(
+                    f"wanted row {row}: {expected!r}, saw {cells!r}{colors}; screen={state!r}"
+                )
             data = os.read(fd, 4096)
             if not data:
                 raise RuntimeError("terminal closed before expected status")
@@ -2438,13 +2446,18 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     if select.select([fixture.socket], [], [], 0.15)[0]:
                         raise RuntimeError("cancelling the model menu queued a request before submit")
                     os.write(master, b"X\r")
-                    fixture.step(1)
+                    fixture.step(1, expected_metadata_requests=1)
                     screen.wait_for(master, b" Rejentt: fixture completed", row=3)
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                     # The first reply replaced the welcome text. Switch without
                     # submitting again; the footer must still track the selection.
-                    os.write(master, b"/model\r")
-                    screen.feed(wait_for(master, b"Enter: choose"))
+                    # Let the TUI consume the command before sending Enter. A
+                    # combined PTY write can race the input loop after a streamed
+                    # reply and leave the model picker unopened on macOS.
+                    os.write(master, b"/model")
+                    screen.wait_for(master, b"/model", row=22, contains=True)
+                    os.write(master, b"\r")
+                    wait_for(master, b"Enter: choose", screen=screen)
                     os.write(master, b"gpt-4.1")
                     screen.wait_for(master, b"> openai / gpt-4.1", row=9, contains=True)
                     os.write(master, b"\r")
@@ -2582,7 +2595,7 @@ def exercise_first_connection(binary, cli, local):
                         screen.wait_for(master, b"> connect", row=2, contains=True)
                         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
                         process.send_signal(signal.SIGWINCH)
-                    if (root / "rejentt").exists():
+                    if config.exists():
                         raise RuntimeError("connection wrote settings before confirmation")
                     if case == "cancel":
                         screen.wait_for(master, b"> connect", row=11, contains=True)
@@ -2603,7 +2616,11 @@ def exercise_first_connection(binary, cli, local):
                 if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original or any(workspace.iterdir()):
                     raise RuntimeError("connection changed the workspace or left the terminal active")
                 if case == "cancel":
-                    if set(root.iterdir()) != {workspace}:
+                    # Core retains the chat under the normal Rejentt state
+                    # directory even when setup is cancelled. Only that
+                    # session state and the selected workspace may exist;
+                    # connection settings must remain absent.
+                    if config.exists() or set(root.iterdir()) != {workspace, config.parent}:
                         raise RuntimeError("cancelling setup changed the isolated home")
                 elif marker in config.read_text(encoding="utf-8"):
                     raise RuntimeError("the saved default contained credential material")
@@ -2651,6 +2668,14 @@ def smoke_bare_nested_connect(cli):
             screen = StatusRow(80, rows=range(1, 25), track_prompt_marker=True, track_box=True)
             empty = b"No manual model selected. /connect or rejentt setup."
             screen.wait_for(master, empty, row=2, contains=True)
+            # Opening the retained Core chat creates its empty session and lock
+            # before the user opens /connect. Snapshot that intentional startup
+            # state so this fixture only rejects writes caused by the menu.
+            home_before_connect = tuple(
+                (path.relative_to(root).as_posix(), path.is_file(),
+                 path.read_bytes() if path.is_file() else None)
+                for path in sorted(root.rglob("*"))
+            )
             os.write(master, b"draft\x1b[D\x1b[D")
             screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
             os.write(master, b"\x10connect")
@@ -2676,7 +2701,12 @@ def smoke_bare_nested_connect(cli):
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if (process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original
-                    or set(root.iterdir()) != {work} or any(work.iterdir())):
+                    or tuple(
+                        (path.relative_to(root).as_posix(), path.is_file(),
+                         path.read_bytes() if path.is_file() else None)
+                        for path in sorted(root.rglob("*"))
+                    ) != home_before_connect
+                    or any(work.iterdir())):
                 raise RuntimeError("bare Connect changed the isolated home, workspace, or terminal")
         finally:
             if process is not None and process.poll() is None:
@@ -2696,6 +2726,90 @@ def smoke_chat_uses_saved_session_model(binary, *, bare=False):
         work = root / "workspace with spaces"
         work.mkdir()
         exercise_saved_session(binary, root, config, work, override=True, bare=bare)
+
+
+def smoke_chat_reuses_core_conversation(binary):
+    """The second TUI submission must receive the first exchange from Core."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        first = "first synthetic conversation turn"
+        second = "second synthetic conversation turn"
+        with OllamaFixture(
+            [
+                ("complete_task", {"result": "first synthetic answer"}),
+                ("complete_task", {"result": "second synthetic answer"}),
+            ],
+            port=11434,
+            expected_messages=[
+                [first],
+                [first, "first synthetic answer", second],
+            ],
+        ) as provider:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(work)],
+                    cwd=work,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    start_new_session=True,
+                    env={
+                        "HOME": str(root),
+                        "XDG_CONFIG_HOME": str(root),
+                        "REJENTT_CONFIG": str(config),
+                        "PATH": os.defpath,
+                        "TERM": "xterm-256color",
+                    },
+                )
+                screen = StatusRow(80, rows=(*range(2, 9), 21, 22, 23))
+                screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                for index, (goal, answer) in enumerate(
+                    ((first, "first synthetic answer"), (second, "second synthetic answer")),
+                    start=1,
+                ):
+                    # Completed exchanges remain above the active turn in the
+                    # transcript, each followed by a blank separator row.
+                    prompt_row = 2 + (index - 1) * 4
+                    os.write(master, goal.encode())
+                    screen.wait_for(master, b"   " + goal.encode(), row=22)
+                    os.write(master, b"\r")
+                    screen.wait_for(master, (" You: " + goal).encode(), row=prompt_row)
+                    # The fixture counters are cumulative across both turns;
+                    # the title request from the first turn remains counted.
+                    provider.step(index, expected_metadata_requests=1)
+                    # Ratatui may patch the response with cursor-positioned
+                    # writes, so assert the rendered row instead of requiring
+                    # the terminal byte stream to contain one contiguous span.
+                    screen.wait_for(
+                        master, (" Rejentt: " + answer).encode(), row=prompt_row + 1
+                    )
+                    # The authoritative completion state is rendered in the
+                    # fixed composer status row, outside the scrolling transcript.
+                    screen.wait_for(master, b" succeeded", row=21)
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                os.write(master, b"\x1b")
+                wait_for(master, b"\x1b[?1049l")
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
+                    raise RuntimeError("persistent TUI chat did not restore the terminal")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: second TUI turn reuses the saved Core conversation history")
 
 
 def exercise_saved_session(binary, root, config, work, *, override, bare=False):
@@ -2733,7 +2847,7 @@ def exercise_saved_session(binary, root, config, work, *, override, bare=False):
             os.write(master, b"\r")
             screen.wait_for(master, (" You: " + goal).encode(), row=2)
             try:
-                provider.step(1)
+                provider.step(1, expected_metadata_requests=1)
             except RuntimeError as error:
                 for _ in range(8):
                     if not select.select([master], [], [], 0)[0]:
@@ -3036,6 +3150,7 @@ def main():
     if args.cli_binary:
         smoke_chat_uses_saved_session_model(binary)
         smoke_chat_uses_saved_session_model(args.cli_binary.resolve(strict=True), bare=True)
+        smoke_chat_reuses_core_conversation(binary)
         smoke_bare_nested_connect(args.cli_binary.resolve(strict=True))
         smoke_missing_chat_sibling(args.cli_binary.resolve(strict=True))
         smoke_chat_model_modal(binary)

@@ -1,7 +1,7 @@
 use super::permission_mode::{PermissionModeSettingsError, MAX_PERMISSION_MODE_BYTES};
 use super::*;
 use crate::test_support::TempDir;
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -242,18 +242,40 @@ fn permission_mode_is_per_user_and_defaults_to_ask() {
     let directory = TempDir::new();
     let path = directory.path().join("rejentt").join(PERMISSION_MODE_FILE);
 
-    assert_eq!(load_permission_mode(&path).unwrap(), PermissionMode::Ask);
-    save_permission_mode(&path, PermissionMode::RiskBased).unwrap();
     assert_eq!(
         load_permission_mode(&path).unwrap(),
-        PermissionMode::RiskBased
+        ApprovalPolicy::OnRequest
     );
+    let granular = ApprovalPolicy::Granular(GranularApprovalPolicy::default());
+    save_permission_mode(&path, granular).unwrap();
+    assert_eq!(load_permission_mode(&path).unwrap(), granular);
 
-    save_permission_mode(&path, PermissionMode::FullAccess).unwrap();
+    std::fs::write(&path, b"full-access\n").unwrap();
+    assert!(matches!(
+        load_permission_mode(&path),
+        Err(PermissionModeSettingsError::InvalidValue { .. })
+    ));
+}
+
+#[test]
+fn saved_granular_approval_policy_round_trips_every_codex_category() {
+    let directory = TempDir::new();
+    let path = directory.path().join("rejentt").join(PERMISSION_MODE_FILE);
+    let policy = ApprovalPolicy::Granular(GranularApprovalPolicy {
+        sandbox_approval: true,
+        rules: false,
+        skill_approval: true,
+        request_permissions: false,
+        mcp_elicitations: true,
+    });
+
+    save_permission_mode(&path, policy).unwrap();
+
     assert_eq!(
-        load_permission_mode(&path).unwrap(),
-        PermissionMode::FullAccess
+        fs::read_to_string(&path).unwrap(),
+        "granular:mcp_elicitations,sandbox_approval,skill_approval\n"
     );
+    assert_eq!(load_permission_mode(&path).unwrap(), policy);
 }
 
 #[test]
@@ -264,17 +286,14 @@ fn permission_mode_settings_accept_a_valid_file_at_the_size_limit() {
     contents.resize(MAX_PERMISSION_MODE_BYTES as usize, b' ');
     write_private_file(&path, &contents, "permission settings").unwrap();
 
-    assert_eq!(
-        load_permission_mode(&path).unwrap(),
-        PermissionMode::RiskBased
-    );
+    assert_eq!(load_permission_mode(&path).unwrap(), ApprovalPolicy::ALL[2]);
 }
 
 #[test]
 fn permission_mode_settings_reject_oversized_files() {
     let directory = TempDir::new();
     let path = directory.path().join("rejentt").join(PERMISSION_MODE_FILE);
-    save_permission_mode(&path, PermissionMode::Ask).unwrap();
+    save_permission_mode(&path, ApprovalPolicy::OnRequest).unwrap();
 
     let oversized = vec![b'a'; MAX_PERMISSION_MODE_BYTES as usize + 1];
     write_private_file(&path, &oversized, "permission settings").unwrap();
@@ -317,7 +336,7 @@ fn permission_mode_settings_reject_unknown_values() {
     let directory = TempDir::new();
     let path = directory.path().join("rejentt").join(PERMISSION_MODE_FILE);
     write_private_file(&path, b"unknown-mode\n", "permission settings").unwrap();
-    let expected_reason = PermissionMode::parse("unknown-mode").unwrap_err();
+    let expected_reason = ApprovalPolicy::parse("unknown-mode").unwrap_err();
 
     let error = load_permission_mode(&path).unwrap_err();
     assert!(matches!(
@@ -344,7 +363,7 @@ fn permission_mode_settings_reject_insecure_permissions() {
 
     let directory = TempDir::new();
     let path = directory.path().join("rejentt").join(PERMISSION_MODE_FILE);
-    save_permission_mode(&path, PermissionMode::Ask).unwrap();
+    save_permission_mode(&path, ApprovalPolicy::OnRequest).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
     let error = load_permission_mode(&path).unwrap_err();
@@ -365,7 +384,11 @@ fn permission_mode_save_errors_have_a_write_category() {
     fs::write(&regular_file, b"file").unwrap();
     let path = regular_file.join(PERMISSION_MODE_FILE);
 
-    let error = save_permission_mode(&path, PermissionMode::RiskBased).unwrap_err();
+    let error = save_permission_mode(
+        &path,
+        ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+    )
+    .unwrap_err();
     assert!(matches!(
         &error,
         PermissionModeSettingsError::Write(PrivateFileWriteError::BeforeCommit { .. })
@@ -667,7 +690,7 @@ fn permission_mode_parent_inspection_errors_preserve_the_source() {
     let actual_directory = directory.path().join("actual");
     fs::create_dir(&actual_directory).unwrap();
     let actual_path = actual_directory.join(PERMISSION_MODE_FILE);
-    save_permission_mode(&actual_path, PermissionMode::Ask).unwrap();
+    save_permission_mode(&actual_path, ApprovalPolicy::OnRequest).unwrap();
     let parent_alias = directory.path().join("alias");
     symlink(&actual_directory, &parent_alias).unwrap();
     let path = parent_alias.join(PERMISSION_MODE_FILE);

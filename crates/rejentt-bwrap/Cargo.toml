@@ -1,0 +1,19 @@
+[package]
+name = "rejentt-bwrap"
+version.workspace = true
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0 AND LGPL-2.0-or-later"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "rejentt-bwrap"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

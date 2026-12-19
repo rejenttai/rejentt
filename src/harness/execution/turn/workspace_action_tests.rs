@@ -278,7 +278,7 @@ fn cancellation_during_decision_prevents_the_returned_workspace_action() {
     let workspace = crate::test_support::TempDir::with_prefix("cancel-decision-before-dispatch-");
     let (mut session, task_id, turn_id) = running_turn(workspace.path());
     session
-        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+        .set_task_permission_mode(task_id, PermissionMode::Ask)
         .expect("task cancellation signal");
     let mut decisions = CancellationAwareDecision {
         cancellation_seen: false,
@@ -307,7 +307,7 @@ fn cancellation_after_selection_before_dispatch_discards_the_selected_call_id() 
         crate::test_support::TempDir::with_prefix("cancel-selected-call-before-dispatch-");
     let (mut session, task_id, turn_id) = running_turn(workspace.path());
     session
-        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+        .set_task_permission_mode(task_id, PermissionMode::Ask)
         .expect("task cancellation signal");
     let mut decisions = CancellingMetadataDecision;
 
@@ -335,7 +335,7 @@ fn cancellation_keeps_prior_executed_call_id_and_clears_the_cancelled_selection(
     let workspace = crate::test_support::TempDir::with_prefix("cancel-after-correlated-action-");
     let (mut session, task_id, turn_id) = running_turn(workspace.path());
     session
-        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+        .set_task_permission_mode(task_id, PermissionMode::Ask)
         .expect("task cancellation signal");
     let mut decisions = CancellingSecondMetadataDecision {
         selections: VecDeque::from([

@@ -47,14 +47,24 @@ pub use crate::process_output::{
 
 #[cfg(target_os = "linux")]
 mod landlock;
+mod macos_exec;
 mod managed_connect;
 mod process_output;
+#[doc(hidden)]
+pub use macos_exec::{
+    build_macos_exec_arguments, build_macos_exec_arguments_with_protected_paths,
+    MACOS_SEATBELT_EXECUTABLE,
+};
 #[doc(hidden)]
 pub mod runner_contract;
 #[cfg(target_os = "linux")]
 mod runner_handshake;
 #[doc(hidden)]
 pub mod runner_protocol;
+
+#[cfg(test)]
+#[path = "macos_exec_tests.rs"]
+mod macos_exec_tests;
 
 /// Result of querying and applying the fixed filesystem-write restriction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -881,15 +891,26 @@ fn valid_workspace_relative_path(value: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+mod bubblewrap_runtime;
+#[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_exec;
 #[cfg(target_os = "linux")]
 mod sandbox;
 #[cfg(target_os = "linux")]
 mod seccomp;
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_exec::{
+    build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
+    LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
+};
 
 /// A finite set of hard bounds. The runner validates these against its own fixed ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1276,6 +1297,7 @@ impl CgroupMemoryEventEvidence {
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackend {
     Bubblewrap,
+    Seatbelt,
 }
 
 /// Typed controls used for backend negotiation and per-run sandbox evidence.
@@ -1285,6 +1307,8 @@ pub enum SandboxBackend {
 #[serde(rename_all = "snake_case")]
 pub enum SandboxControl {
     SandboxRuntime,
+    SeatbeltProfile,
+    RestrictedNetwork,
     UserNamespace,
     PidNamespace,
     NetworkNamespace,
@@ -1300,6 +1324,9 @@ pub enum SandboxControl {
     CapabilityDrop,
     ReadOnlySystemMounts,
     ReadOnlyWorkspace,
+    WorkspaceWrite,
+    ProtectedWorkspaceMetadata,
+    RestrictedNetworkSyscalls,
     BoundedWorkspaceSnapshot,
     ReadOnlyToolchain,
     ReadOnlyRegistry,
@@ -1309,12 +1336,31 @@ pub enum SandboxControl {
     ReadOnlyRoot,
     ClearedEnvironment,
     ProcessLifecycle,
+    TemporaryDirectory,
     MemoryLimit,
     SwapLimit,
     ProcessLimit,
     CpuLimit,
     WallClockLimit,
     CgroupCleanup,
+}
+
+/// Filesystem authority shared by general command backends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecFilesystemAccess {
+    /// The task workspace is read-only.
+    ReadOnly,
+    /// The task workspace is writable while protected metadata remains read-only.
+    WorkspaceWrite,
+}
+
+/// Network authority shared by general command backends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecNetworkAccess {
+    /// External IP networking is denied.
+    Restricted,
+    /// The command inherits ordinary host network access.
+    Enabled,
 }
 
 // Keep the shared fixed-profile controls separate from per-run evidence and backend support so a
@@ -1397,7 +1443,7 @@ pub struct SandboxIsolationEvidence {
 }
 
 impl SandboxIsolationEvidence {
-    const MAX_CONTROL_RECORDS: usize = OFFLINE_CARGO_REQUIRED_CONTROLS.len() + 4;
+    const MAX_CONTROL_RECORDS: usize = OFFLINE_CARGO_REQUIRED_CONTROLS.len() + 8;
 
     /// Create an empty evidence value for serialization and result construction.
     pub fn new(backend: Option<SandboxBackend>) -> Self {
@@ -1415,6 +1461,85 @@ impl SandboxIsolationEvidence {
     /// Fixed control records in the order they were requested.
     pub fn controls(&self) -> &[SandboxControlEvidence] {
         &self.controls
+    }
+
+    /// Record the controls selected for a general Linux `exec_command` launch.
+    ///
+    /// These records stay `requested`; a caller must not promote them to `applied` without
+    /// independent evidence that Bubblewrap completed setup and entered the payload.
+    #[doc(hidden)]
+    pub fn requested_linux_exec(
+        workspace_write: bool,
+        network_restricted: bool,
+        protects_workspace_metadata: bool,
+    ) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::Bubblewrap));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::UserNamespace,
+            SandboxControl::PidNamespace,
+            SandboxControl::IpcNamespace,
+            SandboxControl::CapabilityDrop,
+            SandboxControl::ReadOnlySystemMounts,
+            SandboxControl::TemporaryFilesystems,
+            SandboxControl::DeviceMount,
+            SandboxControl::ProcMount,
+            SandboxControl::ClearedEnvironment,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::SeccompFilter,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if protects_workspace_metadata {
+            evidence.request(SandboxControl::ProtectedWorkspaceMetadata);
+        }
+        if network_restricted {
+            evidence.request(SandboxControl::NetworkNamespace);
+            evidence.request(SandboxControl::RestrictedNetworkSyscalls);
+        }
+        evidence
+    }
+
+    /// Record the controls selected for a native macOS Seatbelt `exec_command` launch.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn requested_macos_exec(workspace_write: bool, network_restricted: bool) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::Seatbelt));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::SeatbeltProfile,
+            SandboxControl::ReadOnlySystemMounts,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::TemporaryDirectory,
+            SandboxControl::ProtectedWorkspaceMetadata,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if network_restricted {
+            evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        evidence
+    }
+
+    /// Mark Seatbelt setup as applied after its in-profile payload marker arrives.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn mark_macos_exec_applied(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Applied;
+            }
+        }
     }
 
     pub(crate) fn request(&mut self, control: SandboxControl) {

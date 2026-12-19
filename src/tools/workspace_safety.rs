@@ -50,8 +50,8 @@ use syscalls::{
     open_at, same_inode, stat_at,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use replace::{apply_patch_file_at_with_ops, read_file_contents_at_for_verification};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use syscalls::{rename_file_at, write_to_file};
 use types::{MAX_FILE_SIZE, MAX_TASK_DIRECTORY_ENTRIES};

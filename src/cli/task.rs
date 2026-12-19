@@ -101,7 +101,6 @@ where
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: None,
             retained_chat: None,
@@ -171,7 +170,6 @@ struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
-    frontend_full_access_confirmed: bool,
     #[cfg(feature = "tui")]
     reasoning: Option<bool>,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
@@ -203,7 +201,6 @@ pub(super) fn run_pinned_setup_probe(
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: None,
             retained_chat: None,
@@ -237,7 +234,6 @@ pub(super) fn run_pinned_local_task(
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: Some(session),
             retained_chat: None,
@@ -257,8 +253,7 @@ pub(super) struct PinnedFrontendOptions<'a> {
     pub(super) profile_source: Option<ModelDecisionSource>,
     #[cfg(feature = "tui")]
     pub(super) reasoning: Option<bool>,
-    pub(super) auto_workspace_build: bool,
-    pub(super) frontend_full_access_confirmed: bool,
+    pub(super) workspace_reads_only: bool,
     pub(super) workspace_build_prompt:
         Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 }
@@ -279,9 +274,8 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
-            workspace_reads_only: !options.frontend_full_access_confirmed,
-            auto_workspace_build: options.auto_workspace_build,
-            frontend_full_access_confirmed: options.frontend_full_access_confirmed,
+            workspace_reads_only: options.workspace_reads_only,
+            auto_workspace_build: false,
             #[cfg(feature = "tui")]
             reasoning: options.reasoning,
             workspace_build_prompt: options.workspace_build_prompt,
@@ -318,7 +312,6 @@ pub(super) fn run_pinned_frontend_task_in_chat(
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             retained_chat: Some(retained),
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),

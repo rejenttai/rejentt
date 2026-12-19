@@ -25,8 +25,8 @@ and fail closed; descriptive metadata and model output do not grant access.
 
 ## Fixed profile
 
-Issue #178 implements `offline_cargo_test`. Its request may omit `test_filter`
-or include one literal test-name filter of at most 256 UTF-8 bytes. Empty values,
+The registered `offline_cargo_test` operation accepts an optional `test_filter`:
+one literal test-name filter of at most 256 UTF-8 bytes. Empty values,
 control characters, option-like values and over-limit values are rejected
 before process setup. The filter uses Rust's test harness literal substring
 matching; it is passed unchanged as one argument after Cargo's fixed `--`
@@ -35,8 +35,10 @@ Without a filter it runs exactly `cargo test --offline --locked --all-targets`.
 Requests cannot supply an executable, other arguments, cwd, environment,
 sandbox options, or higher limits. The CLI exposes this operation only after
 the user selects `--sandbox-profile offline` and configures private per-user
-toolchain and registry roots. Ask prompts for each exact filter; Risk-based
-continues to permit only the fixed profile when those trusted roots are ready.
+toolchain and registry roots. `on-request` and `untrusted` prompt for each
+exact filter; granular approval requires its `sandbox_approval` category.
+`never` denies these Rejentt-specific offline process actions without prompting,
+so no process or one-shot grant is created by that path.
 
 The host profile carries a version 2 validated requirements contract. It records
 the fixed Cargo executable and argv prefix, workspace-relative cwd, read-only
@@ -158,7 +160,8 @@ the hard limit allows one extra second for supervisor cleanup when the inherited
 host limit permits it. Stricter inherited CPU limits remain in force.
 
 The permission gate asks the trusted host for approval for each exact
-direct-argv action in both Ask and Risk-based modes. For the loopback profile,
+direct-argv action under `on-request` and `untrusted`; granular approval asks
+only when `sandbox_approval` is enabled. For the loopback profile,
 the prompt names the IPv4/IPv6 loopback-only scope and states that external
 network access is unavailable and host loopback is isolated. Only after a
 positive host answer does it ask TaskSession to derive a one-shot exact-intent
@@ -188,15 +191,16 @@ workspace rooted at the user's home
 directory is rejected when it contains that settings file. `rejentt setup
 --status` reports profile configuration and describes the settings-directory
 and workspace checks. The CLI asks on the controlling terminal
-for each exact direct-argv intent in Ask and Risk-based modes, then
+for each exact direct-argv intent under `on-request` and `untrusted`, or when
+the granular `sandbox_approval` category is enabled, then
 installs a fresh one-shot TaskSession grant. Missing TTY, decline, invalid
 settings or unsupported Linux controls fail closed. Checkpoint resume needs the
-explicit profile flag again and starts with no restored grants. Full Access
+explicit profile flag again and starts with no restored grants. `danger-full-access`
 does not grant authority to the bounded offline direct-argv actions described
-here. Its [separate Linux host-process action](process-execution-safety.md#linux-full-access-host-process-update)
-requires task-scoped user confirmation and runs outside those sandboxed
-profiles. The fixed Cargo action retains its exact per-action prompt in Full
-Access.
+here. Its [separate Unix host-process action](process-execution-safety.md#unix-full-access-host-process-update)
+requires explicit host selection of `danger-full-access` and runs outside those sandboxed
+profiles. The fixed Cargo action retains its exact per-action prompt in
+`danger-full-access`.
 The offline profile confines Rejentt process actions only; it does not disable
 or isolate model/provider requests, which still use the selected provider and
 may send task data.
@@ -282,7 +286,7 @@ next run until host cleanup is established.
 ## Bounded process-output streaming
 
 `TaskSession` provides opt-in observer variants for the fixed Cargo test,
-offline direct-argv, and Full Access host-process profiles. Each invocation
+offline direct-argv, and `danger-full-access` host-process profiles. Each invocation
 still performs its existing task, turn, grant, approval, and spawn checks. The
 observer receives raw stdout/stderr chunks of at most 8 KiB, in the order the
 supervisor reads them, with a run ID and a sequence shared by both streams.
@@ -300,7 +304,7 @@ caller. A failed sink may have written part of an event, so delivery is not
 atomic. Consumers must handle a possible final partial prefix and must not
 interpret output as instructions or trusted diagnostics.
 An observer that blocks also blocks its calling `TaskSession` thread and
-cannot be interrupted through the sink interface. Full Access uses an
+cannot be interrupted through the sink interface. `danger-full-access` uses an
 independent process-group watchdog to enforce its wall deadline and task
 cancellation while delivery is blocked; the result and cleanup confirmation
 are returned only after the observer resumes. The sandbox payload retains its
@@ -312,7 +316,7 @@ control-free, and at most 128 bytes. Event metadata therefore has a fixed size
 bound alongside the 8 KiB output chunk cap.
 
 Process output is not added to task history, activity records, or checkpoints.
-The CLI does not opt into these observer methods. Full Access retains its
+The CLI does not opt into these observer methods. `danger-full-access` retains its
 existing limitation that cleanup evidence covers the original process group
 and captured pipes, not a descendant that escapes that group.
 

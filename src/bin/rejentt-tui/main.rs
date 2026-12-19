@@ -30,13 +30,13 @@ use editor::Editor;
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::Text;
 use ratatui::Terminal;
-use rejentt::cli::LocalReadWorkspace;
+use rejentt::cli::{ChatSession, LocalReadWorkspace};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -160,8 +160,8 @@ fn run() -> io::Result<ExitCode> {
         (Some(take), Some(mode), Some(root), None)
             if take == "--take-terminal" && mode == "--chat" =>
         {
-            let root = LocalReadWorkspace::capture(Path::new(&root))?;
-            run_interactive(Some(EventInput::SessionChat(root)))
+            let chat = ChatSession::new(Path::new(&root))?;
+            run_interactive(Some(EventInput::SessionChat(chat)))
         }
         (Some(take), Some(mode), Some(root), None)
             if take == "--take-terminal" && mode == "--read-local" =>
@@ -294,7 +294,9 @@ enum EventInput {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LocalRead(LocalReadWorkspace),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    SessionChat(LocalReadWorkspace),
+    SessionChat(ChatSession),
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    SessionChatFixture(LocalReadWorkspace),
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     LocalModelFixture(LocalReadWorkspace),
 }
@@ -430,7 +432,16 @@ fn run_interactive_with_ready(
         Some(EventInput::SessionChat(root)) => {
             let default = rejentt::cli::session_model_default()?;
             local = Some(local_read::LocalTask::SessionChat(
-                root,
+                Arc::new(Mutex::new(root)),
+                rejentt::frontend::session_model::SessionModelSelection::new(default),
+            ));
+            None
+        }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        Some(EventInput::SessionChatFixture(workspace)) => {
+            let default = rejentt::cli::session_model_default()?;
+            local = Some(local_read::LocalTask::SessionChatFixture(
+                workspace,
                 rejentt::frontend::session_model::SessionModelSelection::new(default),
             ));
             None

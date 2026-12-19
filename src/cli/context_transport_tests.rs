@@ -77,7 +77,7 @@ fn successful_request(root: &Path, args: &[&str]) -> Value {
     write_profile(root, addr);
     let (code, out, err) = task(root, args);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-    assert!(String::from_utf8_lossy(&err).contains("Permission mode: Ask"));
+    assert!(String::from_utf8_lossy(&err).contains("Approval policy: on-request"));
     let terminal: Value =
         serde_json::from_str(String::from_utf8_lossy(&out).lines().last().unwrap()).unwrap();
     assert_eq!(terminal["type"], "task_outcome");

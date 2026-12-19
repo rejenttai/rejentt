@@ -90,12 +90,7 @@ fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     );
     assert_eq!(
         session
-            .run_full_access_host_process_with_output_observer(
-                task_id,
-                turn_id,
-                &host_request,
-                &mut observer,
-            )
+            .run_exec_command_with_output_observer(task_id, turn_id, &host_request, &mut observer,)
             .unwrap()
             .outcome,
         crate::ProcessOutcome::Denied
@@ -1237,4 +1232,127 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
     assert!(matches!(result, Err(SpawnGateError::Spawn(_))));
     assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
     assert!(state.lock().unwrap().current.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
+    let workspace = TempDir::with_prefix("sandboxed-exec-command-grant-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("sandboxed command grant").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+        )
+        .unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf grant".into(),
+        None,
+        None,
+        Some(false),
+    )
+    .unwrap();
+    session
+        .authorize_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
+
+    let other_request = crate::tools::process::HostProcessRequest::new_shell(
+        "touch must-not-run".into(),
+        None,
+        None,
+        Some(false),
+    )
+    .unwrap();
+    assert!(session
+        .consume_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            &other_request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .is_err());
+
+    let (generation, cancellation) = session
+        .consume_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .unwrap();
+    assert_eq!(
+        generation,
+        session.permission_modes.lock().unwrap()[&task_id].generation
+    );
+    assert!(session
+        .consume_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .is_err());
+    assert!(Arc::ptr_eq(
+        &cancellation,
+        &session.task_cancellation_flag(task_id).unwrap()
+    ));
+
+    let stale_revision = Arc::clone(&session.get_task(task_id).unwrap().workspace_revision);
+    drop(_lease);
+    let _mutation = stale_revision.begin_mutation().unwrap();
+    assert!(session
+        .consume_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .is_err());
+}
+
+#[test]
+fn exec_command_without_a_current_sandbox_grant_never_uses_the_host_process_route() {
+    let workspace = TempDir::with_prefix("sandboxed-exec-command-no-fallback-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("sandboxed command no-fallback").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+        )
+        .unwrap();
+    let marker = workspace.path().join("must-not-be-created");
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        format!("touch '{}'", marker.display()),
+        None,
+        None,
+        Some(false),
+    )
+    .unwrap();
+
+    let result = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("a denied command is represented in the process result");
+
+    assert_eq!(result.outcome, crate::ProcessOutcome::Denied);
+    assert_eq!(
+        result.profile,
+        crate::contracts::process_execution::ProcessExecutionProfile::SandboxedExecCommandV1
+    );
+    assert!(!result.succeeded());
+    assert!(!marker.exists());
 }
