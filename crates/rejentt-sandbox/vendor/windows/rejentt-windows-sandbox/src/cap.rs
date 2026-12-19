@@ -36,6 +36,33 @@ pub fn cap_sid_file(rejentt_home: &Path) -> PathBuf {
     rejentt_home.join("cap_sid")
 }
 
+/// Reads capability SIDs owned by one existing Rejentt home without creating or migrating it.
+pub fn read_cap_sid_strings(rejentt_home: &Path) -> Result<Vec<String>> {
+    let path = cap_sid_file(rejentt_home);
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read cap SID file {}", path.display()));
+        }
+    };
+    let contents = contents.trim();
+    if contents.is_empty() {
+        return Ok(Vec::new());
+    }
+    if contents.starts_with('{') {
+        let caps: CapSids = serde_json::from_str(contents)
+            .with_context(|| format!("parse cap SID file {}", path.display()))?;
+        let mut sids = vec![caps.workspace, caps.readonly];
+        sids.extend(caps.workspace_by_cwd.into_values());
+        sids.extend(caps.writable_root_by_path.into_values());
+        sids.sort();
+        sids.dedup();
+        return Ok(sids);
+    }
+    Ok(vec![contents.to_owned()])
+}
+
 fn make_random_cap_sid_string() -> String {
     let mut rng = SmallRng::from_entropy();
     let a = rng.next_u32();
@@ -139,6 +166,7 @@ pub fn workspace_write_root_specificity(root: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::cap_sid_file;
     use super::load_or_create_cap_sids;
     use super::workspace_cap_sid_for_cwd;
     use super::workspace_write_cap_sid_for_root;
@@ -200,5 +228,63 @@ mod tests {
         let caps = load_or_create_cap_sids(&rejentt_home).expect("load caps");
         assert_eq!(caps.workspace_by_cwd.len(), 1);
         assert_eq!(caps.writable_root_by_path.len(), 1);
+    }
+
+    #[test]
+    fn read_cap_sid_strings_is_read_only_and_returns_all_workspace_sids() {
+        let temporary = tempfile::tempdir().expect("temporary home");
+        let home = temporary.path().join("rejentt");
+        std::fs::create_dir_all(&home).expect("create home");
+        let file = cap_sid_file(&home);
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "workspace": "S-1-5-21-1-2-3-4",
+                "readonly": "S-1-5-21-1-2-3-5",
+                "workspace_by_cwd": { "workspace": "S-1-5-21-1-2-3-6" },
+                "writable_root_by_path": { "root": "S-1-5-21-1-2-3-7" }
+            })
+            .to_string(),
+        )
+        .expect("write cap SID fixture");
+
+        let sids = super::read_cap_sid_strings(&home).expect("read all cap SIDs");
+        assert_eq!(
+            sids,
+            [
+                "S-1-5-21-1-2-3-4",
+                "S-1-5-21-1-2-3-5",
+                "S-1-5-21-1-2-3-6",
+                "S-1-5-21-1-2-3-7"
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(file).expect("cap SID file remains unchanged"),
+            serde_json::json!({
+                "workspace": "S-1-5-21-1-2-3-4",
+                "readonly": "S-1-5-21-1-2-3-5",
+                "workspace_by_cwd": { "workspace": "S-1-5-21-1-2-3-6" },
+                "writable_root_by_path": { "root": "S-1-5-21-1-2-3-7" }
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn read_cap_sid_strings_accepts_legacy_sid_without_migrating_it() {
+        let temporary = tempfile::tempdir().expect("temporary home");
+        let home = temporary.path().join("rejentt");
+        std::fs::create_dir_all(&home).expect("create home");
+        let file = cap_sid_file(&home);
+        std::fs::write(&file, "S-1-5-21-1-2-3-4\n").expect("write legacy SID");
+
+        assert_eq!(
+            super::read_cap_sid_strings(&home).expect("read legacy SID"),
+            ["S-1-5-21-1-2-3-4"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(file).expect("legacy SID remains unchanged"),
+            "S-1-5-21-1-2-3-4\n"
+        );
     }
 }

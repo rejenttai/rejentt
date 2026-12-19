@@ -19,6 +19,7 @@ fn runner_result_reporting_preserves_exit_and_closed_pipe_results() -> Result<()
                         payload: ExitPayload {
                             exit_code,
                             timed_out: false,
+                            process_tree_stopped: false,
                         },
                     },
                 },

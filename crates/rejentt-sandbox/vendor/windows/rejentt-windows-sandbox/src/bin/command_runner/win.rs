@@ -65,6 +65,7 @@ use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
@@ -438,6 +439,40 @@ fn terminate_job_or_process(
     }
 }
 
+fn terminate_job_and_confirm_empty(job: &JobObject, log_dir: Option<&Path>) -> bool {
+    if let Err(error) = job.terminate() {
+        log_note(
+            &format!("runner failed to terminate sandbox process tree: {error}"),
+            log_dir,
+        );
+        return false;
+    }
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::from(TERMINATION_WAIT_MS));
+    loop {
+        match job.active_process_count() {
+            Ok(0) => return true,
+            Ok(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(_) => {
+                log_note(
+                    "runner could not confirm sandbox process-tree cleanup before deadline",
+                    log_dir,
+                );
+                return false;
+            }
+            Err(error) => {
+                log_note(
+                    &format!("runner could not query sandbox process-tree state: {error}"),
+                    log_dir,
+                );
+                return false;
+            }
+        }
+    }
+}
+
 /// Read stdin/terminate frames and forward to the child process.
 fn spawn_input_loop(
     mut reader: File,
@@ -654,13 +689,16 @@ pub fn main() -> Result<()> {
         log_dir_owned,
     );
 
-    let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);
+    let timeout = req
+        .timeout_ms
+        .map(|ms| ms.min(u64::from(u32::MAX - 1)) as u32)
+        .unwrap_or(INFINITE);
     let wait_res = unsafe { WaitForSingleObject(pi.hProcess, timeout) };
     let timed_out = wait_res == WAIT_TIMEOUT;
     let child_stopped = if timed_out {
         terminate_job_or_process(&job, &NonOwningProcessHandle(pi.hProcess), log_dir);
         let termination_wait = unsafe { WaitForSingleObject(pi.hProcess, TERMINATION_WAIT_MS) };
-        if termination_wait == WAIT_TIMEOUT {
+        if termination_wait != WAIT_OBJECT_0 {
             log_note(
                 "runner root process did not exit after termination",
                 log_dir,
@@ -669,14 +707,36 @@ pub fn main() -> Result<()> {
         } else {
             true
         }
+    } else if wait_res == WAIT_OBJECT_0 {
+        true
     } else {
+        log_note(
+            &format!("runner failed to wait for the root process: {}", unsafe {
+                GetLastError()
+            }),
+            log_dir,
+        );
+        false
+    };
+
+    if !timed_out && child_stopped && req.terminate_descendants_on_exit {
+        // A one-shot capture owns the complete process-tree lifetime. Interactive sessions
+        // keep the reference backend's normal descendant-preservation behavior.
+    } else if !timed_out && child_stopped {
         if let Err(err) = job.preserve_descendants() {
             log_note(
                 &format!("runner failed to preserve descendants after root exit: {err}"),
                 log_dir,
             );
         }
-        true
+    }
+
+    let cleanup_required = timed_out || req.terminate_descendants_on_exit;
+    let process_tree_stopped = if cleanup_required {
+        let job_empty = terminate_job_and_confirm_empty(&job, log_dir);
+        child_stopped && job_empty
+    } else {
+        false
     };
 
     let exit_code: i32;
@@ -701,16 +761,20 @@ pub fn main() -> Result<()> {
     }
     drop(conpty_owner.take());
 
-    if child_stopped {
-        if out_thread.join().is_err() {
+    let should_join_readers = child_stopped && (!cleanup_required || process_tree_stopped);
+    let readers_stopped = if should_join_readers {
+        let stdout_stopped = out_thread.join().is_ok();
+        if !stdout_stopped {
             log_note("runner stdout reader thread panicked", log_dir);
         }
-        if let Some(thread) = err_thread
-            && thread.join().is_err()
-        {
+        let stderr_stopped = err_thread.is_none_or(|thread| thread.join().is_ok());
+        if !stderr_stopped {
             log_note("runner stderr reader thread panicked", log_dir);
         }
-    }
+        stdout_stopped && stderr_stopped
+    } else {
+        false
+    };
 
     let exit_msg = FramedMessage {
         version: IPC_PROTOCOL_VERSION,
@@ -718,6 +782,7 @@ pub fn main() -> Result<()> {
             payload: ExitPayload {
                 exit_code,
                 timed_out,
+                process_tree_stopped: process_tree_stopped && readers_stopped,
             },
         },
     };

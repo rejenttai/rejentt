@@ -189,6 +189,80 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 5
         run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
+      - name: Prepare native Windows sandbox test helpers
+        if: runner.os == 'Windows'
+        id: native-windows-sandbox-build
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p rejentt-windows-sandbox --bin rejentt-command-runner --bin rejentt-windows-sandbox-setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $artifacts = Join-Path $env:RUNNER_TEMP 'rejentt-native-test-artifacts.jsonl'
+          cargo test --locked --lib --no-run --message-format=json > $artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testArtifacts = @(Get-Content $artifacts | ForEach-Object { $_ | ConvertFrom-Json })
+          $testBinaries = @($testArtifacts | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'rejentt' -and
+            $_.target.kind -contains 'lib' -and $_.profile.test -eq $true -and $_.executable
+          } | ForEach-Object { $_.executable })
+          if ($testBinaries.Count -ne 1) { throw "Expected one library test binary; found $($testBinaries.Count)" }
+          $testDir = Split-Path -Parent $testBinaries[0]
+          Copy-Item target\debug\rejentt-command-runner.exe $testDir
+          Copy-Item target\debug\rejentt-windows-sandbox-setup.exe $testDir
+          $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-sandbox'
+          if (Test-Path $testRoot) { throw 'Refusing to reuse an existing native sandbox fixture directory' }
+          $sandboxNames = @('RejenttSandboxOffline', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
+          $existingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
+          $existingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
+          if ($existingAccounts.Count -or $existingGroups.Count) { throw 'Refusing native sandbox test because Rejentt sandbox principals already exist' }
+          $ruleNames = @('rejentt_sandbox_offline_block_outbound', 'rejentt_sandbox_offline_block_inbound', 'rejentt_sandbox_offline_block_loopback_tcp', 'rejentt_sandbox_offline_block_loopback_udp', 'rejentt_sandbox_offline_allow_loopback_proxy')
+          $existingRules = @(Get-NetFirewallRule -Name $ruleNames -ErrorAction SilentlyContinue)
+          if ($existingRules.Count) { throw 'Refusing native sandbox test because Rejentt sandbox firewall rules already exist' }
+          $wfpState = Join-Path $env:RUNNER_TEMP 'rejentt-native-wfp-before.xml'
+          netsh wfp show state "file=$wfpState" | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpState)) { throw 'Could not record pre-test WFP state' }
+          if (Select-String -Path $wfpState -Pattern '38b3db00-6113-58e2-b9a3-8e8fdab10290|d038eaa4-02e0-5712-9919-e065604f99e2' -Quiet) {
+            throw 'Refusing native sandbox test because Rejentt sandbox WFP state already exists'
+          }
+          Remove-Item $wfpState -Force
+          'Pre-test Rejentt sandbox accounts, firewall rules and WFP state were absent.' >> $env:GITHUB_STEP_SUMMARY
+          "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
+      - name: Verify native Windows sandbox filesystem, network and cleanup
+        if: runner.os == 'Windows' && steps.native-windows-sandbox-build.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: >-
+          cargo test --locked --lib
+          tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup
+          -- --ignored --exact --show-output
+      - name: Retry native Windows sandbox cleanup and verify host state removal
+        if: always() && runner.os == 'Windows' && steps.native-windows-sandbox-build.outcome == 'success'
+        timeout-minutes: 10
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_WINDOWS_SANDBOX_CLEANUP_ONLY: '1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sandboxNames = @('RejenttSandboxOffline', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
+          $remainingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
+          $remainingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
+          if ($remainingAccounts.Count -or $remainingGroups.Count) { throw 'Rejentt sandbox principals remain after cleanup' }
+          $ruleNames = @('rejentt_sandbox_offline_block_outbound', 'rejentt_sandbox_offline_block_inbound', 'rejentt_sandbox_offline_block_loopback_tcp', 'rejentt_sandbox_offline_block_loopback_udp', 'rejentt_sandbox_offline_allow_loopback_proxy')
+          if (@(Get-NetFirewallRule -Name $ruleNames -ErrorAction SilentlyContinue).Count) { throw 'Rejentt sandbox firewall rules remain after cleanup' }
+          $wfpState = Join-Path $env:RUNNER_TEMP 'rejentt-native-wfp-after.xml'
+          netsh wfp show state "file=$wfpState" | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpState)) { throw 'Could not record post-test WFP state' }
+          if (Select-String -Path $wfpState -Pattern '38b3db00-6113-58e2-b9a3-8e8fdab10290|d038eaa4-02e0-5712-9919-e065604f99e2' -Quiet) {
+            throw 'Rejentt sandbox WFP state remains after cleanup'
+          }
+          Remove-Item $wfpState -Force
+          if (Test-Path $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT) { throw 'Native sandbox fixture directory remains after cleanup' }
+          'Post-test Rejentt sandbox principals, firewall rules, WFP filters and fixture files were absent.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify explicit Full Access selection without a second console prompt
         if: runner.os == 'Windows'
         timeout-minutes: 2
@@ -315,11 +389,20 @@ jobs:
       - name: Build release CLI and TUI for the Windows package smoke test
         if: runner.os == 'Windows'
         timeout-minutes: 15
-        run: cargo build --release --features tui --bin rejentt --bin rejentt-tui --locked
+        run: |
+          cargo build --release --features tui --bin rejentt --bin rejentt-tui --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p rejentt-windows-sandbox --bin rejentt-command-runner --bin rejentt-windows-sandbox-setup --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 1
-        run: python scripts/smoke-portable-bundle.py target/release/rejentt.exe target/release/rejentt-tui.exe --check-workspace-unavailable
+        run: >-
+          python scripts/smoke-portable-bundle.py target/release/rejentt.exe
+          target/release/rejentt-tui.exe
+          --windows-command-runner target/release/rejentt-command-runner.exe
+          --windows-sandbox-setup target/release/rejentt-windows-sandbox-setup.exe
+          --check-workspace-unavailable
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
         run: python3 scripts/smoke-portable-bundle.py target/release/rejentt target/release/rejentt-tui --native-pty

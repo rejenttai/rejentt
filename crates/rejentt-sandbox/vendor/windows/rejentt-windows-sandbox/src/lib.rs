@@ -172,6 +172,13 @@ mod elevated;
 mod elevated_impl;
 
 #[cfg(target_os = "windows")]
+pub use rejentt_absolute_path::AbsolutePathBuf;
+#[cfg(target_os = "windows")]
+pub use rejentt_sandbox_permissions::models::PermissionProfile;
+#[cfg(target_os = "windows")]
+pub use rejentt_sandbox_permissions::permissions::NetworkSandboxPolicy;
+
+#[cfg(target_os = "windows")]
 mod proc_thread_attr;
 
 #[cfg(target_os = "windows")]
@@ -279,7 +286,25 @@ pub use dpapi::protect as dpapi_protect;
 #[cfg(target_os = "windows")]
 pub use dpapi::unprotect as dpapi_unprotect;
 #[cfg(target_os = "windows")]
+pub use elevated::runner_client::RunnerTransport as ElevatedSandboxRunnerTransport;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::CaptureOutputObserver;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::CaptureOutputStream;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::ElevatedSandboxCaptureError;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::ElevatedSandboxCaptureResult;
+#[cfg(target_os = "windows")]
 pub use elevated_impl::ElevatedSandboxProfileCaptureRequest;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::ElevatedSandboxSpawnAction;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::ElevatedSandboxSpawnGate;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::ElevatedSandboxSpawnGateError;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::MAX_ELEVATED_CAPTURE_OUTPUT_BYTES;
 #[cfg(target_os = "windows")]
 pub use elevated_impl::run_windows_sandbox_capture_for_permission_profile as run_windows_sandbox_capture_for_permission_profile_elevated;
 #[cfg(target_os = "windows")]

@@ -29,15 +29,6 @@ pub(crate) fn helper_bin_dir(rejentt_home: &Path) -> PathBuf {
     sandbox_bin_dir(rejentt_home)
 }
 
-fn legacy_lookup() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(candidate) = bundled_executable_path_for_exe(&exe, COMMAND_RUNNER_EXE)
-    {
-        return candidate;
-    }
-    PathBuf::from(COMMAND_RUNNER_EXE)
-}
-
 pub(crate) fn resolve_command_runner(
     rejentt_home: &Path,
     log_dir: Option<&Path>,
@@ -53,31 +44,23 @@ pub(crate) fn resolve_command_runner(
             log_dir,
         );
         // Missing packaged helpers must fail rather than search PATH or create a copy.
+        anyhow::ensure!(
+            direct_path.is_file(),
+            "packaged Rejentt Windows sandbox command runner is missing: {}",
+            direct_path.display()
+        );
         return Ok(direct_path);
     }
-    Ok(match copy_runner_if_needed(rejentt_home, log_dir) {
-        Ok(path) => {
-            log_note(
-                &format!(
-                    "helper launch resolution: using copied command-runner path {}",
-                    path.display()
-                ),
-                log_dir,
-            );
-            path
-        }
-        Err(err) => {
-            let fallback = legacy_lookup();
-            log_note(
-                &format!(
-                    "helper copy failed for command-runner: {err:#}; falling back to legacy path {}",
-                    fallback.display()
-                ),
-                log_dir,
-            );
-            fallback
-        }
-    })
+    let path = copy_runner_if_needed(rejentt_home, log_dir)
+        .context("resolve bundled Rejentt Windows sandbox command runner")?;
+    log_note(
+        &format!(
+            "helper launch resolution: using copied command-runner path {}",
+            path.display()
+        ),
+        log_dir,
+    );
+    Ok(path)
 }
 
 pub fn resolve_exe_for_launch(source: &Path, rejentt_home: &Path) -> PathBuf {
@@ -158,7 +141,11 @@ fn copy_runner_if_needed(rejentt_home: &Path, log_dir: Option<&Path>) -> Result<
 
 fn sibling_source_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("resolve current executable for helper lookup")?;
-    bundled_executable_path_for_exe(&exe, COMMAND_RUNNER_EXE).ok_or_else(|| {
+    bundled_command_runner_from(&exe)
+}
+
+fn bundled_command_runner_from(exe: &Path) -> Result<PathBuf> {
+    bundled_executable_path_for_exe(exe, COMMAND_RUNNER_EXE).ok_or_else(|| {
         anyhow!(
             "helper not found next to current executable or under {RESOURCES_DIRNAME}: {}",
             exe.display()
@@ -222,6 +209,7 @@ mod tests {
     use super::CopyOutcome;
     use super::DEV_BUILD_VERSION_SENTINEL;
     use super::RESOURCES_DIRNAME;
+    use super::bundled_command_runner_from;
     use super::bundled_executable_path_for_exe;
     use super::copy_from_source_if_needed;
     use super::dev_build_suffix;
@@ -244,6 +232,32 @@ mod tests {
             PathBuf::from(r"C:\Users\example\.codex\.sandbox-bin"),
             helper_bin_dir(rejentt_home)
         );
+    }
+
+    #[test]
+    fn command_runner_source_requires_the_adjacent_bundled_image() {
+        let directory = TempDir::new().expect("temporary helper package");
+        let app = directory.path().join("rejentt.exe");
+        fs::write(&app, b"app").expect("write app fixture");
+        assert!(bundled_command_runner_from(&app).is_err());
+
+        let runner = directory.path().join("rejentt-command-runner.exe");
+        fs::write(&runner, b"runner").expect("write runner fixture");
+        assert_eq!(bundled_command_runner_from(&app).unwrap(), runner);
+    }
+
+    #[test]
+    fn command_runner_source_accepts_only_the_fixed_package_resources_location() {
+        let directory = TempDir::new().expect("temporary helper package");
+        let app_dir = directory.path().join("bin");
+        let resources = directory.path().join(RESOURCES_DIRNAME);
+        fs::create_dir_all(&app_dir).expect("create bin directory");
+        fs::create_dir_all(&resources).expect("create resources directory");
+        let app = app_dir.join("rejentt.exe");
+        let runner = resources.join("rejentt-command-runner.exe");
+        fs::write(&app, b"app").expect("write app fixture");
+        fs::write(&runner, b"runner").expect("write runner fixture");
+        assert_eq!(bundled_command_runner_from(&app).unwrap(), runner);
     }
 
     #[test]

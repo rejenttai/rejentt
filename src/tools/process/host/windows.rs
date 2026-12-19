@@ -38,6 +38,480 @@ const WATCHDOG_EXIT_CODE: u32 = 1;
 const WATCHDOG_CANCELLED: u8 = 1;
 const WATCHDOG_TIMED_OUT: u8 = 2;
 
+/// Execute general command arguments through the pinned Windows native sandbox backend. The
+/// product grant is checked by the existing SpawnAuthorizationGate at the final runner launch;
+/// setup failures never route to the Full Access host executor.
+pub(crate) fn run_sandboxed_exec_command_observed(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate<rejentt_sandbox::ElevatedSandboxRunnerTransport>,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    use rejentt_sandbox::{
+        CaptureOutputStream, ElevatedSandboxCaptureError, ElevatedSandboxProfileCaptureRequest,
+        ElevatedSandboxSpawnGate, ProcessOutputDelivery, ProcessOutputStream,
+        MAX_ELEVATED_CAPTURE_OUTPUT_BYTES, MAX_PROCESS_OUTPUT_CHUNK_BYTES,
+    };
+    use rejentt_sandbox::{
+        WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
+        WindowsSandboxNetworkPolicy as NetworkSandboxPolicy,
+        WindowsSandboxPermissionProfile as PermissionProfile,
+    };
+    use std::collections::HashMap;
+    use std::ops::ControlFlow;
+
+    let started = Instant::now();
+    let run_id = uuid::Uuid::new_v4();
+    let output_limit = match policy.resources {
+        crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults => {
+            HOST_EXEC_OUTPUT_LIMIT
+        }
+        crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) => {
+            if limits.cpu_ms.is_some()
+                || limits.memory_bytes.is_some()
+                || limits.process_count.is_some()
+            {
+                return windows_sandbox_empty_result(
+                    ProcessOutcome::SandboxSetupFailed,
+                    HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES),
+                    started,
+                    Some(
+                        "the selected CPU, memory, or process-count limit is not supported by the native Windows exec sandbox; the command was not started".into(),
+                    ),
+                    true,
+                );
+            }
+            limits
+                .output_bytes
+                .unwrap_or(HOST_EXEC_OUTPUT_LIMIT)
+                .min(HOST_EXEC_OUTPUT_LIMIT)
+                .min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES)
+        }
+    };
+    let wall_limit = match policy.resources {
+        crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults => {
+            request.wall_limit()
+        }
+        crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) => {
+            let selected = limits.timeout_ms.map(Duration::from_millis);
+            match (request.wall_limit(), selected) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (Some(limit), None) | (None, Some(limit)) => Some(limit),
+                (None, None) => None,
+            }
+        }
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::Cancelled,
+            output_limit,
+            started,
+            None,
+            true,
+        );
+    }
+    if policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::Denied,
+            output_limit,
+            started,
+            Some("Full Access does not select a native sandbox profile".into()),
+            true,
+        );
+    }
+
+    let workspace_path = match workspace.canonical_verified_path() {
+        Ok(path) => path,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(format!("verify captured task workspace: {error}")),
+                true,
+            );
+        }
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::SandboxSetupFailed,
+            output_limit,
+            started,
+            Some("task workspace is unavailable for sandboxed execution".into()),
+            true,
+        );
+    };
+    let requested_cwd = if working_directory.is_absolute() {
+        working_directory.to_path_buf()
+    } else {
+        workspace_path.join(working_directory)
+    };
+    let cwd = match std::fs::canonicalize(&requested_cwd) {
+        Ok(path)
+            if path_within_windows_root(&path, &workspace_path)
+                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) =>
+        {
+            path
+        }
+        Ok(_) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::Denied,
+                output_limit,
+                started,
+                Some("sandboxed cwd is outside the captured task workspace".into()),
+                true,
+            );
+        }
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::Denied,
+                output_limit,
+                started,
+                Some(error.to_string()),
+                true,
+            );
+        }
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::Cancelled,
+            output_limit,
+            started,
+            None,
+            true,
+        );
+    }
+
+    let workspace_root = match AbsolutePathBuf::from_absolute_path_checked(&workspace_path) {
+        Ok(path) => path,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(format!("resolve sandbox workspace root: {error}")),
+                true,
+            );
+        }
+    };
+    let workspace_roots = [workspace_root.clone()];
+    let network = match policy.network {
+        crate::tools::permission_policy::NetworkPolicy::Restricted => {
+            NetworkSandboxPolicy::Restricted
+        }
+        crate::tools::permission_policy::NetworkPolicy::Enabled => NetworkSandboxPolicy::Enabled,
+    };
+    let mut permission_profile = match policy.sandbox {
+        crate::tools::permission_policy::SandboxMode::ReadOnly => PermissionProfile::read_only(),
+        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
+            PermissionProfile::workspace_write_with(&workspace_roots, network, false, false)
+        }
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess => unreachable!(),
+    };
+    if let PermissionProfile::Managed {
+        network: selected, ..
+    } = &mut permission_profile
+    {
+        *selected = network;
+    }
+
+    let command = match request.command() {
+        Ok(command) => command,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(error.to_string()),
+                true,
+            );
+        }
+    };
+    let mut argv = Vec::new();
+    for argument in std::iter::once(command.get_program()).chain(command.get_args()) {
+        let Some(argument) = argument.to_str() else {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some("Windows sandbox command contains a non-Unicode argument".into()),
+                true,
+            );
+        };
+        argv.push(argument.to_owned());
+    }
+    if argv.is_empty() {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::SandboxSetupFailed,
+            output_limit,
+            started,
+            Some("Windows sandbox command is empty".into()),
+            true,
+        );
+    }
+    let Some(cwd_text) = cwd.to_str() else {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::SandboxSetupFailed,
+            output_limit,
+            started,
+            Some("Windows sandbox cwd is not valid Unicode".into()),
+            true,
+        );
+    };
+    let rejentt_home = match resolve_rejentt_sandbox_home() {
+        Ok(home) => home,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(error),
+                true,
+            );
+        }
+    };
+    let env_map = restricted_windows_environment();
+    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
+    let cancellation = Arc::clone(&cancelled);
+    let timeout_ms =
+        wall_limit.map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+    let gate: ElevatedSandboxSpawnGate = Box::new(move |command, spawn_action| {
+        spawn_gate(command, spawn_action).map_err(|error| match error {
+            SpawnGateError::Denied => rejentt_sandbox::ElevatedSandboxSpawnGateError::Denied,
+            SpawnGateError::Spawn(error) => {
+                rejentt_sandbox::ElevatedSandboxSpawnGateError::Spawn(error)
+            }
+        })
+    });
+    let mut output_delivery = ProcessOutputDelivery::new(run_id, Some(observer));
+    let mut output_observer = |stream: CaptureOutputStream, bytes: &[u8]| {
+        let stream = match stream {
+            CaptureOutputStream::Stdout => ProcessOutputStream::Stdout,
+            CaptureOutputStream::Stderr => ProcessOutputStream::Stderr,
+        };
+        for chunk in bytes.chunks(MAX_PROCESS_OUTPUT_CHUNK_BYTES) {
+            match output_delivery.deliver(stream, chunk) {
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) | Err(_) => return ControlFlow::Break(()),
+            }
+        }
+        ControlFlow::Continue(())
+    };
+    let capture = rejentt_sandbox::run_windows_sandbox_capture_for_permission_profile_elevated(
+        ElevatedSandboxProfileCaptureRequest {
+            permission_profile: &permission_profile,
+            workspace_roots: &workspace_roots,
+            rejentt_home: &rejentt_home,
+            command: argv,
+            cwd: std::path::Path::new(cwd_text),
+            env_map,
+            timeout_ms,
+            cancellation: Some(rejentt_sandbox::WindowsSandboxCancellationToken::new(
+                move || cancellation.load(Ordering::SeqCst),
+            )),
+            spawn_gate: gate,
+            output_limit_bytes: output_limit,
+            output_observer: Some(&mut output_observer),
+            proxy_enforced: false,
+            network_proxy_restricting_sid: None,
+            read_roots_override: None,
+            read_roots_include_platform_defaults: true,
+            write_roots_override: None,
+            deny_read_paths_override: &deny_read_paths,
+            deny_write_paths_override: &[],
+        },
+    );
+    let observer_panicked = output_delivery.observer_panicked();
+
+    let mut result = match capture {
+        Ok(capture) => {
+            let outcome = if !capture.sandbox_started {
+                ProcessOutcome::SandboxSetupFailed
+            } else if capture.timed_out {
+                ProcessOutcome::TimedOut
+            } else if capture.cancelled || observer_panicked {
+                ProcessOutcome::Cancelled
+            } else {
+                ProcessOutcome::Exited(capture.exit_code)
+            };
+            let mut result = sandbox_windows_result(
+                outcome,
+                output_limit,
+                started,
+                String::from_utf8_lossy(&capture.stdout).into_owned(),
+                String::from_utf8_lossy(&capture.stderr).into_owned(),
+                capture.output_bytes,
+                capture.truncated,
+                capture.cleanup_confirmed,
+                (!capture.cleanup_confirmed).then(|| {
+                    "Windows sandbox runner did not confirm that its process Job Object is empty"
+                        .to_owned()
+                }),
+            );
+            let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
+                policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+                policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
+            );
+            if capture.sandbox_started {
+                evidence.mark_windows_exec_applied();
+            }
+            result.sandbox_evidence = Some(evidence);
+            result
+        }
+        Err(ElevatedSandboxCaptureError::Denied) => windows_sandbox_empty_result(
+            if cancelled.load(Ordering::SeqCst) {
+                ProcessOutcome::Cancelled
+            } else {
+                ProcessOutcome::Denied
+            },
+            output_limit,
+            started,
+            None,
+            true,
+        ),
+        Err(ElevatedSandboxCaptureError::Failed(error)) => windows_sandbox_empty_result(
+            if cancelled.load(Ordering::SeqCst) {
+                ProcessOutcome::Cancelled
+            } else {
+                ProcessOutcome::SandboxSetupFailed
+            },
+            output_limit,
+            started,
+            Some(format!("{error:#}")),
+            true,
+        ),
+        Err(ElevatedSandboxCaptureError::OutcomeUnknown {
+            message,
+            cleanup_confirmed,
+        }) => {
+            let mut result = windows_sandbox_empty_result(
+                ProcessOutcome::OutcomeUnknown,
+                output_limit,
+                started,
+                Some(message),
+                cleanup_confirmed,
+            );
+            result.recovery_hold = !cleanup_confirmed;
+            result
+        }
+    };
+    result.run_id = run_id;
+    result
+}
+
+fn windows_sandbox_empty_result(
+    outcome: ProcessOutcome,
+    output_limit: usize,
+    started: Instant,
+    diagnostic: Option<String>,
+    cleanup_confirmed: bool,
+) -> ProcessResult {
+    let mut result = ProcessResult::empty_for_profile(
+        outcome,
+        crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+    );
+    result.output_limit = output_limit;
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+    result.diagnostic = diagnostic;
+    result.cleanup_confirmed = cleanup_confirmed;
+    result.recovery_hold = !cleanup_confirmed;
+    result
+}
+
+fn sandbox_windows_result(
+    outcome: ProcessOutcome,
+    output_limit: usize,
+    started: Instant,
+    stdout: String,
+    stderr: String,
+    output_bytes: usize,
+    truncated: bool,
+    cleanup_confirmed: bool,
+    diagnostic: Option<String>,
+) -> ProcessResult {
+    let mut result = windows_sandbox_empty_result(
+        outcome,
+        output_limit,
+        started,
+        diagnostic,
+        cleanup_confirmed,
+    );
+    result.stdout = stdout;
+    result.stderr = stderr;
+    result.output_bytes = output_bytes;
+    result.truncated = truncated;
+    result
+}
+
+fn path_within_windows_root(candidate: &std::path::Path, root: &std::path::Path) -> bool {
+    let key = |path: &std::path::Path| {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let candidate = key(candidate);
+    let root = key(root);
+    candidate == root || candidate.starts_with(&(root + "/"))
+}
+
+fn resolve_rejentt_sandbox_home() -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            "could not resolve an absolute per-user Rejentt settings directory".to_owned()
+        })?;
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    Ok(config_root.join("rejentt"))
+}
+
+fn restricted_windows_environment() -> std::collections::HashMap<String, String> {
+    [
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| (name.to_owned(), value))
+    })
+    .collect()
+}
+
+fn windows_rejentt_secret_paths(
+    rejentt_home: &std::path::Path,
+) -> Vec<rejentt_sandbox::WindowsSandboxAbsolutePathBuf> {
+    [
+        "config.toml",
+        "credentials.json",
+        "permission-mode",
+        "provider-profiles.json",
+        "model-evidence.json",
+        "model-evidence.key",
+        "offline-process.json",
+    ]
+    .into_iter()
+    .map(|name| rejentt_home.join(name))
+    .filter(|path| path.exists())
+    .filter_map(|path| {
+        rejentt_sandbox::WindowsSandboxAbsolutePathBuf::from_absolute_path_checked(path).ok()
+    })
+    .collect()
+}
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtResumeProcess(process_handle: HANDLE) -> i32;
@@ -688,6 +1162,7 @@ pub(super) fn run_with_limits_and_observer(
 #[cfg(test)]
 mod tests {
     use super::super::{run, run_with_limits, HostProcessRequest};
+    use super::{path_within_windows_root, run_sandboxed_exec_command_observed};
     use crate::ProcessOutcome;
     use rejentt_sandbox::{SpawnAction, SpawnGateError};
     use std::process::Command;
@@ -703,6 +1178,379 @@ mod tests {
         let executable = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         HostProcessRequest::new(executable, args, std::env::temp_dir().display().to_string())
             .expect("bounded Windows command")
+    }
+
+    fn allow_sandbox_spawn(
+    ) -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_sandbox::ElevatedSandboxRunnerTransport>
+    {
+        Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[test]
+    fn windows_sandbox_cwd_check_respects_directory_boundaries() {
+        let root = std::env::temp_dir().join("rejentt-workspace");
+        assert!(path_within_windows_root(&root, &root));
+        assert!(path_within_windows_root(&root.join("src"), &root));
+        assert!(!path_within_windows_root(
+            &std::env::temp_dir().join("rejentt-workspace-escape"),
+            &root
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires native Windows sandbox provisioning and explicit runner authorization"]
+    fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
+            TaskExecutionPolicy,
+        };
+        use std::net::TcpListener;
+        use std::ops::ControlFlow;
+
+        if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
+            panic!("real Windows sandbox test requires REJENTT_REAL_SANDBOX=1");
+        }
+
+        let temporary = tempfile::tempdir().expect("native Windows sandbox fixture");
+        let test_root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| temporary.path().to_path_buf());
+        let config_home = test_root.join("config");
+        let sandbox_home = config_home.join("rejentt");
+        std::fs::create_dir_all(&config_home).expect("create isolated Rejentt config root");
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+
+        if std::env::var("REJENTT_WINDOWS_SANDBOX_CLEANUP_ONLY").as_deref() == Ok("1") {
+            rejentt_sandbox::clean_up_windows_sandbox(Some(&sandbox_home), |_| {}, || Ok(()))
+                .expect("emergency cleanup of native Windows sandbox state");
+            std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
+            return;
+        }
+
+        let cases = (|| -> Result<(), String> {
+            let workspace_path = test_root.join("workspace");
+            std::fs::create_dir_all(&workspace_path).map_err(|error| error.to_string())?;
+            std::fs::write(workspace_path.join("readable.txt"), b"readable")
+                .map_err(|error| error.to_string())?;
+            let workspace = capture_workspace_root_at(&workspace_path)
+                .map_err(|error| format!("capture workspace: {error}"))?;
+            let cwd = workspace_path.display().to_string();
+            let output_path = workspace_path.join("effect.txt");
+            let output_path_text = output_path.display().to_string();
+            let mut observer =
+                |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
+            let read = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec!["/d".into(), "/c".into(), "type readable.txt".into()],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?;
+            let read_result = run_sandboxed_exec_command_observed(
+                &read,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::ReadOnly,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if read_result.outcome != ProcessOutcome::Exited(0)
+                || !read_result.stdout.contains("readable")
+                || !read_result
+                    .sandbox_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| {
+                        evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsElevated)
+                    })
+            {
+                return Err(format!("read-only allowed effect failed: {read_result:?}"));
+            }
+
+            let denied_write = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    format!("echo denied > \"{output_path_text}\""),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?;
+            let denied_result = run_sandboxed_exec_command_observed(
+                &denied_write,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::ReadOnly,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if denied_result.outcome != ProcessOutcome::Exited(1) || output_path.exists() {
+                return Err(format!(
+                    "read-only denied effect was not enforced: {denied_result:?}"
+                ));
+            }
+
+            let allowed_write = run_sandboxed_exec_command_observed(
+                &denied_write,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if allowed_write.outcome != ProcessOutcome::Exited(0)
+                || std::fs::read(&output_path).ok().as_deref() != Some(b"denied\r\n")
+            {
+                return Err(format!(
+                    "workspace-write allowed effect failed: {allowed_write:?}"
+                ));
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| error.to_string())?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port();
+            let listener_thread = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            drop(stream);
+                            return true;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                false
+            });
+            let probe_script = format!(
+                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{exit 1}} finally {{$client.Dispose()}}"
+            );
+            let network_probe = HostProcessRequest::new(
+                "powershell.exe".into(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    probe_script,
+                ],
+                cwd,
+            )
+            .map_err(str::to_owned)?;
+            let restricted = run_sandboxed_exec_command_observed(
+                &network_probe,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    network: NetworkPolicy::Restricted,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            let accepted = listener_thread
+                .join()
+                .map_err(|_| "network listener panicked".to_owned())?;
+            if restricted.outcome != ProcessOutcome::Exited(1) || accepted {
+                return Err(format!(
+                    "restricted Windows network effect was not denied: {restricted:?}, accepted={accepted}"
+                ));
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| error.to_string())?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port();
+            let listener_thread = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            drop(stream);
+                            return true;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                false
+            });
+            let probe_script = format!(
+                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{exit 1}} finally {{$client.Dispose()}}"
+            );
+            let enabled_probe = HostProcessRequest::new(
+                "powershell.exe".into(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    probe_script,
+                ],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let enabled = run_sandboxed_exec_command_observed(
+                &enabled_probe,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    network: NetworkPolicy::Enabled,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            let accepted = listener_thread
+                .join()
+                .map_err(|_| "enabled network listener panicked".to_owned())?;
+            if enabled.outcome != ProcessOutcome::Exited(0) || !accepted {
+                return Err(format!(
+                    "enabled Windows network effect was not allowed: {enabled:?}, accepted={accepted}"
+                ));
+            }
+
+            let timeout_request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec!["/d".into(), "/c".into(), "ping -n 60 127.0.0.1 >NUL".into()],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?
+            .with_timeout_ms(Some(500));
+            let timeout = run_sandboxed_exec_command_observed(
+                &timeout_request,
+                &workspace,
+                TaskExecutionPolicy::default(),
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if timeout.outcome != ProcessOutcome::TimedOut || !timeout.cleanup_confirmed {
+                return Err(format!(
+                    "timed Windows sandbox command did not terminate and confirm cleanup: {timeout:?}"
+                ));
+            }
+
+            let cancellation_request = HostProcessRequest::new(
+                "powershell.exe".into(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "Write-Output ready; Start-Sleep -Seconds 30".into(),
+                ],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancellation_signal = Arc::clone(&cancelled);
+            let mut cancel_after_start = move |_run_id, _sequence, _stream, bytes: &[u8]| {
+                if String::from_utf8_lossy(bytes).contains("ready") {
+                    cancellation_signal.store(true, Ordering::SeqCst);
+                }
+                ControlFlow::Continue(())
+            };
+            let cancelled_result = run_sandboxed_exec_command_observed(
+                &cancellation_request,
+                &workspace,
+                TaskExecutionPolicy::default(),
+                cancelled,
+                allow_sandbox_spawn(),
+                &mut cancel_after_start,
+            );
+            if cancelled_result.outcome != ProcessOutcome::Cancelled
+                || !cancelled_result.cleanup_confirmed
+            {
+                return Err(format!(
+                    "cancelled Windows sandbox command did not terminate and confirm cleanup: {cancelled_result:?}"
+                ));
+            }
+
+            let output_request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    "for /L %i in (1,1,10000) do @echo 1234567890".into(),
+                ],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let output_limited = run_sandboxed_exec_command_observed(
+                &output_request,
+                &workspace,
+                TaskExecutionPolicy {
+                    resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                        output_bytes: Some(4096),
+                        ..ProcessResourceLimits::default()
+                    }),
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if output_limited.outcome != ProcessOutcome::Exited(0)
+                || !output_limited.truncated
+                || output_limited.output_bytes > 4096
+                || output_limited.stdout.len() + output_limited.stderr.len() > 4096
+                || !output_limited.cleanup_confirmed
+            {
+                return Err(format!(
+                    "Windows sandbox output bound or cleanup failed: {output_limited:?}"
+                ));
+            }
+            Ok(())
+        })();
+
+        let mut cleanup_report = Vec::new();
+        let cleanup = rejentt_sandbox::clean_up_windows_sandbox(
+            Some(&sandbox_home),
+            |message| cleanup_report.push(message.to_owned()),
+            || Ok(()),
+        );
+        if let Some(value) = previous_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", value);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        cleanup.expect("remove temporary Windows sandbox accounts, filters, and ACL state");
+        let removed_null_device_aces = cleanup_report
+            .iter()
+            .filter(|message| message.as_str() == "removed null-device capability ACL")
+            .count();
+        if cases.is_ok() {
+            assert!(
+                removed_null_device_aces >= 2,
+                "expected cleanup to revoke both read-only and workspace capability grants from the null device: {cleanup_report:?}"
+            );
+        }
+        std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
+        cases.expect("native Windows sandbox boundaries");
     }
 
     #[test]

@@ -5,6 +5,18 @@
 //! state. The runner accepts only the exact fixed Cargo contract and does not consume caller paths
 //! or environment values.
 
+#[cfg(target_os = "windows")]
+pub use rejentt_windows_sandbox::{
+    clean_up_packaged_windows_sandbox as clean_up_windows_sandbox,
+    run_windows_sandbox_capture_for_permission_profile_elevated,
+    AbsolutePathBuf as WindowsSandboxAbsolutePathBuf,
+    CaptureOutputStream as WindowsSandboxCaptureOutputStream, ElevatedSandboxCaptureError,
+    ElevatedSandboxCaptureResult, ElevatedSandboxProfileCaptureRequest,
+    ElevatedSandboxRunnerTransport, ElevatedSandboxSpawnAction, ElevatedSandboxSpawnGate,
+    ElevatedSandboxSpawnGateError, NetworkSandboxPolicy as WindowsSandboxNetworkPolicy,
+    PermissionProfile as WindowsSandboxPermissionProfile, WindowsSandboxCancellationToken,
+};
+
 use serde::Serialize;
 use std::fs::File;
 use std::io;
@@ -1301,6 +1313,7 @@ impl CgroupMemoryEventEvidence {
 pub enum SandboxBackend {
     Bubblewrap,
     Seatbelt,
+    WindowsElevated,
 }
 
 /// Typed controls used for backend negotiation and per-run sandbox evidence.
@@ -1311,6 +1324,10 @@ pub enum SandboxBackend {
 pub enum SandboxControl {
     SandboxRuntime,
     SeatbeltProfile,
+    WindowsSandboxIdentity,
+    WindowsRestrictedToken,
+    WindowsAclPermissions,
+    WindowsFilteringPlatform,
     RestrictedNetwork,
     UserNamespace,
     PidNamespace,
@@ -1532,6 +1549,45 @@ impl SandboxIsolationEvidence {
             evidence.request(SandboxControl::RestrictedNetwork);
         }
         evidence
+    }
+
+    /// Record the native Windows controls selected for a general `exec_command` launch.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn requested_windows_exec(workspace_write: bool, network_restricted: bool) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::WindowsElevated));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::WindowsSandboxIdentity,
+            SandboxControl::WindowsRestrictedToken,
+            SandboxControl::WindowsAclPermissions,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::ClearedEnvironment,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if network_restricted {
+            evidence.request(SandboxControl::WindowsFilteringPlatform);
+            evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        evidence
+    }
+
+    /// Mark Windows controls as applied after the elevated runner reports that it started the
+    /// payload under the selected native token and ACL policy.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn mark_windows_exec_applied(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Applied;
+            }
+        }
     }
 
     /// Mark Seatbelt setup as applied after its in-profile payload marker arrives.

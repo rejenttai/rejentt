@@ -10,6 +10,7 @@ use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::Com::CoInitializeEx;
 use windows::Win32::System::Com::CoUninitialize;
 
+use crate::LocalSid;
 use crate::setup::OFFLINE_USERNAME;
 use crate::setup::ONLINE_USERNAME;
 
@@ -125,6 +126,50 @@ impl PreparedWindowsSandboxCleanup {
         let mut errors = Vec::new();
 
         if let Some(rejentt_home) = rejentt_home {
+            match crate::cap::read_cap_sid_strings(rejentt_home) {
+                Ok(cap_sids) => {
+                    for sid in cap_sids {
+                        if !is_rejentt_capability_sid(&sid) {
+                            let message = format!(
+                                "remove null-device ACL for Rejentt capability SID: rejected malformed SID {sid:?}"
+                            );
+                            report(&message);
+                            errors.push(message);
+                            continue;
+                        }
+                        match LocalSid::from_string(&sid) {
+                            Ok(sid) => {
+                                match unsafe { crate::acl::revoke_null_device_access(sid.as_ptr()) }
+                                {
+                                    Ok(true) => report("removed null-device capability ACL"),
+                                    Ok(false) => {
+                                        report("null-device capability ACL was already absent")
+                                    }
+                                    Err(error) => {
+                                        let message = format!(
+                                            "remove null-device capability ACL: failed, {error:#}"
+                                        );
+                                        report(&message);
+                                        errors.push(message);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let message = format!(
+                                    "remove null-device capability ACL: invalid SID {sid:?}: {error:#}"
+                                );
+                                report(&message);
+                                errors.push(message);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = format!("read Rejentt capability SIDs for cleanup: {error:#}");
+                    report(&message);
+                    errors.push(message);
+                }
+            }
             if let Err(error) = crate::logging::release_setup_log() {
                 errors.push(format!("release setup log: {error:#}"));
             }
@@ -200,4 +245,34 @@ impl PreparedWindowsSandboxCleanup {
             Err(anyhow!(errors.join("; ")))
         }
     }
+}
+
+#[cfg(test)]
+mod capability_sid_tests {
+    #[test]
+    fn cleanup_accepts_only_generated_domain_capability_sids() {
+        for sid in ["S-1-5-21-1-2-3-4", "S-1-5-21-4294967295-0-17-2"] {
+            assert!(super::is_rejentt_capability_sid(sid), "{sid}");
+        }
+        for sid in [
+            "S-1-1-0",
+            "S-1-5-32-544",
+            "S-1-15-3-1024-1",
+            "S-1-5-21-1-2-3",
+            "S-1-5-21-1-2-3-four",
+            "S-1-5-21-1-2-3-4-5",
+        ] {
+            assert!(!super::is_rejentt_capability_sid(sid), "{sid}");
+        }
+    }
+}
+
+fn is_rejentt_capability_sid(sid: &str) -> bool {
+    let parts = sid.split('-').collect::<Vec<_>>();
+    parts.len() == 8
+        && parts[..4] == ["S", "1", "5", "21"]
+        && parts[4..].iter().all(|part| {
+            part.parse::<u32>()
+                .is_ok_and(|value| value.to_string() == *part)
+        })
 }

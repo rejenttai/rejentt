@@ -1,8 +1,98 @@
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::models::PermissionProfile;
 use std::collections::HashMap;
+use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+
+/// Result of an elevated payload launch, exposed so Rejentt can authorize it
+/// at its existing final process effect boundary.
+pub type ElevatedSandboxSpawnAction =
+    Box<dyn FnOnce(Command) -> io::Result<crate::elevated::runner_client::RunnerTransport>>;
+
+/// Product-owned authorization result for one elevated payload launch.
+#[derive(Debug)]
+pub enum ElevatedSandboxSpawnGateError {
+    Denied,
+    Spawn(io::Error),
+}
+
+pub type ElevatedSandboxSpawnGate = Box<
+    dyn FnOnce(
+        Command,
+        ElevatedSandboxSpawnAction,
+    ) -> std::result::Result<
+        crate::elevated::runner_client::RunnerTransport,
+        ElevatedSandboxSpawnGateError,
+    >,
+>;
+
+/// Failure classification for the Windows sandbox capture path.
+#[derive(Debug)]
+pub enum ElevatedSandboxCaptureError {
+    Denied,
+    Failed(anyhow::Error),
+    OutcomeUnknown {
+        message: String,
+        cleanup_confirmed: bool,
+    },
+}
+
+impl std::fmt::Display for ElevatedSandboxCaptureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied => {
+                formatter.write_str("Windows sandbox launch was denied by Rejentt authorization")
+            }
+            Self::Failed(error) => write!(formatter, "Windows sandbox setup failed: {error:#}"),
+            Self::OutcomeUnknown {
+                message,
+                cleanup_confirmed,
+            } => write!(
+                formatter,
+                "Windows sandbox command outcome is unknown (cleanup confirmed: {cleanup_confirmed}): {message}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ElevatedSandboxCaptureError {}
+
+impl From<anyhow::Error> for ElevatedSandboxCaptureError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Maximum aggregate output retained by one native Windows sandbox capture.
+pub const MAX_ELEVATED_CAPTURE_OUTPUT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureOutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Synchronously observes retained output. Break stops delivery and cancels the command.
+pub type CaptureOutputObserver<'a> = dyn FnMut(CaptureOutputStream, &[u8]) -> ControlFlow<()> + 'a;
+
+#[derive(Debug, Default)]
+pub struct ElevatedSandboxCaptureResult {
+    pub sandbox_started: bool,
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub output_bytes: usize,
+    pub output_limit_bytes: usize,
+    pub truncated: bool,
+    pub observer_stopped: bool,
+    pub observer_panicked: bool,
+    pub cleanup_confirmed: bool,
+}
 
 pub struct ElevatedSandboxProfileCaptureRequest<'a> {
     pub permission_profile: &'a PermissionProfile,
@@ -13,6 +103,9 @@ pub struct ElevatedSandboxProfileCaptureRequest<'a> {
     pub env_map: HashMap<String, String>,
     pub timeout_ms: Option<u64>,
     pub cancellation: Option<crate::WindowsSandboxCancellationToken>,
+    pub spawn_gate: ElevatedSandboxSpawnGate,
+    pub output_limit_bytes: usize,
+    pub output_observer: Option<&'a mut CaptureOutputObserver<'a>>,
     pub proxy_enforced: bool,
     pub network_proxy_restricting_sid: Option<String>,
     pub read_roots_override: Option<&'a [PathBuf]>,
@@ -23,6 +116,7 @@ pub struct ElevatedSandboxProfileCaptureRequest<'a> {
 }
 
 mod windows_impl {
+    use super::ElevatedSandboxCaptureResult;
     use super::ElevatedSandboxProfileCaptureRequest;
     use crate::acl::allow_null_device;
     use crate::cap::load_or_create_cap_sids;
@@ -53,14 +147,14 @@ mod windows_impl {
     use anyhow::Result;
     use rejentt_absolute_path::AbsolutePathBuf;
     use std::fs::File;
+    use std::io;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-
-    pub use crate::windows_impl::CaptureResult;
 
     /// Polls for cancellation and sends the runner's terminate IPC frame when requested.
     ///
@@ -95,11 +189,48 @@ mod windows_impl {
         Ok(Some((handle, done)))
     }
 
+    /// Ask the already-started one-shot runner to terminate the complete Job Object and wait a
+    /// bounded interval for its explicit empty-tree acknowledgement.
+    fn terminate_and_confirm_capture_tree(pipe_write: &File, pipe_read: &mut File) -> bool {
+        use crate::ipc_framed::{EmptyPayload, FramedMessage, Message, read_frame, write_frame};
+
+        let Ok(mut writer) = pipe_write.try_clone() else {
+            return false;
+        };
+        if write_frame(
+            &mut writer,
+            &FramedMessage {
+                version: crate::ipc_framed::IPC_PROTOCOL_VERSION,
+                message: Message::Terminate {
+                    payload: EmptyPayload::default(),
+                },
+            },
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if crate::framed_io::wait_for_complete_frame(pipe_read, deadline).is_err() {
+                return false;
+            }
+            match read_frame(&mut *pipe_read) {
+                Ok(Some(message)) => match message.message {
+                    Message::Exit { payload } => return payload.process_tree_stopped,
+                    Message::Error { .. } => return false,
+                    _ => {}
+                },
+                _ => return false,
+            }
+        }
+    }
+
     /// Launches the command runner under the sandbox user and captures its output.
     #[allow(clippy::too_many_arguments)]
     pub fn run_windows_sandbox_capture_for_permission_profile(
         request: ElevatedSandboxProfileCaptureRequest<'_>,
-    ) -> Result<CaptureResult> {
+    ) -> std::result::Result<ElevatedSandboxCaptureResult, super::ElevatedSandboxCaptureError> {
         let ElevatedSandboxProfileCaptureRequest {
             permission_profile,
             workspace_roots,
@@ -109,6 +240,9 @@ mod windows_impl {
             mut env_map,
             timeout_ms,
             cancellation,
+            spawn_gate,
+            output_limit_bytes,
+            mut output_observer,
             proxy_enforced,
             network_proxy_restricting_sid,
             read_roots_override,
@@ -117,6 +251,20 @@ mod windows_impl {
             deny_read_paths_override,
             deny_write_paths_override,
         } = request;
+        if output_limit_bytes > super::MAX_ELEVATED_CAPTURE_OUTPUT_BYTES {
+            return Err(anyhow::anyhow!(
+                "Windows sandbox output limit exceeds the one-shot capture ceiling"
+            )
+            .into());
+        }
+        if cancellation
+            .as_ref()
+            .is_some_and(crate::WindowsSandboxCancellationToken::is_cancelled)
+        {
+            return Err(
+                anyhow::anyhow!("Windows sandbox command was cancelled before launch").into(),
+            );
+        }
         let permissions =
             ResolvedWindowsSandboxPermissions::try_from_permission_profile_for_workspace_roots(
                 permission_profile,
@@ -169,7 +317,10 @@ mod windows_impl {
                 .map(|root| workspace_write_cap_sid_for_root(rejentt_home, cwd, root))
                 .collect::<Result<Vec<_>>>()?;
             if cap_sids.is_empty() {
-                anyhow::bail!("workspace-write sandbox has no writable root capability SIDs");
+                return Err(anyhow::anyhow!(
+                    "workspace-write sandbox has no writable root capability SIDs"
+                )
+                .into());
             }
             (LocalSid::from_string(&cap_sids[0])?, cap_sids)
         } else {
@@ -177,11 +328,7 @@ mod windows_impl {
             (sid, vec![caps.readonly])
         };
 
-        unsafe {
-            allow_null_device(sid_for_null.as_ptr());
-        }
-
-        (|| -> Result<CaptureResult> {
+        (|| -> std::result::Result<_, super::ElevatedSandboxCaptureError> {
             let desktop_policy = crate::desktop::DesktopPolicy::elevated(
                 crate::setup::SandboxSetupRequest {
                     permissions: &permissions,
@@ -213,42 +360,96 @@ mod windows_impl {
                 timeout_ms,
                 tty: false,
                 stdin_open: false,
+                terminate_descendants_on_exit: true,
                 private_desktop_name: None,
             };
-            let transport = retry_runner_spawn_once(
-                sandbox_creds,
-                &spawn_request.command,
-                |sandbox_creds| {
-                    spawn_runner_transport(
-                        rejentt_home,
-                        cwd,
-                        &sandbox_creds,
-                        logs_base_dir,
-                        spawn_request.clone(),
-                        Some(&desktop_policy),
-                    )
-                },
-                || {
-                    refresh_logon_sandbox_creds(
-                        &permissions,
-                        cwd,
-                        &env_map,
-                        rejentt_home,
-                        read_roots_override,
-                        read_roots_include_platform_defaults,
-                        write_roots_override,
-                        &deny_read_paths_override,
-                        &deny_write_paths_override,
-                        proxy_enforced,
-                        crate::WindowsSandboxProxySettingsMode::Reconcile,
-                    )
-                },
-            )?;
+            let program = spawn_request
+                .command
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Windows sandbox command is empty"))?;
+            let mut payload_command = Command::new(program);
+            payload_command
+                .args(spawn_request.command.iter().skip(1))
+                .current_dir(cwd)
+                .env_clear()
+                .envs(&spawn_request.env);
+            let captured_rejentt_home = rejentt_home.to_path_buf();
+            let captured_cwd = cwd.to_path_buf();
+            let captured_sandbox_base = sandbox_base.clone();
+            let captured_permissions = permissions.clone();
+            let captured_env_map = env_map.clone();
+            let captured_read_roots = read_roots_override.map(<[PathBuf]>::to_vec);
+            let captured_read_roots_include_platform_defaults =
+                read_roots_include_platform_defaults;
+            let captured_write_roots = write_roots_override.map(<[PathBuf]>::to_vec);
+            let captured_deny_read_paths = deny_read_paths_override.clone();
+            let captured_deny_write_paths = deny_write_paths_override.clone();
+            let captured_desktop_policy = desktop_policy.clone();
+            let captured_null_device_sid = sid_for_null;
+            let spawn_action: super::ElevatedSandboxSpawnAction = Box::new(move |_command| {
+                // This machine-wide kernel-object ACL adjustment belongs after Rejentt has
+                // authorized the exact payload and immediately before the runner launch.
+                unsafe { allow_null_device(captured_null_device_sid.as_ptr()) };
+                let logs_base_dir: Option<&Path> = Some(captured_sandbox_base.as_path());
+                retry_runner_spawn_once(
+                    sandbox_creds,
+                    &spawn_request.command,
+                    |sandbox_creds| {
+                        spawn_runner_transport(
+                            &captured_rejentt_home,
+                            &captured_cwd,
+                            &sandbox_creds,
+                            logs_base_dir,
+                            spawn_request.clone(),
+                            Some(&captured_desktop_policy),
+                        )
+                    },
+                    || {
+                        refresh_logon_sandbox_creds(
+                            &captured_permissions,
+                            &captured_cwd,
+                            &captured_env_map,
+                            &captured_rejentt_home,
+                            captured_read_roots.as_deref(),
+                            captured_read_roots_include_platform_defaults,
+                            captured_write_roots.as_deref(),
+                            &captured_deny_read_paths,
+                            &captured_deny_write_paths,
+                            proxy_enforced,
+                            crate::WindowsSandboxProxySettingsMode::Reconcile,
+                        )
+                    },
+                )
+                .map_err(|error| io::Error::other(format!("{error:#}")))
+            });
+            let transport = match spawn_gate(payload_command, spawn_action) {
+                Ok(transport) => transport,
+                Err(super::ElevatedSandboxSpawnGateError::Denied) => {
+                    return Err(super::ElevatedSandboxCaptureError::Denied);
+                }
+                Err(super::ElevatedSandboxSpawnGateError::Spawn(error)) => {
+                    return Err(super::ElevatedSandboxCaptureError::Failed(error.into()));
+                }
+            };
             let (pipe_write, mut pipe_read) = transport.into_files();
-            let cancel_writer = spawn_cancel_writer(&pipe_write, cancellation)?;
+            let stop_requested = Arc::new(AtomicBool::new(false));
+            let stop_for_cancel = Arc::clone(&stop_requested);
+            let user_cancellation = cancellation.clone();
+            let cancellation_token = crate::WindowsSandboxCancellationToken::new(move || {
+                stop_for_cancel.load(Ordering::SeqCst)
+                    || user_cancellation
+                        .as_ref()
+                        .is_some_and(crate::WindowsSandboxCancellationToken::is_cancelled)
+            });
+            let cancel_writer = spawn_cancel_writer(&pipe_write, Some(cancellation_token))?;
 
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
+            let mut retained_output_bytes = 0usize;
+            let mut truncated = false;
+            let mut observer_stopped = false;
+            let mut observer_panicked = false;
+            let mut sandbox_started = false;
             let result = loop {
                 let msg = match read_frame(&mut pipe_read) {
                     Ok(Some(msg)) => msg,
@@ -256,17 +457,56 @@ mod windows_impl {
                     Err(err) => break Err(err),
                 };
                 match msg.message {
-                    Message::SpawnReady { .. } => {}
+                    Message::SpawnReady { .. } => sandbox_started = true,
                     Message::Output { payload } => match decode_bytes(&payload.data_b64) {
-                        Ok(bytes) => match payload.stream {
-                            OutputStream::Stdout => stdout.extend_from_slice(&bytes),
-                            OutputStream::Stderr => stderr.extend_from_slice(&bytes),
-                        },
+                        Ok(bytes) => {
+                            let available =
+                                output_limit_bytes.saturating_sub(retained_output_bytes);
+                            let retained = bytes.len().min(available);
+                            truncated |= retained < bytes.len();
+                            if retained > 0 {
+                                let capture_stream = match payload.stream {
+                                    OutputStream::Stdout => {
+                                        stdout.extend_from_slice(&bytes[..retained]);
+                                        super::CaptureOutputStream::Stdout
+                                    }
+                                    OutputStream::Stderr => {
+                                        stderr.extend_from_slice(&bytes[..retained]);
+                                        super::CaptureOutputStream::Stderr
+                                    }
+                                };
+                                retained_output_bytes += retained;
+                                if let Some(observer) = output_observer.as_deref_mut() {
+                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || observer(capture_stream, &bytes[..retained]),
+                                    )) {
+                                        Ok(std::ops::ControlFlow::Continue(())) => {}
+                                        Ok(std::ops::ControlFlow::Break(())) => {
+                                            observer_stopped = true;
+                                            output_observer = None;
+                                            stop_requested.store(true, Ordering::SeqCst);
+                                        }
+                                        Err(_) => {
+                                            observer_stopped = true;
+                                            observer_panicked = true;
+                                            output_observer = None;
+                                            stop_requested.store(true, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Err(err) => {
                             break Err(err);
                         }
                     },
-                    Message::Exit { payload } => break Ok((payload.exit_code, payload.timed_out)),
+                    Message::Exit { payload } => {
+                        break Ok((
+                            payload.exit_code,
+                            payload.timed_out,
+                            payload.process_tree_stopped,
+                        ));
+                    }
                     Message::Error { payload } => {
                         break Err(anyhow::anyhow!("runner error: {}", payload.message));
                     }
@@ -282,8 +522,21 @@ mod windows_impl {
                 cancel_handle.thread().unpark();
                 let _ = cancel_handle.join();
             }
-            drop(pipe_write);
-            let (exit_code, timed_out) = result?;
+            let (exit_code, timed_out, process_tree_stopped) = match result {
+                Ok(result) => {
+                    drop(pipe_write);
+                    result
+                }
+                Err(error) => {
+                    let cleanup_confirmed =
+                        terminate_and_confirm_capture_tree(&pipe_write, &mut pipe_read);
+                    drop(pipe_write);
+                    return Err(super::ElevatedSandboxCaptureError::OutcomeUnknown {
+                        message: format!("{error:#}"),
+                        cleanup_confirmed,
+                    });
+                }
+            };
 
             if exit_code == 0 {
                 log_success(&command, logs_base_dir);
@@ -291,11 +544,22 @@ mod windows_impl {
                 log_failure(&command, &format!("exit code {exit_code}"), logs_base_dir);
             }
 
-            Ok(CaptureResult {
+            Ok(ElevatedSandboxCaptureResult {
+                sandbox_started,
                 exit_code,
                 stdout,
                 stderr,
                 timed_out,
+                cancelled: cancellation
+                    .as_ref()
+                    .is_some_and(crate::WindowsSandboxCancellationToken::is_cancelled)
+                    || observer_stopped,
+                output_bytes: retained_output_bytes,
+                output_limit_bytes,
+                truncated,
+                observer_stopped,
+                observer_panicked,
+                cleanup_confirmed: process_tree_stopped,
             })
         })()
     }
@@ -306,24 +570,18 @@ pub use windows_impl::run_windows_sandbox_capture_for_permission_profile;
 
 #[cfg(not(target_os = "windows"))]
 mod stub {
+    use super::ElevatedSandboxCaptureError;
+    use super::ElevatedSandboxCaptureResult;
     use super::ElevatedSandboxProfileCaptureRequest;
-    use anyhow::Result;
-    use anyhow::bail;
-
-    #[derive(Debug, Default)]
-    pub struct CaptureResult {
-        pub exit_code: i32,
-        pub stdout: Vec<u8>,
-        pub stderr: Vec<u8>,
-        pub timed_out: bool,
-    }
 
     /// Stub implementation for non-Windows targets; sandboxing only works on Windows.
     #[allow(clippy::too_many_arguments)]
     pub fn run_windows_sandbox_capture_for_permission_profile(
         _request: ElevatedSandboxProfileCaptureRequest<'_>,
-    ) -> Result<CaptureResult> {
-        bail!("Windows sandbox is only available on Windows")
+    ) -> std::result::Result<ElevatedSandboxCaptureResult, ElevatedSandboxCaptureError> {
+        Err(ElevatedSandboxCaptureError::Failed(anyhow::anyhow!(
+            "Windows sandbox is only available on Windows"
+        )))
     }
 }
 

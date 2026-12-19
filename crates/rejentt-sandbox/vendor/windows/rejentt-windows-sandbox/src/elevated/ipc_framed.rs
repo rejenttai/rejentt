@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Protocol version shared by the parent process and elevated command runner.
-pub const IPC_PROTOCOL_VERSION: u8 = 6;
+pub const IPC_PROTOCOL_VERSION: u8 = 7;
 
 /// Length-prefixed, JSON-encoded frame.
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -66,6 +66,9 @@ pub struct SpawnRequest {
     pub tty: bool,
     #[serde(default)]
     pub stdin_open: bool,
+    /// One-shot capture requests terminate descendants after the root command exits.
+    #[serde(default)]
+    pub terminate_descendants_on_exit: bool,
     /// Private desktop kept alive by the parent across command runners.
     pub private_desktop_name: Option<String>,
 }
@@ -109,6 +112,9 @@ pub struct ResizePayload {
 pub struct ExitPayload {
     pub exit_code: i32,
     pub timed_out: bool,
+    /// True only when the runner verified that no process remains in the job.
+    #[serde(default)]
+    pub process_tree_stopped: bool,
 }
 
 /// Error payload sent when the runner fails to spawn or stream.
@@ -204,6 +210,7 @@ mod tests {
                     timeout_ms: Some(1000),
                     tty: false,
                     stdin_open: false,
+                    terminate_descendants_on_exit: false,
                     private_desktop_name: Some("RejenttSandboxDesktop-1234".to_string()),
                 }),
             },

@@ -115,7 +115,11 @@ impl std::fmt::Display for RunnerStartupError {
 
 impl std::error::Error for RunnerStartupError {}
 
-pub(crate) struct RunnerTransport {
+/// Opaque authenticated channel to one elevated sandbox command runner.
+///
+/// This is public only so the product-owned authorization gate can wrap the
+/// actual payload launch. Its pipe handles and protocol operations remain private.
+pub struct RunnerTransport {
     pipe_write: File,
     pipe_read: File,
 }

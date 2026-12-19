@@ -30,8 +30,10 @@ use winapi::um::winbase::WAIT_OBJECT_0;
 use winapi::um::winnt::HANDLE;
 use winapi::um::winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 use winapi::um::winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+use winapi::um::winnt::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
 use winapi::um::winnt::JOBOBJECT_BASIC_PROCESS_ID_LIST;
 use winapi::um::winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+use winapi::um::winnt::JobObjectBasicAccountingInformation;
 use winapi::um::winnt::JobObjectBasicProcessIdList;
 use winapi::um::winnt::JobObjectExtendedLimitInformation;
 use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
@@ -297,6 +299,25 @@ impl JobObject {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
+        }
+    }
+
+    /// Returns the kernel-reported number of processes still assigned to this job.
+    pub fn active_process_count(&self) -> io::Result<u32> {
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle().cast(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(accounting).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if queried == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(accounting.ActiveProcesses)
         }
     }
 

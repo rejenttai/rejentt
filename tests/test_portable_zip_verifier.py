@@ -23,7 +23,7 @@ class PortableZipVerificationTest(unittest.TestCase):
 
     def members(self, target):
         suffix = ".exe" if target == "windows" else ""
-        return {
+        members = {
             "LICENSE": b"license",
             "SOURCE_COMMIT": b"a" * 40 + b"\n",
             "VERSION": b"rejentt 0.1.0\n",
@@ -33,6 +33,12 @@ class PortableZipVerificationTest(unittest.TestCase):
             f"bin/rejentt{suffix}": b"not a program",
             f"bin/rejentt-tui{suffix}": b"not a program",
         }
+        if target == "windows":
+            members["bin/rejentt-command-runner.exe"] = b"not a program"
+            members["bin/rejentt-windows-sandbox-setup.exe"] = b"not a program"
+            members["notices/windows-sandbox/LICENSE"] = b"license"
+            members["notices/windows-sandbox/UPSTREAM.md"] = b"source notice"
+        return members
 
     def write_zip(self, members, extras=()):
         with warnings.catch_warnings(), ZipFile(self.archive, "w") as bundle:

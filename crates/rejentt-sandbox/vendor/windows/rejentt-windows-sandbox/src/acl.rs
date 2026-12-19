@@ -1361,5 +1361,119 @@ pub unsafe fn allow_null_device(psid: *mut c_void) {
     }
     CloseHandle(h);
 }
+
+/// Removes explicit null-device ACEs for one Rejentt capability SID.
+///
+/// The null device is a machine-wide kernel object. These grants are retained while a
+/// sandbox installation is active, then removed during authenticated installation cleanup.
+///
+/// # Safety
+/// Caller must ensure `psid` is a valid SID pointer and that no sandbox process uses it.
+pub unsafe fn revoke_null_device_access(psid: *mut c_void) -> Result<bool> {
+    let path = Path::new(r"\\\\.\\NUL");
+    let handle = CreateFileW(
+        to_wide(path).as_ptr(),
+        READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        std::ptr::null_mut(),
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        std::ptr::null_mut(),
+    );
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(anyhow!(
+            "open null device for ACL cleanup failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut p_sd: *mut c_void = std::ptr::null_mut();
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    let code = GetSecurityInfo(
+        handle,
+        SE_KERNEL_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        &mut p_dacl,
+        std::ptr::null_mut(),
+        &mut p_sd,
+    );
+    let result = if code != ERROR_SUCCESS {
+        Err(anyhow!("read null-device DACL for cleanup failed: {code}"))
+    } else if p_dacl.is_null() {
+        Ok(false)
+    } else {
+        (|| -> Result<bool> {
+            let checked_acl = unsafe { CheckedAcl::new(p_dacl) }
+                .ok_or_else(|| anyhow!("validate null-device DACL for cleanup failed"))?;
+            let expected_mask = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
+            for index in 0..checked_acl.ace_count() {
+                let ace = unsafe { checked_acl.ace(index) }
+                    .ok_or_else(|| anyhow!("read null-device ACE for cleanup failed"))?;
+                let Some(ace_sid) = (unsafe { ace.sid() }) else {
+                    continue;
+                };
+                if unsafe { EqualSid(ace_sid, psid) } == 0 {
+                    continue;
+                }
+                let allowed = ace.allowed().ok_or_else(|| {
+                    anyhow!("unexpected null-device ACE for Rejentt capability SID")
+                })?;
+                if ace.header.AceFlags != 0 || allowed.Mask != expected_mask {
+                    return Err(anyhow!(
+                        "null-device ACE for Rejentt capability SID does not match the grant being cleaned up"
+                    ));
+                }
+            }
+            let trustee = TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: psid as *mut u16,
+            };
+            let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();
+            explicit.grfAccessMode = 4; // REVOKE_ACCESS
+            explicit.Trustee = trustee;
+            let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
+            let set_acl_result = acl_api_result(
+                path,
+                "SetEntriesInAclW(REVOKE_ACCESS)",
+                SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl),
+            );
+            let acl_result = set_acl_result.and_then(|()| {
+                if p_new_dacl.is_null() {
+                    return Err(anyhow!("SetEntriesInAclW returned a null null-device DACL"));
+                }
+                if (*p_new_dacl).AceCount == (*p_dacl).AceCount {
+                    return Ok(false);
+                }
+                let code = SetSecurityInfo(
+                    handle,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    p_new_dacl,
+                    std::ptr::null_mut(),
+                );
+                if code != ERROR_SUCCESS {
+                    return Err(anyhow!("write null-device DACL for cleanup failed: {code}"));
+                }
+                Ok(true)
+            });
+            if !p_new_dacl.is_null() {
+                LocalFree(p_new_dacl as HLOCAL);
+            }
+            acl_result
+        })()
+    };
+    if !p_sd.is_null() {
+        LocalFree(p_sd as HLOCAL);
+    }
+    CloseHandle(handle);
+    result
+}
 const CONTAINER_INHERIT_ACE: u32 = 0x2;
 const OBJECT_INHERIT_ACE: u32 = 0x1;

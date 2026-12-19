@@ -215,6 +215,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
             timeout_ms,
             tty,
             stdin_open,
+            terminate_descendants_on_exit: false,
             private_desktop_name,
         },
         read_roots_override: read_roots_override.map(<[PathBuf]>::to_vec),

@@ -8,6 +8,8 @@ mod command_safety;
 mod shell;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::run_sandboxed_exec_command_observed;
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 #[cfg(target_os = "linux")]
@@ -1476,7 +1478,7 @@ fn capture_macos_workspace_protections(
 }
 
 /// Unsupported platforms return a typed unavailable result and never invoke the host runner.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn run_sandboxed_exec_command_observed(
     _request: &HostProcessRequest,
     _workspace: &crate::tools::WorkspaceRoot,

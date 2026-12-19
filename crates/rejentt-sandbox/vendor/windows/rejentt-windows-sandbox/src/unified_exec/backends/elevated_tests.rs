@@ -83,6 +83,7 @@ fn runner_transport_request() -> RunnerTransportRequest {
             timeout_ms: Some(5_000),
             tty: true,
             stdin_open: true,
+            terminate_descendants_on_exit: false,
             private_desktop_name: None,
         },
         read_roots_override: Some(vec![PathBuf::from(r"C:\workspace\read")]),

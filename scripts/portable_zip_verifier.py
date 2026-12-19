@@ -38,6 +38,13 @@ def verified_snapshot(archive, expected_digest, target):
         f"bin/{name}{suffix}": 192 * MIB
         for name in ("rejentt", "rejentt-tui")
     })
+    if target == "windows":
+        names.update({
+            "bin/rejentt-command-runner.exe": 192 * MIB,
+            "bin/rejentt-windows-sandbox-setup.exe": 192 * MIB,
+            "notices/windows-sandbox/LICENSE": MIB,
+            "notices/windows-sandbox/UPSTREAM.md": 16 * 1024,
+        })
 
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     with tempfile.TemporaryFile() as snapshot:

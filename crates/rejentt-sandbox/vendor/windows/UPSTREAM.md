@@ -37,13 +37,18 @@ The license audit allows BSD-2-Clause and MPL-2.0 only for the exact transitive
 utility packages required by this source snapshot, without changing the general
 license allowlist.
 
-This Windows package is now a local library dependency of `rejentt-sandbox`,
-but it is not yet wired into the shared `exec_command` authorization and process
-supervision path. No Windows native boundary, lifecycle, package-install, or
-Codex parity claim has been verified on this source revision.
+The adapted Windows package is wired into `rejentt-sandbox` and Rejentt's shared
+`exec_command` process boundary. Product authorization gates the elevated runner
+launch; the backend returns bounded output, cancellation, timeout, and process
+tree cleanup evidence. The verified Windows portable ZIP smoke bundle includes
+the command runner and setup helper beside Rejentt binaries, with this
+provenance and license notice retained in the archive.
 
-The adaptation must preserve Rejentt's authorization and process contract,
-select only a verified native backend, and fail closed if provisioning or
-cleanup cannot be confirmed. CI setup is permitted only on its disposable
-Windows runner and must restore its pre-run security state after normal,
-failure, cancellation, and crash cases.
+Windows native boundary verification runs only on a disposable Windows CI
+runner. The workflow launches real filesystem and restricted-network probes,
+then performs a second cleanup attempt even when the probe fails or is
+cancelled. Cleanup removes installation-owned capability grants from the null
+device, workspace test files, sandbox accounts, firewall rules, and WFP filters.
+Compilation and package smoke checks do not establish native confinement;
+check the exact-head CI result for the current evidence and any remaining
+platform or Codex-parity gaps.

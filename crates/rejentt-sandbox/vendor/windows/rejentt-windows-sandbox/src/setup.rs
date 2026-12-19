@@ -21,6 +21,7 @@ use crate::allow::AllowDenyPaths;
 use crate::allow::compute_allow_paths_for_permissions;
 use crate::app_package::registered_core_requested;
 use crate::deny_read_resolver::resolve_windows_deny_read_paths;
+use crate::helper_materialization::RESOURCES_DIRNAME;
 use crate::helper_materialization::bundled_executable_path_for_exe;
 use crate::helper_materialization::helper_bin_dir;
 use crate::identity::sandbox_setup_is_complete;
@@ -36,6 +37,7 @@ use crate::setup_error::extract_failure;
 use crate::setup_error::failure;
 use crate::setup_error::read_setup_error_report;
 use crate::ssh_config_dependencies::ssh_config_dependency_paths;
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use base64::Engine;
@@ -398,7 +400,7 @@ pub(crate) fn run_setup_refresh_inner(
 }
 
 fn run_setup_refresh_payload(b64: &str, rejentt_home: &Path) -> Result<()> {
-    let exe = find_setup_exe();
+    let exe = find_setup_exe()?;
     let sbx_dir = sandbox_dir(rejentt_home);
     let log_path = current_log_file_path(&sbx_dir);
     let cleared_report = match clear_setup_error_report(rejentt_home) {
@@ -913,13 +915,15 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
-fn find_setup_exe() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(setup_exe) = find_setup_exe_for_current_exe(&exe)
-    {
-        return setup_exe;
-    }
-    PathBuf::from(SETUP_EXE_FILENAME)
+fn find_setup_exe() -> Result<PathBuf> {
+    let exe =
+        std::env::current_exe().context("resolve current executable for setup helper lookup")?;
+    find_setup_exe_for_current_exe(&exe).ok_or_else(|| {
+        anyhow!(
+            "packaged Rejentt Windows sandbox setup helper is missing beside {} or under {RESOURCES_DIRNAME}",
+            exe.display()
+        )
+    })
 }
 
 fn find_setup_exe_for_current_exe(exe: &Path) -> Option<PathBuf> {
@@ -1006,7 +1010,7 @@ fn run_setup_exe_payload(
     use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
     use windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW;
     use windows_sys::Win32::UI::Shell::ShellExecuteExW;
-    let exe = find_setup_exe();
+    let exe = find_setup_exe()?;
     let cleared_report = match clear_setup_error_report(rejentt_home) {
         Ok(()) => true,
         Err(err) => {

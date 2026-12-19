@@ -91,9 +91,7 @@ fn sandbox_cwd() -> PathBuf {
         return PathBuf::from(workspace_root);
     }
 
-    codex_utils_cargo_bin::repo_root()
-        .expect("resolve repository root")
-        .join("codex-rs")
+    std::env::current_dir().expect("resolve workspace root")
 }
 
 fn sandbox_home(name: &str) -> TempDir {

@@ -227,6 +227,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("tui", type=Path)
+    parser.add_argument("--windows-command-runner", type=Path,
+                        help="bundled native Windows sandbox command runner")
+    parser.add_argument("--windows-sandbox-setup", type=Path,
+                        help="bundled native Windows sandbox setup helper")
     parser.add_argument("--check-workspace-unavailable", action="store_true",
                         help="verify the extracted CLI rejects writes on an unsupported backend")
     parser.add_argument("--native-pty", action="store_true", help="run the existing Unix PTY smoke after extraction")
@@ -244,6 +248,21 @@ def main():
         "notices/models-dev/LICENSE": ROOT / "snapshots/models-dev/LICENSE",
         "notices/models-dev/metadata.json": ROOT / "snapshots/models-dev/metadata.json",
     }
+    if os.name == "nt":
+        if args.windows_command_runner is None:
+            parser.error("Windows bundles require --windows-command-runner")
+        if args.windows_sandbox_setup is None:
+            parser.error("Windows bundles require --windows-sandbox-setup")
+        inputs["bin/rejentt-command-runner.exe"] = args.windows_command_runner
+        inputs["bin/rejentt-windows-sandbox-setup.exe"] = args.windows_sandbox_setup
+        inputs["notices/windows-sandbox/LICENSE"] = (
+            ROOT / "crates/rejentt-sandbox/vendor/windows/LICENSE"
+        )
+        inputs["notices/windows-sandbox/UPSTREAM.md"] = (
+            ROOT / "crates/rejentt-sandbox/vendor/windows/UPSTREAM.md"
+        )
+    elif args.windows_command_runner is not None or args.windows_sandbox_setup is not None:
+        parser.error("Windows sandbox helpers require native Windows")
 
     revision = checkout_revision()
 
