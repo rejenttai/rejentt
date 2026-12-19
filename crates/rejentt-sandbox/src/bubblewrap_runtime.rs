@@ -42,14 +42,25 @@ pub(super) struct ResolvedBubblewrap {
     pub(super) pinned_file: Option<File>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ExecBubblewrapPolicy<'a> {
+    pub(super) workspace_root: &'a Path,
+    pub(super) filesystem: crate::ExecFilesystemAccess,
+    /// Workspace-relative paths that the selected profile binds read-only.
+    pub(super) read_only_paths: &'a [PathBuf],
+}
+
 /// Select one trusted compatible helper for every Linux sandbox entry point. This follows the
 /// pinned Codex system-first, bundled-second order and never returns an unconfined alternative.
-pub(super) fn resolve_compatible_bubblewrap() -> io::Result<ResolvedBubblewrap> {
+pub(super) fn resolve_compatible_bubblewrap(
+    policy: Option<ExecBubblewrapPolicy<'_>>,
+) -> io::Result<ResolvedBubblewrap> {
     if std::env::var_os("REJENTT_FORCE_BUNDLED_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1"))
     {
         let cwd = std::env::current_dir()?;
         for search_path in system_search_paths() {
-            let Some(candidate) = find_trusted_executable(BWRAP_PROGRAM, [search_path], &cwd)
+            let Some(candidate) =
+                find_trusted_executable_with_policy(BWRAP_PROGRAM, [search_path], &cwd, policy)
             else {
                 continue;
             };
@@ -254,6 +265,15 @@ fn find_trusted_executable(
     search_paths: impl IntoIterator<Item = PathBuf>,
     cwd: &Path,
 ) -> Option<PathBuf> {
+    find_trusted_executable_with_policy(program, search_paths, cwd, None)
+}
+
+fn find_trusted_executable_with_policy(
+    program: &str,
+    search_paths: impl IntoIterator<Item = PathBuf>,
+    cwd: &Path,
+    policy: Option<ExecBubblewrapPolicy<'_>>,
+) -> Option<PathBuf> {
     let cwd = std::fs::canonicalize(cwd).ok()?;
     let cwd_is_root = cwd.parent().is_none();
 
@@ -270,12 +290,30 @@ fn find_trusted_executable(
             || metadata.permissions().mode() & 0o111 == 0
             || (!cwd_is_root && resolved.starts_with(&cwd))
             || current_user_can_modify(&resolved).unwrap_or(true)
-            || path_is_replaceable(&resolved)
+            || path_is_replaceable_with_policy(&search_path.join(program), policy)
+            || path_is_replaceable_with_policy(&resolved, policy)
+            || policy.is_some_and(|policy| {
+                !filesystem_policy_trusts_helper(&search_path.join(program), policy)
+                    || !filesystem_policy_trusts_helper(&resolved, policy)
+            })
         {
             return None;
         }
         Some(resolved)
     })
+}
+
+fn filesystem_policy_trusts_helper(path: &Path, policy: ExecBubblewrapPolicy<'_>) -> bool {
+    if policy.filesystem == crate::ExecFilesystemAccess::ReadOnly {
+        return true;
+    }
+    let Ok(relative) = path.strip_prefix(policy.workspace_root) else {
+        return true;
+    };
+    policy
+        .read_only_paths
+        .iter()
+        .any(|protected| relative == protected || relative.starts_with(protected))
 }
 
 fn path_is_replaceable(path: &Path) -> bool {
@@ -291,6 +329,35 @@ fn path_is_replaceable(path: &Path) -> bool {
         };
         let child = parent.join(file_name);
         current_user_can_modify(&parent).unwrap_or(true)
+            && sticky_directory_allows_replacement(&parent, &child).unwrap_or(true)
+    })
+}
+
+fn path_is_replaceable_with_policy(path: &Path, policy: Option<ExecBubblewrapPolicy<'_>>) -> bool {
+    let Some(policy) = policy else {
+        return path_is_replaceable(path);
+    };
+
+    path.ancestors().any(|child| {
+        let Some(file_name) = child.file_name() else {
+            return false;
+        };
+        let Some(parent) = child.parent() else {
+            return false;
+        };
+        let Ok(parent) = std::fs::canonicalize(parent) else {
+            return true;
+        };
+        let child = parent.join(file_name);
+        let path_is_protected_mount = policy.read_only_paths.iter().any(|protected| {
+            child
+                .strip_prefix(policy.workspace_root)
+                .is_ok_and(|relative| relative == protected)
+        });
+        let policy_allows_replacement =
+            !filesystem_policy_trusts_helper(&parent, policy) && !path_is_protected_mount;
+        policy_allows_replacement
+            && current_user_can_modify(&parent).unwrap_or(true)
             && sticky_directory_allows_replacement(&parent, &child).unwrap_or(true)
     })
 }
@@ -345,7 +412,8 @@ fn access_with_effective_ids(path: &Path, mode: libc::c_int) -> io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::{
-        find_trusted_executable, system_bubblewrap_supports_general_exec, verify_bubblewrap_sha256,
+        filesystem_policy_trusts_helper, find_trusted_executable,
+        system_bubblewrap_supports_general_exec, verify_bubblewrap_sha256, ExecBubblewrapPolicy,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -427,6 +495,56 @@ mod tests {
     }
 
     #[test]
+    fn system_helper_trust_follows_the_selected_workspace_filesystem_policy() {
+        let root = std::env::temp_dir().join(format!("rejentt-bwrap-policy-{}", Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join(".git/tools")).unwrap();
+        fs::create_dir_all(workspace.join("bin")).unwrap();
+        fs::write(workspace.join(".git/tools/bwrap"), b"protected helper").unwrap();
+        fs::write(workspace.join("bin/bwrap"), b"writable helper").unwrap();
+        let protected = [PathBuf::from(".git")];
+        let writable = ExecBubblewrapPolicy {
+            workspace_root: &workspace,
+            filesystem: crate::ExecFilesystemAccess::WorkspaceWrite,
+            read_only_paths: &protected,
+        };
+        let read_only = ExecBubblewrapPolicy {
+            filesystem: crate::ExecFilesystemAccess::ReadOnly,
+            ..writable
+        };
+
+        assert!(!filesystem_policy_trusts_helper(
+            &workspace.join("bin/bwrap"),
+            writable
+        ));
+        assert!(filesystem_policy_trusts_helper(
+            &workspace.join(".git/tools/bwrap"),
+            writable
+        ));
+        assert!(filesystem_policy_trusts_helper(
+            &workspace.join("bin/bwrap"),
+            read_only
+        ));
+        assert!(filesystem_policy_trusts_helper(
+            Path::new("/usr/bin/bwrap"),
+            writable
+        ));
+        assert!(!super::path_is_replaceable_with_policy(
+            &workspace.join(".git/tools/bwrap"),
+            Some(writable)
+        ));
+        assert!(super::path_is_replaceable_with_policy(
+            &workspace.join("bin/bwrap"),
+            Some(writable)
+        ));
+        assert!(!super::path_is_replaceable_with_policy(
+            &workspace.join("bin/bwrap"),
+            Some(read_only)
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bundled_helper_digest_is_checked_before_it_can_be_pinned() {
         use sha2::{Digest, Sha256};
         use std::io::Write;
@@ -435,7 +553,14 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("rejentt-bwrap");
         let bytes = b"verified helper bytes";
-        let mut file = fs::File::create(&path).unwrap();
+        // The digest verifier reads the image; File::create opens write-only
+        // on Unix and would exercise EBADF instead of the digest contract.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         file.write_all(bytes).unwrap();
         let expected: [u8; 32] = Sha256::digest(bytes).into();
 

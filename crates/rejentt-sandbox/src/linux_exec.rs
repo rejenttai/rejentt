@@ -6,7 +6,7 @@
 //! runtime. This launcher intentionally does not select the fixed offline Cargo profile and does
 //! not require systemd, cgroups, or Landlock.
 
-use crate::bubblewrap_runtime::resolve_compatible_bubblewrap;
+use crate::bubblewrap_runtime::{resolve_compatible_bubblewrap, ExecBubblewrapPolicy};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir, Stat, StatxFlags};
 use std::collections::HashMap;
 use std::ffi::{CStr, OsStr, OsString};
@@ -302,7 +302,24 @@ fn invalid_workspace_entry(reason: &'static str) -> io::Error {
 /// compiled. Callers must fail closed on every error.
 #[doc(hidden)]
 pub fn build_linux_exec_command(spec: LinuxExecCommandSpec) -> io::Result<Command> {
-    let bwrap = resolve_compatible_bubblewrap()?;
+    let workspace_root =
+        std::fs::read_link(format!("/proc/self/fd/{}", spec.workspace_fd.as_raw_fd()))?;
+    if !workspace_root.is_absolute() {
+        return Err(invalid_workspace_entry(
+            "captured workspace descriptor has no absolute host path",
+        ));
+    }
+    let read_only_paths = spec
+        .read_only_paths
+        .iter()
+        .map(|path| path.relative_path.clone())
+        .collect::<Vec<_>>();
+    let policy = ExecBubblewrapPolicy {
+        workspace_root: &workspace_root,
+        filesystem: spec.filesystem,
+        read_only_paths: &read_only_paths,
+    };
+    let bwrap = resolve_compatible_bubblewrap(Some(policy))?;
     let mut command = build_linux_exec_command_with_path(&bwrap.program, spec)?;
     if let Some(pinned_file) = bwrap.pinned_file {
         // Keep the verified, sealed memfd alive until exec resolves /proc/self/fd/N. The

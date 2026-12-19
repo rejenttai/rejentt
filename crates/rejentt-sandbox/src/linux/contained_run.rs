@@ -89,7 +89,7 @@ impl PreparedRun {
         if !contained {
             return Err(Box::new(finish_before_launch(result, evidence)));
         }
-        let bubblewrap = match crate::bubblewrap_runtime::resolve_compatible_bubblewrap() {
+        let bubblewrap = match crate::bubblewrap_runtime::resolve_compatible_bubblewrap(None) {
             Ok(executable) => executable,
             Err(_) => {
                 evidence.unavailable(crate::SandboxControl::SandboxRuntime);
