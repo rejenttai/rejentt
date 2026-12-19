@@ -17,20 +17,29 @@ frontends. Source inspection is not native execution evidence.
 
 ## Verification evidence and remaining gaps
 
-- The native macOS Seatbelt filesystem/network fixture passed at
-  `95dd67aa4beff0657c1d35a4870d2b1d0b8b29f8`. That full-platform run then
-  failed its extracted-package PTY smoke because a cancellation assertion
-  rejected retained Core chat state. The assertion was corrected without
-  allowing connection settings to be written before confirmation.
-- The Ubuntu extracted-install rehearsal passed at
-  `a2b672304de900755737b03754ee4da2e3ab7015`. At that same head the forced-
-  bundled Linux native fixture reached Bubblewrap, then failed before payload
-  execution because the hosted runner denied UID-map setup
-  (`bwrap: setting up uid map: Permission denied`). No host policy was changed.
-- Exact-head full-platform verification after the PTY correction, Windows
-  filesystem/network confinement, matched-host execution against pinned Codex,
-  and complete standalone package/license checks remain open. Existing Windows
-  process-lifecycle tests do not establish sandbox boundaries.
+At exact head `3ac5b212baf218b861cc078ea5c52dedc810348f`, manual full-platform
+Verify run [50517260720](https://github.com/rejenttai/rejentt/actions/runs/50517260720)
+passed the native macOS Seatbelt filesystem/network fixture, including workspace
+path replacement and post-start cancellation, and passed the extracted CLI/TUI
+archive plus native PTY smoke. The aggregate run failed because the Linux
+fixture did not pass.
+
+The forced-bundled Linux native filesystem fixture staged and selected
+Bubblewrap, then failed before payload execution with
+`bwrap: setting up uid map: Permission denied`; it reported `OutcomeUnknown`
+with no payload output. This remains a failure, not a skipped or unavailable
+pass, and no host policy was changed.
+
+The exact-head Windows Verify job passed its existing Full Access process and
+terminal lifecycle, packaging, and UI checks. Windows filesystem/network
+confinement is not implemented, so those checks do not establish sandbox
+boundaries. The normal PR Verify gate is failed on Linux; its macOS leg is
+omitted by the repository CI pause. The separate manual run's macOS leg passed.
+
+Windows sandbox confinement, a packaged macOS sandbox invocation, matched-host
+execution comparison against pinned Codex, complete standalone package/license
+verification, and independent review remain open. No result from another head
+closes these items.
 
 ## Fixed completion point
 

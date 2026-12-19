@@ -54,26 +54,36 @@ license and must ship with the corresponding source and notices.
 
 ## Verification evidence and open acceptance
 
-At `95dd67aa4beff0657c1d35a4870d2b1d0b8b29f8`, the native macOS Seatbelt
-filesystem/network fixture passed, while the extracted-package PTY rehearsal
-failed because its cancellation assertion rejected retained Core chat state.
-The assertion was corrected to allow the expected session directory while
-requiring connection settings to remain absent. The Ubuntu package rehearsal
-passed at `a2b672304de900755737b03754ee4da2e3ab7015` after that correction.
+At exact head `3ac5b212baf218b861cc078ea5c52dedc810348f`, manual full-platform
+Verify run [50517260720](https://github.com/rejenttai/rejentt/actions/runs/50517260720)
+passed the native macOS Seatbelt filesystem/network fixture, including its
+workspace-path replacement and post-start cancellation checks, and passed the
+extracted CLI/TUI archive plus native PTY smoke. The full workflow failed because
+the Linux native filesystem fixture failed; this is not an all-platform pass.
 
-At `a2b672304de900755737b03754ee4da2e3ab7015`, the Linux native filesystem
-fixture staged and launched the pinned bundled Bubblewrap helper, but Bubblewrap
-failed before payload start with `bwrap: setting up uid map: Permission denied`.
-This is a failure, not `SandboxUnavailable` or a pass. No host security setting
-was changed. The available development host is not qualified for the documented
-Linux fixture: its system Bubblewrap is older than the supported 0.10.0 baseline
-and the required offline toolchain/registry roots are not provisioned. No
-authorized Linux host endpoint was available in this run.
+The same exact-head Linux fixture staged and selected the forced bundled
+Bubblewrap helper, then failed before payload execution with
+`bwrap: setting up uid map: Permission denied`. The result was `OutcomeUnknown`
+with no stdout, not `SandboxUnavailable` and not a pass. No host security setting
+was changed. Earlier read-only inspection found the available development host
+has system Bubblewrap older than the documented 0.10.0 baseline, required
+offline toolchain/registry roots are not provisioned, and no authorized Linux
+host endpoint was available.
 
-The normal Verify matrix's Windows checks exercise process and terminal
-lifecycle, not sandbox confinement. Its macOS job is paused by repository CI
-policy; use the manual full-platform Verify workflow for native macOS evidence.
-No Windows filesystem/network boundary pass or matched-host comparison against
-the pinned Codex execution has been recorded. Keep each such item open until it
-passes on one exact PR head; never convert unavailable, setup-failed or skipped
-fixtures into passes.
+The exact-head Windows Verify job passed its process lifecycle, terminal,
+packaging, and UI smoke checks. It did not run Windows sandbox filesystem or
+network boundary tests. Rejentt returns a typed unavailable result for sandboxed
+general command execution on Windows and does not fall back to Full Access.
+The pinned Windows reference uses privileged setup/provisioning, sandbox
+identities and host firewall rules in addition to its process backend; adapting
+that path would need an explicitly authorized host-policy setup and a native
+Windows boundary run. No such setup has been performed.
+
+The normal PR Verify gate remains failed on the Linux fixture; macOS is omitted
+there by the repository's existing CI pause. Audit, Coverage, MSRV and the
+Ubuntu package rehearsal passed at this head; CodeQL status is recorded by its
+linked run. A packaged macOS sandbox command has not yet been exercised. No
+matched-host execution comparison against pinned Codex, Windows boundary pass,
+complete standalone package/license verification, or independent review has
+been recorded. Keep these acceptance items open; older-head evidence and skipped
+fixtures do not close them.
