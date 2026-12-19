@@ -260,6 +260,7 @@ fn system_bubblewrap_supports_general_exec(path: &Path) -> bool {
         .all(|flag| help.contains(flag))
 }
 
+#[cfg(test)]
 fn find_trusted_executable(
     program: &str,
     search_paths: impl IntoIterator<Item = PathBuf>,
