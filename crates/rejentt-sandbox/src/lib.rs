@@ -15,6 +15,7 @@ pub use rejentt_windows_sandbox::{
     ElevatedSandboxRunnerTransport, ElevatedSandboxSpawnAction, ElevatedSandboxSpawnGate,
     ElevatedSandboxSpawnGateError, NetworkSandboxPolicy as WindowsSandboxNetworkPolicy,
     PermissionProfile as WindowsSandboxPermissionProfile, WindowsSandboxCancellationToken,
+    MAX_ELEVATED_CAPTURE_OUTPUT_BYTES,
 };
 
 use serde::Serialize;

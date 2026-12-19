@@ -6,6 +6,7 @@
 //! closed if that lifecycle cannot be established. This is process cleanup for an explicitly
 //! explicitly selected Full Access launch; it does not claim filesystem, network, or syscall confinement.
 
+use super::HOST_EXEC_OUTPUT_LIMIT;
 use super::{host_result, HostProcessRequest, HostResultDetails};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 use rejentt_sandbox::{
@@ -50,16 +51,16 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
     use rejentt_sandbox::{
-        CaptureOutputStream, ElevatedSandboxCaptureError, ElevatedSandboxProfileCaptureRequest,
+        ElevatedSandboxCaptureError, ElevatedSandboxProfileCaptureRequest,
         ElevatedSandboxSpawnGate, ProcessOutputDelivery, ProcessOutputStream,
         MAX_ELEVATED_CAPTURE_OUTPUT_BYTES, MAX_PROCESS_OUTPUT_CHUNK_BYTES,
     };
     use rejentt_sandbox::{
         WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
+        WindowsSandboxCaptureOutputStream as CaptureOutputStream,
         WindowsSandboxNetworkPolicy as NetworkSandboxPolicy,
         WindowsSandboxPermissionProfile as PermissionProfile,
     };
-    use std::collections::HashMap;
     use std::ops::ControlFlow;
 
     let started = Instant::now();
@@ -1168,7 +1169,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn allow_spawn() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(SpawnGateError::Spawn))
@@ -1235,7 +1236,7 @@ mod tests {
             std::fs::write(workspace_path.join("readable.txt"), b"readable")
                 .map_err(|error| error.to_string())?;
             let workspace = capture_workspace_root_at(&workspace_path)
-                .map_err(|error| format!("capture workspace: {error}"))?;
+                .map_err(|error| format!("capture workspace: {error:?}"))?;
             let cwd = workspace_path.display().to_string();
             let output_path = workspace_path.join("effect.txt");
             let output_path_text = output_path.display().to_string();
