@@ -2762,7 +2762,10 @@ def smoke_chat_reuses_core_conversation(binary):
                     screen.wait_for(master, b"   " + goal.encode(), row=22)
                     os.write(master, b"\r")
                     provider.step(index, expected_metadata_requests=1 if index == 1 else 0)
-                    wait_for(master, (" Rejentt: " + answer).encode())
+                    # Ratatui may patch the response with cursor-positioned
+                    # writes, so assert the rendered row instead of requiring
+                    # the terminal byte stream to contain one contiguous span.
+                    screen.wait_for(master, (" Rejentt: " + answer).encode(), row=3)
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                 os.write(master, b"\x1b")
                 wait_for(master, b"\x1b[?1049l")
