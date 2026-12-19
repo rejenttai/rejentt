@@ -2595,7 +2595,7 @@ def exercise_first_connection(binary, cli, local):
                         screen.wait_for(master, b"> connect", row=2, contains=True)
                         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
                         process.send_signal(signal.SIGWINCH)
-                    if (root / "rejentt").exists():
+                    if config.exists():
                         raise RuntimeError("connection wrote settings before confirmation")
                     if case == "cancel":
                         screen.wait_for(master, b"> connect", row=11, contains=True)
