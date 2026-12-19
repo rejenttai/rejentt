@@ -2761,7 +2761,7 @@ def smoke_chat_reuses_core_conversation(binary):
                     os.write(master, goal.encode())
                     screen.wait_for(master, b"   " + goal.encode(), row=22)
                     os.write(master, b"\r")
-                    provider.step(index)
+                    provider.step(index, expected_metadata_requests=1 if index == 1 else 0)
                     wait_for(master, (" Rejentt: " + answer).encode())
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                 os.write(master, b"\x1b")
@@ -2816,7 +2816,7 @@ def exercise_saved_session(binary, root, config, work, *, override, bare=False):
             os.write(master, b"\r")
             screen.wait_for(master, (" You: " + goal).encode(), row=2)
             try:
-                provider.step(1)
+                provider.step(1, expected_metadata_requests=1)
             except RuntimeError as error:
                 for _ in range(8):
                     if not select.select([master], [], [], 0)[0]:
