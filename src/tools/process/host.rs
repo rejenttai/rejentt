@@ -1638,6 +1638,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         }
     };
     let process_group = child.id();
+    #[cfg(target_os = "linux")]
     if let Some(nested_process_group) = &nested_process_group {
         nested_process_group.set_supervisor_pid(process_group);
     }

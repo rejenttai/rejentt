@@ -133,7 +133,7 @@ fn command_is_unclassified(
             commands
         }
         DangerousCommandPlatform::Windows
-            if windows_dangerous_commands::is_shell_executable(executable) =>
+            if windows_dangerous_commands::is_shell_executable(&executable) =>
         {
             let Some(commands) = windows_dangerous_commands::shell_invocation_commands(command)
             else {
