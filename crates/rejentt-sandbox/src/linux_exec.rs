@@ -6,7 +6,7 @@
 //! runtime. This launcher intentionally does not select the fixed offline Cargo profile and does
 //! not require systemd, cgroups, or Landlock.
 
-use crate::bubblewrap_runtime::resolve_general_exec_bubblewrap;
+use crate::bubblewrap_runtime::resolve_compatible_bubblewrap;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir, Stat, StatxFlags};
 use std::collections::HashMap;
 use std::ffi::{CStr, OsStr, OsString};
@@ -302,8 +302,19 @@ fn invalid_workspace_entry(reason: &'static str) -> io::Error {
 /// compiled. Callers must fail closed on every error.
 #[doc(hidden)]
 pub fn build_linux_exec_command(spec: LinuxExecCommandSpec) -> io::Result<Command> {
-    let bwrap = resolve_general_exec_bubblewrap()?;
-    build_linux_exec_command_with_path(&bwrap, spec)
+    let bwrap = resolve_compatible_bubblewrap()?;
+    let mut command = build_linux_exec_command_with_path(&bwrap.program, spec)?;
+    if let Some(pinned_file) = bwrap.pinned_file {
+        // Keep the verified, sealed memfd alive until exec resolves /proc/self/fd/N. The
+        // descriptor is marked close-on-exec by the normal fixed descriptor setup below.
+        unsafe {
+            command.pre_exec(move || {
+                let _pinned_descriptor = pinned_file.as_raw_fd();
+                Ok(())
+            });
+        }
+    }
+    Ok(command)
 }
 
 fn build_linux_exec_command_with_path(

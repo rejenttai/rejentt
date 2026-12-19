@@ -36,13 +36,17 @@ def run(command, args, cwd, env, input_text=None):
     )
 
 
-def verify(cli, tui, version_file, sandbox_runner=None):
+def verify(cli, tui, version_file, sandbox_runner=None, bubblewrap=None):
     suffix = ".exe" if os.name == "nt" else ""
     names = {"rejentt": cli, "rejentt-tui": tui}
     if sandbox_runner is not None:
         if os.name != "posix":
             raise RuntimeError("unexpected sandbox companion for this host")
         names["rejentt-sandbox-runner"] = sandbox_runner
+    if bubblewrap is not None:
+        if sys.platform != "linux":
+            raise RuntimeError("unexpected Bubblewrap companion for this host")
+        names["rejentt-bwrap"] = bubblewrap
     version = version_file.read_text(encoding="ascii").rstrip("\r\n")
     if not version.startswith("rejentt ") or not version[8:] or "\n" in version:
         raise RuntimeError("unexpected bundle VERSION")
@@ -136,8 +140,9 @@ def main():
     parser.add_argument("tui", type=Path)
     parser.add_argument("version", type=Path)
     parser.add_argument("--sandbox-runner", type=Path)
+    parser.add_argument("--bubblewrap", type=Path)
     args = parser.parse_args()
-    verify(args.cli, args.tui, args.version, args.sandbox_runner)
+    verify(args.cli, args.tui, args.version, args.sandbox_runner, args.bubblewrap)
 
 
 if __name__ == "__main__":

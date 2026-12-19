@@ -1327,6 +1327,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkg-config"
+version = "0.3.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
+
+[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1579,6 +1585,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rejentt-bwrap"
+version = "0.0.0-dev.1"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+]
+
+[[package]]
 name = "rejentt-sandbox"
 version = "0.0.0-dev.1"
 dependencies = [
@@ -1587,6 +1602,7 @@ dependencies = [
  "rustix",
  "seccompiler",
  "serde",
+ "sha2",
  "uuid",
 ]
 

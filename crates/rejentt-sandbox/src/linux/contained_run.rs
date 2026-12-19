@@ -36,6 +36,8 @@ struct PreparedRun {
     evidence: SandboxIsolationEvidence,
     directories: crate::DirectoryDescriptors,
     bubblewrap_executable: std::path::PathBuf,
+    // Keep a digest-verified bundled helper open until Bubblewrap has been spawned.
+    _pinned_bubblewrap: Option<std::fs::File>,
     landlock_requirement: LandlockRequirement,
     requirements: crate::ValidatedExecutionRequirements,
     test_filter: Option<String>,
@@ -87,7 +89,7 @@ impl PreparedRun {
         if !contained {
             return Err(Box::new(finish_before_launch(result, evidence)));
         }
-        let bubblewrap_executable = match crate::bubblewrap_runtime::resolve_system_bubblewrap() {
+        let bubblewrap = match crate::bubblewrap_runtime::resolve_compatible_bubblewrap() {
             Ok(executable) => executable,
             Err(_) => {
                 evidence.unavailable(crate::SandboxControl::SandboxRuntime);
@@ -95,6 +97,8 @@ impl PreparedRun {
                 return Err(Box::new(finish_before_launch(result, evidence)));
             }
         };
+        let bubblewrap_executable = bubblewrap.program;
+        let pinned_bubblewrap = bubblewrap.pinned_file;
         let runner = match landlock_requirement {
             LandlockRequirement::Disabled => None,
             LandlockRequirement::Optional | LandlockRequirement::Required => {
@@ -134,6 +138,7 @@ impl PreparedRun {
             evidence,
             directories,
             bubblewrap_executable,
+            _pinned_bubblewrap: pinned_bubblewrap,
             landlock_requirement,
             requirements,
             test_filter,

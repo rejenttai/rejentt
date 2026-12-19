@@ -7,9 +7,21 @@ Rejentt's own source is offered under Apache-2.0; see the root [LICENSE](../LICE
 - `snapshots/models-dev/api.json` is a vendored snapshot of [models.dev](https://models.dev), used as offline model metadata. The upstream MIT copyright and permission notice is preserved verbatim at [`snapshots/models-dev/LICENSE`](../snapshots/models-dev/LICENSE); [`metadata.json`](../snapshots/models-dev/metadata.json) records provenance and checksum. Keep these files together when distributing the snapshot.
 - The MIT terms apply to the upstream snapshot, not automatically to Rejentt's original Rust code. Apache-2.0 and MIT can coexist with their respective notices retained.
 
+## Linux Bubblewrap helper
+
+`crates/rejentt-bwrap` adapts OpenAI Codex's `codex-rs/bwrap` package at commit
+`68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0) and builds the vendored Bubblewrap
+0.11.2 C sources from `codex-rs/vendor/bubblewrap` at Git tree
+`709a9d2d381455d74fd04838a8e708e59dd7f10c`. Those C files remain under LGPL-2.0-or-later with
+their original notices and complete `COPYING` text retained. The Linux package must include the
+helper, its SHA-256 manifest, the source files, and their license/provenance notices. The build
+uses libcap development files through pkg-config and links libcap; confirm the target runtime's
+libcap availability when preparing a distribution. Cargo's license audit allows this LGPL term
+only for the exact `rejentt-bwrap` workspace package version.
+
 ## Rust dependencies
 
-`Cargo.toml` directly names `ignore`, `libc`, `ring`, `rpassword`, `serde`, `serde_json`, `signal-hook`, `toml`, `ureq`, and `uuid`; `ratatui` and `crossterm` are optional dependencies for the `tui` feature; `proptest` and `tempfile` are development dependencies. `Cargo.lock` pins the dependency graph. Each crate retains its own licensing; the project's Apache-2.0 declaration does not override it.
+`Cargo.toml` directly names `ignore`, `libc`, `ring`, `rpassword`, `serde`, `serde_json`, `signal-hook`, `toml`, `ureq`, and `uuid`; `ratatui` and `crossterm` are optional dependencies for the `tui` feature; `proptest` and `tempfile` are development dependencies. The Linux-only `rejentt-bwrap` helper uses `cc` and `pkg-config` as build dependencies and `libc` at runtime. `Cargo.lock` pins the dependency graph. Each crate retains its own licensing; the project's Apache-2.0 declaration does not override it.
 
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 

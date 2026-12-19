@@ -6,6 +6,10 @@ on:
     branches: [main]
     paths:
       - .github/workflows/ubuntu-local-install.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/rejentt-bwrap/**
+      - crates/rejentt-sandbox/src/bubblewrap_runtime.rs
       - scripts/install-local-linux.sh
       - scripts/smoke-linux-binary-bundle.sh
       - scripts/smoke-installed-prefix.py
@@ -36,12 +40,19 @@ jobs:
           grep -E '^(ID|VERSION_ID)=' /etc/os-release
           uname -m
           getconf GNU_LIBC_VERSION
+      - name: Install bundled Bubblewrap build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev
       - name: Build canonical release-profile binaries
         env:
           REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
-          cargo build --release --locked --features tui \
+          cargo build --release --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/release/rejentt-bwrap | cut -d' ' -f1)
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+          REJENTT_BWRAP_SHA256="$bwrap_digest" cargo build --release --locked --features tui \
             --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner
       - name: Rehearse verified local installation, prefix use, and uninstall
         env:

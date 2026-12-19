@@ -23,12 +23,21 @@ if [[ ! "$revision" =~ ^[0-9a-f]{40}$ || ( -v GITHUB_SHA && "$GITHUB_SHA" != "$r
 fi
 epoch="$(source_git show -s --format=%ct "$revision")"
 bin="$(cd -- "$1" && pwd -P)"
-for executable in rejentt rejentt-tui rejentt-sandbox-runner; do
+for executable in rejentt rejentt-tui rejentt-sandbox-runner rejentt-bwrap; do
   if [[ ! -f "$bin/$executable" || ! -x "$bin/$executable" ]]; then
     printf 'Missing trusted executable: %s\n' "$executable" >&2
     exit 1
   fi
 done
+bwrap_digest="$(sha256sum "$bin/rejentt-bwrap" | cut -d' ' -f1)"
+if [[ ! "$bwrap_digest" =~ ^[a-f0-9]{64}$ || "${REJENTT_BWRAP_SHA256:-}" != "$bwrap_digest" ]]; then
+  printf 'Bundled Bubblewrap does not match the SHA-256 pin embedded in Rejentt.\n' >&2
+  exit 1
+fi
+work="$(mktemp -d)"
+printf 'Linux bundle dry-run directory: %s\n' "$work"
+"$bin/rejentt-bwrap" --version > "$work/bwrap-version"
+grep -Fxq 'Bubblewrap 0.11.2 (Rejentt)' "$work/bwrap-version"
 python3_path="$(command -v python3)"
 architecture="$(uname -m)"
 check_bundle_target() {
@@ -36,36 +45,50 @@ check_bundle_target() {
   case "$architecture" in
     x86_64|aarch64)
       "$python3_path" "$checkout/scripts/check-linux-bundle-target.py" "$architecture" \
-        "$1/rejentt" "$1/rejentt-tui" "$1/rejentt-sandbox-runner"
+        "$1/rejentt" "$1/rejentt-tui" "$1/rejentt-sandbox-runner" "$1/rejentt-bwrap"
       ;;
   esac
 }
 check_bundle_target "$bin"
-work="$(mktemp -d)"
-printf 'Linux bundle dry-run directory: %s\n' "$work"
 cd -- "$checkout"
 
 bundle="$work/bundle"
 name="rejentt-local-linux-$architecture.tar.gz"
 mkdir -p "$bundle/bin" "$work/home" "$work/workspace" "$work/runtime-path"
-cp "$bin/rejentt" "$bin/rejentt-tui" "$bin/rejentt-sandbox-runner" "$bundle/bin/"
-mkdir -p "$bundle/notices/models-dev" "$bundle/notices/crossterm"
+cp "$bin/rejentt" "$bin/rejentt-tui" "$bin/rejentt-sandbox-runner" \
+  "$bin/rejentt-bwrap" "$bundle/bin/"
+mkdir -p "$bundle/notices/models-dev" "$bundle/notices/crossterm" \
+  "$bundle/notices/bubblewrap/src" "$bundle/notices/bubblewrap/vendor/bubblewrap"
 source_git show "$revision:LICENSE" > "$bundle/LICENSE"
 source_git show "$revision:snapshots/models-dev/LICENSE" > "$bundle/notices/models-dev/LICENSE"
 source_git show "$revision:snapshots/models-dev/metadata.json" > "$bundle/notices/models-dev/metadata.json"
 source_git show "$revision:vendor/crossterm-0.29.0/LICENSE" > "$bundle/notices/crossterm/LICENSE"
+source_git show "$revision:crates/rejentt-bwrap/UPSTREAM.md" > "$bundle/notices/bubblewrap/UPSTREAM.md"
+source_git show "$revision:crates/rejentt-bwrap/Cargo.toml" > "$bundle/notices/bubblewrap/Cargo.toml"
+source_git show "$revision:crates/rejentt-bwrap/build.rs" > "$bundle/notices/bubblewrap/build.rs"
+source_git show "$revision:crates/rejentt-bwrap/src/main.rs" > "$bundle/notices/bubblewrap/src/main.rs"
+source_git show "$revision:crates/rejentt-bwrap/vendor/bubblewrap/COPYING" > "$bundle/notices/bubblewrap/COPYING"
+for source in bubblewrap.c bind-mount.c bind-mount.h network.c network.h utils.c utils.h; do
+  source_git show "$revision:crates/rejentt-bwrap/vendor/bubblewrap/$source" \
+    > "$bundle/notices/bubblewrap/vendor/bubblewrap/$source"
+done
+printf '%s\n' "$bwrap_digest" > "$bundle/BWRAP_SHA256"
 env -i HOME="$work/home" PATH="$work/runtime-path" \
   "$bin/rejentt" --version </dev/null > "$bundle/VERSION"
 printf '%s\n' "$revision" > "$bundle/SOURCE_COMMIT"
 chmod 0755 "$bundle/bin/rejentt" "$bundle/bin/rejentt-tui" \
-  "$bundle/bin/rejentt-sandbox-runner"
-chmod 0644 "$bundle/LICENSE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" \
+  "$bundle/bin/rejentt-sandbox-runner" "$bundle/bin/rejentt-bwrap"
+chmod 0644 "$bundle/LICENSE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/BWRAP_SHA256" \
   "$bundle/notices/models-dev/LICENSE" "$bundle/notices/models-dev/metadata.json" \
-  "$bundle/notices/crossterm/LICENSE"
+  "$bundle/notices/crossterm/LICENSE" "$bundle/notices/bubblewrap/UPSTREAM.md" \
+  "$bundle/notices/bubblewrap/Cargo.toml" "$bundle/notices/bubblewrap/build.rs" \
+  "$bundle/notices/bubblewrap/src/main.rs" "$bundle/notices/bubblewrap/COPYING" \
+  "$bundle/notices/bubblewrap/vendor/bubblewrap/"*.c \
+  "$bundle/notices/bubblewrap/vendor/bubblewrap/"*.h
 env -u TAR_OPTIONS -u GZIP LC_ALL=C tar --format=ustar --sort=name \
   --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --mode='a=rX,u+w,a-s,a-t' \
   --use-compress-program='gzip -n -6' -cf "$work/$name.partial" \
-  -C "$bundle" bin LICENSE VERSION SOURCE_COMMIT notices
+  -C "$bundle" bin LICENSE VERSION SOURCE_COMMIT BWRAP_SHA256 notices
 mv -- "$work/$name.partial" "$work/$name"
 python3 "$checkout/scripts/release_checksums.py" --write "$work" "$name"
 (cd "$work" && sha256sum --check SHA256SUMS)
@@ -91,12 +114,21 @@ else
     "$work/$name" --expected-sha256 "$expected_archive_hash" --stage-under "$work")"
   printf '%s\n' 'Local bundle SHA-256, layout and private staging verified'
 fi
-for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner LICENSE \
-  notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE; do
+for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt-bwrap LICENSE \
+  BWRAP_SHA256 notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE \
+  notices/bubblewrap/UPSTREAM.md notices/bubblewrap/Cargo.toml notices/bubblewrap/build.rs \
+  notices/bubblewrap/src/main.rs notices/bubblewrap/COPYING \
+  notices/bubblewrap/vendor/bubblewrap/bubblewrap.c notices/bubblewrap/vendor/bubblewrap/bind-mount.c \
+  notices/bubblewrap/vendor/bubblewrap/bind-mount.h notices/bubblewrap/vendor/bubblewrap/network.c \
+  notices/bubblewrap/vendor/bubblewrap/network.h notices/bubblewrap/vendor/bubblewrap/utils.c \
+  notices/bubblewrap/vendor/bubblewrap/utils.h; do
   cmp "$bundle/$member" "$extracted/$member"
 done
 cmp "$bundle/SOURCE_COMMIT" "$extracted/SOURCE_COMMIT"
 test -x "$extracted/bin/rejentt-sandbox-runner"
+test -x "$extracted/bin/rejentt-bwrap"
+"$extracted/bin/rejentt-bwrap" --version > "$work/extracted-bwrap-version"
+cmp "$work/bwrap-version" "$work/extracted-bwrap-version"
 check_bundle_target "$extracted/bin"
 if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
   mkdir "$work/quickstart-home" "$work/quickstart-workspace"
@@ -104,6 +136,7 @@ if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
     cd "$work/quickstart-workspace"
     printf '%s\n' 'complete Hello from Rejentt' |
       env -i HOME="$work/quickstart-home" PATH="$extracted/bin" \
+        REJENTT_FORCE_BUNDLED_BWRAP=1 \
         rejentt task --no-config --goal "Try Rejentt" --max-actions 1
   ) > "$work/local-install-quickstart"
   grep -Fx 'Turn outcome: success: Hello from Rejentt' "$work/local-install-quickstart"
@@ -119,7 +152,8 @@ if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
   (
     cd "$work/resume-workspace"
     run_installed() {
-      env -i HOME="$work/resume-home" PATH="$extracted/bin" rejentt "$@"
+      env -i HOME="$work/resume-home" PATH="$extracted/bin" \
+        REJENTT_FORCE_BUNDLED_BWRAP=1 rejentt "$@"
     }
     printf '%s\n' 'create first.txt before pause' 'continue' |
       run_installed task --no-config --goal "Check installed pause and resume" --max-actions 3 \
@@ -144,7 +178,8 @@ fi
 cd "$work/workspace"
 env -i PATH="$work/runtime-path" /bin/sh -c '! command -v cargo >/dev/null 2>&1'
 run_rejentt() {
-  env -i HOME="$work/home" PATH="$work/runtime-path" "$extracted/bin/rejentt" "$@"
+  env -i HOME="$work/home" PATH="$work/runtime-path" \
+    REJENTT_FORCE_BUNDLED_BWRAP=1 "$extracted/bin/rejentt" "$@"
 }
 run_rejentt --version > "$work/extracted-version"
 cmp "$extracted/VERSION" "$work/extracted-version"
@@ -188,5 +223,6 @@ env -i HOME="$work/terminal-home" PATH="$work/runtime-path" \
   "$extracted/bin/rejentt-tui" --cli-binary "$extracted/bin/rejentt"
 "$python3_path" "$checkout/scripts/smoke-installed-prefix.py" \
   "$extracted/bin/rejentt" "$extracted/bin/rejentt-tui" \
-  "$extracted/VERSION" --sandbox-runner "$extracted/bin/rejentt-sandbox-runner"
+  "$extracted/VERSION" --sandbox-runner "$extracted/bin/rejentt-sandbox-runner" \
+  --bubblewrap "$extracted/bin/rejentt-bwrap"
 printf 'Linux tar checksum, notices, source checkout and extracted CLI/TUI verified: %s\n' "$revision"

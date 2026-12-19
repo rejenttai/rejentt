@@ -100,6 +100,20 @@ jobs:
       - name: Test Rust targets
         if: runner.os != 'Windows'
         run: cargo test --all-targets --locked
+      - name: Build and pin the bundled Bubblewrap helper
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev
+          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+      - name: Check the non-Linux Bubblewrap package target
+        if: runner.os != 'Linux'
+        run: cargo check --locked -p rejentt-bwrap --bin rejentt-bwrap
       # Run real native sandbox checks before optional frontend and package smoke tests.
       # A TUI packaging failure must not turn these required confinement checks into skips.
       - name: Verify native macOS Seatbelt filesystem and network boundaries
@@ -120,6 +134,7 @@ jobs:
         timeout-minutes: 3
         env:
           REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
           cargo test --locked --lib
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
@@ -129,6 +144,7 @@ jobs:
         timeout-minutes: 3
         env:
           REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
           cargo test --locked --lib
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
@@ -224,7 +240,38 @@ jobs:
           python3 -B scripts/smoke-tui-pty.py "$test_binary" --local-model-pilot-only
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         if: runner.os != 'Windows'
-        run: cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo build --locked --release -p rejentt-bwrap --bin rejentt-bwrap
+            bwrap_digest=$(sha256sum target/release/rejentt-bwrap | cut -d' ' -f1)
+            printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+            REJENTT_BWRAP_SHA256="$bwrap_digest" cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
+          else
+            cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
+          fi
+      - name: Verify release-profile bundled Bubblewrap filesystem boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+        run: >-
+          cargo test --release --locked --lib
+          tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
+          -- --ignored --exact --show-output
+      - name: Verify release-profile bundled Bubblewrap network boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        run: >-
+          cargo test --release --locked --lib
+          tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
+          -- --ignored --exact --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
         run: bash scripts/smoke-linux-binary-bundle.sh target/release

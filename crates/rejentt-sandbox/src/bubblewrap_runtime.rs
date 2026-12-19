@@ -1,21 +1,28 @@
-//! Trusted system Bubblewrap selection for the Linux backend.
+//! Bubblewrap selection for the Linux backend.
 //!
 //! The executable lookup and replacement checks are adapted from OpenAI Codex
 //! `codex-rs/sandboxing/src/bwrap.rs` at commit
 //! `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). This Rejentt port
-//! keeps the fixed profile and rejects candidates the current user can replace.
-//! Modified for Rejentt by separating helper selection from Codex permission
-//! types and failing closed when no trusted system helper is available.
+//! keeps the fixed profile, selects trusted system helpers first, and can launch the separately
+//! packaged Codex-derived helper from a sealed memfd after checking its build-time SHA-256 pin.
+//! Modified for Rejentt by separating helper selection from Codex permission types and preserving
+//! fail-closed startup behavior.
 
+use sha2::{Digest, Sha256};
 use std::ffi::CString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const BWRAP_PROGRAM: &str = "bwrap";
+const BUNDLED_BWRAP_PROGRAM: &str = "rejentt-bwrap";
 const SYSTEM_PATHS: &[&str] = &["/usr/bin", "/bin"];
+const MAX_BUNDLED_BWRAP_BYTES: u64 = 8 * 1024 * 1024;
 const GENERAL_EXEC_BWRAP_FLAGS: &[&str] = &[
     "--as-pid-1",
     "--unshare-user",
@@ -29,32 +36,180 @@ const GENERAL_EXEC_BWRAP_FLAGS: &[&str] = &[
     "--json-status-fd",
 ];
 
-pub(super) fn resolve_system_bubblewrap() -> io::Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
-    find_trusted_executable(BWRAP_PROGRAM, system_search_paths(), &cwd).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no trusted Bubblewrap executable was found on PATH or in system paths",
-        )
-    })
+#[derive(Debug)]
+pub(super) struct ResolvedBubblewrap {
+    pub(super) program: PathBuf,
+    pub(super) pinned_file: Option<File>,
 }
 
-/// Select a trusted system helper only when it implements the command semantics required by
-/// Codex's pinned Linux launcher. The legacy fixed profiles retain their existing resolver.
-pub(super) fn resolve_general_exec_bubblewrap() -> io::Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
-    for search_path in system_search_paths() {
-        let Some(candidate) = find_trusted_executable(BWRAP_PROGRAM, [search_path], &cwd) else {
-            continue;
-        };
-        if system_bubblewrap_supports_general_exec(&candidate) {
-            return Ok(candidate);
+/// Select one trusted compatible helper for every Linux sandbox entry point. This follows the
+/// pinned Codex system-first, bundled-second order and never returns an unconfined alternative.
+pub(super) fn resolve_compatible_bubblewrap() -> io::Result<ResolvedBubblewrap> {
+    if std::env::var_os("REJENTT_FORCE_BUNDLED_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        let cwd = std::env::current_dir()?;
+        for search_path in system_search_paths() {
+            let Some(candidate) = find_trusted_executable(BWRAP_PROGRAM, [search_path], &cwd)
+            else {
+                continue;
+            };
+            if system_bubblewrap_supports_general_exec(&candidate) {
+                return Ok(ResolvedBubblewrap {
+                    program: candidate,
+                    pinned_file: None,
+                });
+            }
         }
     }
+
+    if let Some((file, path)) = open_bundled_bubblewrap()? {
+        let pinned_file = seal_bundled_bubblewrap(&file, &path)?;
+        let program = PathBuf::from(format!("/proc/self/fd/{}", pinned_file.as_raw_fd()));
+        return Ok(ResolvedBubblewrap {
+            program,
+            pinned_file: Some(pinned_file),
+        });
+    }
+
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "no trusted system Bubblewrap with PID 1 and descriptor-mount support was found",
+        "no compatible trusted system Bubblewrap or verified Rejentt Bubblewrap helper was found",
     ))
+}
+
+fn open_bundled_bubblewrap() -> io::Result<Option<(File, PathBuf)>> {
+    let executable = std::env::current_exe()?;
+    let Some(directory) = executable.parent() else {
+        return Ok(None);
+    };
+    let mut candidates = vec![directory.join(BUNDLED_BWRAP_PROGRAM)];
+    if directory.file_name().is_some_and(|name| name == "deps") {
+        if let Some(target_directory) = directory.parent() {
+            candidates.push(target_directory.join(BUNDLED_BWRAP_PROGRAM));
+        }
+    }
+
+    for candidate in candidates {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.len() > MAX_BUNDLED_BWRAP_BYTES
+            || metadata.permissions().mode() & 0o111 == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bundled Bubblewrap is not a bounded executable file",
+            ));
+        }
+        let mut magic = [0; 4];
+        let mut check = file.try_clone()?;
+        check.read_exact(&mut magic)?;
+        if magic != *b"\x7fELF" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bundled Bubblewrap is not an ELF executable",
+            ));
+        }
+        return Ok(Some((file, candidate)));
+    }
+    Ok(None)
+}
+
+fn seal_bundled_bubblewrap(source: &File, path: &Path) -> io::Result<File> {
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+
+    let expected = expected_bubblewrap_sha256().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bundled Bubblewrap has no build-time SHA-256 pin",
+        )
+    })?;
+    let size = source.metadata()?.len();
+    if size > MAX_BUNDLED_BWRAP_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundled Bubblewrap exceeds 8 MiB",
+        ));
+    }
+
+    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+    let image_fd = match memfd_create("rejentt-bwrap", flags | MemfdFlags::EXEC) {
+        Err(rustix::io::Errno::INVAL) => memfd_create("rejentt-bwrap", flags),
+        result => result,
+    }
+    .map_err(io::Error::from)?;
+    let mut image = File::from(image_fd);
+    let source_path = format!("/proc/self/fd/{}", source.as_raw_fd());
+    let mut bounded_source = File::open(source_path)?.take(size);
+    let copied = io::copy(&mut bounded_source, &mut image)?;
+    if copied != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "bundled Bubblewrap changed while being copied",
+        ));
+    }
+    fcntl_add_seals(
+        &image,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )
+    .map_err(io::Error::from)?;
+    image.rewind()?;
+    verify_bubblewrap_sha256(&mut image, expected, path)?;
+
+    let readonly = File::open(format!("/proc/self/fd/{}", image.as_raw_fd()))?;
+    let raw = readonly.as_raw_fd();
+    if raw >= 3 {
+        return Ok(readonly);
+    }
+    // SAFETY: F_DUPFD_CLOEXEC duplicates the valid read-only memfd above standard descriptors.
+    let duplicate = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful fcntl returned a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(duplicate) })
+}
+
+fn expected_bubblewrap_sha256() -> Option<[u8; 32]> {
+    let raw = option_env!("REJENTT_BWRAP_SHA256")?;
+    if raw.len() != 64 {
+        panic!("REJENTT_BWRAP_SHA256 must contain exactly 64 hexadecimal characters");
+    }
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[index * 2..index * 2 + 2], 16)
+            .unwrap_or_else(|error| panic!("invalid REJENTT_BWRAP_SHA256: {error}"));
+    }
+    Some(digest)
+}
+
+fn verify_bubblewrap_sha256(file: &mut File, expected: [u8; 32], path: &Path) -> io::Result<()> {
+    file.rewind()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bundled Bubblewrap SHA-256 mismatch for {}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn system_search_paths() -> Vec<PathBuf> {
@@ -189,7 +344,9 @@ fn access_with_effective_ids(path: &Path, mode: libc::c_int) -> io::Result<bool>
 
 #[cfg(test)]
 mod tests {
-    use super::{find_trusted_executable, system_bubblewrap_supports_general_exec};
+    use super::{
+        find_trusted_executable, system_bubblewrap_supports_general_exec, verify_bubblewrap_sha256,
+    };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -266,6 +423,29 @@ mod tests {
         )
         .unwrap();
         assert!(!system_bubblewrap_supports_general_exec(&executable));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_helper_digest_is_checked_before_it_can_be_pinned() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!("rejentt-bwrap-digest-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rejentt-bwrap");
+        let bytes = b"verified helper bytes";
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(bytes).unwrap();
+        let expected: [u8; 32] = Sha256::digest(bytes).into();
+
+        verify_bubblewrap_sha256(&mut file, expected, &path).expect("matching digest is accepted");
+        assert_eq!(
+            verify_bubblewrap_sha256(&mut file, [0; 32], &path)
+                .expect_err("tampered helper digest is rejected")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
