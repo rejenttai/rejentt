@@ -63,11 +63,12 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn direct_argv_relative_working_directory_keeps_host_current_directory_semantics() {
+fn direct_argv_relative_working_directory_resolves_from_the_task_workspace() {
     let _process_state = crate::test_support::CurrentDirGuard::hold();
     let workspace = tempfile::tempdir().expect("workspace fixture");
+    let workspace_path = std::fs::canonicalize(workspace.path()).expect("canonical workspace");
     let host_current_directory = std::env::current_dir().expect("host current directory");
-    assert_ne!(workspace.path(), host_current_directory);
+    assert_ne!(workspace_path, host_current_directory);
     let mut session =
         super::TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
     let task_id = session.create_task("relative host cwd").id();
@@ -91,10 +92,7 @@ fn direct_argv_relative_working_directory_keeps_host_current_directory_semantics
         .expect("host process dispatch");
 
     assert_eq!(result.outcome, crate::ProcessOutcome::Exited(0));
-    assert_eq!(
-        result.stdout.trim(),
-        host_current_directory.to_string_lossy()
-    );
+    assert_eq!(result.stdout.trim(), workspace_path.to_string_lossy());
 }
 
 #[test]

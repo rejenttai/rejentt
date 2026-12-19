@@ -434,7 +434,8 @@ pub(crate) fn is_shell_executable(exe: &str) -> bool {
 /// Return true only when the shell invocation was lowered by the strict literal parser.
 /// CMD's dangerous-command detector is intentionally a heuristic, not a proof of safety, so CMD
 /// command bodies remain unclassified until a complete literal lowering is available.
-pub(crate) fn shell_invocation_is_fully_classifiable(command: &[String]) -> bool {
+#[cfg(test)]
+fn shell_invocation_is_fully_classifiable(command: &[String]) -> bool {
     shell_invocation_commands(command).is_some()
 }
 

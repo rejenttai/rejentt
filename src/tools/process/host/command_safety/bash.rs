@@ -148,6 +148,58 @@ pub(crate) fn parse_shell_lc_literal_commands(command: &[String]) -> Option<Vec<
     Some(commands)
 }
 
+/// Extract literal command words from shell control syntax while separately noting dynamic
+/// command names and arguments. Dynamic data passed to an ordinary command is not itself a
+/// command classification failure; callers decide whether a particular executable needs literal
+/// arguments for safe classification.
+pub(crate) fn parse_shell_lc_commands_for_safety(
+    command: &[String],
+) -> Option<(Vec<(Vec<String>, bool)>, bool)> {
+    let (_, script) = extract_bash_command(command)?;
+    let tree = try_parse_shell(script)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+
+    let mut commands = Vec::new();
+    let mut dynamic_command_name = false;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "command" {
+            let mut cursor = node.walk();
+            let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+            if let Some(command_name_index) = children
+                .iter()
+                .position(|child| child.kind() == "command_name")
+            {
+                let Some(command_name) = children[command_name_index].named_child(0) else {
+                    return None;
+                };
+                let Some(command_name) = parse_literal_shell_word(command_name, script) else {
+                    dynamic_command_name = true;
+                    continue;
+                };
+                let mut argv = vec![command_name];
+                let mut dynamic_arguments = false;
+                for child in children.iter().skip(command_name_index + 1) {
+                    if let Some(argument) = parse_literal_shell_word(*child, script) {
+                        argv.push(argument);
+                    } else {
+                        dynamic_arguments = true;
+                    }
+                }
+                commands.push((argv, dynamic_arguments));
+            }
+        }
+
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+
+    Some((commands, dynamic_command_name))
+}
+
 fn parse_plain_command_from_node(cmd: tree_sitter::Node, src: &str) -> Option<Vec<String>> {
     if cmd.kind() != "command" {
         return None;

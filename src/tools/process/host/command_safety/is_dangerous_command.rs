@@ -127,10 +127,31 @@ fn command_is_unclassified(
 
     let lowered = match platform {
         DangerousCommandPlatform::Posix if super::super::shell::is_posix_shell(&command[0]) => {
-            let Some(commands) = parse_shell_lc_plain_commands(command) else {
-                return true;
-            };
-            commands
+            if let Some(commands) = parse_shell_lc_plain_commands(command) {
+                commands
+            } else {
+                let Some((commands, dynamic_command_name)) =
+                    super::bash::parse_shell_lc_commands_for_safety(command)
+                else {
+                    return true;
+                };
+                if dynamic_command_name {
+                    return true;
+                }
+                for (command, dynamic_arguments) in commands {
+                    if dynamic_arguments
+                        && command.first().is_some_and(|executable| {
+                            shell_command_needs_literal_arguments(executable, platform)
+                        })
+                    {
+                        return true;
+                    }
+                    if command_is_unclassified(&command, wrapper_depth + 1, platform) {
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
         DangerousCommandPlatform::Windows
             if windows_dangerous_commands::is_shell_executable(&executable) =>
@@ -146,6 +167,52 @@ fn command_is_unclassified(
     lowered
         .iter()
         .any(|command| command_is_unclassified(command, wrapper_depth + 1, platform))
+}
+
+fn shell_command_needs_literal_arguments(
+    executable: &str,
+    platform: DangerousCommandPlatform,
+) -> bool {
+    let Some(executable) = executable_name_lookup_key(executable, platform) else {
+        return true;
+    };
+    match platform {
+        DangerousCommandPlatform::Posix => matches!(
+            executable.as_str(),
+            "rm" | "sudo"
+                | "doas"
+                | "su"
+                | "env"
+                | "trap"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "fish"
+                | "ksh"
+                | "mksh"
+                | "csh"
+                | "tcsh"
+                | "eval"
+                | "exec"
+                | "command"
+                | "source"
+                | "xargs"
+                | "python"
+                | "python2"
+                | "python3"
+                | "perl"
+                | "ruby"
+                | "node"
+        ),
+        DangerousCommandPlatform::Windows => {
+            matches!(
+                executable.as_str(),
+                "cmd" | "powershell" | "pwsh" | "sudo" | "rm"
+            )
+        }
+    }
 }
 
 fn dangerous_command_match_with_depth(
@@ -447,6 +514,19 @@ mod tests {
         let env_option = vec_str(&["env", "-u", "PATH", "rm", "-rf", "/tmp/example"]);
         assert!(shell_invocation_is_unclassified(
             &env_option,
+            DangerousCommandPlatform::Posix
+        ));
+
+        let dynamic_rm_arguments = vec_str(&["bash", "-lc", "rm \"$targets\""]);
+        assert!(shell_invocation_is_unclassified(
+            &dynamic_rm_arguments,
+            DangerousCommandPlatform::Posix
+        ));
+
+        let literal_control_flow =
+            vec_str(&["sh", "-c", "sleep 30 & echo $! > '/tmp/child.pid'; wait"]);
+        assert!(!shell_invocation_is_unclassified(
+            &literal_control_flow,
             DangerousCommandPlatform::Posix
         ));
     }

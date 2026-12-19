@@ -546,11 +546,9 @@ impl NestedProcessGroup {
         #[cfg(target_os = "linux")]
         {
             let supervisor_pid = self.supervisor_pid.load(Ordering::SeqCst);
-            let (Ok(host_pid), Ok(supervisor_pid)) =
-                (i32::try_from(host_pid), i32::try_from(supervisor_pid))
-            else {
+            if host_pid <= 0 || supervisor_pid <= 0 {
                 return;
-            };
+            }
             let Ok(pidfd) = self.pidfd.lock() else {
                 return;
             };
