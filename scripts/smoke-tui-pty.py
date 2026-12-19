@@ -2446,7 +2446,7 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     if select.select([fixture.socket], [], [], 0.15)[0]:
                         raise RuntimeError("cancelling the model menu queued a request before submit")
                     os.write(master, b"X\r")
-                    fixture.step(1)
+                    fixture.step(1, expected_metadata_requests=1)
                     screen.wait_for(master, b" Rejentt: fixture completed", row=3)
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                     # The first reply replaced the welcome text. Switch without
