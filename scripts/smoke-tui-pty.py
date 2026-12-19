@@ -2616,7 +2616,11 @@ def exercise_first_connection(binary, cli, local):
                 if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original or any(workspace.iterdir()):
                     raise RuntimeError("connection changed the workspace or left the terminal active")
                 if case == "cancel":
-                    if set(root.iterdir()) != {workspace}:
+                    # Core retains the chat under the normal Rejentt state
+                    # directory even when setup is cancelled. Only that
+                    # session state and the selected workspace may exist;
+                    # connection settings must remain absent.
+                    if config.exists() or set(root.iterdir()) != {workspace, config.parent}:
                         raise RuntimeError("cancelling setup changed the isolated home")
                 elif marker in config.read_text(encoding="utf-8"):
                     raise RuntimeError("the saved default contained credential material")
