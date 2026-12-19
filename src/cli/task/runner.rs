@@ -106,13 +106,12 @@ where
                 "danger-full-access host execution is unavailable on this platform; no task was started",
             );
         }
-        if host.pinned_session.is_some() {
-            if host.workspace_reads_only || host.auto_workspace_build {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "danger-full-access conflicts with the pinned read-only workspace contract",
-                ));
-            }
+        if host.pinned_session.is_some() && (host.workspace_reads_only || host.auto_workspace_build)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "danger-full-access conflicts with the pinned read-only workspace contract",
+            ));
         }
     }
 
