@@ -1,7 +1,6 @@
 use anyhow::Result;
 use std::io::Write;
 
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::NetworkManagement::WindowsFirewall::INetFwPolicy2;
@@ -20,15 +19,19 @@ use windows::Win32::NetworkManagement::WindowsFirewall::NET_FW_RULE_DIRECTION;
 use windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2;
 use windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule;
 use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+#[cfg(test)]
 use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 use windows::Win32::System::Com::CoCreateInstance;
+#[cfg(test)]
 use windows::Win32::System::Com::CoInitializeEx;
+#[cfg(test)]
 use windows::Win32::System::Com::CoUninitialize;
 use windows::core::BSTR;
 use windows::core::Interface;
 
 use crate::SetupErrorCode;
 use crate::SetupFailure;
+use crate::firewall_com::FirewallComApartment;
 
 // This is the stable identifier we use to find/update the rule idempotently.
 // It intentionally does not change between installs.
@@ -60,34 +63,6 @@ struct BlockRuleSpec<'a> {
     remote_ports: Option<&'a str>,
 }
 
-// Firewall COM also supports the service's existing MTA. Balance only our own initialization.
-struct FirewallComApartment {
-    initialized: bool,
-}
-
-impl FirewallComApartment {
-    fn initialize() -> Result<Self> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-            return Err(anyhow::Error::new(SetupFailure::new(
-                SetupErrorCode::HelperFirewallComInitFailed,
-                format!("CoInitializeEx failed: {hr:?}"),
-            )));
-        }
-        Ok(Self {
-            initialized: hr.is_ok(),
-        })
-    }
-}
-
-impl Drop for FirewallComApartment {
-    fn drop(&mut self) {
-        if self.initialized {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 pub fn ensure_offline_proxy_allowlist(
     offline_sid: &str,
     blocked_tcp: Option<&[(u16, u16)]>,
@@ -95,7 +70,12 @@ pub fn ensure_offline_proxy_allowlist(
 ) -> Result<()> {
     let local_user_spec = format!("O:LSD:(A;;CC;;;{offline_sid})");
 
-    let _apartment = FirewallComApartment::initialize()?;
+    let _apartment = FirewallComApartment::initialize().map_err(|error| {
+        anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperFirewallComInitFailed,
+            format!("CoInitializeEx failed: {error:?}"),
+        ))
+    })?;
 
     unsafe {
         (|| -> Result<()> {
@@ -183,7 +163,12 @@ pub fn ensure_offline_proxy_allowlist(
 pub fn ensure_offline_network_blocks(offline_sid: &str, log: &mut dyn Write) -> Result<()> {
     let local_user_spec = format!("O:LSD:(A;;CC;;;{offline_sid})");
 
-    let _apartment = FirewallComApartment::initialize()?;
+    let _apartment = FirewallComApartment::initialize().map_err(|error| {
+        anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperFirewallComInitFailed,
+            format!("CoInitializeEx failed: {error:?}"),
+        ))
+    })?;
 
     unsafe {
         (|| -> Result<()> {

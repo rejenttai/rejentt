@@ -1,5 +1,6 @@
 //! Removes known sandbox firewall rules while preserving unrelated rules.
 
+use crate::firewall_com::FirewallComApartment;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -10,6 +11,8 @@ use windows::Win32::System::Com::CoCreateInstance;
 use windows::core::BSTR;
 
 pub(super) fn cleanup_firewall_rules() -> Result<()> {
+    let _apartment = FirewallComApartment::initialize()
+        .context("initialize firewall COM for sandbox uninstall")?;
     let policy: INetFwPolicy2 = unsafe {
         CoCreateInstance(&NetFwPolicy2, /*punkouter*/ None, CLSCTX_INPROC_SERVER)
             .context("access firewall policy for sandbox uninstall")?

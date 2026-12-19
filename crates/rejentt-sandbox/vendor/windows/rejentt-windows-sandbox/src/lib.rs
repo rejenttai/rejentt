@@ -84,6 +84,8 @@ mod env;
 #[cfg(target_os = "windows")]
 mod file_write;
 #[cfg(target_os = "windows")]
+mod firewall_com;
+#[cfg(target_os = "windows")]
 mod framed_io;
 #[cfg(target_os = "windows")]
 mod helper_materialization;

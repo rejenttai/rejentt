@@ -11,10 +11,9 @@ This source snapshot comes from OpenAI Codex commit
 - `LICENSE` from the Codex repository root
 
 The upstream code is Apache-2.0. The source and notices are retained as the
-basis for the independently maintained adaptation in this repository. This is
-a source snapshot, not an integrated or verified Rejentt Windows backend. This
-subtree does not include the Codex CLI or provider runtime. Rejentt must package
-any required sandbox helpers with its own distribution and request Windows
+basis for the independently maintained Rejentt adaptation in this repository.
+This subtree does not include the Codex CLI or provider runtime. Rejentt packages
+the required sandbox helpers with its own distribution and requests Windows
 setup elevation explicitly.
 
 Current source adaptations remove Codex telemetry initialization and emission,
@@ -40,15 +39,15 @@ license allowlist.
 The adapted Windows package is wired into `rejentt-sandbox` and Rejentt's shared
 `exec_command` process boundary. Product authorization gates the elevated runner
 launch; the backend returns bounded output, cancellation, timeout, and process
-tree cleanup evidence. The verified Windows portable ZIP smoke bundle includes
-the command runner and setup helper beside Rejentt binaries, with this
+tree cleanup evidence. The Windows portable ZIP smoke test is configured to
+include the command runner and setup helper beside Rejentt binaries, with this
 provenance and license notice retained in the archive.
 
-Windows native boundary verification runs only on a disposable Windows CI
-runner. The workflow launches real filesystem and restricted-network probes,
-then performs a second cleanup attempt even when the probe fails or is
-cancelled. Cleanup removes installation-owned capability grants from the null
-device, workspace test files, sandbox accounts, firewall rules, and WFP filters.
+Windows native boundary verification is configured to run only on a disposable
+Windows CI runner. The workflow launches real filesystem and restricted-network
+probes, then retries cleanup and checks for remaining installation-owned
+capability grants on the null device, workspace test files, sandbox accounts,
+firewall rules, and WFP filters, including after a failed or cancelled probe.
 Compilation and package smoke checks do not establish native confinement;
-check the exact-head CI result for the current evidence and any remaining
-platform or Codex-parity gaps.
+check the exact-head CI result for completed evidence and any remaining platform
+or Codex-parity gaps.

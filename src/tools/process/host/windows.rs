@@ -1224,8 +1224,46 @@ mod tests {
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
 
         if std::env::var("REJENTT_WINDOWS_SANDBOX_CLEANUP_ONLY").as_deref() == Ok("1") {
-            rejentt_sandbox::clean_up_windows_sandbox(Some(&sandbox_home), |_| {}, || Ok(()))
-                .expect("emergency cleanup of native Windows sandbox state");
+            let first_report = std::sync::Mutex::new(Vec::new());
+            let first_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
+                Some(&sandbox_home),
+                |message| {
+                    first_report
+                        .lock()
+                        .expect("cleanup report lock")
+                        .push(message.to_owned())
+                },
+                || Ok(()),
+            );
+            let first_report = first_report.into_inner().expect("cleanup report lock");
+            let retry_report = std::sync::Mutex::new(Vec::new());
+            let retry_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
+                Some(&sandbox_home),
+                |message| {
+                    retry_report
+                        .lock()
+                        .expect("cleanup retry report lock")
+                        .push(message.to_owned())
+                },
+                || Ok(()),
+            );
+            let retry_report = retry_report
+                .into_inner()
+                .expect("cleanup retry report lock");
+            assert!(
+                first_cleanup.is_ok(),
+                "emergency cleanup failed: {first_cleanup:?}; report={first_report:?}"
+            );
+            assert!(
+                retry_cleanup.is_ok(),
+                "emergency cleanup retry failed: {retry_cleanup:?}; report={retry_report:?}"
+            );
+            assert!(
+                !retry_report
+                    .iter()
+                    .any(|message| message == "removed null-device capability ACL"),
+                "first emergency cleanup left a null-device capability ACL behind: {retry_report:?}"
+            );
             std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
             return;
         }
@@ -1556,6 +1594,27 @@ mod tests {
                 "expected cleanup to revoke both read-only and workspace capability grants from the null device: {cleanup_report:?}"
             );
         }
+        let retry_report = std::sync::Mutex::new(Vec::new());
+        let retry_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
+            Some(&sandbox_home),
+            |message| {
+                retry_report
+                    .lock()
+                    .expect("cleanup retry report lock")
+                    .push(message.to_owned())
+            },
+            || Ok(()),
+        );
+        let retry_report = retry_report
+            .into_inner()
+            .expect("cleanup retry report lock");
+        retry_cleanup.expect("repeat Windows sandbox cleanup to verify ACL removal");
+        assert!(
+            !retry_report
+                .iter()
+                .any(|message| message == "removed null-device capability ACL"),
+            "first cleanup left a null-device capability ACL behind: {retry_report:?}"
+        );
         std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
         cases.expect("native Windows sandbox boundaries");
     }

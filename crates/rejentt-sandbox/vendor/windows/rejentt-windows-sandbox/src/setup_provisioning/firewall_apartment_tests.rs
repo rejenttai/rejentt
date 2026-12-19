@@ -2,9 +2,9 @@
 
 use super::CLSCTX_INPROC_SERVER;
 use super::CoCreateInstance;
-use super::FirewallComApartment;
 use super::INetFwPolicy2;
 use super::NetFwPolicy2;
+use crate::firewall_com::FirewallComApartment;
 use pretty_assertions::assert_eq;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;

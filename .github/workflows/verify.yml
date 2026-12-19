@@ -247,21 +247,27 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cleanupExit = $LASTEXITCODE
+          $failures = [System.Collections.Generic.List[string]]::new()
+          if ($cleanupExit -ne 0) { $failures.Add("Native cleanup retry test exited with code $cleanupExit") }
           $sandboxNames = @('RejenttSandboxOffline', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
           $remainingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
           $remainingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
-          if ($remainingAccounts.Count -or $remainingGroups.Count) { throw 'Rejentt sandbox principals remain after cleanup' }
+          if ($remainingAccounts.Count -or $remainingGroups.Count) { $failures.Add('Rejentt sandbox principals remain after cleanup') }
           $ruleNames = @('rejentt_sandbox_offline_block_outbound', 'rejentt_sandbox_offline_block_inbound', 'rejentt_sandbox_offline_block_loopback_tcp', 'rejentt_sandbox_offline_block_loopback_udp', 'rejentt_sandbox_offline_allow_loopback_proxy')
-          if (@(Get-NetFirewallRule -Name $ruleNames -ErrorAction SilentlyContinue).Count) { throw 'Rejentt sandbox firewall rules remain after cleanup' }
+          if (@(Get-NetFirewallRule -Name $ruleNames -ErrorAction SilentlyContinue).Count) { $failures.Add('Rejentt sandbox firewall rules remain after cleanup') }
           $wfpState = Join-Path $env:RUNNER_TEMP 'rejentt-native-wfp-after.xml'
-          netsh wfp show state "file=$wfpState" | Out-Null
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpState)) { throw 'Could not record post-test WFP state' }
-          if (Select-String -Path $wfpState -Pattern '38b3db00-6113-58e2-b9a3-8e8fdab10290|d038eaa4-02e0-5712-9919-e065604f99e2' -Quiet) {
-            throw 'Rejentt sandbox WFP state remains after cleanup'
+          try {
+            netsh wfp show state "file=$wfpState" | Out-Null
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpState)) { throw 'Could not record post-test WFP state' }
+            if (Select-String -Path $wfpState -Pattern '38b3db00-6113-58e2-b9a3-8e8fdab10290|d038eaa4-02e0-5712-9919-e065604f99e2' -Quiet) {
+              $failures.Add('Rejentt sandbox WFP state remains after cleanup')
+            }
+          } finally {
+            Remove-Item $wfpState -Force -ErrorAction SilentlyContinue
           }
-          Remove-Item $wfpState -Force
-          if (Test-Path $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT) { throw 'Native sandbox fixture directory remains after cleanup' }
+          if (Test-Path $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT) { $failures.Add('Native sandbox fixture directory remains after cleanup') }
+          if ($failures.Count) { throw ($failures -join '; ') }
           'Post-test Rejentt sandbox principals, firewall rules, WFP filters and fixture files were absent.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify explicit Full Access selection without a second console prompt
         if: runner.os == 'Windows'
