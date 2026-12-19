@@ -628,7 +628,6 @@ fn full_access_does_not_authorize_fixed_offline_cargo_execution() {
         &mut terminal_output,
         PTY_READ_TIMEOUT,
     );
-    drop(terminal);
     drop(master);
     terminal_output.extend(output_receiver.into_iter().flatten());
 

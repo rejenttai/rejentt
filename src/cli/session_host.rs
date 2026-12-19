@@ -1248,7 +1248,6 @@ fn run_session_message_turn_with_mode(
     } else {
         goal
     };
-    let full_access = sandbox_scope == TuiSandboxScope::DangerFullAccess;
     let args = session_turn_arguments_with_policy(route, goal, approval_mode, sandbox_scope);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
