@@ -1528,10 +1528,15 @@ mod tests {
             Ok(())
         })();
 
-        let mut cleanup_report = Vec::new();
+        let cleanup_report = std::sync::Mutex::new(Vec::new());
         let cleanup = rejentt_sandbox::clean_up_windows_sandbox(
             Some(&sandbox_home),
-            |message| cleanup_report.push(message.to_owned()),
+            |message| {
+                cleanup_report
+                    .lock()
+                    .expect("cleanup report lock")
+                    .push(message.to_owned())
+            },
             || Ok(()),
         );
         if let Some(value) = previous_xdg {
@@ -1540,6 +1545,7 @@ mod tests {
             std::env::remove_var("XDG_CONFIG_HOME");
         }
         cleanup.expect("remove temporary Windows sandbox accounts, filters, and ACL state");
+        let cleanup_report = cleanup_report.into_inner().expect("cleanup report lock");
         let removed_null_device_aces = cleanup_report
             .iter()
             .filter(|message| message.as_str() == "removed null-device capability ACL")
