@@ -2774,7 +2774,9 @@ def smoke_chat_reuses_core_conversation(binary):
                     screen.wait_for(
                         master, (" Rejentt: " + answer).encode(), row=prompt_row + 1
                     )
-                    screen.wait_for(master, b" [Succeeded]", row=prompt_row + 2)
+                    # The authoritative completion state is rendered in the
+                    # fixed composer status row, outside the scrolling transcript.
+                    screen.wait_for(master, b" succeeded", row=21)
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                 os.write(master, b"\x1b")
                 wait_for(master, b"\x1b[?1049l")
