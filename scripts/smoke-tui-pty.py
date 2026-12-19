@@ -2761,6 +2761,7 @@ def smoke_chat_reuses_core_conversation(binary):
                     os.write(master, goal.encode())
                     screen.wait_for(master, b"   " + goal.encode(), row=22)
                     os.write(master, b"\r")
+                    screen.wait_for(master, (" You: " + goal).encode(), row=2)
                     # The fixture counters are cumulative across both turns;
                     # the title request from the first turn remains counted.
                     provider.step(index, expected_metadata_requests=1)
@@ -2768,6 +2769,7 @@ def smoke_chat_reuses_core_conversation(binary):
                     # writes, so assert the rendered row instead of requiring
                     # the terminal byte stream to contain one contiguous span.
                     screen.wait_for(master, (" Rejentt: " + answer).encode(), row=3)
+                    screen.wait_for(master, b" [Succeeded]", row=4)
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                 os.write(master, b"\x1b")
                 wait_for(master, b"\x1b[?1049l")
