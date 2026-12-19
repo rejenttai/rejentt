@@ -13,7 +13,7 @@ impl FirewallComApartment {
     pub(crate) fn initialize() -> windows::core::Result<Self> {
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if result.is_err() && result != RPC_E_CHANGED_MODE {
-            return Err(result.unwrap_err());
+            return Err(windows::core::Error::from_hresult(result));
         }
         Ok(Self {
             initialized: result.is_ok(),
