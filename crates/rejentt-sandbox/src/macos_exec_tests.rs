@@ -58,7 +58,10 @@ fn workspace_write_profile_excludes_protected_metadata_entries_and_ancestors() {
     assert!(profile.contains("(require-not (literal (param \"PROTECTED_0\")))"));
     assert!(profile.contains("(require-not (subpath (param \"PROTECTED_0\")))"));
     assert!(profile.contains("(deny file-write-unlink (require-all (literal (param \"WORKSPACE\")) (vnode-type DIRECTORY)))"));
-    for (index, metadata) in [".git", ".agents", ".codex", ".aws"].iter().enumerate() {
+    for (index, metadata) in [".git", ".agents", ".codex", ".rejentt", ".aws"]
+        .iter()
+        .enumerate()
+    {
         assert!(arguments.iter().any(|argument| {
             argument == &OsString::from(format!("-DPROTECTED_{index}=/tmp/workspace/{metadata}"))
         }));

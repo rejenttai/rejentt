@@ -69,7 +69,7 @@ pub fn capture_workspace_protections(
     root: &File,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> io::Result<(Vec<LinuxExecReadOnlyPath>, bool)> {
-    const PROTECTED_NAMES: [&[u8]; 4] = [b".git", b".agents", b".codex", b".aws"];
+    const PROTECTED_NAMES: [&[u8]; 5] = [b".git", b".agents", b".codex", b".rejentt", b".aws"];
 
     let root_stamp = linux_exec_stamp(root)?;
     if root_stamp.kind() != FileType::Directory {
@@ -627,7 +627,14 @@ mod tests {
         let workspace = std::env::temp_dir().join(format!("rejentt-linux-exec-{}", Uuid::new_v4()));
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("linked-canary.txt"), b"canary").unwrap();
-        for path in [".git", ".agents", ".codex", ".aws", "module/.git"] {
+        for path in [
+            ".git",
+            ".agents",
+            ".codex",
+            ".rejentt",
+            ".aws",
+            "module/.git",
+        ] {
             fs::create_dir_all(workspace.join(path)).unwrap();
         }
         let read_only = build_linux_exec_command_with_path(
@@ -684,6 +691,7 @@ mod tests {
                     ".git",
                     ".agents",
                     ".codex",
+                    ".rejentt",
                     ".aws",
                     "module/.git",
                     "linked-canary.txt",

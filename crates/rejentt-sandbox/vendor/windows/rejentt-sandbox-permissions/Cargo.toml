@@ -1,0 +1,28 @@
+[package]
+name = "rejentt-sandbox-permissions"
+version = "0.0.0-dev.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+globset = "=0.4.22"
+rejentt-absolute-path = { path = "../rejentt-absolute-path" }
+rejentt-path-uri = { path = "../rejentt-path-uri" }
+schemars = "=0.8.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.157"
+strum_macros = "=0.28.0"
+tracing = "=0.1.44"
+ts-rs = "=11.1.0"
+wildmatch = "=2.6.1"
+
+[dev-dependencies]
+pretty_assertions = "=1.4.1"
+tempfile = "=3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

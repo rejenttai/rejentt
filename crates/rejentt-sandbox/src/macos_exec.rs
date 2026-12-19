@@ -14,7 +14,7 @@ const SEATBELT_BASE_POLICY: &str = include_str!("macos/seatbelt_base_policy.sbpl
 const SEATBELT_NETWORK_POLICY: &str = include_str!("macos/seatbelt_network_policy.sbpl");
 const SEATBELT_PLATFORM_DEFAULTS: &str =
     include_str!("macos/seatbelt_read_only_platform_defaults.sbpl");
-const PROTECTED_METADATA_NAMES: [&str; 4] = [".git", ".agents", ".codex", ".aws"];
+const PROTECTED_METADATA_NAMES: [&str; 5] = [".git", ".agents", ".codex", ".rejentt", ".aws"];
 const MAX_SEATBELT_PATH_BYTES: usize = 4096;
 
 /// Build arguments for the pinned Codex-style `/usr/bin/sandbox-exec -p` backend.

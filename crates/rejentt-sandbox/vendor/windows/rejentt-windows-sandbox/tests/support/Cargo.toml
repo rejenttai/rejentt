@@ -1,0 +1,13 @@
+[package]
+name = "rejentt-windows-sandbox-test-support"
+version = "0.0.0-dev.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+dirs = "=6.0.0"

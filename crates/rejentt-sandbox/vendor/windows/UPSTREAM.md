@@ -3,8 +3,11 @@
 This source snapshot comes from OpenAI Codex commit
 [`68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962):
 
-- `codex-windows-sandbox/` from `codex-rs/windows-sandbox-rs/`
+- `rejentt-windows-sandbox/` adapted from `codex-rs/windows-sandbox-rs/`
 - `codex-mxc-sandbox/` from `codex-rs/mxc-sandbox/`
+- `rejentt-absolute-path/`, `rejentt-model-facing-id/`, `rejentt-path-uri/`,
+  `rejentt-pty/`, and `rejentt-sandbox-permissions/` adapted from the
+  corresponding Codex utility crates
 - `LICENSE` from the Codex repository root
 
 The upstream code is Apache-2.0. The source and notices are retained as the
@@ -15,14 +18,22 @@ any required sandbox helpers with its own distribution and request Windows
 setup elevation explicitly.
 
 Current source adaptations remove Codex telemetry initialization and emission,
-and remove the telemetry-only `codex-utils-string` dependency from the Windows
-sandbox crate. Command-preview truncation remains local and respects UTF-8
-boundaries. The Codex protocol and process/PTY utility dependencies are still
-present in the imported source and have not yet been replaced by Rejentt-owned
-contracts. ACL parsing, provisioning metadata comparison, and the token test
-helper now use a checked ACL/ACE view that validates the returned ACE extent
-and embedded SID before typed reads or SID comparisons; malformed entries fail
+replace the Codex protocol types used by this crate with local sandbox contracts,
+and remove direct dependencies on Codex process and CLI crates. The PTY and
+permission utilities are locally named packages adapted from the pinned source.
+Product helper names, provisioning names, Windows account/group/service names,
+registry keys, named pipes, and stable WFP GUIDs use a separate Rejentt identity
+namespace. Workspace-write profiles also protect `.rejentt` while retaining the
+upstream `.codex` carveout. Runtime ACL refresh is limited to Rejentt runtime
+locations. ACL parsing, provisioning metadata comparison, and the token test
+helper use a checked ACL/ACE view that validates the returned ACE extent and
+embedded SID before typed reads or SID comparisons; malformed entries fail
 closed instead of being dereferenced unchecked.
+
+This Windows package is now a local library dependency of `rejentt-sandbox`,
+but it is not yet wired into the shared `exec_command` authorization and process
+supervision path. No Windows native boundary, lifecycle, package-install, or
+Codex parity claim has been verified on this source revision.
 
 The adaptation must preserve Rejentt's authorization and process contract,
 select only a verified native backend, and fail closed if provisioning or
