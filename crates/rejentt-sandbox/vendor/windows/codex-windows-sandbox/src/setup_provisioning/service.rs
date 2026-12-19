@@ -32,7 +32,6 @@ pub fn provision_sandbox_in_process(
         deny_write_paths: Vec::new(),
         proxy_ports: settings.proxy_ports,
         allow_local_binding: settings.allow_local_binding,
-        otel: codex_otel::global_statsig_metrics_settings(),
         real_user: real_user.to_string(),
         user_profile: None,
         allow_profile_listing: false,

@@ -455,7 +455,6 @@ pub use setup_error::extract_failure as extract_setup_failure;
 #[cfg(target_os = "windows")]
 pub use setup_error::read_setup_error_report;
 #[cfg(target_os = "windows")]
-pub use setup_error::sanitize_setup_metric_tag_value;
 #[cfg(target_os = "windows")]
 pub use setup_error::setup_error_path;
 #[cfg(target_os = "windows")]

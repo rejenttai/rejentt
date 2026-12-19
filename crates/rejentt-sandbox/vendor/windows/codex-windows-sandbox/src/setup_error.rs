@@ -1,6 +1,5 @@
 use anyhow::Context;
 use anyhow::Result;
-use codex_utils_string::sanitize_metric_tag_value;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fs;
@@ -9,8 +8,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 /// These represent the most common failures for the elevated sandbox setup.
-///
-/// Codes are used as metric tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupErrorCode {
@@ -140,10 +137,6 @@ impl SetupFailure {
     pub fn from_report(report: SetupErrorReport) -> Self {
         Self::new(report.code, report.message)
     }
-
-    pub fn metric_message(&self) -> String {
-        sanitize_setup_metric_tag_value(&self.message)
-    }
 }
 
 impl std::fmt::Display for SetupFailure {
@@ -195,101 +188,4 @@ pub fn read_setup_error_report(codex_home: &Path) -> Result<Option<SetupErrorRep
     let report = serde_json::from_slice::<SetupErrorReport>(&bytes)
         .with_context(|| format!("parse {}", path.display()))?;
     Ok(Some(report))
-}
-
-/// Sanitize a setup error message for use as a metric tag.
-pub fn sanitize_setup_metric_tag_value(value: &str) -> String {
-    sanitize_metric_tag_value(redact_home_paths(value).as_str())
-}
-
-fn redact_home_paths(value: &str) -> String {
-    let mut usernames: Vec<String> = Vec::new();
-    if let Ok(username) = std::env::var("USERNAME")
-        && !username.trim().is_empty()
-    {
-        usernames.push(username);
-    }
-    if let Ok(user) = std::env::var("USER")
-        && !user.trim().is_empty()
-        && !usernames.iter().any(|v| v.eq_ignore_ascii_case(&user))
-    {
-        usernames.push(user);
-    }
-
-    redact_username_segments(value, &usernames)
-}
-
-fn redact_username_segments(value: &str, usernames: &[String]) -> String {
-    if usernames.is_empty() {
-        return value.to_string();
-    }
-
-    let mut segments: Vec<String> = Vec::new();
-    let mut separators: Vec<char> = Vec::new();
-    let mut current = String::new();
-
-    for ch in value.chars() {
-        if ch == '\\' || ch == '/' {
-            segments.push(std::mem::take(&mut current));
-            separators.push(ch);
-        } else {
-            current.push(ch);
-        }
-    }
-    segments.push(current);
-
-    for segment in &mut segments {
-        let matches = if cfg!(windows) {
-            usernames
-                .iter()
-                .any(|name| segment.eq_ignore_ascii_case(name))
-        } else {
-            usernames.iter().any(|name| segment == name)
-        };
-        if matches {
-            *segment = "<user>".to_string();
-        }
-    }
-
-    let mut out = String::new();
-    for (idx, segment) in segments.iter().enumerate() {
-        out.push_str(segment);
-        if let Some(sep) = separators.get(idx) {
-            out.push(*sep);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::redact_username_segments;
-    use pretty_assertions::assert_eq;
-
-    #[test]
-    fn sanitize_tag_value_redacts_username_segments() {
-        let usernames = vec!["Alice".to_string(), "Bob".to_string()];
-        let msg = "failed to write C:\\Users\\Alice\\file.txt; fallback D:\\Profiles\\Bob\\x";
-        let redacted = redact_username_segments(msg, &usernames);
-        assert_eq!(
-            redacted,
-            "failed to write C:\\Users\\<user>\\file.txt; fallback D:\\Profiles\\<user>\\x"
-        );
-    }
-
-    #[test]
-    fn sanitize_tag_value_leaves_unknown_segments() {
-        let usernames = vec!["Alice".to_string()];
-        let msg = "failed to write E:\\data\\file.txt";
-        let redacted = redact_username_segments(msg, &usernames);
-        assert_eq!(redacted, msg);
-    }
-
-    #[test]
-    fn sanitize_tag_value_redacts_multiple_occurrences() {
-        let usernames = vec!["Alice".to_string()];
-        let msg = "C:\\Users\\Alice\\a and C:\\Users\\Alice\\b";
-        let redacted = redact_username_segments(msg, &usernames);
-        assert_eq!(redacted, "C:\\Users\\<user>\\a and C:\\Users\\<user>\\b");
-    }
 }

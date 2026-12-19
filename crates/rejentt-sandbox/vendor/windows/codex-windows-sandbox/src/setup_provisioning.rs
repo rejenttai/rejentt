@@ -49,7 +49,6 @@ use anyhow::Context;
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use codex_otel::StatsigMetricsSettings;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -128,8 +127,6 @@ struct Payload {
     proxy_ports: Vec<u16>,
     #[serde(default)]
     allow_local_binding: bool,
-    #[serde(default)]
-    otel: Option<StatsigMetricsSettings>,
     real_user: String,
     #[serde(default)]
     user_profile: Option<PathBuf>,
@@ -859,7 +856,6 @@ fn configure_offline_sandbox_network(
     install_wfp_filters(
         &payload.offline_username,
         blocked_tcp.as_deref(),
-        payload.otel.as_ref(),
         |message| {
             let _ = log_line(log, message);
         },
@@ -1332,7 +1328,6 @@ mod tests {
     use crate::path_mask_allows;
     use crate::path_write_aces_need_refresh;
     use crate::workspace_write_cap_sid_for_root;
-    use codex_otel::StatsigMetricsSettings;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use std::fs;
@@ -1352,13 +1347,6 @@ mod tests {
             "proxy_ports": [],
             "real_user": "User",
         })
-    }
-
-    #[test]
-    fn payload_defaults_otel_absent() {
-        let payload: Payload = serde_json::from_value(payload_json()).expect("payload");
-
-        assert_eq!(payload.otel, None);
     }
 
     #[test]
@@ -1392,22 +1380,6 @@ mod tests {
         let payload: Payload = serde_json::from_value(payload).expect("payload");
 
         assert_eq!(payload.mode, super::SetupMode::InteractiveProvision);
-    }
-
-    #[test]
-    fn payload_accepts_otel_settings() {
-        let mut payload = payload_json();
-        payload["otel"] = json!({
-            "environment": "prod",
-        });
-        let payload: Payload = serde_json::from_value(payload).expect("payload");
-
-        assert_eq!(
-            payload.otel,
-            Some(StatsigMetricsSettings {
-                environment: "prod".to_string(),
-            })
-        );
     }
 
     #[test]
