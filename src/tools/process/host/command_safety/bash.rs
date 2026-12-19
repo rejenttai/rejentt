@@ -148,13 +148,23 @@ pub(crate) fn parse_shell_lc_literal_commands(command: &[String]) -> Option<Vec<
     Some(commands)
 }
 
+pub(crate) struct ShellCommandAnalysis {
+    pub(crate) commands: Vec<LiteralShellCommand>,
+    pub(crate) has_dynamic_command_name: bool,
+}
+
+pub(crate) struct LiteralShellCommand {
+    pub(crate) argv: Vec<String>,
+    pub(crate) has_dynamic_arguments: bool,
+}
+
 /// Extract literal command words from shell control syntax while separately noting dynamic
 /// command names and arguments. Dynamic data passed to an ordinary command is not itself a
 /// command classification failure; callers decide whether a particular executable needs literal
 /// arguments for safe classification.
 pub(crate) fn parse_shell_lc_commands_for_safety(
     command: &[String],
-) -> Option<(Vec<(Vec<String>, bool)>, bool)> {
+) -> Option<ShellCommandAnalysis> {
     let (_, script) = extract_bash_command(command)?;
     let tree = try_parse_shell(script)?;
     let root = tree.root_node();
@@ -173,9 +183,7 @@ pub(crate) fn parse_shell_lc_commands_for_safety(
                 .iter()
                 .position(|child| child.kind() == "command_name")
             {
-                let Some(command_name) = children[command_name_index].named_child(0) else {
-                    return None;
-                };
+                let command_name = children[command_name_index].named_child(0)?;
                 let Some(command_name) = parse_literal_shell_word(command_name, script) else {
                     dynamic_command_name = true;
                     continue;
@@ -189,7 +197,10 @@ pub(crate) fn parse_shell_lc_commands_for_safety(
                         dynamic_arguments = true;
                     }
                 }
-                commands.push((argv, dynamic_arguments));
+                commands.push(LiteralShellCommand {
+                    argv,
+                    has_dynamic_arguments: dynamic_arguments,
+                });
             }
         }
 
@@ -197,7 +208,10 @@ pub(crate) fn parse_shell_lc_commands_for_safety(
         stack.extend(node.named_children(&mut cursor));
     }
 
-    Some((commands, dynamic_command_name))
+    Some(ShellCommandAnalysis {
+        commands,
+        has_dynamic_command_name: dynamic_command_name,
+    })
 }
 
 fn parse_plain_command_from_node(cmd: tree_sitter::Node, src: &str) -> Option<Vec<String>> {

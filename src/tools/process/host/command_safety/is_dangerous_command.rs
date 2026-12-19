@@ -130,23 +130,22 @@ fn command_is_unclassified(
             if let Some(commands) = parse_shell_lc_plain_commands(command) {
                 commands
             } else {
-                let Some((commands, dynamic_command_name)) =
-                    super::bash::parse_shell_lc_commands_for_safety(command)
+                let Some(analysis) = super::bash::parse_shell_lc_commands_for_safety(command)
                 else {
                     return true;
                 };
-                if dynamic_command_name {
+                if analysis.has_dynamic_command_name {
                     return true;
                 }
-                for (command, dynamic_arguments) in commands {
-                    if dynamic_arguments
-                        && command.first().is_some_and(|executable| {
+                for command in analysis.commands {
+                    if command.has_dynamic_arguments
+                        && command.argv.first().is_some_and(|executable| {
                             shell_command_needs_literal_arguments(executable, platform)
                         })
                     {
                         return true;
                     }
-                    if command_is_unclassified(&command, wrapper_depth + 1, platform) {
+                    if command_is_unclassified(&command.argv, wrapper_depth + 1, platform) {
                         return true;
                     }
                 }

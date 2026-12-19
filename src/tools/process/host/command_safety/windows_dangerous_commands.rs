@@ -440,9 +440,7 @@ fn shell_invocation_is_fully_classifiable(command: &[String]) -> bool {
 }
 
 pub(crate) fn shell_invocation_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
-    let Some((executable, arguments)) = command.split_first() else {
-        return None;
-    };
+    let (executable, arguments) = command.split_first()?;
     if is_powershell_executable(executable) {
         let parsed = parse_powershell_invocation(arguments)?;
         let script = parsed.script?;
