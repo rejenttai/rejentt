@@ -672,7 +672,7 @@ fn prepend_x86_64_abi_guard(program: &mut BpfProgram) -> io::Result<()> {
 mod tests {
     use super::{
         compile_general_exec_filter, compile_managed_connect_broker_program, compile_program,
-        serialize_program,
+        serialize_program, SOCKET_BASE_TYPE_MASK,
     };
     use crate::SyscallRequirement;
     use seccompiler::sock_filter;
