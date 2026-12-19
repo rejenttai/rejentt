@@ -1,0 +1,122 @@
+name: OpenTUI no-video qualification
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.github/workflows/opentui-no-video-qualification.yml'
+      - 'scripts/qualify-opentui-no-video.py'
+      - 'scripts/opentui_elf_link_evidence.py'
+      - 'scripts/tests/test_opentui_elf_link_evidence.py'
+      - 'scripts/tests/test_opentui_darwin_link_evidence.py'
+      - 'scripts/opentui_msvc_link_evidence.py'
+      - 'scripts/tests/test_opentui_msvc_link_evidence.py'
+      - 'scripts/smoke-opentui-entrypoint.py'
+      - 'scripts/tests/test_qualify_opentui_no_video.py'
+      - 'scripts/tests/test_stage_native_candidate.py'
+      - 'scripts/tests/test_opentui_terminal_supervisor.py'
+      - 'scripts/stage_native_candidate.py'
+      - 'scripts/opentui_no_video_notices.py'
+      - 'scripts/tests/test_opentui_no_video_notices.py'
+      - 'scripts/build-opentui-*'
+      - 'scripts/smoke-*bundle*'
+      - 'scripts/install-*-local*'
+      - 'scripts/opentui_notices.py'
+      - 'scripts/portable_zip_verifier.py'
+      - 'scripts/verify-local-linux-bundle.py'
+      - 'examples/opentui-shell/**'
+      - 'vendor/opentui-no-video-0.9.19/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opentui-no-video-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native-candidate:
+    # Evidence only. Do not publish a distribution or replace existing CI gates.
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install the Product MSRV
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Test the qualification helpers
+        shell: bash
+        run: |
+          set -e
+          python -m unittest discover -s scripts/tests -p test_qualify_opentui_no_video.py
+          python -m unittest discover -s scripts/tests -p test_stage_native_candidate.py
+          python -m unittest discover -s scripts/tests -p test_opentui_no_video_notices.py
+      - name: Test GNU linker attribution against real objects
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s scripts/tests -p test_opentui_elf_link_evidence.py
+      - name: Test Darwin linker attribution against real objects
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          for tool in cc c++ ar nm; do command -v "$tool" >/dev/null; done
+          python3 -m unittest discover -s scripts/tests -p test_opentui_darwin_link_evidence.py -v
+      - name: Verify Unix PTY restoration controls
+        if: runner.os != 'Windows'
+        run: python -m unittest discover -s scripts/tests -p test_opentui_terminal_supervisor.py
+      - name: Test bounded Windows linkage diagnostics
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s scripts/tests -p test_opentui_msvc_link_evidence.py -v
+      - name: Add Windows LLVM inspection tools
+        if: runner.os == 'Windows'
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          foreach ($tool in @('llvm-nm.exe', 'llvm-objdump.exe')) {
+            if (-not (Test-Path (Join-Path $llvm $tool))) { throw "Missing LLVM host tool: $tool" }
+          }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build and exercise the installed Linux/macOS no-video bundle
+        if: runner.os != 'Windows'
+        env:
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha }}
+          RUSTUP_TOOLCHAIN: '1.89.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
+          bundle="$RUNNER_TEMP/opentui-no-video-bundle"
+          export REJENTT_OPENTUI_LINK_EVIDENCE="$RUNNER_TEMP/opentui-link-evidence.json"
+          bash scripts/build-opentui-bundle.sh "$bundle" debug
+          cat "$REJENTT_OPENTUI_LINK_EVIDENCE"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            GITHUB_SHA="$REHEARSAL_SOURCE" REJENTT_SMOKE_INSTALL_LOCAL_PREFIX=1 bash scripts/smoke-linux-binary-bundle.sh "$bundle"
+          else
+            GITHUB_SHA="$REHEARSAL_SOURCE" python -u scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" \
+              --opentui-notices "$bundle/notices/opentui" --native-pty
+          fi
+      - name: Build and exercise the installed Windows no-video preview
+        if: runner.os == 'Windows'
+        env:
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ((git rev-parse --verify HEAD) -ne $env:REHEARSAL_SOURCE) { throw "Wrong Product revision" }
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-no-video-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-no-video-target'
+          $env:REJENTT_OPENTUI_LINK_EVIDENCE = Join-Path $env:RUNNER_TEMP 'opentui-link-evidence.json'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          Get-Content -LiteralPath $env:REJENTT_OPENTUI_LINK_EVIDENCE
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          $env:GITHUB_SHA = $env:REHEARSAL_SOURCE
+          python -u scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" `
+            --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable `
+            --windows-opentui-preview --windows-keyboard-probe "$probe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

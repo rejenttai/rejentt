@@ -753,7 +753,7 @@ normal report may be absent even if a pause checkpoint was saved. Check the task
 state or checkpoint before repeating work. On Linux and macOS the
 recorded viewer (`rejentt-tui`) can inspect the validated prefix of a truncated
 capture with `--recover-incomplete-tail`, without inferring an outcome. See
-`docs/tui-spike.md` in the product repository for build and usage instructions.
+[the OpenTUI guide](opentui-cutover.md) for build and usage instructions.
 
 For controlled evaluations, pass `--repository-context-json PATH` with a JSON file written by `rejentt context`. Rejentt adds it as a separate, untrusted advisory block without changing the task goal. It accepts context objects containing a `snippets` or `modules` array, caps the declared context at 4 KiB and the encoded JSON at 8 KiB, and supports OpenAI-compatible providers. The file's context is sent with the task request. This option cannot be combined with checkpoint or resume options.
 

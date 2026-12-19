@@ -54,6 +54,24 @@ class PortableZipVerificationTest(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertFalse(result.stdout)
 
+    def test_native_macos_notices_require_the_complete_layout(self):
+        members = self.members("macos")
+        del members["notices/crossterm/LICENSE"]
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            from opentui_notices import NATIVE_NOTICE_FILES
+        finally:
+            sys.path.pop(0)
+        members.update(dict.fromkeys(NATIVE_NOTICE_FILES, b"fixture"))
+        self.write_zip(members)
+        result = self.verify("macos")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_zip(members | {"notices/crossterm/LICENSE": b"mixed"})
+        self.assertNotEqual(self.verify("macos").returncode, 0)
+        del members["notices/opentui/LICENSE"]
+        self.write_zip(members)
+        self.assertNotEqual(self.verify("macos").returncode, 0)
+
     def test_each_layout_checks_but_does_not_extract_or_execute(self):
         for target in ("macos", "windows"):
             with self.subTest(target=target):

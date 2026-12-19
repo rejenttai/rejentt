@@ -6,20 +6,29 @@ rust-version = "1.89"
 license = "Apache-2.0"
 publish = false
 
-# Isolated renderer qualification executable, not a shipped Rejentt binary.
-# Keep the existing workspace, lockfile and default installation untouched.
+# Isolate the native renderer and static library from headless CLI builds.
+# The normal OpenTUI bundle installs this executable as rejentt-tui.
 [workspace]
 resolver = "2"
 
 [features]
-runtime-host = ["dep:rejentt", "dep:time"]
+runtime-host = ["dep:rejentt", "dep:time", "dep:crossterm"]
 
 [dependencies]
-opentui = "=0.9.18"
+opentui = { package = "rejentt-opentui-no-video", path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }
 time = { version = "=0.3.55", features = ["local-offset"], optional = true }
-# Reuse the existing authorized frontend host. The old renderer is not
-# launched. This remains an isolated, opt-in qualification executable.
-rejentt = { path = "../..", features = ["tui"], optional = true }
+# Reuse the existing authorized frontend host without the compatibility renderer.
+rejentt = { path = "../..", version = ">=0.0.0-dev.1", features = ["interactive-host"], optional = true }
 
-[patch.crates-io]
-crossterm = { path = "../../vendor/crossterm-0.29.0" }
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3.27"
+
+# Windows uses the same verified event decoder as the outgoing native TUI.
+# No Ratatui or secondary renderer is linked.
+[target.'cfg(windows)'.dependencies]
+crossterm = { version = "=0.29.0", path = "../../vendor/crossterm-0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"], optional = true }
+
+[[example]]
+name = "tui_windows_key_probe"
+required-features = ["runtime-host"]

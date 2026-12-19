@@ -1,6 +1,33 @@
 use std::io::{self, IsTerminal};
 
 fn main() {
+    #[cfg(all(
+        feature = "opentui-launcher",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let viewer = args
+            .first()
+            .is_some_and(|arg| arg == "--inspect-checkpoint")
+            || (args.first().is_some_and(|arg| arg == "--take-terminal")
+                && args.get(1).is_some_and(|arg| {
+                    arg == "--view-events-fd"
+                        || arg == "--follow-events-fd"
+                        || arg == "--read-local"
+                        || arg == "--chat"
+                        || arg == "--pick-model"
+                }));
+        if viewer {
+            if let Err(error) = launch_chat(&args) {
+                eprintln!("rejentt: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if std::env::args_os().len() == 1
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -18,28 +45,49 @@ fn main() {
     std::process::exit(rejentt::cli::run());
 }
 
-#[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "opentui-launcher",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 fn open_chat() -> io::Result<()> {
+    launch_chat(&["--runtime-chat"])
+}
+
+#[cfg(all(
+    feature = "opentui-launcher",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+fn launch_chat(args: &[impl AsRef<std::ffi::OsStr>]) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
     let exe = std::env::current_exe()?;
     let tui = exe.with_file_name("rejentt-tui");
-    let workspace = std::env::current_dir()?;
     // Only the installed sibling is eligible. Never look for a program in
     // PATH or in the workspace, and retain the native process/signal lifecycle.
-    let error = Command::new(tui)
-        .arg("--take-terminal")
-        .arg("--chat")
-        .arg(workspace)
-        .exec();
+    let error = Command::new(tui).args(args).exec();
     Err(io::Error::new(
         error.kind(),
         format!("could not open interactive chat with the installed rejentt-tui: {error}"),
     ))
 }
 
-#[cfg(all(not(feature = "tui"), any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    not(all(
+        feature = "opentui-launcher",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))
+))]
 fn open_chat() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

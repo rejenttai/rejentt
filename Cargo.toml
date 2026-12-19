@@ -24,11 +24,6 @@ name = "rejentt"
 path = "src/main.rs"
 
 [[bin]]
-name = "rejentt-tui"
-path = "src/bin/rejentt-tui/main.rs"
-required-features = ["tui"]
-
-[[bin]]
 name = "rejentt-app-server"
 path = "src/bin/rejentt-app-server/main.rs"
 required-features = ["app-server"]
@@ -56,13 +51,11 @@ required-features = ["app-server"]
 
 [features]
 app-server = []
-tui = ["dep:crossterm", "dep:ratatui"]
+interactive-host = []
+opentui-launcher = []
 bounded-workspace-host-fixture = ["rejentt-sandbox/bounded-workspace-host-fixture"]
 
 [dependencies]
-crossterm = { version = "0.29", optional = true }
-# Let the opt-in TUI measure prompt height with the same wrapping it renders.
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"], optional = true }
 # cargo-deny requires an explicit constraint; the version test checks it against workspace.package.
 rejentt-sandbox = { version = "=0.0.0-dev.1", path = "crates/rejentt-sandbox" }
 ignore = "0.4.34"
@@ -97,14 +90,6 @@ windows-native-keyring-store = "1.1.0"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 proc-macro2 = "1.0"
 syn = { version = "3.0.9", features = ["full", "visit"] }
-
-[patch.crates-io]
-# Remove after the registry release passes the native Windows input regression.
-crossterm = { path = "vendor/crossterm-0.29.0" }
-
-[[example]]
-name = "tui_windows_key_probe"
-required-features = ["tui"]
 
 [[example]]
 name = "app_server_probe"

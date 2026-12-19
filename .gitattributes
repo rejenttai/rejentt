@@ -7,3 +7,7 @@ vendor/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof
 # The two untouched upstream READMEs contain trailing whitespace.
 vendor/crossterm-0.29.0/**/README.md whitespace=cr-at-eol,-blank-at-eol
 vendor/crossterm-0.29.0/** linguist-vendored=true
+
+# The native build verifies this exact upstream Rust source byte-for-byte.
+vendor/opentui-no-video-0.9.19/crates/*/src/** -text linguist-vendored=true
+vendor/opentui-no-video-0.9.19/crates/*/LICENSE -text linguist-vendored=true

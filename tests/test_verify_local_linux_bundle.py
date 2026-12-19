@@ -39,9 +39,9 @@ class LocalLinuxBundleTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.archive = self.root / "local.tar.gz"
 
-    def write_archive(self, *, missing=None, extra=None, files=FILES):
+    def write_archive(self, *, missing=None, extra=None, files=FILES, directories=DIRECTORIES):
         with tarfile.open(self.archive, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-            for name in DIRECTORIES:
+            for name in directories:
                 info = tarfile.TarInfo(name)
                 info.type = tarfile.DIRTYPE
                 archive.addfile(info)
@@ -216,10 +216,33 @@ class LocalLinuxBundleTest(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(list(self.root.iterdir()), [self.archive])
 
+    def test_native_notice_layout_is_complete_and_not_mixed(self):
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            from opentui_notices import NATIVE_NOTICE_DIR, NATIVE_NOTICE_FILES
+        files = dict(FILES)
+        del files["notices/crossterm/LICENSE"]
+        files.update(dict.fromkeys(NATIVE_NOTICE_FILES, b"fixture"))
+        directories = [name for name in DIRECTORIES if name != "notices/crossterm"]
+        directories.append(NATIVE_NOTICE_DIR)
+        self.write_archive(files=files, directories=directories)
+        result = self.invoke(stage_under=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = Path(result.stdout.strip())
+        self.assertTrue((staged / "notices/opentui/LICENSE").is_file())
+        self.assertFalse((staged / "notices/crossterm").exists())
+        self.write_archive(files=files, directories=directories, missing="notices/opentui/LICENSE")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.write_archive(
+            files=files | {"notices/crossterm/LICENSE": b"fixture"},
+            directories=directories + ["notices/crossterm"],
+        )
+        self.assertNotEqual(self.invoke().returncode, 0)
+
     def test_stage_cleanup_on_write_failure(self):
         spec = importlib.util.spec_from_file_location("bundle_verifier", SCRIPT)
         verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            spec.loader.exec_module(verifier)
 
         def fail_after_writing(stream, staging):
             (staging / "bin" / "rejentt").write_bytes(b"partial")
@@ -294,9 +317,9 @@ class LocalLinuxBundleTest(unittest.TestCase):
         self.write_archive()
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         script_with_limit = (
-            "import resource, runpy, sys; "
+            "import pathlib, resource, runpy, sys; "
             "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); "
-            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+            "sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent)); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
         )
         report = self.root / "partial-report"
         with report.open("wb") as output:
@@ -394,7 +417,8 @@ class LocalLinuxBundleTest(unittest.TestCase):
         self.install_fixture()
         spec = importlib.util.spec_from_file_location("bundle_verifier", SCRIPT)
         verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            spec.loader.exec_module(verifier)
         prefix = self.root / "installed"
         with self.archive.open("rb") as snapshot:
             with patch.object(verifier.shutil, "rmtree", wraps=verifier.shutil.rmtree) as cleanup:
@@ -407,7 +431,8 @@ class LocalLinuxBundleTest(unittest.TestCase):
     def test_cleanup_leaves_a_directory_with_a_different_identity_untouched(self):
         spec = importlib.util.spec_from_file_location("bundle_verifier", SCRIPT)
         verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            spec.loader.exec_module(verifier)
         original = self.root / "completed install"
         original.mkdir()
         other = self.root / "unrelated directory"

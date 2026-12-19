@@ -99,7 +99,8 @@ From a source checkout after building:
 
 If Rejentt is already on your `PATH`, run `rejentt --version`.
 
-On Linux or macOS, run `./bin/rejentt` from the installed CLI/TUI bundle
+On Linux x86-64 and macOS ARM64, the normal local test bundle uses OpenTUI.
+Run `./bin/rejentt` from the installed CLI/TUI bundle
 directory to open interactive chat. From another workspace, use the full path
 to the executable in your installation prefix. With the example prefixes
 in the guides above:
@@ -112,8 +113,9 @@ in the guides above:
 If the installed executable is already on your `PATH`, type `rejentt` from
 your workspace instead. Keep the executable and its `rejentt-tui` companion
 in the same directory. The default source build above is CLI-only.
-Interactive chat is not yet available on native Windows. Use an explicit
-CLI command for redirected or scripted runs.
+On native Windows x64, run `.\bin\rejentt-tui.exe --take-terminal`
+for the OpenTUI offline preview. Interactive workspace chat is not available on
+Windows. Use an explicit CLI command for redirected or scripted runs.
 
 ### 3. Run your first task without an API key
 
@@ -172,9 +174,9 @@ which platforms have a published installer or full feature parity.
 
 | Platform | Runtime and terminal evidence | Build and bundle evidence |
 | --- | --- | --- |
-| **Linux** | Workspace operations are available. The Linux-only [sandbox profiles](docs/offline-cargo-profile.md) include fixed offline Cargo testing and bounded direct-argv read-only execution; required confinement controls fail closed. Separately confirmed [Full Access](docs/process-execution-safety.md#linux-full-access-host-process-update) runs a host process as the current OS user without Rejentt sandboxing, workspace boundaries, or egress restrictions. The opt-in [TUI preview](docs/tui-spike.md) is exercised in an Ubuntu CI pseudo-terminal. | The [Verify workflow](.github/workflows/verify.yml) runs all-target tests and documentation examples and smoke-tests an extracted CLI/TUI tarball. The [local bundle guide](docs/local-cli-binary-smoke.md) describes the disposable install check; neither establishes compatibility across Linux distributions. |
+| **Linux** | Workspace operations are available. The Linux-only [sandbox profiles](docs/offline-cargo-profile.md) include fixed offline Cargo testing and bounded direct-argv read-only execution; required confinement controls fail closed. Separately confirmed [Full Access](docs/process-execution-safety.md#linux-full-access-host-process-update) runs a host process as the current OS user without Rejentt sandboxing, workspace boundaries, or egress restrictions. The [OpenTUI companion](docs/opentui-cutover.md) is exercised in an Ubuntu CI pseudo-terminal. | The [Verify workflow](.github/workflows/verify.yml) runs all-target tests and documentation examples and smoke-tests an extracted CLI/TUI tarball. The [local bundle guide](docs/local-cli-binary-smoke.md) describes the disposable install check; neither establishes compatibility across Linux distributions. |
 | **macOS** | Workspace operations are available. Linux process sandbox profiles and the Linux-only Full Access host-process action are unavailable; sandbox requests return `SandboxUnavailable`. The TUI preview and read-only event viewers have macOS 15 ARM64 native pseudo-terminal tests. Normal macOS CI is temporarily paused; current native verification requires explicit full-platform qualification. | The [Verify workflow](.github/workflows/verify.yml) retains the extracted CLI/TUI ZIP smoke test in its explicitly selected native macOS job. This is a disposable test bundle, not a published installer. |
-| **Native Windows** | Workspace operations return typed unavailable outcomes; Linux process sandbox and Full Access host-process actions are unavailable. The TUI preview is exercised in a native Windows pseudoconsole, and the bundled CLI completes a caller-directed task that makes no workspace changes. | The [Verify workflow](.github/workflows/verify.yml) compile-checks Rust targets, runs focused TUI tests, exercises the TUI in a native pseudoconsole, and smoke-tests an extracted CLI/TUI ZIP. Windows does not run the full all-target test suite, Clippy, or documentation examples. |
+| **Native Windows** | The offline scripted preview uses OpenTUI. Workspace operations return typed unavailable outcomes; Linux process sandbox and Full Access host-process actions are unavailable. The TUI preview is exercised in a native Windows pseudoconsole, and the bundled CLI completes a caller-directed task that makes no workspace changes. | The [Verify workflow](.github/workflows/verify.yml) compile-checks Rust targets, runs focused TUI tests, exercises the TUI in a native pseudoconsole, and smoke-tests an extracted CLI/TUI ZIP. Windows does not run the full all-target test suite, Clippy, or documentation examples. |
 
 On native Windows, `TaskSession::new_in_workspace` returns
 `TaskSessionWorkspaceErrorKind::PlatformUnavailable` once the workspace path

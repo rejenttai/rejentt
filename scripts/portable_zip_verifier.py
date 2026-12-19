@@ -11,6 +11,8 @@ import stat
 import tempfile
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
+from opentui_notices import NATIVE_NOTICE_FILES, WINDOWS_NATIVE_NOTICE_FILES
+
 MIB = 1024 * 1024
 MAX_ARCHIVE = 384 * MIB
 COMMON_MEMBERS = {
@@ -59,7 +61,13 @@ def verified_snapshot(archive, expected_digest, target):
 
         with ZipFile(snapshot) as bundle:
             members = bundle.infolist()
-            if len(members) != len(names) or {m.orig_filename for m in members} != set(names):
+            actual = {m.orig_filename for m in members}
+            native_notices = WINDOWS_NATIVE_NOTICE_FILES if target == "windows" else NATIVE_NOTICE_FILES
+            if actual & WINDOWS_NATIVE_NOTICE_FILES:
+                if target == "macos":
+                    del names["notices/crossterm/LICENSE"]
+                names.update(dict.fromkeys(native_notices, MIB))
+            if len(members) != len(names) or actual != set(names):
                 raise ValueError("unexpected, duplicate or missing bundle members")
             for member in members:
                 name = member.orig_filename
