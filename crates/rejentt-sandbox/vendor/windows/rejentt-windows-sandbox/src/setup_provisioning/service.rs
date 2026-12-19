@@ -1,13 +1,13 @@
 //! Adapts authenticated service provisioning to the existing setup transaction.
 //! The caller owns admission, directory pins, and the setup mutex.
 
-use super::run_payload;
 use super::Payload;
 use super::SetupMode;
+use super::run_payload;
+use crate::SETUP_VERSION;
+use crate::SetupRuntime;
 use crate::logging::log_note;
 use crate::sandbox_dir;
-use crate::SetupRuntime;
-use crate::SETUP_VERSION;
 use anyhow::Result;
 use std::path::Path;
 

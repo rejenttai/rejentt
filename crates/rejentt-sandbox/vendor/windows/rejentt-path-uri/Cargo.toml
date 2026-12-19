@@ -1,7 +1,7 @@
 [package]
 name = "rejentt-path-uri"
 version = "0.0.0-dev.1"
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 publish = false
 
@@ -10,8 +10,8 @@ doctest = false
 
 [dependencies]
 base64 = "=0.22.1"
-rejentt-absolute-path = { path = "../rejentt-absolute-path" }
-rejentt-model-facing-id = { path = "../rejentt-model-facing-id" }
+rejentt-absolute-path = { version = "=0.0.0-dev.1", path = "../rejentt-absolute-path" }
+rejentt-model-facing-id = { version = "=0.0.0-dev.1", path = "../rejentt-model-facing-id" }
 schemars = "=0.8.22"
 serde = { version = "1", features = ["derive"] }
 thiserror = "=2.0.21"

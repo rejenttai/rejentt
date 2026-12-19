@@ -1,15 +1,15 @@
 //! Copies token user identities with bounded Windows queries and owned SID storage.
 
+use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
-use anyhow::Result;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::GetTokenInformation;
 use windows_sys::Win32::Security::IsValidSid;
-use windows_sys::Win32::Security::TokenUser;
 use windows_sys::Win32::Security::TOKEN_USER;
+use windows_sys::Win32::Security::TokenUser;
 
 /// Copies a token's user SID into owned storage after a bounded TokenUser query.
 ///

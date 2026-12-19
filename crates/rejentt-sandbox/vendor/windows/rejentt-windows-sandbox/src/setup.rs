@@ -17,8 +17,8 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use crate::allow::compute_allow_paths_for_permissions;
 use crate::allow::AllowDenyPaths;
+use crate::allow::compute_allow_paths_for_permissions;
 use crate::app_package::registered_core_requested;
 use crate::deny_read_resolver::resolve_windows_deny_read_paths;
 use crate::helper_materialization::bundled_executable_path_for_exe;
@@ -29,17 +29,17 @@ use crate::logging::log_note;
 use crate::path_normalization::canonical_path_key;
 use crate::path_normalization::canonicalize_path;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
+use crate::setup_error::SetupErrorCode;
+use crate::setup_error::SetupFailure;
 use crate::setup_error::clear_setup_error_report;
 use crate::setup_error::extract_failure;
 use crate::setup_error::failure;
 use crate::setup_error::read_setup_error_report;
-use crate::setup_error::SetupErrorCode;
-use crate::setup_error::SetupFailure;
 use crate::ssh_config_dependencies::ssh_config_dependency_paths;
-use anyhow::anyhow;
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use anyhow::anyhow;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::models::PermissionProfile;
 
@@ -1000,12 +1000,12 @@ fn run_setup_exe_payload(
     retained_handles: &[BorrowedHandle<'_>],
 ) -> Result<()> {
     use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     use windows_sys::Win32::System::Threading::INFINITE;
-    use windows_sys::Win32::UI::Shell::ShellExecuteExW;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     use windows_sys::Win32::UI::Shell::SEE_MASK_NOASYNC;
     use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
     use windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW;
+    use windows_sys::Win32::UI::Shell::ShellExecuteExW;
     let exe = find_setup_exe();
     let cleared_report = match clear_setup_error_report(rejentt_home) {
         Ok(()) => true,
@@ -1466,6 +1466,8 @@ fn filter_sensitive_write_roots(mut roots: Vec<PathBuf>, rejentt_home: &Path) ->
 
 #[cfg(test)]
 mod tests {
+    use super::WINDOWS_PLATFORM_DEFAULT_READ_ROOTS;
+    use super::WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY;
     use super::build_payload_roots;
     use super::find_setup_exe_for_current_exe;
     use super::gather_read_roots;
@@ -1474,38 +1476,36 @@ mod tests {
     use super::profile_read_roots;
     use super::proxy_ports_from_env;
     use super::verify_setup_completed;
-    use super::WINDOWS_PLATFORM_DEFAULT_READ_ROOTS;
-    use super::WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY;
-    use crate::helper_materialization::helper_bin_dir;
-    use crate::helper_materialization::BIN_DIRNAME;
-    use crate::helper_materialization::RESOURCES_DIRNAME;
-    use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
-    use crate::setup_error::extract_failure;
-    use crate::setup_error::write_setup_error_report;
-    use crate::setup_error::SetupErrorCode;
-    use crate::setup_error::SetupErrorReport;
     use crate::WindowsSandboxProvisioningSettings;
     use crate::WindowsSandboxProxyListeners;
+    use crate::helper_materialization::BIN_DIRNAME;
+    use crate::helper_materialization::RESOURCES_DIRNAME;
+    use crate::helper_materialization::helper_bin_dir;
+    use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
+    use crate::setup_error::SetupErrorCode;
+    use crate::setup_error::SetupErrorReport;
+    use crate::setup_error::extract_failure;
+    use crate::setup_error::write_setup_error_report;
     use pretty_assertions::assert_eq;
     use rejentt_absolute_path::AbsolutePathBuf;
     use rejentt_sandbox_permissions::models::ManagedFileSystemPermissions;
     use rejentt_sandbox_permissions::models::PermissionProfile;
-    use rejentt_sandbox_permissions::permissions::project_roots_glob_pattern;
     use rejentt_sandbox_permissions::permissions::FileSystemAccessMode;
     use rejentt_sandbox_permissions::permissions::FileSystemPath;
     use rejentt_sandbox_permissions::permissions::FileSystemSandboxEntry;
     use rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy;
     use rejentt_sandbox_permissions::permissions::FileSystemSpecialPath;
     use rejentt_sandbox_permissions::permissions::NetworkSandboxPolicy;
+    use rejentt_sandbox_permissions::permissions::project_roots_glob_pattern;
     use std::collections::HashMap;
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
-    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
     use std::time::Instant;
@@ -2437,9 +2437,9 @@ mod tests {
         let writable_root = tmp.path().join("extra-write-root");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         fs::create_dir_all(&writable_root).expect("create writable root");
-        let writable_roots =
-            vec![AbsolutePathBuf::from_absolute_path(&writable_root)
-                .expect("absolute writable root")];
+        let writable_roots = vec![
+            AbsolutePathBuf::from_absolute_path(&writable_root).expect("absolute writable root"),
+        ];
         let permission_profile = workspace_write_profile(
             &writable_roots,
             /*exclude_tmpdir_env_var*/ true,
@@ -2502,9 +2502,11 @@ mod tests {
         assert!(read_roots.contains(&expected_helper));
         assert!(!read_roots.contains(&expected_cwd));
         assert!(read_roots.contains(&expected_readable));
-        assert!(canonical_windows_platform_default_roots()
-            .into_iter()
-            .all(|path| read_roots.contains(&path)));
+        assert!(
+            canonical_windows_platform_default_roots()
+                .into_iter()
+                .all(|path| read_roots.contains(&path))
+        );
     }
 
     #[test]
@@ -2548,9 +2550,11 @@ mod tests {
         assert!(read_roots.contains(&expected_helper));
         assert!(!read_roots.contains(&expected_cwd));
         assert!(read_roots.contains(&expected_readable));
-        assert!(canonical_windows_platform_default_roots()
-            .into_iter()
-            .all(|path| !read_roots.contains(&path)));
+        assert!(
+            canonical_windows_platform_default_roots()
+                .into_iter()
+                .all(|path| !read_roots.contains(&path))
+        );
     }
 
     #[test]
@@ -2656,9 +2660,9 @@ mod tests {
         let explicit_deny = tmp.path().join("explicit-deny");
         fs::create_dir_all(&command_git).expect("create command .git");
         fs::create_dir_all(&extra_codex).expect("create extra .codex");
-        let writable_roots =
-            vec![AbsolutePathBuf::from_absolute_path(&extra_write_root)
-                .expect("absolute writable root")];
+        let writable_roots = vec![
+            AbsolutePathBuf::from_absolute_path(&extra_write_root).expect("absolute writable root"),
+        ];
         let permission_profile = workspace_write_profile(
             &writable_roots,
             /*exclude_tmpdir_env_var*/ true,
@@ -2727,9 +2731,11 @@ mod tests {
         assert!(roots.contains(&dunce::canonicalize(kernel).expect("canonical runtime")));
         assert!(roots.contains(&dunce::canonicalize(temp).expect("canonical workload temp")));
         assert!(roots.iter().all(|path| path.parent().is_some()));
-        assert!(canonical_windows_platform_default_roots()
-            .into_iter()
-            .all(|path| roots.contains(&path)));
+        assert!(
+            canonical_windows_platform_default_roots()
+                .into_iter()
+                .all(|path| roots.contains(&path))
+        );
     }
 
     #[test]

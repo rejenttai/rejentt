@@ -1,19 +1,19 @@
+use super::DELETE;
+use super::DirectoryAcl;
+use super::FILE_GENERIC_EXECUTE;
+use super::FILE_GENERIC_READ;
+use super::FILE_GENERIC_WRITE;
+use super::GRANT_ACCESS;
+use super::Payload;
+use super::SETUP_VERSION;
+use super::SetupMode;
+use super::SetupRuntime;
+use super::WRITE_DAC;
 use super::convert_string_sid_to_sid;
 use super::lock_sandbox_bin_dir;
 use super::lock_sandbox_dir;
 use super::resolve_sid;
 use super::sid_bytes_to_psid;
-use super::DirectoryAcl;
-use super::Payload;
-use super::SetupMode;
-use super::SetupRuntime;
-use super::DELETE;
-use super::FILE_GENERIC_EXECUTE;
-use super::FILE_GENERIC_READ;
-use super::FILE_GENERIC_WRITE;
-use super::GRANT_ACCESS;
-use super::SETUP_VERSION;
-use super::WRITE_DAC;
 use crate::ensure_allow_write_aces;
 use crate::extract_setup_failure;
 use crate::path_mask_allows;
@@ -22,9 +22,9 @@ use crate::workspace_write_cap_sid_for_root;
 use crate::write_setup_error_report;
 use pretty_assertions::assert_eq;
 use std::fs;
-use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
 use windows_sys::Win32::Foundation::HLOCAL;
+use windows_sys::Win32::Foundation::LocalFree;
 
 #[test]
 fn bin_lock_report_retains_native_open_error() {
@@ -140,13 +140,15 @@ fn lock_sandbox_dir_blocks_inherited_write_for_runner_files() {
         fs::create_dir(&sandbox_bin).expect("create sandbox bin");
         let existing_runner = sandbox_bin.join("existing-runner.exe");
         fs::write(&existing_runner, b"existing").expect("create existing runner");
-        assert!(path_mask_allows(
-            &existing_runner,
-            &[workspace_psid],
-            FILE_GENERIC_WRITE | DELETE,
-            /*require_all_bits*/ true,
-        )
-        .expect("check inherited runner write and delete access"));
+        assert!(
+            path_mask_allows(
+                &existing_runner,
+                &[workspace_psid],
+                FILE_GENERIC_WRITE | DELETE,
+                /*require_all_bits*/ true,
+            )
+            .expect("check inherited runner write and delete access")
+        );
 
         let real_user = std::env::var("USERNAME").unwrap_or_else(|_| "Administrators".to_string());
         let payload = Payload {
@@ -171,47 +173,57 @@ fn lock_sandbox_dir_blocks_inherited_write_for_runner_files() {
         lock_sandbox_bin_dir(&payload, &sandbox_group_sid).expect("lock sandbox bin");
         let real_sid = resolve_sid(&payload.real_user).expect("resolve real owner SID");
         let real_psid = sid_bytes_to_psid(&real_sid).expect("convert real owner SID");
-        assert!(path_mask_allows(
-            &sandbox_bin,
-            &[real_psid],
-            WRITE_DAC,
-            /*require_all_bits*/ true
-        )
-        .expect("owner ACE permits refreshing the bin DACL"));
-        assert!(!path_mask_allows(
-            &sandbox_bin,
-            &[sandbox_group_psid],
-            WRITE_DAC,
-            /*require_all_bits*/ true,
-        )
-        .expect("sandbox cannot change the bin DACL"));
+        assert!(
+            path_mask_allows(
+                &sandbox_bin,
+                &[real_psid],
+                WRITE_DAC,
+                /*require_all_bits*/ true
+            )
+            .expect("owner ACE permits refreshing the bin DACL")
+        );
+        assert!(
+            !path_mask_allows(
+                &sandbox_bin,
+                &[sandbox_group_psid],
+                WRITE_DAC,
+                /*require_all_bits*/ true,
+            )
+            .expect("sandbox cannot change the bin DACL")
+        );
         let system_sid = resolve_sid("SYSTEM").expect("resolve SYSTEM SID");
         let system_psid = sid_bytes_to_psid(&system_sid).expect("convert SYSTEM SID");
         let new_runner = sandbox_bin.join("new-runner.exe");
         fs::write(&new_runner, b"new").expect("create new runner");
 
         for path in [&sandbox_bin, &existing_runner, &new_runner] {
-            assert!(path_mask_allows(
-                path,
-                &[system_psid],
-                WRITE_DAC,
-                /*require_all_bits*/ true
-            )
-            .expect("SYSTEM can reapply the bin policy"));
-            assert!(!path_mask_allows(
-                path,
-                &[workspace_psid],
-                FILE_GENERIC_WRITE | DELETE,
-                /*require_all_bits*/ false,
-            )
-            .expect("check protected path write and delete access"));
-            assert!(path_mask_allows(
-                path,
-                &[sandbox_group_psid],
-                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-                /*require_all_bits*/ true,
-            )
-            .expect("check protected path read and execute access"));
+            assert!(
+                path_mask_allows(
+                    path,
+                    &[system_psid],
+                    WRITE_DAC,
+                    /*require_all_bits*/ true
+                )
+                .expect("SYSTEM can reapply the bin policy")
+            );
+            assert!(
+                !path_mask_allows(
+                    path,
+                    &[workspace_psid],
+                    FILE_GENERIC_WRITE | DELETE,
+                    /*require_all_bits*/ false,
+                )
+                .expect("check protected path write and delete access")
+            );
+            assert!(
+                path_mask_allows(
+                    path,
+                    &[sandbox_group_psid],
+                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    /*require_all_bits*/ true,
+                )
+                .expect("check protected path read and execute access")
+            );
         }
 
         unsafe {

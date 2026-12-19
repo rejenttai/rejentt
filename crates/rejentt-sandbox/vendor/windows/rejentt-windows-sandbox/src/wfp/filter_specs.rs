@@ -1,4 +1,3 @@
-use windows_sys::core::GUID;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V4;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V6;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4;
@@ -7,6 +6,7 @@ use windows_sys::Win32::Networking::WinSock::IPPROTO_ICMP;
 use windows_sys::Win32::Networking::WinSock::IPPROTO_ICMPV6;
 use windows_sys::Win32::Networking::WinSock::IPPROTO_TCP;
 use windows_sys::Win32::Networking::WinSock::IPPROTO_UDP;
+use windows_sys::core::GUID;
 
 #[derive(Clone, Copy)]
 pub(super) enum ConditionSpec {

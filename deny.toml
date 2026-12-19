@@ -47,6 +47,17 @@ name = "rejentt-bwrap"
 version = "=0.0.0-dev.1"
 allow = ["Apache-2.0", "LGPL-2.0-or-later"]
 
+# Codex-derived utility dependencies; these exceptions apply to the pinned packages only.
+[[licenses.exceptions]]
+name = "arrayref"
+version = "=0.3.9"
+allow = ["BSD-2-Clause"]
+
+[[licenses.exceptions]]
+name = "option-ext"
+version = "=0.2.0"
+allow = ["MPL-2.0"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

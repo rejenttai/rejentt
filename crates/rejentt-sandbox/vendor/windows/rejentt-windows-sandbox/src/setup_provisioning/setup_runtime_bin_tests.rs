@@ -1,22 +1,22 @@
 use super::ensure_runtime_tree_readable;
 use super::runtime_paths;
+use crate::LocalSid;
 use crate::add_deny_read_ace;
 use crate::add_deny_write_ace;
 use crate::ensure_allow_mask_aces_with_inheritance;
 use crate::path_mask_allows;
-use crate::LocalSid;
 use pretty_assertions::assert_eq;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::HLOCAL;
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::CheckTokenMembership;
-use windows_sys::Win32::Security::SetFileSecurityW;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::SetFileSecurityW;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
@@ -104,13 +104,15 @@ fn runtime_repair_does_not_follow_directory_junctions() {
             ensure_runtime_tree_readable(root, sandbox_sid.as_ptr()).expect("repair runtimes");
         assert_eq!(expected, counts);
         for path in [external.path(), external_file.as_path()] {
-            assert!(!path_mask_allows(
-                path,
-                &[sandbox_sid.as_ptr()],
-                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-                /*require_all_bits*/ false,
-            )
-            .expect("external ACL must remain untouched"));
+            assert!(
+                !path_mask_allows(
+                    path,
+                    &[sandbox_sid.as_ptr()],
+                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    /*require_all_bits*/ false,
+                )
+                .expect("external ACL must remain untouched")
+            );
         }
     }
     fs::remove_dir(&alias).expect("remove junction");
@@ -136,21 +138,25 @@ fn repairs_children_when_runtime_root_already_has_read_execute_access() {
         )
     }
     .expect("grant root-only read/execute access");
-    assert!(path_mask_allows(
-        runtime.path(),
-        &[sandbox_sid.as_ptr()],
-        read_execute_mask,
-        /*require_all_bits*/ true,
-    )
-    .expect("root access"));
-    for path in [&node, &module] {
-        assert!(!path_mask_allows(
-            path,
+    assert!(
+        path_mask_allows(
+            runtime.path(),
             &[sandbox_sid.as_ptr()],
             read_execute_mask,
             /*require_all_bits*/ true,
         )
-        .expect("child access before repair"));
+        .expect("root access")
+    );
+    for path in [&node, &module] {
+        assert!(
+            !path_mask_allows(
+                path,
+                &[sandbox_sid.as_ptr()],
+                read_execute_mask,
+                /*require_all_bits*/ true,
+            )
+            .expect("child access before repair")
+        );
     }
 
     let denied_directory = runtime.path().join("denied");
@@ -179,15 +185,19 @@ fn repairs_children_when_runtime_root_already_has_read_execute_access() {
         ensure_runtime_tree_readable(runtime.path(), sandbox_sid.as_ptr())
             .expect("repair runtimes");
         for path in [&denied_directory, &denied_child] {
-            assert!(!unsafe { add_deny_read_ace(path, sandbox_sid.as_ptr()) }
-                .expect("read denial must survive repair"));
-            assert!(!path_mask_allows(
-                path,
-                &[sandbox_sid.as_ptr()],
-                read_execute_mask,
-                /*require_all_bits*/ false,
-            )
-            .expect("repair must not add an allow ahead of inherited denial"));
+            assert!(
+                !unsafe { add_deny_read_ace(path, sandbox_sid.as_ptr()) }
+                    .expect("read denial must survive repair")
+            );
+            assert!(
+                !path_mask_allows(
+                    path,
+                    &[sandbox_sid.as_ptr()],
+                    read_execute_mask,
+                    /*require_all_bits*/ false,
+                )
+                .expect("repair must not add an allow ahead of inherited denial")
+            );
         }
         assert!(
             !unsafe { add_deny_write_ace(&write_denied_file, sandbox_sid.as_ptr()) }
@@ -198,20 +208,24 @@ fn repairs_children_when_runtime_root_already_has_read_execute_access() {
             module.as_path(),
             module.parent().expect("module directory"),
         ] {
-            assert!(path_mask_allows(
-                path,
-                &[sandbox_sid.as_ptr()],
-                read_execute_mask,
-                /*require_all_bits*/ true,
-            )
-            .expect("child access after repair"));
-            assert!(!path_mask_allows(
-                path,
-                &[sandbox_sid.as_ptr()],
-                FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC,
-                /*require_all_bits*/ false,
-            )
-            .expect("repair must not grant write or ACL management"));
+            assert!(
+                path_mask_allows(
+                    path,
+                    &[sandbox_sid.as_ptr()],
+                    read_execute_mask,
+                    /*require_all_bits*/ true,
+                )
+                .expect("child access after repair")
+            );
+            assert!(
+                !path_mask_allows(
+                    path,
+                    &[sandbox_sid.as_ptr()],
+                    FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC,
+                    /*require_all_bits*/ false,
+                )
+                .expect("repair must not grant write or ACL management")
+            );
         }
     }
 }

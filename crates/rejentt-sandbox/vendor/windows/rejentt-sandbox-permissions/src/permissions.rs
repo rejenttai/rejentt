@@ -10,8 +10,8 @@ use globset::Glob;
 use globset::GlobBuilder;
 use globset::GlobMatcher;
 use globset::GlobSet;
-use rejentt_absolute_path::canonicalize_preserving_symlinks;
 use rejentt_absolute_path::AbsolutePathBuf;
+use rejentt_absolute_path::canonicalize_preserving_symlinks;
 use rejentt_path_uri::LegacyAppPathString;
 use rejentt_path_uri::PathConvention;
 use rejentt_path_uri::PathUri;
@@ -45,11 +45,11 @@ pub use enforcement::FileSystemPolicyProjection;
 pub use enforcement::ResolvedFileSystemPermissions;
 use enforcement::RootResolution;
 pub use local_aliases::LocalFileSystemPolicyMatcher;
-pub use protected_targets::resolve_denied_path;
 #[cfg(target_os = "macos")]
 pub use protected_targets::SeatbeltEntries;
-pub use windows_glob::windows_deny_read_glob_scan;
+pub use protected_targets::resolve_denied_path;
 pub use windows_glob::WindowsDenyReadGlobScan;
+pub use windows_glob::windows_deny_read_glob_scan;
 
 /// Selects local enforcement, a remote response, or a lossless transport template.
 #[derive(Clone, Copy)]

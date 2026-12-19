@@ -7,8 +7,8 @@ use std::os::fd::BorrowedFd;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
-use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 

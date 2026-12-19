@@ -1,9 +1,9 @@
 //! Offline loopback blocks in the Codex sublayer, independent of Defender's permits.
 
+use super::UserMatchCondition;
 use super::add_filter;
 use super::filter_specs::LOOPBACK_TCP;
 use super::filter_specs::LOOPBACK_UDP;
-use super::UserMatchCondition;
 use anyhow::Result;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform as wfp;

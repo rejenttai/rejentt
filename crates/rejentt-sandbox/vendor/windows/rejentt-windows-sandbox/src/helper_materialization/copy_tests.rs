@@ -1,8 +1,8 @@
 //! Tests the legacy helper copy and freshness contract.
 
+use super::CopyOutcome;
 use super::copy_from_source_if_needed;
 use super::destination_is_fresh;
-use super::CopyOutcome;
 use pretty_assertions::assert_eq;
 use std::fs;
 use tempfile::TempDir;

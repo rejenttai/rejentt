@@ -3,12 +3,12 @@
 //! the service and startup handshake independently verify the installed image.
 
 mod copy;
-use copy::copy_from_source_if_needed;
 use copy::CopyOutcome;
+use copy::copy_from_source_if_needed;
 
-use anyhow::anyhow;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
@@ -218,6 +218,10 @@ fn dev_build_suffix(source: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::BIN_DIRNAME;
+    use super::CopyOutcome;
+    use super::DEV_BUILD_VERSION_SENTINEL;
+    use super::RESOURCES_DIRNAME;
     use super::bundled_executable_path_for_exe;
     use super::copy_from_source_if_needed;
     use super::dev_build_suffix;
@@ -225,10 +229,6 @@ mod tests {
     use super::helper_version_suffix;
     use super::materialized_file_name;
     use super::resolve_exe_for_runtime;
-    use super::CopyOutcome;
-    use super::BIN_DIRNAME;
-    use super::DEV_BUILD_VERSION_SENTINEL;
-    use super::RESOURCES_DIRNAME;
     use crate::setup::SetupRuntime;
     use pretty_assertions::assert_eq;
     use std::fs;

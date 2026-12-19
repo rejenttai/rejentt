@@ -147,12 +147,14 @@ fn returned_owner_cannot_cancel_a_persisted_retirement_fence() {
     let journal = serde_json::to_string(&expected).unwrap();
     let restored: InstallationRecord = serde_json::from_str(&journal).unwrap();
     let returning_owner = record();
-    assert!(restored
-        .admit_owner(
-            &returning_owner,
-            &returning_owner.runtime().unwrap().package_family
-        )
-        .is_err());
+    assert!(
+        restored
+            .admit_owner(
+                &returning_owner,
+                &returning_owner.runtime().unwrap().package_family
+            )
+            .is_err()
+    );
     assert_eq!(restored, expected);
 }
 
@@ -257,13 +259,17 @@ fn interrupted_cleanup_logon_blocks_admission_after_record_reload() {
         serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
     assert_eq!(restored, original);
     assert!(!restored.runtime().unwrap().ready_for_package(READY_PACKAGE));
-    assert!(restored
-        .admit_owner(&original, "OpenAI.Codex_publisher")
-        .is_err());
+    assert!(
+        restored
+            .admit_owner(&original, "OpenAI.Codex_publisher")
+            .is_err()
+    );
 
     restored.runtime_mut().unwrap().accounts[0].cleanup_logon_pending = false;
     assert!(restored.runtime().unwrap().ready_for_package(READY_PACKAGE));
-    assert!(restored
-        .admit_owner(&original, "OpenAI.Codex_publisher")
-        .is_ok());
+    assert!(
+        restored
+            .admit_owner(&original, "OpenAI.Codex_publisher")
+            .is_ok()
+    );
 }

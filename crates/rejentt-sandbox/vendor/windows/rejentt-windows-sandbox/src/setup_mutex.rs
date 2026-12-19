@@ -8,12 +8,12 @@ use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
 use std::ptr::null_mut;
 
-use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
-use windows_sys::Win32::Foundation::LocalFree;
+use anyhow::bail;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::WAIT_ABANDONED;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;

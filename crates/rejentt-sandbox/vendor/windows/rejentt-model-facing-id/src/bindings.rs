@@ -2,9 +2,9 @@
 
 use std::hash::Hash;
 
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::ModelFacingId;
 use crate::ModelFacingIdGenerator;

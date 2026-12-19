@@ -1,8 +1,8 @@
 //! Queries held process package identities without trusting routing hints or environment state.
 
-use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use std::io;
 use windows_sys::Win32::Foundation as foundation;
 use windows_sys::Win32::Foundation::HANDLE;

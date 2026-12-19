@@ -11,9 +11,9 @@ use std::ptr::null_mut;
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use pretty_assertions::assert_eq;
 use rand::RngCore;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;

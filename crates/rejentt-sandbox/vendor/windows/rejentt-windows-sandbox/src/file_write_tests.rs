@@ -53,11 +53,13 @@ fn fresh_output_cannot_be_written_or_replaced_while_held() -> Result<()> {
     let (mut file, _directory) = create_temporary_file(temp.path(), ".log")?;
     let path = fs::read_dir(temp.path())?.next().unwrap()?.path();
 
-    assert!(OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .is_err());
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .is_err()
+    );
     assert!(fs::remove_file(&path).is_err());
     assert!(fs::rename(&path, temp.path().join("moved")).is_err());
     file.write_all(b"log contents")?;

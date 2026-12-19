@@ -110,21 +110,25 @@ fn configuration_paths_reject_ambiguous_or_lossy_denials() {
     let base = PathUri::parse("file:///base").unwrap();
     let opaque = PathUri::from_opaque_path_bytes(b"/base");
     for input in ["nul\0", "nul\0/../private", "/nul\0", "~/private"] {
-        assert!(PathUri::resolve_config_path(
-            input,
+        assert!(
+            PathUri::resolve_config_path(
+                input,
+                PathConvention::Posix,
+                Some(&base),
+                /*user_home_dir*/ None
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        PathUri::resolve_config_path(
+            "child",
             PathConvention::Posix,
-            Some(&base),
+            Some(&opaque),
             /*user_home_dir*/ None
         )
-        .is_err());
-    }
-    assert!(PathUri::resolve_config_path(
-        "child",
-        PathConvention::Posix,
-        Some(&opaque),
-        /*user_home_dir*/ None
-    )
-    .is_err());
+        .is_err()
+    );
     for input in [
         r"\\server\.\private",
         r"\\server\..\private",
@@ -132,13 +136,15 @@ fn configuration_paths_reject_ambiguous_or_lossy_denials() {
         r"C:\private\file:stream",
         r"C:\base\a:b\..\private",
     ] {
-        assert!(PathUri::resolve_config_path(
-            input,
-            PathConvention::Windows,
-            /*base*/ None,
-            /*user_home_dir*/ None
-        )
-        .is_err());
+        assert!(
+            PathUri::resolve_config_path(
+                input,
+                PathConvention::Windows,
+                /*base*/ None,
+                /*user_home_dir*/ None
+            )
+            .is_err()
+        );
     }
     let home = PathUri::parse("file:///C:/Users/user").unwrap();
     for input in [
@@ -148,13 +154,10 @@ fn configuration_paths_reject_ambiguous_or_lossy_denials() {
         r"\\0x7f000001\share\private",
         r"\\bücher\share\private",
     ] {
-        assert!(PathUri::resolve_config_path(
-            input,
-            PathConvention::Windows,
-            Some(&home),
-            Some(&home)
-        )
-        .is_err());
+        assert!(
+            PathUri::resolve_config_path(input, PathConvention::Windows, Some(&home), Some(&home))
+                .is_err()
+        );
     }
     // Unused facts cannot change an already absolute path.
     assert_eq!(
@@ -217,7 +220,9 @@ fn glob_directory_validation_rejects_posix_escape_characters() {
     let directory = LegacyAppPathString::from_string(r"/home/sam\name")
         .to_path_uri(PathConvention::Posix)
         .unwrap();
-    assert!(directory
-        .validate_glob_directory(PathConvention::Posix)
-        .is_err());
+    assert!(
+        directory
+            .validate_glob_directory(PathConvention::Posix)
+            .is_err()
+    );
 }

@@ -3,8 +3,8 @@
 use super::super::principals::DisabledSandboxUsers;
 use super::RetainedLogons;
 use crate::token::get_user_sid_bytes;
-use anyhow::ensure;
 use anyhow::Result;
+use anyhow::ensure;
 use pretty_assertions::assert_eq;
 use std::os::windows::io::AsHandle;
 use std::os::windows::io::AsRawHandle;

@@ -6,9 +6,9 @@ use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr;
 
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 use windows_sys::Win32::Foundation as foundation;

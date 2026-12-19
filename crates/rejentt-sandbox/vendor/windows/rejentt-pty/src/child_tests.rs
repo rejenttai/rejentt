@@ -1,7 +1,7 @@
 //! Regression coverage for child descriptors, process modes, and runtime-independent reaping.
 
-use std::future::poll_fn;
 use std::future::Future;
+use std::future::poll_fn;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::task::Poll;

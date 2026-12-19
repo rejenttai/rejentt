@@ -1,27 +1,27 @@
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rand::Rng;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
-use rand::Rng;
 use serde::Serialize;
-use std::ffi::c_void;
 use std::ffi::OsStr;
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::path::PathBuf;
-use windows_sys::Win32::Foundation::GetLastError;
-use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::NetworkManagement::NetManagement::LOCALGROUP_MEMBERS_INFO_3;
 use windows_sys::Win32::NetworkManagement::NetManagement::NERR_Success;
 use windows_sys::Win32::NetworkManagement::NetManagement::NetLocalGroupAddMembers;
 use windows_sys::Win32::NetworkManagement::NetManagement::NetUserAdd;
 use windows_sys::Win32::NetworkManagement::NetManagement::NetUserSetInfo;
-use windows_sys::Win32::NetworkManagement::NetManagement::LOCALGROUP_MEMBERS_INFO_3;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_DONT_EXPIRE_PASSWD;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_SCRIPT;
 use windows_sys::Win32::NetworkManagement::NetManagement::USER_INFO_1;
@@ -34,10 +34,14 @@ use windows_sys::Win32::Security::LookupAccountSidW;
 use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::SID_NAME_USE;
-use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
+use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 
+use crate::SANDBOX_USERS_GROUP;
+use crate::SETUP_VERSION;
+use crate::SetupErrorCode;
+use crate::SetupFailure;
 use crate::dpapi_protect;
 use crate::ensure_sandbox_users_group;
 use crate::resolve_sid;
@@ -46,10 +50,6 @@ use crate::sandbox_secrets_dir;
 use crate::string_from_sid_bytes;
 use crate::to_wide;
 use crate::write_file_atomically;
-use crate::SetupErrorCode;
-use crate::SetupFailure;
-use crate::SANDBOX_USERS_GROUP;
-use crate::SETUP_VERSION;
 
 use super::SetupMode;
 
@@ -496,7 +496,7 @@ pub(super) fn commit_setup_marker(
         version: SETUP_VERSION,
         offline_username: offline_user.to_string(),
         online_username: online_user.to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: crate::logging::utc_rfc3339(),
         proxy_ports: proxy_ports.to_vec(),
         allow_local_binding,
         read_roots: Vec::new(),

@@ -15,11 +15,11 @@ use portable_pty::MasterPty;
 use portable_pty::PtySize;
 #[cfg(windows)]
 use portable_pty::SlavePty;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 

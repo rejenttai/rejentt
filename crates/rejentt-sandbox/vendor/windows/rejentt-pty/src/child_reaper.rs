@@ -7,9 +7,9 @@
 use std::io;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ptr;
-use std::sync::mpsc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// Exclusive ownership transferred by a child handle after its caller drops it.

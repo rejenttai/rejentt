@@ -1,12 +1,12 @@
 use ignore::overrides::OverrideBuilder;
 use rejentt_absolute_path::AbsolutePathBuf;
-use rejentt_sandbox_permissions::permissions::windows_deny_read_glob_scan;
 use rejentt_sandbox_permissions::permissions::FileSystemAccessMode;
 use rejentt_sandbox_permissions::permissions::FileSystemPath;
 use rejentt_sandbox_permissions::permissions::FileSystemSandboxEntry;
 use rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy;
 use rejentt_sandbox_permissions::permissions::ReadDenyMatcher;
 use rejentt_sandbox_permissions::permissions::ResolvedFileSystemPermissions;
+use rejentt_sandbox_permissions::permissions::windows_deny_read_glob_scan;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -226,11 +226,11 @@ mod access_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::GlobScanPlan;
     use super::file_filter_glob;
     use super::glob_scan_plan;
     use super::glob_scan_plans;
     use super::resolve_windows_deny_read_paths;
-    use super::GlobScanPlan;
     use pretty_assertions::assert_eq;
     use rejentt_absolute_path::AbsolutePathBuf;
     use rejentt_sandbox_permissions::permissions::FileSystemAccessMode;
@@ -446,12 +446,14 @@ mod tests {
 
         assert_eq!(
             resolve_windows_deny_read_paths(&policy, &cwd).expect("resolve"),
-            vec![AbsolutePathBuf::from_absolute_path(
-                dunce::canonicalize(tmp.path())
-                    .expect("canonical tempdir")
-                    .join("missing.env")
-            )
-            .expect("absolute missing")]
+            vec![
+                AbsolutePathBuf::from_absolute_path(
+                    dunce::canonicalize(tmp.path())
+                        .expect("canonical tempdir")
+                        .join("missing.env")
+                )
+                .expect("absolute missing")
+            ]
         );
     }
 

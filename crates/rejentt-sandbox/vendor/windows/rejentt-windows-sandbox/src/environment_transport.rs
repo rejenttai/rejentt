@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 
 const PREFIX: &str = "REJENTT_SANDBOX_LAUNCH_";
 const COUNT: &str = "REJENTT_SANDBOX_LAUNCH_COUNT";

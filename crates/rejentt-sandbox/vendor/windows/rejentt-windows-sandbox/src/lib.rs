@@ -115,13 +115,13 @@ mod service_diagnostics;
 mod service_identity;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub use runtime_ownership::load_installation;
+pub use runtime_ownership::CORE_INSTALLATION_KEY;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub use runtime_ownership::remove_installation;
+pub use runtime_ownership::INSTALLATION_KEY;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub use runtime_ownership::save_installation;
+pub use runtime_ownership::INSTALLATION_VALUE;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use runtime_ownership::RuntimeAccountRegistration;
@@ -130,13 +130,13 @@ pub use runtime_ownership::RuntimeAccountRegistration;
 pub use runtime_ownership::RuntimeRegistration;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub use runtime_ownership::CORE_INSTALLATION_KEY;
+pub use runtime_ownership::load_installation;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub use runtime_ownership::INSTALLATION_KEY;
+pub use runtime_ownership::remove_installation;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub use runtime_ownership::INSTALLATION_VALUE;
+pub use runtime_ownership::save_installation;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use service_diagnostics::ServiceStopReason;
@@ -261,9 +261,9 @@ pub use cap::workspace_write_root_contains_path;
 #[cfg(target_os = "windows")]
 pub use cap::workspace_write_root_overlaps_path;
 #[cfg(target_os = "windows")]
-pub use conpty::spawn_conpty_process_as_user;
-#[cfg(target_os = "windows")]
 pub use conpty::ConptyInstance;
+#[cfg(target_os = "windows")]
+pub use conpty::spawn_conpty_process_as_user;
 #[cfg(target_os = "windows")]
 pub use deny_read_acl::apply_deny_read_acls;
 #[cfg(target_os = "windows")]
@@ -279,9 +279,9 @@ pub use dpapi::protect as dpapi_protect;
 #[cfg(target_os = "windows")]
 pub use dpapi::unprotect as dpapi_unprotect;
 #[cfg(target_os = "windows")]
-pub use elevated_impl::run_windows_sandbox_capture_for_permission_profile as run_windows_sandbox_capture_for_permission_profile_elevated;
-#[cfg(target_os = "windows")]
 pub use elevated_impl::ElevatedSandboxProfileCaptureRequest;
+#[cfg(target_os = "windows")]
+pub use elevated_impl::run_windows_sandbox_capture_for_permission_profile as run_windows_sandbox_capture_for_permission_profile_elevated;
 #[cfg(target_os = "windows")]
 pub use file_write::write_file_atomically;
 #[cfg(target_os = "windows")]
@@ -291,6 +291,8 @@ pub use hide_users::hide_current_user_profile_dir;
 #[cfg(target_os = "windows")]
 pub use hide_users::hide_newly_created_users;
 #[cfg(target_os = "windows")]
+pub use identity::SandboxAccountCredentialMismatch;
+#[cfg(target_os = "windows")]
 pub use identity::logon_existing_sandbox_account;
 #[cfg(target_os = "windows")]
 pub use identity::require_logon_sandbox_creds;
@@ -299,16 +301,6 @@ pub use identity::sandbox_setup_is_complete;
 #[cfg(target_os = "windows")]
 pub use identity::sandbox_setup_is_complete_with_settings;
 #[cfg(target_os = "windows")]
-pub use identity::SandboxAccountCredentialMismatch;
-#[cfg(target_os = "windows")]
-pub use ipc_framed::decode_bytes;
-#[cfg(target_os = "windows")]
-pub use ipc_framed::encode_bytes;
-#[cfg(target_os = "windows")]
-pub use ipc_framed::read_frame;
-#[cfg(target_os = "windows")]
-pub use ipc_framed::write_frame;
-#[cfg(target_os = "windows")]
 pub use ipc_framed::ErrorPayload;
 #[cfg(target_os = "windows")]
 pub use ipc_framed::ErrorStage;
@@ -316,6 +308,8 @@ pub use ipc_framed::ErrorStage;
 pub use ipc_framed::ExitPayload;
 #[cfg(target_os = "windows")]
 pub use ipc_framed::FramedMessage;
+#[cfg(target_os = "windows")]
+pub use ipc_framed::IPC_PROTOCOL_VERSION;
 #[cfg(target_os = "windows")]
 pub use ipc_framed::Message;
 #[cfg(target_os = "windows")]
@@ -329,7 +323,13 @@ pub use ipc_framed::SpawnReady;
 #[cfg(target_os = "windows")]
 pub use ipc_framed::SpawnRequest;
 #[cfg(target_os = "windows")]
-pub use ipc_framed::IPC_PROTOCOL_VERSION;
+pub use ipc_framed::decode_bytes;
+#[cfg(target_os = "windows")]
+pub use ipc_framed::encode_bytes;
+#[cfg(target_os = "windows")]
+pub use ipc_framed::read_frame;
+#[cfg(target_os = "windows")]
+pub use ipc_framed::write_frame;
 #[cfg(target_os = "windows")]
 #[rustfmt::skip]
 pub use logging::{
@@ -343,23 +343,17 @@ pub use logging::{
     setup_log_writer,
 };
 #[cfg(target_os = "windows")]
+pub use no_reparse_dir::DirectoryOpenDisposition;
+#[cfg(target_os = "windows")]
 pub use no_reparse_dir::create_directory_guard;
 #[cfg(target_os = "windows")]
 pub use no_reparse_dir::open_directory_no_reparse;
 #[cfg(target_os = "windows")]
 pub use no_reparse_dir::validate_local_directory_path;
 #[cfg(target_os = "windows")]
-pub use no_reparse_dir::DirectoryOpenDisposition;
-#[cfg(target_os = "windows")]
 pub use package_identity::process_package_family;
 #[cfg(target_os = "windows")]
 pub use path_normalization::canonicalize_path;
-#[cfg(target_os = "windows")]
-pub use process::create_process_as_user;
-#[cfg(target_os = "windows")]
-pub use process::read_handle_loop;
-#[cfg(target_os = "windows")]
-pub use process::spawn_process_with_pipes;
 #[cfg(target_os = "windows")]
 pub use process::ConsoleMode;
 #[cfg(target_os = "windows")]
@@ -368,6 +362,14 @@ pub use process::PipeSpawnHandles;
 pub use process::StderrMode;
 #[cfg(target_os = "windows")]
 pub use process::StdinMode;
+#[cfg(target_os = "windows")]
+pub use process::create_process_as_user;
+#[cfg(target_os = "windows")]
+pub use process::read_handle_loop;
+#[cfg(target_os = "windows")]
+pub use process::spawn_process_with_pipes;
+#[cfg(target_os = "windows")]
+pub use provisioning_client::WindowsSandboxProvisioningOutcome;
 #[cfg(target_os = "windows")]
 pub use provisioning_client::provision_windows_sandbox_via_service;
 #[cfg(target_os = "windows")]
@@ -378,15 +380,15 @@ pub use provisioning_client::register_desktop_installation;
 #[cfg(target_os = "windows")]
 pub use provisioning_client::start_windows_sandbox_service_for_setup;
 #[cfg(target_os = "windows")]
-pub use provisioning_client::WindowsSandboxProvisioningOutcome;
-#[cfg(target_os = "windows")]
-pub use provisioning_protocol::read_provisioning_frame;
-#[cfg(target_os = "windows")]
-pub use provisioning_protocol::write_provisioning_frame;
-#[cfg(target_os = "windows")]
 pub use provisioning_protocol::FramedProvisioningMessage;
 #[cfg(target_os = "windows")]
+pub use provisioning_protocol::PROVISIONING_PROTOCOL_VERSION;
+#[cfg(target_os = "windows")]
 pub use provisioning_protocol::ProvisioningMessage;
+#[cfg(target_os = "windows")]
+pub use provisioning_protocol::SANDBOX_GROUP_CHANGED;
+#[cfg(target_os = "windows")]
+pub use provisioning_protocol::SANDBOX_PROVISIONING_PIPE_NAME;
 #[cfg(target_os = "windows")]
 pub use provisioning_protocol::SandboxProvisioningRequest;
 #[cfg(target_os = "windows")]
@@ -394,28 +396,38 @@ pub use provisioning_protocol::SandboxProvisioningResponse;
 #[cfg(target_os = "windows")]
 pub use provisioning_protocol::WindowsSandboxProxyListeners;
 #[cfg(target_os = "windows")]
-pub use provisioning_protocol::PROVISIONING_PROTOCOL_VERSION;
+pub use provisioning_protocol::read_provisioning_frame;
 #[cfg(target_os = "windows")]
-pub use provisioning_protocol::SANDBOX_GROUP_CHANGED;
-#[cfg(target_os = "windows")]
-pub use provisioning_protocol::SANDBOX_PROVISIONING_PIPE_NAME;
-#[cfg(target_os = "windows")]
-pub use resolved_permissions::resolve_workload_temp_paths;
-#[cfg(target_os = "windows")]
-pub use resolved_permissions::token_mode_for_permission_profile;
+pub use provisioning_protocol::write_provisioning_frame;
 #[cfg(target_os = "windows")]
 pub use resolved_permissions::ResolvedWindowsSandboxPermissions;
 #[cfg(target_os = "windows")]
 pub use resolved_permissions::WindowsSandboxTokenMode;
 #[cfg(target_os = "windows")]
-pub use runtime_ownership::SandboxRuntimeAccount;
+pub use resolved_permissions::resolve_workload_temp_paths;
+#[cfg(target_os = "windows")]
+pub use resolved_permissions::token_mode_for_permission_profile;
 #[cfg(target_os = "windows")]
 pub use runtime_ownership::APP_CORE_RUNNER_ALIAS;
+#[cfg(target_os = "windows")]
+pub use runtime_ownership::SandboxRuntimeAccount;
 
 #[cfg(target_os = "windows")]
 pub use service_identity::windows_sandbox_service_name;
 #[cfg(target_os = "windows")]
 pub use service_identity::windows_sandbox_service_pipe_name;
+#[cfg(target_os = "windows")]
+pub use setup::OFFLINE_USERNAME;
+#[cfg(target_os = "windows")]
+pub use setup::ONLINE_USERNAME;
+#[cfg(target_os = "windows")]
+pub use setup::SETUP_VERSION;
+#[cfg(target_os = "windows")]
+pub use setup::SandboxSetupRequest;
+#[cfg(target_os = "windows")]
+pub use setup::SetupRootOverrides;
+#[cfg(target_os = "windows")]
+pub use setup::SetupRuntime;
 #[cfg(target_os = "windows")]
 pub use setup::run_elevated_provisioning_setup;
 #[cfg(target_os = "windows")]
@@ -433,17 +445,11 @@ pub use setup::sandbox_dir;
 #[cfg(target_os = "windows")]
 pub use setup::sandbox_secrets_dir;
 #[cfg(target_os = "windows")]
-pub use setup::SandboxSetupRequest;
+pub use setup_error::SetupErrorCode;
 #[cfg(target_os = "windows")]
-pub use setup::SetupRootOverrides;
+pub use setup_error::SetupErrorReport;
 #[cfg(target_os = "windows")]
-pub use setup::SetupRuntime;
-#[cfg(target_os = "windows")]
-pub use setup::OFFLINE_USERNAME;
-#[cfg(target_os = "windows")]
-pub use setup::ONLINE_USERNAME;
-#[cfg(target_os = "windows")]
-pub use setup::SETUP_VERSION;
+pub use setup_error::SetupFailure;
 #[cfg(target_os = "windows")]
 pub use setup_error::extract_failure as extract_setup_failure;
 #[cfg(target_os = "windows")]
@@ -454,15 +460,14 @@ pub use setup_error::setup_error_path;
 #[cfg(target_os = "windows")]
 pub use setup_error::write_setup_error_report;
 #[cfg(target_os = "windows")]
-pub use setup_error::SetupErrorCode;
-#[cfg(target_os = "windows")]
-pub use setup_error::SetupErrorReport;
-#[cfg(target_os = "windows")]
-pub use setup_error::SetupFailure;
-#[cfg(target_os = "windows")]
 pub use setup_mutex::acquire_sandbox_setup_lock;
 #[cfg(target_os = "windows")]
 pub use stdio_bridge::forward_sandbox_session_stdio;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use token::LocalSid;
+#[cfg(target_os = "windows")]
+pub use token::TokenGroup;
 #[cfg(target_os = "windows")]
 pub use token::convert_string_sid_to_sid;
 #[cfg(target_os = "windows")]
@@ -480,12 +485,9 @@ pub use token::get_current_token_for_restriction;
 #[cfg(target_os = "windows")]
 pub use token::token_groups;
 #[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use token::LocalSid;
-#[cfg(target_os = "windows")]
-pub use token::TokenGroup;
-#[cfg(target_os = "windows")]
 pub use token_user::get_user_sid_bytes;
+#[cfg(target_os = "windows")]
+pub use unified_exec::WindowsSandboxSessionRequest;
 #[cfg(target_os = "windows")]
 pub use unified_exec::spawn_windows_sandbox_session_elevated_for_permission_profile;
 #[cfg(target_os = "windows")]
@@ -493,7 +495,7 @@ pub use unified_exec::spawn_windows_sandbox_session_for_level;
 #[cfg(target_os = "windows")]
 pub use unified_exec::spawn_windows_sandbox_session_legacy;
 #[cfg(target_os = "windows")]
-pub use unified_exec::WindowsSandboxSessionRequest;
+pub use uninstall_windows::PreparedWindowsSandboxCleanup;
 #[cfg(target_os = "windows")]
 pub use uninstall_windows::clean_up_legacy_windows_sandbox;
 #[cfg(target_os = "windows")]
@@ -503,11 +505,11 @@ pub use uninstall_windows::prepare_packaged_windows_sandbox_cleanup;
 #[cfg(target_os = "windows")]
 pub use uninstall_windows::prepare_packaged_windows_sandbox_cleanup_with_retained_tokens;
 #[cfg(target_os = "windows")]
-pub use uninstall_windows::PreparedWindowsSandboxCleanup;
-#[cfg(target_os = "windows")]
 pub use wfp::install_wfp_filters_for_account;
 #[cfg(target_os = "windows")]
 pub use wfp_setup::install_wfp_filters;
+#[cfg(target_os = "windows")]
+pub use windows_impl::CaptureResult;
 #[cfg(target_os = "windows")]
 pub use windows_impl::run_windows_sandbox_capture;
 #[cfg(target_os = "windows")]
@@ -515,7 +517,7 @@ pub use windows_impl::run_windows_sandbox_capture_with_filesystem_overrides;
 #[cfg(target_os = "windows")]
 pub use windows_impl::run_windows_sandbox_legacy_preflight;
 #[cfg(target_os = "windows")]
-pub use windows_impl::CaptureResult;
+pub use winutil::SANDBOX_USERS_GROUP;
 #[cfg(target_os = "windows")]
 pub use winutil::account_name_from_sid;
 #[cfg(target_os = "windows")]
@@ -533,40 +535,38 @@ pub use winutil::string_from_sid_bytes;
 #[cfg(target_os = "windows")]
 pub use winutil::to_wide;
 #[cfg(target_os = "windows")]
-pub use winutil::SANDBOX_USERS_GROUP;
-#[cfg(target_os = "windows")]
 pub use workspace_acl::is_command_cwd_root;
+#[cfg(target_os = "windows")]
+pub use wrapper::REJENTT_WINDOWS_SANDBOX_ARG1;
 #[cfg(target_os = "windows")]
 pub use wrapper::create_windows_sandbox_command_args_for_permission_profile;
 #[cfg(target_os = "windows")]
 pub use wrapper::run_windows_sandbox_wrapper_main;
-#[cfg(target_os = "windows")]
-pub use wrapper::REJENTT_WINDOWS_SANDBOX_ARG1;
 
+#[cfg(not(target_os = "windows"))]
+pub use stub::CaptureResult;
 #[cfg(not(target_os = "windows"))]
 pub use stub::run_windows_sandbox_capture;
 #[cfg(not(target_os = "windows"))]
 pub use stub::run_windows_sandbox_legacy_preflight;
-#[cfg(not(target_os = "windows"))]
-pub use stub::CaptureResult;
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use super::WindowsSandboxCancellationToken;
     use super::logging::log_failure;
     use super::logging::log_note;
     use super::logging::log_success;
-    use super::process::create_process_as_user;
     use super::process::ConsoleMode;
+    use super::process::create_process_as_user;
     use super::sandbox_utils::ensure_rejentt_home_exists;
+    use super::spawn_prep::LegacyAclSids;
+    use super::spawn_prep::SpawnPrepOptions;
     use super::spawn_prep::allow_null_device_for_workspace_write;
     use super::spawn_prep::apply_legacy_session_acl_rules;
     use super::spawn_prep::legacy_session_capability_roots;
     use super::spawn_prep::prepare_legacy_session_security;
     use super::spawn_prep::prepare_legacy_spawn_context;
     use super::spawn_prep::root_capability_sids;
-    use super::spawn_prep::LegacyAclSids;
-    use super::spawn_prep::SpawnPrepOptions;
-    use super::WindowsSandboxCancellationToken;
     use anyhow::Result;
     use rejentt_absolute_path::AbsolutePathBuf;
     use rejentt_sandbox_permissions::models::PermissionProfile;
@@ -579,13 +579,13 @@ mod windows_impl {
     use std::time::Instant;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::Foundation::SetHandleInformation;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
+    use windows_sys::Win32::Foundation::SetHandleInformation;
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     use windows_sys::Win32::System::Threading::INFINITE;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     type PipeHandles = ((HANDLE, HANDLE), (HANDLE, HANDLE), (HANDLE, HANDLE));
 
@@ -1045,8 +1045,8 @@ mod windows_impl {
 #[cfg(not(target_os = "windows"))]
 mod stub {
     use super::WindowsSandboxCancellationToken;
-    use anyhow::bail;
     use anyhow::Result;
+    use anyhow::bail;
     use rejentt_absolute_path::AbsolutePathBuf;
     use rejentt_sandbox_permissions::models::PermissionProfile;
     use std::collections::HashMap;

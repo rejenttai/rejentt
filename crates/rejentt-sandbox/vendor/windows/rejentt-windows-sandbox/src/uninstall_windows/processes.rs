@@ -9,9 +9,9 @@ use std::ptr::null_mut;
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
 use windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -26,17 +26,17 @@ use windows_sys::Win32::Security::Authentication::Identity::LsaNtStatusToWinErro
 use windows_sys::Win32::Security::Authentication::Identity::SECURITY_LOGON_SESSION_DATA;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::TOKEN_QUERY;
-use windows_sys::Win32::System::RemoteDesktop::WTSEnumerateProcessesW;
-use windows_sys::Win32::System::RemoteDesktop::WTSFreeMemory;
 use windows_sys::Win32::System::RemoteDesktop::WTS_CURRENT_SERVER_HANDLE;
 use windows_sys::Win32::System::RemoteDesktop::WTS_PROCESS_INFOW;
+use windows_sys::Win32::System::RemoteDesktop::WTSEnumerateProcessesW;
+use windows_sys::Win32::System::RemoteDesktop::WTSFreeMemory;
 use windows_sys::Win32::System::Threading::OpenProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
-use windows_sys::Win32::System::Threading::TerminateProcess;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+use windows_sys::Win32::System::Threading::TerminateProcess;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::principals::DisabledSandboxUsers;
 use super::retained_logons::RetainedLogons;

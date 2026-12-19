@@ -1,8 +1,8 @@
 //! The result-metric hook must preserve terminal exit codes and pipe-failure behavior.
 
 use super::*;
-use crate::ipc_framed::write_frame;
 use crate::ipc_framed::ExitPayload;
+use crate::ipc_framed::write_frame;
 use pretty_assertions::assert_eq;
 use std::io::Seek;
 

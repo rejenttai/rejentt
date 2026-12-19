@@ -482,9 +482,11 @@ fn uri_deny_globs_use_executor_home() {
             user_home_dir: None,
             ..context
         };
-        assert!(policy
-            .prepare_deny_read_matcher(&without_home, InvalidDenyReadGlobBehavior::ReturnError,)
-            .is_err());
+        assert!(
+            policy
+                .prepare_deny_read_matcher(&without_home, InvalidDenyReadGlobBehavior::ReturnError,)
+                .is_err()
+        );
         let prepared = policy
             .prepare_deny_read_matcher(&without_home, InvalidDenyReadGlobBehavior::FailClosed)
             .expect("missing executor home fails closed");
@@ -555,8 +557,10 @@ fn workspace_write_ignores_slash_tmp_special_path_but_preserves_literal_path() {
             network_access: false,
         }
     );
-    assert!(!slash_tmp_only_policy
-        .needs_direct_runtime_enforcement(NetworkSandboxPolicy::Restricted, cwd.path()));
+    assert!(
+        !slash_tmp_only_policy
+            .needs_direct_runtime_enforcement(NetworkSandboxPolicy::Restricted, cwd.path())
+    );
 
     for access in [FileSystemAccessMode::Read, FileSystemAccessMode::Deny] {
         let policy = FileSystemSandboxPolicy::restricted(vec![
@@ -596,12 +600,14 @@ fn workspace_write_ignores_slash_tmp_special_path_but_preserves_literal_path() {
             .map(|root| normalize_effective_absolute_path(root.root))
             .collect::<Vec<_>>()
     );
-    assert!(FileSystemSandboxPolicy::workspace_write(
-        std::slice::from_ref(&slash_tmp),
-        /*exclude_tmpdir_env_var*/ true,
-        /*exclude_slash_tmp*/ false,
-    )
-    .can_write_local_path_with_cwd(slash_tmp.as_path(), cwd.path()));
+    assert!(
+        FileSystemSandboxPolicy::workspace_write(
+            std::slice::from_ref(&slash_tmp),
+            /*exclude_tmpdir_env_var*/ true,
+            /*exclude_slash_tmp*/ false,
+        )
+        .can_write_local_path_with_cwd(slash_tmp.as_path(), cwd.path())
+    );
 }
 
 #[cfg(unix)]
@@ -625,12 +631,16 @@ fn writable_roots_proactively_protect_missing_dot_codex_and_rejentt() {
     let writable_roots = policy.get_writable_roots_with_cwd(cwd.path());
     assert_eq!(writable_roots.len(), 1);
     assert_eq!(writable_roots[0].root, expected_root);
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_dot_codex));
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_dot_rejentt));
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_dot_codex)
+    );
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_dot_rejentt)
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -659,10 +669,10 @@ fn preserving_mutable_paths_normalizes_top_level_aliases_consistently() {
 #[cfg(unix)]
 #[test]
 fn preserving_writable_roots_cannot_be_rebound_during_projection() {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
     use std::thread;
 
     let tmp = TempDir::new().expect("tempdir");
@@ -779,8 +789,8 @@ fn legacy_workspace_write_projection_preserves_symbolic_project_root() {
 }
 
 #[test]
-fn legacy_current_working_directory_special_path_deserializes_as_project_roots(
-) -> serde_json::Result<()> {
+fn legacy_current_working_directory_special_path_deserializes_as_project_roots()
+-> serde_json::Result<()> {
     let value = serde_json::json!({
         "kind": "current_working_directory",
     });
@@ -969,8 +979,10 @@ fn legacy_workspace_write_projection_accepts_relative_cwd() {
     assert!(
         file_system_policy.can_write_local_path_with_cwd(Path::new("src/main.rs"), relative_cwd,)
     );
-    assert!(!file_system_policy
-        .can_write_local_path_with_cwd(Path::new(".codex/config.toml"), relative_cwd,));
+    assert!(
+        !file_system_policy
+            .can_write_local_path_with_cwd(Path::new(".codex/config.toml"), relative_cwd,)
+    );
     assert!(
         !file_system_policy.can_write_local_path_with_cwd(
             Path::new(".agents/skills/example/SKILL.md"),
@@ -1020,12 +1032,16 @@ fn effective_runtime_roots_preserve_symlinked_paths() {
     let writable_roots = policy.get_writable_roots_with_cwd(cwd.path());
     assert_eq!(writable_roots.len(), 1);
     assert_eq!(writable_roots[0].root, expected_root);
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_blocked));
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_codex));
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_blocked)
+    );
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_codex)
+    );
 }
 
 #[cfg(unix)]
@@ -1085,15 +1101,21 @@ fn project_roots_special_path_preserves_symlinked_root() {
     let writable_roots = policy.get_writable_roots_with_cwd(&link_root);
     assert_eq!(writable_roots.len(), 1);
     assert_eq!(writable_roots[0].root, expected_root);
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_blocked));
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_agents));
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_codex));
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_blocked)
+    );
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_agents)
+    );
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_codex)
+    );
 }
 
 #[cfg(unix)]
@@ -1130,9 +1152,11 @@ fn writable_roots_preserve_symlinked_protected_subpaths() {
         writable_roots[0].read_only_subpaths,
         vec![expected_dot_codex]
     );
-    assert!(!writable_roots[0]
-        .read_only_subpaths
-        .contains(&unexpected_decoy));
+    assert!(
+        !writable_roots[0]
+            .read_only_subpaths
+            .contains(&unexpected_decoy)
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1242,9 +1266,11 @@ fn writable_roots_preserve_explicit_symlinked_carveouts_under_symlinked_roots() 
         writable_roots[0].read_only_subpaths,
         vec![expected_linked_private]
     );
-    assert!(!writable_roots[0]
-        .read_only_subpaths
-        .contains(&unexpected_decoy));
+    assert!(
+        !writable_roots[0]
+            .read_only_subpaths
+            .contains(&unexpected_decoy)
+    );
 }
 
 #[cfg(unix)]
@@ -1289,9 +1315,11 @@ fn writable_roots_preserve_explicit_symlinked_carveouts_that_escape_root() {
         writable_roots[0].read_only_subpaths,
         vec![expected_linked_private]
     );
-    assert!(!writable_roots[0]
-        .read_only_subpaths
-        .contains(&unexpected_decoy));
+    assert!(
+        !writable_roots[0]
+            .read_only_subpaths
+            .contains(&unexpected_decoy)
+    );
 }
 
 #[cfg(unix)]
@@ -1394,12 +1422,16 @@ fn tmpdir_special_path_preserves_symlinked_tmpdir() {
     let writable_roots = policy.get_writable_roots_with_cwd(cwd.path());
     assert_eq!(writable_roots.len(), 1);
     assert_eq!(writable_roots[0].root, expected_root);
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_blocked));
-    assert!(writable_roots[0]
-        .read_only_subpaths
-        .contains(&expected_codex));
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_blocked)
+    );
+    assert!(
+        writable_roots[0]
+            .read_only_subpaths
+            .contains(&expected_codex)
+    );
 
     // Seatbelt must also exclude this root from wider process scratch grants
     // if a metadata link cannot be resolved.
@@ -1616,9 +1648,11 @@ fn root_write_with_read_only_child_is_not_full_disk_write() {
         FileSystemAccessMode::Read
     );
     assert!(policy.needs_direct_runtime_enforcement(NetworkSandboxPolicy::Restricted, cwd.path(),));
-    assert!(policy
-        .to_legacy_sandbox_policy(NetworkSandboxPolicy::Restricted, cwd.path())
-        .is_err());
+    assert!(
+        policy
+            .to_legacy_sandbox_policy(NetworkSandboxPolicy::Restricted, cwd.path())
+            .is_err()
+    );
 }
 
 #[test]
@@ -1669,9 +1703,11 @@ fn explicit_readable_roots_are_available_under_full_disk_read() -> io::Result<()
     ));
 
     assert!(policy.get_readable_roots_with_cwd(&cwd).is_empty());
-    assert!(policy
-        .get_configured_readable_roots_with_cwd(&cwd)
-        .contains(&docs));
+    assert!(
+        policy
+            .get_configured_readable_roots_with_cwd(&cwd)
+            .contains(&docs)
+    );
     Ok(())
 }
 

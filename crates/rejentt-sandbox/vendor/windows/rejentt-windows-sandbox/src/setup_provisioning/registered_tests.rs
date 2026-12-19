@@ -1,7 +1,7 @@
 //! Registration-specific setup serialization and legacy-materialization boundaries.
 
-use super::tests::payload_json;
 use super::Payload;
+use super::tests::payload_json;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::fs;

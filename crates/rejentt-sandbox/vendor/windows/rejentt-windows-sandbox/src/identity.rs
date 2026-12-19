@@ -1,30 +1,30 @@
+use crate::SandboxRuntimeAccount;
+use crate::WindowsSandboxProvisioningOutcome;
+use crate::WindowsSandboxProvisioningSettings;
+use crate::WindowsSandboxProxyListeners;
 use crate::dpapi;
 use crate::logging::debug_log;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
-use crate::setup::offline_proxy_settings_from_env;
-use crate::setup::run_elevated_setup_with_proxy_settings;
-use crate::setup::run_setup_refresh_inner;
-use crate::setup::sandbox_users_path;
-use crate::setup::setup_marker_path;
+use crate::setup::OFFLINE_USERNAME;
+use crate::setup::ONLINE_USERNAME;
 use crate::setup::OfflineProxySettings;
 use crate::setup::SandboxNetworkIdentity;
 use crate::setup::SandboxSetupRequest;
 use crate::setup::SandboxUserRecord;
 use crate::setup::SandboxUsersFile;
 use crate::setup::SetupMarker;
-use crate::setup::OFFLINE_USERNAME;
-use crate::setup::ONLINE_USERNAME;
+use crate::setup::offline_proxy_settings_from_env;
+use crate::setup::run_elevated_setup_with_proxy_settings;
+use crate::setup::run_setup_refresh_inner;
+use crate::setup::sandbox_users_path;
+use crate::setup::setup_marker_path;
 use crate::winutil::local_user_flags;
-use crate::SandboxRuntimeAccount;
-use crate::WindowsSandboxProvisioningOutcome;
-use crate::WindowsSandboxProvisioningSettings;
-use crate::WindowsSandboxProxyListeners;
-use anyhow::anyhow;
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use anyhow::anyhow;
+use anyhow::ensure;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -37,9 +37,9 @@ use windows_sys::Win32::Foundation::ERROR_PASSWORD_EXPIRED;
 use windows_sys::Win32::Foundation::ERROR_PASSWORD_MUST_CHANGE;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_ACCOUNTDISABLE;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_PASSWORD_EXPIRED;
-use windows_sys::Win32::Security::LogonUserW;
 use windows_sys::Win32::Security::LOGON32_LOGON_INTERACTIVE;
 use windows_sys::Win32::Security::LOGON32_PROVIDER_DEFAULT;
+use windows_sys::Win32::Security::LogonUserW;
 
 #[cfg(test)]
 #[path = "identity_integration_tests.rs"]
@@ -518,10 +518,10 @@ pub(crate) fn refresh_logon_sandbox_creds(
 mod tests {
     use super::desired_offline_proxy_settings;
     use super::remove_sandbox_users_file;
-    use crate::setup::sandbox_users_path;
+    use crate::WindowsSandboxProxySettingsMode;
     use crate::setup::SandboxNetworkIdentity;
     use crate::setup::SetupMarker;
-    use crate::WindowsSandboxProxySettingsMode;
+    use crate::setup::sandbox_users_path;
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
     use std::fs;

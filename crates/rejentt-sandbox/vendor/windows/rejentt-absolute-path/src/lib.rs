@@ -1,9 +1,9 @@
 use dirs::home_dir;
 use schemars::JsonSchema;
-use serde::de::Error as SerdeError;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use serde::de::Error as SerdeError;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::Display;

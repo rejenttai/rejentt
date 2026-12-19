@@ -8,8 +8,8 @@
 //! through the elevated runner.
 
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::models::PermissionProfile;
 use serde::Deserialize;
@@ -184,11 +184,10 @@ mod tests {
 
     #[test]
     fn spawn_request_serializes_permission_profile() {
-        let workspace_roots =
-            vec![
-                AbsolutePathBuf::from_absolute_path(PathBuf::from(r"C:\workspace"))
-                    .expect("absolute workspace root"),
-            ];
+        let workspace_roots = vec![
+            AbsolutePathBuf::from_absolute_path(PathBuf::from(r"C:\workspace"))
+                .expect("absolute workspace root"),
+        ];
         let msg = FramedMessage {
             version: IPC_PROTOCOL_VERSION,
             message: Message::SpawnRequest {

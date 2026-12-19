@@ -7,8 +7,6 @@ use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::config_types::WindowsSandboxLevel;
 use rejentt_sandbox_permissions::models::PermissionProfile;
 
-use super::create_windows_sandbox_command_args_for_permission_profile;
-use super::parse_windows_sandbox_wrapper_args;
 use super::COMMAND_CWD_FLAG;
 use super::DENY_READ_PATHS_JSON_FLAG;
 use super::DENY_WRITE_PATHS_JSON_FLAG;
@@ -25,6 +23,8 @@ use super::REJENTT_WINDOWS_SANDBOX_ARG1;
 use super::SANDBOX_LEVEL_FLAG;
 use super::WORKSPACE_ROOT_FLAG;
 use super::WRITE_ROOTS_JSON_FLAG;
+use super::create_windows_sandbox_command_args_for_permission_profile;
+use super::parse_windows_sandbox_wrapper_args;
 
 #[test]
 fn large_deny_list_uses_environment_without_changing_the_request() {
@@ -105,16 +105,14 @@ fn windows_wrapper_args_round_trip() {
     let permission_profile = PermissionProfile::read_only();
     let read_roots_override = vec![PathBuf::from(r"C:\read")];
     let write_roots_override = vec![PathBuf::from(r"C:\write")];
-    let deny_read_paths_override =
-        vec![
-            AbsolutePathBuf::from_absolute_path(Path::new(r"C:\blocked-read"))
-                .expect("absolute deny-read"),
-        ];
-    let deny_write_paths_override =
-        vec![
-            AbsolutePathBuf::from_absolute_path(Path::new(r"C:\blocked-write"))
-                .expect("absolute deny-write"),
-        ];
+    let deny_read_paths_override = vec![
+        AbsolutePathBuf::from_absolute_path(Path::new(r"C:\blocked-read"))
+            .expect("absolute deny-read"),
+    ];
+    let deny_write_paths_override = vec![
+        AbsolutePathBuf::from_absolute_path(Path::new(r"C:\blocked-write"))
+            .expect("absolute deny-write"),
+    ];
 
     let args = create_windows_sandbox_command_args_for_permission_profile(
         vec![

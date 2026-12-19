@@ -1,5 +1,6 @@
-use super::spawn_runner_transport_with_retry;
 use super::RunnerTransportRequest;
+use super::spawn_runner_transport_with_retry;
+use crate::WindowsSandboxProxySettingsMode;
 use crate::identity::SandboxCreds;
 use crate::ipc_framed::ErrorPayload;
 use crate::ipc_framed::ErrorStage;
@@ -7,7 +8,6 @@ use crate::ipc_framed::SpawnRequest;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::runner_client::RunnerLogonError;
 use crate::runner_client::RunnerStartupError;
-use crate::WindowsSandboxProxySettingsMode;
 use pretty_assertions::assert_eq;
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::models::PermissionProfile;

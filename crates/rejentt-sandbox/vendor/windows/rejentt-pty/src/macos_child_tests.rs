@@ -1,8 +1,8 @@
 //! Regression coverage for native spawn compatibility, descriptor inheritance, and reaping.
 
 use super::*;
-use crate::child::posix::*;
 use crate::child::ChildKind;
+use crate::child::posix::*;
 use pretty_assertions::assert_eq;
 use std::fs;
 use std::os::fd::AsRawFd;

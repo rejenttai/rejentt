@@ -1,7 +1,7 @@
 //! Exercises provisioning client routing and transport failures without contacting the service.
 
-use super::provision_windows_sandbox_via_service;
 use super::WindowsSandboxProvisioningOutcome;
+use super::provision_windows_sandbox_via_service;
 use crate::WindowsSandboxProvisioningSettings;
 use crate::WindowsSandboxProxyListeners;
 use anyhow::Result;

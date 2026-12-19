@@ -234,13 +234,15 @@ fn store_keeps_file_identity_permissions_and_legacy_writer_compatibility() -> Re
 
     let alias_dir = TempDir::new()?;
     let junction = alias_dir.path().join("sandbox-junction");
-    assert!(Command::new("cmd.exe")
-        .args(["/c", "mklink", "/J"])
-        .arg(&junction)
-        .arg(temp.path())
-        .output()?
-        .status
-        .success());
+    assert!(
+        Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(temp.path())
+            .output()?
+            .status
+            .success()
+    );
     store_state(&junction.join(DENY_READ_ACL_STATE_FILE), &state)?;
     let reopened = File::open(&path)?;
     let mut after = unsafe { std::mem::zeroed::<winfs::BY_HANDLE_FILE_INFORMATION>() };

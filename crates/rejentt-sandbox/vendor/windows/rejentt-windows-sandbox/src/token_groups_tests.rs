@@ -100,10 +100,12 @@ fn queries_current_token_with_a_caller_size_limit() -> Result<()> {
     let mut raw = std::ptr::null_mut();
     ensure!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } != 0);
     let _token = unsafe { OwnedHandle::from_raw_handle(raw as _) };
-    assert!(unsafe {
-        token_groups(raw, /*max_bytes*/ 0)
-    }
-    .is_err());
+    assert!(
+        unsafe {
+            token_groups(raw, /*max_bytes*/ 0)
+        }
+        .is_err()
+    );
     let groups = unsafe { token_groups(raw, u32::MAX) }?;
     assert!(!groups.is_empty());
     if let Some(logon) = groups

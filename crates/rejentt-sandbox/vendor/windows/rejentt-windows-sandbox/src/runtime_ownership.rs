@@ -3,9 +3,9 @@
 
 use std::io;
 
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 use windows_sys::Win32::Foundation as foundation;
@@ -51,9 +51,9 @@ impl SandboxRuntimeAccount {
     }
 }
 
-use crate::installation_record::InstallationRecord;
 pub use crate::installation_record::INSTALLATION_KEY;
 pub use crate::installation_record::INSTALLATION_VALUE;
+use crate::installation_record::InstallationRecord;
 use crate::winutil::to_wide;
 
 // Old services overwrite the parent value and delete its key on uninstall.

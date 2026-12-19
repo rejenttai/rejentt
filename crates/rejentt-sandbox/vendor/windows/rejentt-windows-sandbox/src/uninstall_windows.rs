@@ -3,12 +3,12 @@
 use std::os::windows::io::BorrowedHandle;
 use std::path::Path;
 
+use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
-use anyhow::Result;
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::Com::CoInitializeEx;
 use windows::Win32::System::Com::CoUninitialize;
-use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
 use crate::setup::OFFLINE_USERNAME;
 use crate::setup::ONLINE_USERNAME;

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use time::OffsetDateTime;
 
 use tracing_appender::rolling::RollingFileAppender;
 use tracing_appender::rolling::Rotation;
@@ -55,16 +56,48 @@ fn preview(command: &[String]) -> String {
     }
 }
 
-pub fn log_file_path_for_utc_date(base_dir: &Path, date: chrono::NaiveDate) -> PathBuf {
+pub fn log_file_path_for_utc_date(base_dir: &Path, date: time::Date) -> PathBuf {
     base_dir.join(format!(
-        "{LOG_FILE_PREFIX}.{}.{}",
-        date.format("%Y-%m-%d"),
+        "{LOG_FILE_PREFIX}.{:04}-{:02}-{:02}.{}",
+        date.year(),
+        date.month() as u8,
+        date.day(),
         LOG_FILE_SUFFIX
     ))
 }
 
 pub fn current_log_file_path(base_dir: &Path) -> PathBuf {
-    log_file_path_for_utc_date(base_dir, chrono::Utc::now().date_naive())
+    log_file_path_for_utc_date(base_dir, OffsetDateTime::now_utc().date())
+}
+
+pub(crate) fn utc_rfc3339() -> String {
+    timestamp_rfc3339(OffsetDateTime::now_utc())
+}
+
+fn timestamp_rfc3339(now: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        now.year(),
+        now.month() as u8,
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond(),
+    )
+}
+
+fn local_timestamp(now: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        now.year(),
+        now.month() as u8,
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond(),
+    )
 }
 
 pub fn current_log_file_path_for_rejentt_home(rejentt_home: &Path) -> PathBuf {
@@ -167,8 +200,11 @@ pub fn debug_log(msg: &str, base_dir: Option<&Path>) {
 
 // Unconditional note logging to the daily sandbox log.
 pub fn log_note(msg: &str, base_dir: Option<&Path>) {
-    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    append_line(&format!("[{ts} {}] {}", exe_label(), msg), base_dir);
+    let ts = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    append_line(
+        &format!("[{} {}] {}", local_timestamp(ts), exe_label(), msg),
+        base_dir,
+    );
 }
 
 /// Log a note in a launcher process configured with a sandbox log directory.
@@ -221,10 +257,12 @@ mod tests {
         std::fs::create_dir(&directory).expect("recreate caller-controlled directory");
         release_setup_log().expect("repeated release is harmless");
         log_note("must not reopen the directory", Some(&directory));
-        assert!(std::fs::read_dir(&directory)
-            .expect("read directory")
-            .next()
-            .is_none());
+        assert!(
+            std::fs::read_dir(&directory)
+                .expect("read directory")
+                .next()
+                .is_none()
+        );
         println!("setup-log release verified");
     }
 
@@ -265,7 +303,7 @@ mod tests {
 
     #[test]
     fn log_file_path_for_utc_date_matches_rolling_appender_name() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 21).expect("valid date");
+        let date = time::Date::from_calendar_date(2026, time::Month::May, 21).expect("valid date");
 
         assert_eq!(
             log_file_path_for_utc_date(Path::new("logs"), date),

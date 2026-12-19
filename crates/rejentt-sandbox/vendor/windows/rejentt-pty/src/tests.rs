@@ -3,15 +3,15 @@ use std::path::Path;
 
 use pretty_assertions::assert_eq;
 
+use crate::ProcessDriver;
+use crate::ProcessSignal;
+use crate::SpawnedProcess;
+use crate::TerminalSize;
 use crate::combine_output_receivers;
 use crate::spawn_from_driver;
 use crate::spawn_pipe_process;
 use crate::spawn_pipe_process_no_stdin;
 use crate::spawn_pty_process;
-use crate::ProcessDriver;
-use crate::ProcessSignal;
-use crate::SpawnedProcess;
-use crate::TerminalSize;
 
 #[cfg(windows)]
 #[path = "windows_tests.rs"]

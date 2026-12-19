@@ -1,5 +1,5 @@
-use super::record_acl_failure;
 use super::WriteAclOperation;
+use super::record_acl_failure;
 use anyhow::anyhow;
 use pretty_assertions::assert_eq;
 use std::io;

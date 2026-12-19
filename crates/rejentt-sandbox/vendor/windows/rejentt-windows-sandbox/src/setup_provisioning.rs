@@ -7,8 +7,14 @@ mod service;
 pub use service::provision_sandbox_in_process;
 mod read_acl_mutex;
 
-use crate::acl::UserProfile;
+use crate::DirectoryOpenDisposition;
+use crate::SETUP_VERSION;
+use crate::SetupErrorCode;
+use crate::SetupErrorReport;
+use crate::SetupFailure;
+use crate::SetupRuntime;
 use crate::acl::PROFILE_LOOKUP;
+use crate::acl::UserProfile;
 use crate::acquire_sandbox_setup_lock;
 use crate::add_deny_write_ace;
 use crate::convert_string_sid_to_sid;
@@ -28,8 +34,8 @@ use crate::sandbox_bin_dir;
 use crate::sandbox_dir;
 use crate::sandbox_secrets_dir;
 use crate::set_local_user_flags;
-use crate::setup_acl_error::record_acl_failure;
 use crate::setup_acl_error::WriteAclOperation;
+use crate::setup_acl_error::record_acl_failure;
 use crate::setup_error_path;
 use crate::setup_log_writer;
 use crate::string_from_sid_bytes;
@@ -39,21 +45,15 @@ use crate::workspace_write_cap_sid_for_root;
 use crate::workspace_write_root_overlaps_path;
 use crate::write_file_atomically;
 use crate::write_setup_error_report;
-use crate::DirectoryOpenDisposition;
-use crate::SetupErrorCode;
-use crate::SetupErrorReport;
-use crate::SetupFailure;
-use crate::SetupRuntime;
-use crate::SETUP_VERSION;
 use anyhow::Context;
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::ffi::c_void;
 use std::ffi::OsStr;
+use std::ffi::c_void;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -62,23 +62,23 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc;
-use windows::core::Owned;
 use windows::Win32::Foundation::HLOCAL as LocalAllocHandle;
+use windows::core::Owned;
 use windows_sys::Win32::Foundation::GetLastError;
-use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::HLOCAL;
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_ACCOUNTDISABLE;
 use windows_sys::Win32::Security as security;
+use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::Authorization::SetEntriesInAclW;
-use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
-use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
+use windows_sys::Win32::Security::Authorization::SetEntriesInAclW;
+use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
 use windows_sys::Win32::Security::Authorization::TRUSTEE_IS_SID;
 use windows_sys::Win32::Security::Authorization::TRUSTEE_W;
-use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::CONTAINER_INHERIT_ACE;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::OBJECT_INHERIT_ACE;
@@ -167,7 +167,7 @@ enum DirectoryAcl {
 }
 
 fn log_line(log: &mut dyn Write, msg: &str) -> Result<()> {
-    let ts = chrono::Utc::now().to_rfc3339();
+    let ts = crate::logging::utc_rfc3339();
     writeln!(log, "[{ts}] {msg}").map_err(|err| {
         anyhow::Error::new(SetupFailure::new(
             SetupErrorCode::HelperLogFailed,
@@ -536,7 +536,7 @@ pub fn main() -> Result<()> {
                 let _ = writeln!(
                     f,
                     "[{}] top-level error: {}",
-                    chrono::Utc::now().to_rfc3339(),
+                    crate::logging::utc_rfc3339(),
                     e
                 );
             }
@@ -1314,12 +1314,12 @@ mod registered_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::convert_string_sid_to_sid;
-    use super::workspace_write_cap_sids_for_path;
     use super::Payload;
     use super::ProfileAccess;
     use super::SETUP_VERSION;
     use super::WRITE_ROOT_ALLOW_MASK;
+    use super::convert_string_sid_to_sid;
+    use super::workspace_write_cap_sids_for_path;
     use crate::ensure_allow_mask_aces;
     use crate::ensure_allow_write_aces;
     use crate::load_or_create_cap_sids;
@@ -1329,8 +1329,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use std::fs;
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Foundation::HLOCAL;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD;
 
     pub(super) fn payload_json() -> serde_json::Value {

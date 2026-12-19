@@ -218,10 +218,10 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use rejentt_sandbox_permissions::models::ManagedFileSystemPermissions;
-    use rejentt_sandbox_permissions::permissions::project_roots_glob_pattern;
     use rejentt_sandbox_permissions::permissions::FileSystemAccessMode;
     use rejentt_sandbox_permissions::permissions::FileSystemSandboxEntry;
     use rejentt_sandbox_permissions::permissions::FileSystemSpecialPath;
+    use rejentt_sandbox_permissions::permissions::project_roots_glob_pattern;
     use tempfile::TempDir;
 
     fn workspace_roots_for(root: &Path) -> Vec<AbsolutePathBuf> {
@@ -540,9 +540,10 @@ mod tests {
         )
         .expect_err("disabled profile should not resolve for sandbox enforcement");
 
-        assert!(err
-            .to_string()
-            .contains("only managed permission profiles can be enforced"));
+        assert!(
+            err.to_string()
+                .contains("only managed permission profiles can be enforced")
+        );
     }
 
     #[test]
@@ -556,9 +557,10 @@ mod tests {
             ResolvedWindowsSandboxPermissions::try_from_permission_profile(&permission_profile)
                 .expect_err("unrestricted profile should not resolve for sandbox enforcement");
 
-        assert!(err
-            .to_string()
-            .contains("only restricted managed filesystem permissions can be enforced"));
+        assert!(
+            err.to_string()
+                .contains("only restricted managed filesystem permissions can be enforced")
+        );
     }
 
     #[test]
@@ -629,18 +631,26 @@ mod tests {
             )
             .expect("managed permission profile");
 
-        assert!(default_root_denied
-            .validate_elevated_filesystem_policy(&cwd)
-            .is_err());
-        assert!(root_read_with_carveout
-            .validate_elevated_filesystem_policy(&cwd)
-            .is_ok());
-        assert!(root_read_with_explicit_path
-            .validate_elevated_filesystem_policy(&cwd)
-            .is_ok());
-        assert!(root_read_with_root_deny_glob
-            .validate_elevated_filesystem_policy(&cwd)
-            .is_err());
+        assert!(
+            default_root_denied
+                .validate_elevated_filesystem_policy(&cwd)
+                .is_err()
+        );
+        assert!(
+            root_read_with_carveout
+                .validate_elevated_filesystem_policy(&cwd)
+                .is_ok()
+        );
+        assert!(
+            root_read_with_explicit_path
+                .validate_elevated_filesystem_policy(&cwd)
+                .is_ok()
+        );
+        assert!(
+            root_read_with_root_deny_glob
+                .validate_elevated_filesystem_policy(&cwd)
+                .is_err()
+        );
     }
 
     #[test]
@@ -671,8 +681,9 @@ mod tests {
         )
         .expect_err("full disk writes should not resolve to a token mode");
 
-        assert!(err
-            .to_string()
-            .contains("full-disk filesystem writes, which cannot be enforced"));
+        assert!(
+            err.to_string()
+                .contains("full-disk filesystem writes, which cannot be enforced")
+        );
     }
 }

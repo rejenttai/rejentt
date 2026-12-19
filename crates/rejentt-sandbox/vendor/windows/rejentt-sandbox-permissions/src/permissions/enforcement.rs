@@ -1,10 +1,10 @@
 //! Projects filesystem permissions for each sandbox, preserving mutable paths where the backend binds them.
 
-use super::normalize_effective_absolute_path;
 use super::FileSystemAccessMode;
 use super::FileSystemSandboxEntry;
 use super::FileSystemSandboxPolicy;
 use super::LocalPolicyContext;
+use super::normalize_effective_absolute_path;
 use crate::protocol::WritableRoot;
 use rejentt_absolute_path::AbsolutePathBuf;
 use std::io;

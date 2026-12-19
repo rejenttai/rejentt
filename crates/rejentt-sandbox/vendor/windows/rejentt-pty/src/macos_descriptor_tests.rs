@@ -12,8 +12,8 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
-async fn explicit_stdio_excludes_inheritable_descriptors_without_changing_parent(
-) -> anyhow::Result<()> {
+async fn explicit_stdio_excludes_inheritable_descriptors_without_changing_parent()
+-> anyhow::Result<()> {
     let file = fs::File::open("/dev/null")?;
     // SAFETY: Duplicate a live descriptor without CLOEXEC so the control inherits it.
     let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 200) };

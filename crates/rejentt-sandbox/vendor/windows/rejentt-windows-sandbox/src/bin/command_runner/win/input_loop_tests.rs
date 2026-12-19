@@ -13,11 +13,11 @@ use tokio::io::BufReader;
 use tokio::process::Command;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::OpenProcess;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-use super::spawn_input_loop;
 use super::NonOwningProcessHandle;
+use super::spawn_input_loop;
 
 #[tokio::test]
 async fn disconnected_control_pipe_terminates_elevated_helper_and_descendants() -> anyhow::Result<()>

@@ -13,11 +13,11 @@ use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use anyhow::Result;
 use pretty_assertions::assert_eq;
 
+use super::DirectoryOpenDisposition;
 use super::is_disk_volume;
 use super::local_directory_nt_path;
 use super::open_directory_no_reparse;
 use super::validate_local_directory_path;
-use super::DirectoryOpenDisposition;
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 fn open_for_acl(path: &Path, disposition: DirectoryOpenDisposition) -> Result<OwnedHandle> {

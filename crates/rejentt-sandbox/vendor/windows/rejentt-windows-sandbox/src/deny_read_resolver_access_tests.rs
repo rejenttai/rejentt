@@ -38,13 +38,15 @@ impl ProtectedDirectory {
             permissions
         };
         #[cfg(windows)]
-        assert!(std::process::Command::new("icacls.exe")
-            .arg(path)
-            .args(["/deny", "*S-1-1-0:(OI)(CI)R"])
-            .output()
-            .expect("protect directory for every account")
-            .status
-            .success());
+        assert!(
+            std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(["/deny", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .expect("protect directory for every account")
+                .status
+                .success()
+        );
         Self {
             path: path.to_path_buf(),
             #[cfg(unix)]
@@ -59,13 +61,15 @@ impl Drop for ProtectedDirectory {
         std::fs::set_permissions(&self.path, self.permissions.clone())
             .expect("restore directory permissions");
         #[cfg(windows)]
-        assert!(std::process::Command::new("icacls.exe")
-            .arg(&self.path)
-            .args(["/remove:d", "*S-1-1-0"])
-            .output()
-            .expect("restore directory permissions")
-            .status
-            .success());
+        assert!(
+            std::process::Command::new("icacls.exe")
+                .arg(&self.path)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output()
+                .expect("restore directory permissions")
+                .status
+                .success()
+        );
     }
 }
 
@@ -189,14 +193,16 @@ fn glob_scans_skip_child_directory_links_but_follow_linked_roots() {
         #[cfg(unix)]
         std::os::unix::fs::symlink(destination, link).expect("directory symlink");
         #[cfg(windows)]
-        assert!(std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(link)
-            .arg(destination)
-            .output()
-            .expect("directory junction")
-            .status
-            .success());
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(destination)
+                .output()
+                .expect("directory junction")
+                .status
+                .success()
+        );
     }
     for (root, expected) in [
         (&walk, Vec::new()),

@@ -1,9 +1,9 @@
 //! Exercises runtime ACL repair beyond the legacy Windows path limit while preserving read-only grants.
 
 use super::ensure_runtime_tree_readable;
+use crate::LocalSid;
 use crate::acl::grant_read_execute_aces;
 use crate::path_mask_allows;
-use crate::LocalSid;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
@@ -28,43 +28,53 @@ fn runtime_repair_handles_long_directory_and_file_paths() {
     let sandbox_sid = LocalSid::from_string("S-1-5-21-10-20-30-40").expect("test SID");
 
     for path in [&directory, &module, &short] {
-        assert!(!path_mask_allows(
-            path,
-            &[sandbox_sid.as_ptr()],
-            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            /*require_all_bits*/ true,
-        )
-        .expect("read ACL before repair"));
+        assert!(
+            !path_mask_allows(
+                path,
+                &[sandbox_sid.as_ptr()],
+                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                /*require_all_bits*/ true,
+            )
+            .expect("read ACL before repair")
+        );
         // Exercise the write even for the nested file: a parent grant during
         // traversal could otherwise make its inherited ACL a read-only no-op.
-        assert!(unsafe {
-            grant_read_execute_aces(path, &[sandbox_sid.as_ptr()], /*inheritance*/ 0)
-        }
-        .expect("grant read/execute on the existing path"));
+        assert!(
+            unsafe {
+                grant_read_execute_aces(path, &[sandbox_sid.as_ptr()], /*inheritance*/ 0)
+            }
+            .expect("grant read/execute on the existing path")
+        );
     }
 
     for _ in 0..2 {
         ensure_runtime_tree_readable(runtime.path(), sandbox_sid.as_ptr())
             .expect("repair the full runtime tree");
         for path in [&directory, &module, &short] {
-            assert!(path_mask_allows(
-                path,
-                &[sandbox_sid.as_ptr()],
-                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-                /*require_all_bits*/ true,
-            )
-            .expect("read repaired ACL"));
-            assert!(!path_mask_allows(
-                path,
-                &[sandbox_sid.as_ptr()],
-                FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC,
-                /*require_all_bits*/ false,
-            )
-            .expect("repair must not grant write or ACL management"));
-            assert!(!unsafe {
-                grant_read_execute_aces(path, &[sandbox_sid.as_ptr()], /*inheritance*/ 0)
-            }
-            .expect("an already-correct ACL is a no-op"));
+            assert!(
+                path_mask_allows(
+                    path,
+                    &[sandbox_sid.as_ptr()],
+                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    /*require_all_bits*/ true,
+                )
+                .expect("read repaired ACL")
+            );
+            assert!(
+                !path_mask_allows(
+                    path,
+                    &[sandbox_sid.as_ptr()],
+                    FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC,
+                    /*require_all_bits*/ false,
+                )
+                .expect("repair must not grant write or ACL management")
+            );
+            assert!(
+                !unsafe {
+                    grant_read_execute_aces(path, &[sandbox_sid.as_ptr()], /*inheritance*/ 0)
+                }
+                .expect("an already-correct ACL is a no-op")
+            );
         }
     }
 }

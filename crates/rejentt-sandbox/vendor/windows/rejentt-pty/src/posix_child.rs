@@ -21,9 +21,9 @@ use std::ptr;
 use tokio::process::ChildStderr;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
-use tokio::signal::unix::signal;
 use tokio::signal::unix::Signal;
 use tokio::signal::unix::SignalKind;
+use tokio::signal::unix::signal;
 
 use crate::child_command::ChildDropPolicy;
 

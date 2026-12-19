@@ -34,10 +34,12 @@ fn native_byte_joins_preserve_foreign_posix_filenames() {
         assert_eq!(base.join_native_bytes(path).unwrap().to_string(), expected);
     }
     assert!(base.join_native_bytes(b"bad\0\xff").is_err());
-    assert!(PathUri::parse("file:///C:/repo")
-        .unwrap()
-        .join_native_bytes(b"\xff")
-        .is_err());
+    assert!(
+        PathUri::parse("file:///C:/repo")
+            .unwrap()
+            .join_native_bytes(b"\xff")
+            .is_err()
+    );
 }
 
 #[test]
@@ -707,9 +709,11 @@ fn unsupported_scheme_is_rejected_during_deserialization() {
     let error = serde_json::from_str::<PathUri>(r#""artifact://store/object-1""#)
         .expect_err("unsupported scheme should fail deserialization");
 
-    assert!(error
-        .to_string()
-        .contains("unsupported path URI scheme `artifact`"));
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported path URI scheme `artifact`")
+    );
 }
 
 #[test]

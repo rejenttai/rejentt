@@ -32,14 +32,14 @@ mod windows_impl {
     use crate::env::normalize_null_device_env;
     use crate::identity::refresh_logon_sandbox_creds;
     use crate::identity::require_logon_sandbox_creds;
-    use crate::ipc_framed::decode_bytes;
-    use crate::ipc_framed::read_frame;
-    use crate::ipc_framed::write_frame;
     use crate::ipc_framed::EmptyPayload;
     use crate::ipc_framed::FramedMessage;
     use crate::ipc_framed::Message;
     use crate::ipc_framed::OutputStream;
     use crate::ipc_framed::SpawnRequest;
+    use crate::ipc_framed::decode_bytes;
+    use crate::ipc_framed::read_frame;
+    use crate::ipc_framed::write_frame;
     use crate::logging::log_failure;
     use crate::logging::log_start;
     use crate::logging::log_success;
@@ -55,9 +55,9 @@ mod windows_impl {
     use std::fs::File;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
     use std::time::Duration;
 
     pub use crate::windows_impl::CaptureResult;
@@ -307,8 +307,8 @@ pub use windows_impl::run_windows_sandbox_capture_for_permission_profile;
 #[cfg(not(target_os = "windows"))]
 mod stub {
     use super::ElevatedSandboxProfileCaptureRequest;
-    use anyhow::bail;
     use anyhow::Result;
+    use anyhow::bail;
 
     #[derive(Debug, Default)]
     pub struct CaptureResult {

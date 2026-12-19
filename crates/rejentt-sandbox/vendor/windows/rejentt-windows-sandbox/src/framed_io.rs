@@ -1,8 +1,8 @@
 //! Shared length-prefixed JSON framing for independent Windows sandbox IPC protocols.
 
 use anyhow::Result;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fs::File;
 use std::io;
 use std::io::Read;

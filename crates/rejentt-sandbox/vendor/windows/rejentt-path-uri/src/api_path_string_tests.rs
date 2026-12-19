@@ -521,7 +521,8 @@ fn rejects_legacy_paths_without_executor_context() {
     let cwd = PathUri::parse("file:///workspace").expect("valid cwd");
 
     assert_eq!(
-        LegacyAppPathString::from_string(r"C:\\tmp").resolve_against(&cwd, /*user_home_dir*/ None),
+        LegacyAppPathString::from_string(r"C:\\tmp")
+            .resolve_against(&cwd, /*user_home_dir*/ None),
         Err(LegacyAppPathStringError::MismatchedConvention {
             path: r"C:\\tmp".to_string(),
             path_convention: PathConvention::Windows,
@@ -530,7 +531,8 @@ fn rejects_legacy_paths_without_executor_context() {
         })
     );
     assert_eq!(
-        LegacyAppPathString::from_string("~/secret").resolve_against(&cwd, /*user_home_dir*/ None),
+        LegacyAppPathString::from_string("~/secret")
+            .resolve_against(&cwd, /*user_home_dir*/ None),
         Err(LegacyAppPathStringError::MissingHomeDirectory {
             path: "~/secret".to_string(),
         })

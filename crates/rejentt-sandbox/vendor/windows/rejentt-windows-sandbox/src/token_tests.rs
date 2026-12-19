@@ -76,13 +76,13 @@ fn default_objects_deny_other_logons_even_with_the_same_owner() -> Result<()> {
     use std::os::windows::io::OwnedHandle;
     use windows_sys::Win32::Security::AccessCheck;
     use windows_sys::Win32::Security::DuplicateToken;
+    use windows_sys::Win32::Security::GENERIC_MAPPING;
     use windows_sys::Win32::Security::InitializeSecurityDescriptor;
+    use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
     use windows_sys::Win32::Security::SecurityImpersonation;
     use windows_sys::Win32::Security::SetSecurityDescriptorDacl;
     use windows_sys::Win32::Security::SetSecurityDescriptorGroup;
     use windows_sys::Win32::Security::SetSecurityDescriptorOwner;
-    use windows_sys::Win32::Security::GENERIC_MAPPING;
-    use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
     use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
     use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
     use windows_sys::Win32::System::Threading::PROCESS_ALL_ACCESS;

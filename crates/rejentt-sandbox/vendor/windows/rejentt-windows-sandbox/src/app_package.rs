@@ -1,10 +1,10 @@
 //! Select the requested runtime without inferring authority from directory or manifest text.
 //! Registered runners still require OS package identity and the exact staged runner image.
 
-use anyhow::bail;
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
+use anyhow::ensure;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;

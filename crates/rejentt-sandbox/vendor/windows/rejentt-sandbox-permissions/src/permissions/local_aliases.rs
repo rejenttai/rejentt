@@ -3,8 +3,6 @@
 //! Check native macOS ASCII aliases before approving protected metadata writes.
 //! Borrow unchanged policies and return normalization failures to fallible callers.
 
-use super::local_temporary_directories;
-use super::path_access::PathAccessMatcher;
 use super::FileSystemAccessMode;
 use super::FileSystemPath;
 use super::FileSystemSandboxEntry;
@@ -13,6 +11,8 @@ use super::FileSystemSandboxPolicyContext;
 use super::FileSystemSpecialPath;
 #[cfg(target_os = "macos")]
 use super::PROTECTED_METADATA_PATH_NAMES;
+use super::local_temporary_directories;
+use super::path_access::PathAccessMatcher;
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_path_uri::PathUri;
 use std::borrow::Cow;

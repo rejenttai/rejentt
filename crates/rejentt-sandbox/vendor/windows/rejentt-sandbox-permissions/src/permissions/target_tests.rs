@@ -227,12 +227,14 @@ fn malformed_or_unresolvable_denials_fail_closed() {
     let policy = FileSystemSandboxPolicy::restricted(vec![deny(FileSystemPath::Special {
         value: FileSystemSpecialPath::Tmpdir,
     })]);
-    assert!(policy
-        .get_unreadable_roots_with_context(&FileSystemSandboxPolicyContext {
-            temporary_directories: None,
-            ..context
-        })
-        .is_err());
+    assert!(
+        policy
+            .get_unreadable_roots_with_context(&FileSystemSandboxPolicyContext {
+                temporary_directories: None,
+                ..context
+            })
+            .is_err()
+    );
 }
 
 #[test]
@@ -315,14 +317,16 @@ fn remote_workspace_write_keeps_metadata_protected() {
         temporary_directories: Some(&[]),
     };
     for name in PROTECTED_METADATA_PATH_NAMES {
-        assert!(policy
-            .entries
-            .contains(&FileSystemSandboxEntry::skip_missing_path(
-                FileSystemPath::Path {
-                    path: extra.join(name).unwrap()
-                },
-                FileSystemAccessMode::Read,
-            )));
+        assert!(
+            policy
+                .entries
+                .contains(&FileSystemSandboxEntry::skip_missing_path(
+                    FileSystemPath::Path {
+                        path: extra.join(name).unwrap()
+                    },
+                    FileSystemAccessMode::Read,
+                ))
+        );
     }
     for root in [cwd.clone(), extra] {
         assert!(policy.can_write_path(&root.join("file").unwrap(), &context));
@@ -355,7 +359,9 @@ fn read_globs_reject_metacharacters_in_home_and_cwd_facts() {
             };
             assert!(ReadDenyMatcher::try_new_with_context(&policy, &context).is_err());
             let matcher = ReadDenyMatcher::from_context(&policy, &context).unwrap();
-            assert!(matcher.is_read_denied_uri(&directory.join("private/a.key").unwrap(), &context));
+            assert!(
+                matcher.is_read_denied_uri(&directory.join("private/a.key").unwrap(), &context)
+            );
         }
     }
 }

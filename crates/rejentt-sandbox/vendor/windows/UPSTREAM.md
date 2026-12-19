@@ -30,6 +30,13 @@ helper use a checked ACL/ACE view that validates the returned ACE extent and
 embedded SID before typed reads or SID comparisons; malformed entries fail
 closed instead of being dereferenced unchecked.
 
+Local package dependencies are version-pinned. Tokio is advanced to 1.53.3 to
+include the upstream `AsyncFd` I/O-safety fix; Windows sandbox timestamp
+formatting uses `time` 0.3.55 instead of the unmaintained pinned `chrono` crate.
+The license audit allows BSD-2-Clause and MPL-2.0 only for the exact transitive
+utility packages required by this source snapshot, without changing the general
+license allowlist.
+
 This Windows package is now a local library dependency of `rejentt-sandbox`,
 but it is not yet wired into the shared `exec_command` authorization and process
 supervision path. No Windows native boundary, lifecycle, package-install, or

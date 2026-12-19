@@ -1,9 +1,9 @@
 //! Keep each packaged channel's service and pipe separate while accounts remain shared.
 //! An unpackaged client may use a routing hint; service admission still verifies OS identity.
 
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::package_identity::process_package_family;

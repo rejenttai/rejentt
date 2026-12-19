@@ -1,13 +1,13 @@
 //! Removes known sandbox firewall rules while preserving unrelated rules.
 
-use anyhow::anyhow;
 use anyhow::Context;
 use anyhow::Result;
-use windows::core::BSTR;
+use anyhow::anyhow;
 use windows::Win32::NetworkManagement::WindowsFirewall::INetFwPolicy2;
 use windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2;
-use windows::Win32::System::Com::CoCreateInstance;
 use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use windows::Win32::System::Com::CoCreateInstance;
+use windows::core::BSTR;
 
 pub(super) fn cleanup_firewall_rules() -> Result<()> {
     let policy: INetFwPolicy2 = unsafe {

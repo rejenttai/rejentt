@@ -25,9 +25,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Result;
+use portable_pty::CommandBuilder;
 #[cfg(not(any(unix, windows)))]
 use portable_pty::native_pty_system;
-use portable_pty::CommandBuilder;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 #[cfg(not(unix))]
@@ -35,14 +35,14 @@ use tokio::task::JoinHandle;
 
 #[cfg(target_os = "linux")]
 pub(crate) use crate::linux_fds::close_inherited_fds_except;
-#[cfg(unix)]
-use crate::process::exit_code_from_status;
 use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
 use crate::process::ProcessSignal;
 use crate::process::PtyHandles;
 use crate::process::SpawnedProcess;
 use crate::process::TerminalSize;
+#[cfg(unix)]
+use crate::process::exit_code_from_status;
 
 /// Extra descriptors accompanying a process launch.
 #[derive(Clone, Copy)]
@@ -278,8 +278,8 @@ fn resolve_pty_program(
     env: &HashMap<String, String>,
 ) -> Result<PathBuf> {
     use anyhow::Context;
-    use nix::unistd::access;
     use nix::unistd::AccessFlags;
+    use nix::unistd::access;
     use std::path::Component;
 
     let program = Path::new(program);

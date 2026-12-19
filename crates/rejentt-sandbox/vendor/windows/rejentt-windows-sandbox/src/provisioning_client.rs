@@ -14,9 +14,9 @@ use std::ptr;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use anyhow::anyhow;
 use anyhow::bail;
-use anyhow::Context;
 use rejentt_sandbox_permissions::models::PermissionProfile;
 use rejentt_sandbox_permissions::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR;
 use rejentt_sandbox_permissions::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR;

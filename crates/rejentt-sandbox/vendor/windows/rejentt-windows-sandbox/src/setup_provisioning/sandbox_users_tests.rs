@@ -25,9 +25,11 @@ fn generated_passwords_meet_sandbox_account_policy() {
         let password = random_password();
         let bytes = password.as_bytes();
         assert_eq!(bytes.len(), 24);
-        assert!(bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || SYMBOLS.contains(b)));
+        assert!(
+            bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || SYMBOLS.contains(b))
+        );
         assert!(bytes.iter().any(u8::is_ascii_uppercase));
         assert!(bytes.iter().any(u8::is_ascii_lowercase));
         assert!(bytes.iter().any(u8::is_ascii_digit));

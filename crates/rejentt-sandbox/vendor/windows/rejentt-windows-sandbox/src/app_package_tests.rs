@@ -115,15 +115,17 @@ fn package_query_distinguishes_absence_from_failure_and_bounds_allocation() {
     );
     assert!(query_package_name(|_, _| ERROR_ACCESS_DENIED, /*max_length*/ 256).is_err());
     for max_length in [256, 32768] {
-        assert!(query_package_name(
-            |length, buffer| {
-                assert!(buffer.is_null());
-                unsafe { *length = max_length + 1 };
-                ERROR_INSUFFICIENT_BUFFER
-            },
-            max_length
-        )
-        .is_err());
+        assert!(
+            query_package_name(
+                |length, buffer| {
+                    assert!(buffer.is_null());
+                    unsafe { *length = max_length + 1 };
+                    ERROR_INSUFFICIENT_BUFFER
+                },
+                max_length
+            )
+            .is_err()
+        );
     }
 }
 
@@ -157,16 +159,18 @@ fn package_query_validates_returned_length_termination_and_utf16() {
             None => assert!(actual.is_err()),
         }
     }
-    assert!(query_package_name(
-        |length, buffer| {
-            unsafe { *length = 2 };
-            if buffer.is_null() {
-                ERROR_INSUFFICIENT_BUFFER
-            } else {
-                ERROR_ACCESS_DENIED
-            }
-        },
-        /*max_length*/ 256
-    )
-    .is_err());
+    assert!(
+        query_package_name(
+            |length, buffer| {
+                unsafe { *length = 2 };
+                if buffer.is_null() {
+                    ERROR_INSUFFICIENT_BUFFER
+                } else {
+                    ERROR_ACCESS_DENIED
+                }
+            },
+            /*max_length*/ 256
+        )
+        .is_err()
+    );
 }

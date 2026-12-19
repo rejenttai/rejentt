@@ -5,14 +5,14 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::OwnedHandle;
 
-use anyhow::ensure;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::LUID;
 use windows_sys::Win32::Security::GetTokenInformation;
-use windows_sys::Win32::Security::TokenStatistics;
 use windows_sys::Win32::Security::TOKEN_STATISTICS;
+use windows_sys::Win32::Security::TokenStatistics;
 
 use super::principals::DisabledSandboxUsers;
 

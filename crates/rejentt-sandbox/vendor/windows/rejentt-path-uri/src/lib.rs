@@ -4,8 +4,8 @@
 
 use crate::PathUriParseError::InvalidReference;
 use base64::Engine;
-use rejentt_absolute_path::normalize_windows_device_path;
 use rejentt_absolute_path::AbsolutePathBuf;
+use rejentt_absolute_path::normalize_windows_device_path;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -38,9 +38,9 @@ use absolute_path_normalization::path_uri_from_segments;
 
 pub use api_path_string::LegacyAppPathString;
 pub use api_path_string::LegacyAppPathStringError;
-pub use environment_path_uri::parse_environment_path;
 pub use environment_path_uri::EnvironmentFileOwner;
 pub use environment_path_uri::EnvironmentPathUri;
+pub use environment_path_uri::parse_environment_path;
 pub use platform::Platform;
 pub use registered_path::RegisteredPath;
 pub use windows::is_windows_device_name;
