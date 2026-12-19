@@ -129,6 +129,34 @@ jobs:
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
+      - name: Prepare native exec fixture with the bundled Bubblewrap helper
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/rejentt-native-test-artifacts.jsonl"
+          cargo test --locked --lib --no-run --message-format=json > "$artifacts"
+          test_binary=$(python3 - "$artifacts" <<'PYTHON'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as artifacts:
+              paths = {
+                  artifact["executable"]
+                  for artifact in map(json.loads, artifacts)
+                  if artifact.get("reason") == "compiler-artifact"
+                  and artifact.get("target", {}).get("name") == "rejentt"
+                  and "lib" in artifact.get("target", {}).get("kind", [])
+                  and artifact.get("profile", {}).get("test") is True
+                  and artifact.get("executable")
+              }
+          if len(paths) != 1:
+              raise SystemExit("expected one Cargo library test executable")
+          print(paths.pop())
+          PYTHON
+          )
+          install -m 0755 target/debug/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
+          printf 'REJENTT_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify native Bubblewrap filesystem boundaries
         if: runner.os == 'Linux'
         timeout-minutes: 3
@@ -136,9 +164,9 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          cargo test --locked --lib
+          "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
-          -- --ignored --exact --show-output
+          --ignored --exact --show-output
       - name: Verify native Bubblewrap network boundaries
         if: runner.os == 'Linux'
         timeout-minutes: 3
@@ -146,9 +174,9 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          cargo test --locked --lib
+          "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
-          -- --ignored --exact --show-output
+          --ignored --exact --show-output
       - name: Test connected provider profile settings on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 5

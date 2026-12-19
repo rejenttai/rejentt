@@ -2664,6 +2664,14 @@ def smoke_bare_nested_connect(cli):
             screen = StatusRow(80, rows=range(1, 25), track_prompt_marker=True, track_box=True)
             empty = b"No manual model selected. /connect or rejentt setup."
             screen.wait_for(master, empty, row=2, contains=True)
+            # Opening the retained Core chat creates its empty session and lock
+            # before the user opens /connect. Snapshot that intentional startup
+            # state so this fixture only rejects writes caused by the menu.
+            home_before_connect = tuple(
+                (path.relative_to(root).as_posix(), path.is_file(),
+                 path.read_bytes() if path.is_file() else None)
+                for path in sorted(root.rglob("*"))
+            )
             os.write(master, b"draft\x1b[D\x1b[D")
             screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
             os.write(master, b"\x10connect")
@@ -2689,7 +2697,12 @@ def smoke_bare_nested_connect(cli):
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if (process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original
-                    or set(root.iterdir()) != {work} or any(work.iterdir())):
+                    or tuple(
+                        (path.relative_to(root).as_posix(), path.is_file(),
+                         path.read_bytes() if path.is_file() else None)
+                        for path in sorted(root.rglob("*"))
+                    ) != home_before_connect
+                    or any(work.iterdir())):
                 raise RuntimeError("bare Connect changed the isolated home, workspace, or terminal")
         finally:
             if process is not None and process.poll() is None:
