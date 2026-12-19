@@ -410,7 +410,7 @@ fn exec_command_without_host_selected_full_access_is_unavailable() {
 }
 
 #[test]
-fn shell_command_requires_full_access_confirmation_and_runs_through_task_session() {
+fn shell_command_uses_host_selected_full_access_and_task_session() {
     let (mut session, workspace, task_id, turn_id) = running_turn();
     session
         .set_task_execution_policy(
