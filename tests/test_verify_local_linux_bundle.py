@@ -17,14 +17,38 @@ from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/verify-local-linux-bundle.py"
-DIRECTORIES = ["bin", "notices", "notices/crossterm", "notices/models-dev"]
+DIRECTORIES = [
+    "bin",
+    "notices",
+    "notices/bubblewrap",
+    "notices/bubblewrap/src",
+    "notices/bubblewrap/vendor",
+    "notices/bubblewrap/vendor/bubblewrap",
+    "notices/crossterm",
+    "notices/models-dev",
+]
+BUBBLEWRAP_BINARY = b"fixture"
 FILES = {
     "bin/rejentt": b"fixture",
     "bin/rejentt-tui": b"fixture",
     "bin/rejentt-sandbox-runner": b"fixture",
+    "bin/rejentt-bwrap": BUBBLEWRAP_BINARY,
     "LICENSE": b"fixture",
     "VERSION": b"rejentt 0.1.0\n",
     "SOURCE_COMMIT": b"a" * 40 + b"\n",
+    "BWRAP_SHA256": hashlib.sha256(BUBBLEWRAP_BINARY).hexdigest().encode() + b"\n",
+    "notices/bubblewrap/COPYING": b"fixture",
+    "notices/bubblewrap/UPSTREAM.md": b"fixture",
+    "notices/bubblewrap/Cargo.toml": b"fixture",
+    "notices/bubblewrap/build.rs": b"fixture",
+    "notices/bubblewrap/src/main.rs": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/bubblewrap.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/bind-mount.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/bind-mount.h": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/network.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/network.h": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/utils.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/utils.h": b"fixture",
     "notices/crossterm/LICENSE": b"fixture",
     "notices/models-dev/LICENSE": b"fixture",
     "notices/models-dev/metadata.json": b"{}\n",
@@ -119,6 +143,13 @@ class LocalLinuxBundleTest(unittest.TestCase):
                 result = self.invoke()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(f"invalid {name}", result.stderr)
+
+    def test_rejects_a_bubblewrap_binary_that_disagrees_with_its_manifest(self):
+        files = {**FILES, "bin/rejentt-bwrap": b"tampered"}
+        self.write_archive(files=files)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Bubblewrap binary does not match its SHA-256 manifest", result.stderr)
 
     def test_rejects_symlink_archive(self):
         self.write_archive()
@@ -320,13 +351,19 @@ class LocalLinuxBundleTest(unittest.TestCase):
             self.skipTest("requires an unprivileged native Linux package host")
         files = FILES.copy()
         for name in (
-            "bin/rejentt", "bin/rejentt-tui", "bin/rejentt-sandbox-runner",
+            "bin/rejentt",
+            "bin/rejentt-tui",
+            "bin/rejentt-sandbox-runner",
+            "bin/rejentt-bwrap",
         ):
             machine = (183 if native == 62 else 62) if wrong_target else native
             files[name] = struct.pack(
                 "<16sHHIQQQIHHHHHH",
                 b"\x7fELF\x02\x01\x01", 3, machine, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0,
             )
+        files["BWRAP_SHA256"] = (
+            hashlib.sha256(files["bin/rejentt-bwrap"]).hexdigest().encode() + b"\n"
+        )
         self.write_archive(files=files)
         return files
 
