@@ -12,7 +12,7 @@ use super::super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
 };
 use super::options::{parse_task_arguments, TaskArguments};
-use super::permissions::{confirm_full_access_for_task, OfflinePermissionPrompter};
+use super::permissions::OfflinePermissionPrompter;
 use super::report::{write_task_report, TaskReport};
 use super::selection::{
     prepare_model_source, report_task_option_error, resolve_task_options, ResolvedTaskOptions,
@@ -93,9 +93,8 @@ where
         None
     };
 
-    let full_access_confirmed = if resolved.execution_policy.sandbox
-        == SandboxMode::DangerFullAccess
-    {
+    let full_access_selected = resolved.execution_policy.sandbox == SandboxMode::DangerFullAccess;
+    if full_access_selected {
         if !cfg!(any(
             target_os = "linux",
             target_os = "macos",
@@ -108,40 +107,14 @@ where
             );
         }
         if host.pinned_session.is_some() {
-            if !host.frontend_full_access_confirmed
-                || host.workspace_reads_only
-                || host.auto_workspace_build
-            {
+            if host.workspace_reads_only || host.auto_workspace_build {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "danger-full-access requires a trusted confirmation for the pinned turn",
+                    "danger-full-access conflicts with the pinned read-only workspace contract",
                 ));
             }
-            true
-        } else {
-            match confirm_full_access_for_task() {
-                Ok(true) => true,
-                Ok(false) => {
-                    return usage_error(
-                        error,
-                        Some("task"),
-                        "danger-full-access was not confirmed; no task was started",
-                    );
-                }
-                Err(cause) => {
-                    return usage_error(
-                    error,
-                    Some("task"),
-                    &format!(
-                        "danger-full-access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
-                    ),
-                );
-                }
-            }
         }
-    } else {
-        false
-    };
+    }
 
     let stream_text_jsonl = resolved.arguments.stream_text_jsonl;
     let verified = resolved.arguments.verified;
@@ -375,13 +348,13 @@ where
         }
     }
     session
-        .set_task_execution_policy(task_id, execution_policy, full_access_confirmed)
+        .set_task_execution_policy(task_id, execution_policy)
         .map_err(io::Error::other)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
         bind(Arc::clone(flag))?;
     }
-    let _task_cancellation_signal = if (full_access_confirmed && host.bind_cancellation.is_none())
+    let _task_cancellation_signal = if (full_access_selected && host.bind_cancellation.is_none())
         || offline_process_configuration.is_some()
         || bounded_fallback_enabled
         || local_interrupt_enabled
@@ -557,10 +530,10 @@ where
         "Network policy: {}",
         execution_policy.network.as_str()
     )?;
-    if full_access_confirmed {
+    if full_access_selected {
         writeln!(
             writers.human(),
-            "danger-full-access: confirmed for this task; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
+            "danger-full-access: explicitly selected by the host; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
         )?;
     }
     let TaskTurnRun {

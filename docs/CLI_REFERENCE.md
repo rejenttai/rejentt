@@ -114,10 +114,10 @@ Task-level `--approval-policy untrusted|on-request|granular[:CATEGORIES]|never`,
 alias (`ask` maps to `on-request`; `risk-based` maps to granular with all five
 categories enabled); new settings should use `--approval-policy`.
 The legacy `full-access` permission preset is not an approval policy; select
-`--sandbox-mode danger-full-access` instead. Rejentt keeps the separate trusted
-task confirmation before provider startup for that unsandboxed host mode.
-`--approval-policy never` does not change the sandbox mode or bypass the
-confirmation required for danger-full-access host execution.
+`--sandbox-mode danger-full-access` to explicitly authorize unsandboxed host
+execution for this invocation. `--approval-policy never` does not select or
+escalate the sandbox mode. The CLI flag is the trusted host selection; the TUI
+requires selecting the disclosed Danger Full Access scope in its Sandbox menu.
 `granular` enables all five Codex approval categories;
 `granular:none` disables their prompts, and
 `granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`
@@ -135,8 +135,8 @@ does not restore older policy settings.
 Codex does not request sandbox escalation for `danger-full-access`; ordinary
 commands therefore use that selected mode without a per-command prompt.
 Dangerous or unclassified commands still require command approval under
-`on-request`, and `never` denies them. Rejentt also requires its separate
-trusted task confirmation before provider startup for host execution.
+`on-request`, and `never` denies them. Host execution starts only when the trusted CLI or TUI explicitly selects
+`danger-full-access`; this is separate from command approval.
 `untrusted` asks for every applicable process action. `granular` allows a
 category approval flow only when its switch is enabled and rejects it when
 disabled. `sandbox_approval` controls sandbox escalation; unrestricted
@@ -146,7 +146,7 @@ are `sandbox_approval`, `rules`,
 approval prompts but does not expand the selected sandbox or network policy.
 Every approved process action receives an exact one-shot task/turn grant.
 Noninteractive execution fails closed when an approval channel is unavailable.
-The trusted per-task confirmation remains required before unsandboxed host
+The explicit host-selected sandbox mode remains required before unsandboxed host
 execution. Offline process tools stay unavailable unless the
 task opts in with `--sandbox-profile offline`. Configure private user-level
 toolchain and offline registry roots with `rejentt setup --offline-process
@@ -214,7 +214,7 @@ backend returns a typed error and never falls back to the host. Windows
 filesystem/network sandboxing remains unavailable. PTY, `write_stdin`,
 background-session resume and Codex's process-session contract remain
 unimplemented. `danger-full-access` runs through the host process path only
-after the trusted per-task confirmation.
+after the trusted host selects the danger-full-access sandbox mode.
 
 ### Verified planning and correction
 

@@ -237,11 +237,6 @@ impl<'a> ActionPermissionGate<'a> {
             if session.task_sandbox_mode(task_id)
                 == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess)
             {
-                if !session.task_has_confirmed_full_access(task_id) {
-                    return Err(GoalTurnError::PermissionUnavailable {
-                        action: workspace_action_name(action),
-                    });
-                }
                 return self
                     .authorize(task_id, turn_id, action, extensions)
                     .map(|()| None);
@@ -663,7 +658,7 @@ mod work_mode_tests {
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
         session
-            .set_task_execution_policy(task_id, policy, false)
+            .set_task_execution_policy(task_id, policy)
             .expect("on-request policy");
         let action = WorkspaceAction::ExecCommand {
             request: crate::tools::process::HostProcessRequest::new_shell(
@@ -739,7 +734,7 @@ mod work_mode_tests {
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             };
             session
-                .set_task_execution_policy(task_id, policy, false)
+                .set_task_execution_policy(task_id, policy)
                 .expect("install approval policy");
             let action = WorkspaceAction::ExecCommand {
                 request: crate::tools::process::HostProcessRequest::new_shell(
@@ -820,7 +815,7 @@ mod work_mode_tests {
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             };
             session
-                .set_task_execution_policy(task_id, policy, true)
+                .set_task_execution_policy(task_id, policy)
                 .expect("install approval policy");
             let action = WorkspaceAction::ExecCommand {
                 request: crate::tools::process::HostProcessRequest::new_shell(
@@ -847,7 +842,7 @@ mod work_mode_tests {
                 session
                     .sandboxed_exec_command_cancellation(task_id)
                     .is_none(),
-                "full access uses its separately confirmed host route"
+                "full access uses its separately host-selected route"
             );
         }
     }

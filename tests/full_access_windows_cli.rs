@@ -3,7 +3,7 @@
 use std::process::Command;
 
 #[test]
-fn danger_full_access_without_a_console_stops_before_provider_startup() {
+fn explicit_danger_full_access_selection_does_not_require_a_second_console_prompt() {
     let output = Command::new(env!("CARGO_BIN_EXE_rejentt"))
         .args([
             "task",
@@ -22,14 +22,13 @@ fn danger_full_access_without_a_console_stops_before_provider_startup() {
         .output()
         .expect("start Rejentt CLI");
 
-    assert!(!output.status.success());
-    let output = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.contains("no controlling terminal is available"),
-        "expected a closed terminal-confirmation failure, got: {output}"
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        !output.contains("connection refused"),
-        "provider startup must not happen before the trusted confirmation"
+        !output.contains("no controlling terminal is available"),
+        "an explicit trusted-host sandbox selection must not be rejected for lacking a second prompt: {output}"
     );
 }

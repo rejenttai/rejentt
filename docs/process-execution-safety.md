@@ -65,7 +65,7 @@ Requested requirements are distinct from `SandboxIsolationEvidence`, which remai
 
 ### Current unknowns
 
-The general sandboxed `exec_command` backend uses Bubblewrap on Linux and Seatbelt on macOS; Windows returns a typed unavailable result for filesystem/network sandboxing. The macOS launcher starts with an empty environment, a private per-run `HOME` and `TMPDIR`, and no broad shared temporary-directory grant. Strict native Linux Bubblewrap filesystem/network and macOS Seatbelt filesystem/network fixtures passed on implementation head `1aca2f3` in [full-platform run 50445321950](https://github.com/rejenttai/rejentt/actions/runs/50445321950). A Linux test in that run also reached public HTTPS only after trusted task confirmation for `danger-full-access`. These results establish only the tested runner behavior, not complete Codex parity or race-free path identity. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Windows sandbox behavior remains unverified.
+The general sandboxed `exec_command` backend uses Bubblewrap on Linux and Seatbelt on macOS; Windows returns a typed unavailable result for filesystem/network sandboxing. The macOS launcher starts with an empty environment, a private per-run `HOME` and `TMPDIR`, and no broad shared temporary-directory grant. Strict native Linux Bubblewrap filesystem/network and macOS Seatbelt filesystem/network fixtures passed on implementation head `1aca2f3` in [full-platform run 50445321950](https://github.com/rejenttai/rejentt/actions/runs/50445321950). A Linux test in that run also reached public HTTPS under the explicitly selected `danger-full-access` sandbox mode. These results establish only the tested runner behavior, not complete Codex parity or race-free path identity. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Windows sandbox behavior remains unverified.
 
 ## C3 direct-argv update
 
@@ -292,14 +292,9 @@ is resolved from that root.
 The provider-visible `full_access_host_process` direct-argv action was removed;
 its direct-argv form now shares the single `exec_command` action and task
 policy with shell commands. This avoids a second process permission channel and gives both forms
-one shared approval, cancellation, output and lifecycle contract. CLI selection
-of `danger-full-access` still requires trusted per-task confirmation before
-provider startup; selecting `never` or approving a command cannot grant that
-sandbox mode. The command then runs as the current OS user with host filesystem
+one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Sandbox menu. Selecting `never` or approving an individual command cannot grant or escalate that sandbox mode. The command then runs as the current OS user with host filesystem
 and network access, without Rejentt confinement. CLI and the opt-in TUI route
-reach the shared action and TaskSession authority. CLI confirmation is terminal
-bound, while TUI confirmation is bound to the exact
-task, workspace, route, and session. The App Server remains initialization-only.
+reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The App Server remains initialization-only.
 
 The Unix supervisor uses a dedicated process group, no implicit wall timeout
 for `exec_command`, a fixed one-MiB combined output capture cap, and bounded

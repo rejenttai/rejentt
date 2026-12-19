@@ -416,9 +416,8 @@ fn shell_command_requires_full_access_confirmation_and_runs_through_task_session
         .set_task_execution_policy(
             task_id,
             TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
-            true,
         )
-        .expect("explicit task confirmation");
+        .expect("host-selected Full Access mode");
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "printf 'task-shell:%s' 'confirmed'".into(),
         None,
@@ -474,7 +473,7 @@ fn untrusted_shell_command_requires_approval_and_never_uses_a_host_bypass() {
         resources: ProcessResourcePolicy::ReferenceDefaults,
     };
     session
-        .set_task_execution_policy(task_id, policy, false)
+        .set_task_execution_policy(task_id, policy)
         .expect("untrusted policy");
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "touch must-not-exist".into(),
@@ -535,9 +534,8 @@ fn full_access_cancellation_stops_the_turn_after_reaping_the_host_process() {
         .set_task_execution_policy(
             task_id,
             TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
-            true,
         )
-        .expect("confirmed Full Access mode");
+        .expect("host-selected Full Access mode");
     let cancellation = session
         .task_cancellation_flag(task_id)
         .expect("task cancellation flag");

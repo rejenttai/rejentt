@@ -670,7 +670,7 @@ mod offline_read_only_exec_approval_tests {
         let toolchain = crate::test_support::TempDir::with_prefix("direct-exec-cancel-toolchain-");
         let (session, task_id, turn_id) = running_turn(workspace.path());
         session
-            .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+            .set_task_permission_mode(task_id, PermissionMode::Ask)
             .expect("permission mode");
         let task_cancellation = session
             .task_cancellation_flag(task_id)

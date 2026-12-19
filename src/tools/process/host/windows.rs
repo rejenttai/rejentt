@@ -4,7 +4,7 @@
 //! Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). Rejentt starts the
 //! payload suspended, assigns it to a non-breakaway Job Object before resuming it, and fails
 //! closed if that lifecycle cannot be established. This is process cleanup for an explicitly
-//! confirmed Full Access launch; it does not claim filesystem, network, or syscall confinement.
+//! explicitly selected Full Access launch; it does not claim filesystem, network, or syscall confinement.
 
 use super::{host_result, HostProcessRequest, HostResultDetails};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};

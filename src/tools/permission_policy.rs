@@ -386,8 +386,8 @@ fn sandboxed_effect_decision(approval: ApprovalPolicy) -> PermissionDecision {
 
 /// Evaluate a concrete `exec_command` after Codex's source-derived command classifier runs.
 /// Dangerous commands always require an explicit review; `never` forbids them. Ordinary commands
-/// run under the selected sandbox without a per-command prompt, while Full Access still requires
-/// Rejentt's separate trusted task confirmation before any host process can start.
+/// run under the selected sandbox without a per-command prompt. Full Access is a sandbox choice
+/// made by trusted host code, independent from this command-approval decision.
 pub(crate) fn decide_exec_command_with_execution_policy(
     policy: TaskExecutionPolicy,
     dangerous_or_unclassified: bool,
@@ -591,7 +591,7 @@ mod tests {
         assert_eq!(
             super::decide_exec_command_with_execution_policy(policy, false),
             PermissionDecision::Allow,
-            "the task session still requires its separate trusted confirmation"
+            "the sandbox choice is enforced independently from command approval"
         );
         assert_eq!(
             super::decide_exec_command_with_execution_policy(

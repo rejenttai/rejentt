@@ -33,8 +33,8 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
         turn_id
     };
     session
-        .set_task_execution_policy(task_id, danger_full_access_policy(), true)
-        .expect("confirmed Full Access mode");
+        .set_task_execution_policy(task_id, danger_full_access_policy())
+        .expect("host-selected Full Access mode");
     let request = crate::tools::process::HostProcessRequest::new(
         "/bin/pwd".into(),
         Vec::new(),
@@ -81,8 +81,8 @@ fn direct_argv_relative_working_directory_resolves_from_the_task_workspace() {
         turn_id
     };
     session
-        .set_task_execution_policy(task_id, danger_full_access_policy(), true)
-        .expect("confirmed Full Access mode");
+        .set_task_execution_policy(task_id, danger_full_access_policy())
+        .expect("host-selected Full Access mode");
     let request =
         crate::tools::process::HostProcessRequest::new("/bin/pwd".into(), Vec::new(), ".".into())
             .expect("relative direct-argv cwd");
@@ -103,7 +103,6 @@ fn start_gate_rejects_overlap_even_after_cancellation_until_runner_cleanup_retur
             sandbox: SandboxMode::DangerFullAccess,
             ..TaskExecutionPolicy::default()
         },
-        full_access_confirmed: true,
         generation: 1,
         task_cancellation: Arc::new(AtomicBool::new(false)),
         sandboxed_exec_command: None,
@@ -128,7 +127,7 @@ fn changing_task_mode_cancels_and_invalidates_the_active_host_authorization() {
     let mut session = super::TaskSession::new();
     let task_id = session.create_task("mode change").id();
     session
-        .set_task_execution_policy(task_id, danger_full_access_policy(), true)
+        .set_task_execution_policy(task_id, danger_full_access_policy())
         .unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let initial_generation = {
@@ -139,14 +138,13 @@ fn changing_task_mode_cancels_and_invalidates_the_active_host_authorization() {
     };
 
     session
-        .set_task_execution_policy(task_id, TaskExecutionPolicy::default(), false)
+        .set_task_execution_policy(task_id, TaskExecutionPolicy::default())
         .unwrap();
 
     let snapshots = session.permission_modes.lock().unwrap();
     let snapshot = snapshots.get(&task_id).unwrap();
     assert!(cancellation.load(Ordering::SeqCst));
     assert_eq!(snapshot.policy.sandbox, SandboxMode::ReadOnly);
-    assert!(!snapshot.full_access_confirmed);
     assert_eq!(snapshot.generation, initial_generation + 1);
     assert!(snapshot
         .active_host_cancellation
@@ -155,7 +153,7 @@ fn changing_task_mode_cancels_and_invalidates_the_active_host_authorization() {
 }
 
 #[test]
-fn danger_full_access_policy_requires_and_records_task_scoped_confirmation() {
+fn danger_full_access_is_a_host_selected_sandbox_policy() {
     let mut session = super::TaskSession::new();
     let task_id = session.create_task("confirm danger full access").id();
     let policy = TaskExecutionPolicy {
@@ -165,25 +163,18 @@ fn danger_full_access_policy_requires_and_records_task_scoped_confirmation() {
         ..TaskExecutionPolicy::default()
     };
 
-    assert_eq!(
-        session.set_task_execution_policy(task_id, policy, false),
-        Err("danger-full-access requires a trusted per-task confirmation")
-    );
-    assert!(!session.task_has_confirmed_full_access(task_id));
-
     session
-        .set_task_execution_policy(task_id, policy, true)
-        .expect("the host-confirmed policy is installed for this task");
+        .set_task_execution_policy(task_id, policy)
+        .expect("the trusted host installs the explicitly selected policy");
     assert_eq!(session.task_execution_policy(task_id), Some(policy));
     assert_eq!(
         session.task_sandbox_mode(task_id),
         Some(SandboxMode::DangerFullAccess)
     );
-    assert!(session.task_has_confirmed_full_access(task_id));
 }
 
 #[test]
-fn spawn_gate_rechecks_the_task_mode_generation_and_confirmation_before_spawn() {
+fn spawn_gate_rechecks_the_task_mode_generation_before_spawn() {
     let task_id = Uuid::new_v4();
     let cancellation = Arc::new(AtomicBool::new(false));
     let permission_modes = Arc::new(Mutex::new(std::collections::HashMap::from([(
@@ -194,7 +185,6 @@ fn spawn_gate_rechecks_the_task_mode_generation_and_confirmation_before_spawn() 
                 sandbox: SandboxMode::DangerFullAccess,
                 ..TaskExecutionPolicy::default()
             },
-            full_access_confirmed: true,
             generation: 4,
             task_cancellation: Arc::clone(&cancellation),
             sandboxed_exec_command: None,
@@ -214,7 +204,6 @@ fn spawn_gate_rechecks_the_task_mode_generation_and_confirmation_before_spawn() 
         let mut snapshots = permission_modes.lock().unwrap();
         let snapshot = snapshots.get_mut(&task_id).unwrap();
         snapshot.policy = TaskExecutionPolicy::default();
-        snapshot.full_access_confirmed = false;
         snapshot.generation += 1;
         cancellation.store(true, Ordering::SeqCst);
     }
@@ -244,7 +233,6 @@ fn spawn_gate_rejects_a_different_task_id() {
                 sandbox: SandboxMode::DangerFullAccess,
                 ..TaskExecutionPolicy::default()
             },
-            full_access_confirmed: true,
             generation: 1,
             task_cancellation: Arc::clone(&cancellation),
             sandboxed_exec_command: None,

@@ -146,7 +146,7 @@ pub enum WorkspaceAction {
     OfflineBoundedWorkspaceExec {
         request: rejentt_sandbox::OfflineBoundedWorkspaceExecRequest,
     },
-    /// Run one shell command after the task has been explicitly confirmed for Full Access.
+    /// Run one shell command under the task's explicitly host-selected Full Access sandbox mode.
     ExecCommand {
         request: crate::tools::process::HostProcessRequest,
     },
@@ -517,7 +517,7 @@ pub enum GoalTurnError {
     PermissionUnavailable { action: &'static str },
     /// The selected mode requires confirmation, but no trusted prompt channel is available.
     PermissionPromptUnavailable { action: &'static str },
-    /// The trusted confirmation callback failed; the action was not dispatched.
+    /// The trusted approval callback failed; the action was not dispatched.
     PermissionPromptFailed { action: &'static str },
     /// The decision source requested an unsupported action.
     UnsupportedAction { action: String },

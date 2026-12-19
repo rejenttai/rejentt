@@ -1244,7 +1244,6 @@ fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
         .set_task_permission_mode(
             task_id,
             crate::tools::permission_policy::PermissionMode::Ask,
-            false,
         )
         .unwrap();
     let request = crate::tools::process::HostProcessRequest::new_shell(
@@ -1334,7 +1333,6 @@ fn exec_command_without_a_current_sandbox_grant_never_uses_the_host_process_rout
         .set_task_permission_mode(
             task_id,
             crate::tools::permission_policy::PermissionMode::Ask,
-            false,
         )
         .unwrap();
     let marker = workspace.path().join("must-not-be-created");

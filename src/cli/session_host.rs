@@ -604,9 +604,9 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
     )
 }
 
-/// One-use confirmation for an exact native turn. The untrusted model never
-/// receives this value; a typed trusted frontend interaction must mint it.
-pub struct TuiFullAccessConfirmation {
+/// One-use host authorization for an exact native turn. The untrusted model
+/// never receives this value; a trusted frontend selection must mint it.
+pub struct TuiFullAccessAuthorization {
     workspace: Arc<WorkspaceRoot>,
     route: crate::frontend::session_model::SessionModelRoute,
     goal: String,
@@ -628,7 +628,7 @@ pub struct TuiFullAccessSession {
 }
 
 impl TuiFullAccessSession {
-    pub fn confirm(
+    pub fn authorize_selection(
         &mut self,
         workspace: &LocalReadWorkspace,
         route: &crate::frontend::session_model::SessionModelRoute,
@@ -663,7 +663,7 @@ impl TuiFullAccessSession {
         route: &crate::frontend::session_model::SessionModelRoute,
         goal: &str,
         access: TuiTurnAccess,
-    ) -> io::Result<TuiFullAccessConfirmation> {
+    ) -> io::Result<TuiFullAccessAuthorization> {
         let scope = self
             .scope
             .as_ref()
@@ -671,11 +671,11 @@ impl TuiFullAccessSession {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "danger-full-access is not confirmed for this session and route",
+                    "danger-full-access was not selected for this session and route",
                 )
             })?;
         let mut proof =
-            prepare_tui_full_access_confirmation(workspace, route, goal, access, "yes")?;
+            prepare_tui_full_access_authorization(workspace, route, goal, access, "yes")?;
         proof.session = Some(Arc::downgrade(scope));
         Ok(proof)
     }
@@ -691,19 +691,19 @@ pub fn tui_full_access_supported(
     )) && crate::brain::validate_model_name(&route.model).is_ok()
 }
 
-/// Confirm only after the user deliberately acknowledges the host-process
-/// disclosure on a trusted UI surface. Do not pass model text or a saved setting.
-pub fn prepare_tui_full_access_confirmation(
+/// Prepare the turn authorization only after the user selects the disclosed
+/// host-process mode on a trusted UI surface. Do not pass model text or saved settings.
+pub fn prepare_tui_full_access_authorization(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
     access: TuiTurnAccess,
-    confirmation: &str,
-) -> io::Result<TuiFullAccessConfirmation> {
-    validate_full_access_consent(route, access, confirmation)?;
+    acknowledgement: &str,
+) -> io::Result<TuiFullAccessAuthorization> {
+    validate_full_access_consent(route, access, acknowledgement)?;
     prepare_text_input(&[InputPart::Text(goal)])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    Ok(TuiFullAccessConfirmation {
+    Ok(TuiFullAccessAuthorization {
         workspace: Arc::clone(&workspace.0),
         route: route.clone(),
         goal: goal.to_owned(),
@@ -716,7 +716,7 @@ pub fn prepare_tui_full_access_confirmation(
 fn validate_full_access_consent(
     route: &crate::frontend::session_model::SessionModelRoute,
     access: TuiTurnAccess,
-    confirmation: &str,
+    acknowledgement: &str,
 ) -> io::Result<()> {
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
@@ -724,30 +724,30 @@ fn validate_full_access_consent(
             "danger-full-access host execution is unavailable on this platform or model route",
         ));
     }
-    if access.effective_sandbox() != TuiSandboxScope::DangerFullAccess || confirmation != "yes" {
+    if access.effective_sandbox() != TuiSandboxScope::DangerFullAccess || acknowledgement != "yes" {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "danger-full-access was not confirmed for this turn",
+            "danger-full-access was not selected for this turn",
         ));
     }
     Ok(())
 }
 
-fn check_full_access_confirmation(
+fn check_full_access_authorization(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
     access: TuiTurnAccess,
     cancellation: &LocalReadCancellation,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    authorization: Option<TuiFullAccessAuthorization>,
 ) -> io::Result<()> {
     if access.effective_sandbox() != TuiSandboxScope::DangerFullAccess {
-        return if confirmation.is_none() {
+        return if authorization.is_none() {
             Ok(())
         } else {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "danger-full-access confirmation does not match this turn",
+                "danger-full-access authorization does not match this turn",
             ))
         };
     }
@@ -763,7 +763,7 @@ fn check_full_access_confirmation(
             "danger-full-access host execution is unavailable on this platform or model route",
         ));
     }
-    if !confirmation.is_some_and(|proof| {
+    if !authorization.is_some_and(|proof| {
         Arc::ptr_eq(&workspace.0, &proof.workspace)
             && &proof.route == route
             && proof.goal == goal
@@ -776,7 +776,7 @@ fn check_full_access_confirmation(
     }) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "danger-full-access requires a fresh confirmation for this exact turn",
+            "danger-full-access requires a fresh host authorization for this exact turn",
         ));
     }
     Ok(())
@@ -819,7 +819,7 @@ pub fn run_tui_access_message_events_with_full_access(
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
     approval: Option<&mut TuiActionApproval<'_>>,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_internal(
@@ -830,14 +830,14 @@ pub fn run_tui_access_message_events_with_full_access(
         reasoning.value_for(route)?,
         cancellation,
         approval,
-        confirmation,
+        authorization,
         deliver,
         SessionDelivery::MessageMetadata,
     )
 }
 
 /// Opt the native renderer into provisional text without changing the
-/// effective permission or the requirements for danger-full-access confirmation.
+/// effective permission or the requirements for danger-full-access authorization.
 #[cfg(feature = "tui")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui_access_streaming_message_events(
@@ -848,7 +848,7 @@ pub fn run_tui_access_streaming_message_events(
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
     approval: Option<&mut TuiActionApproval<'_>>,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_internal(
@@ -859,7 +859,7 @@ pub fn run_tui_access_streaming_message_events(
         reasoning.value_for(route)?,
         cancellation,
         approval,
-        confirmation,
+        authorization,
         deliver,
         SessionDelivery::TransientTui,
     )
@@ -874,11 +874,11 @@ fn run_tui_access_message_events_internal(
     reasoning: Option<bool>,
     cancellation: &LocalReadCancellation,
     approval: Option<&mut TuiActionApproval<'_>>,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     delivery: SessionDelivery,
 ) -> io::Result<TuiMessageTurn> {
-    check_full_access_confirmation(workspace, route, goal, access, cancellation, confirmation)?;
+    check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)?;
     let mut sink = FrontendFrameSink::new(deliver);
     let input = [InputPart::Text(goal)];
     let approval = match (access.effective_approval(), approval) {
@@ -1272,7 +1272,6 @@ fn run_session_message_turn_with_mode(
             #[cfg(feature = "tui")]
             reasoning,
             workspace_reads_only: sandbox_scope == TuiSandboxScope::ReadOnly,
-            frontend_full_access_confirmed: full_access,
             workspace_build_prompt: has_approval.then_some(&mut relay),
         },
     );
@@ -1408,7 +1407,8 @@ mod tests {
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn full_access_session_requires_consent_and_cannot_leak_or_survive_revocation() {
+    fn full_access_session_requires_explicit_scope_selection_and_cannot_leak_or_survive_revocation()
+    {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-session-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
@@ -1428,18 +1428,22 @@ mod tests {
         mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess);
         let access = mode.snapshot();
         let mut grant = TuiFullAccessSession::default();
-        assert!(grant.confirm(&workspace, &route, plan).is_err());
-        assert!(grant.confirm(&workspace, &other_route, plan).is_err());
+        assert!(grant.authorize_selection(&workspace, &route, plan).is_err());
+        assert!(grant
+            .authorize_selection(&workspace, &other_route, plan)
+            .is_err());
         assert!(grant
             .prepare_turn(&workspace, &route, "first", access)
             .is_err());
-        grant.confirm(&workspace, &route, access).unwrap();
+        grant
+            .authorize_selection(&workspace, &route, access)
+            .unwrap();
 
         for goal in ["first", "follow-up"] {
             let proof = grant
                 .prepare_turn(&workspace, &route, goal, access)
                 .unwrap();
-            check_full_access_confirmation(
+            check_full_access_authorization(
                 &workspace,
                 &route,
                 goal,
@@ -1468,7 +1472,7 @@ mod tests {
         assert!(grant
             .prepare_turn(&workspace, &route, "queued", access)
             .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             "queued",
@@ -1481,7 +1485,7 @@ mod tests {
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    fn native_full_access_confirmation_is_route_bound_and_expires() {
+    fn native_full_access_authorization_is_route_bound_and_expires() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-access-proof-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
@@ -1510,22 +1514,23 @@ mod tests {
         mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess);
         let plan = mode.snapshot();
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &route, goal, plan, "yes").is_err()
+            prepare_tui_full_access_authorization(&workspace, &route, goal, plan, "yes").is_err()
         );
         mode.select(TuiWorkMode::Build, true).unwrap();
         let full = mode.snapshot();
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &route, goal, full, "Yes").is_err()
+            prepare_tui_full_access_authorization(&workspace, &route, goal, full, "Yes").is_err()
         );
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &hosted, goal, full, "yes").is_ok()
+            prepare_tui_full_access_authorization(&workspace, &hosted, goal, full, "yes").is_ok()
         );
-        let proof =
-            || prepare_tui_full_access_confirmation(&workspace, &route, goal, full, "yes").unwrap();
+        let proof = || {
+            prepare_tui_full_access_authorization(&workspace, &route, goal, full, "yes").unwrap()
+        };
         assert!(
-            check_full_access_confirmation(&workspace, &route, goal, full, &cancel, None).is_err()
+            check_full_access_authorization(&workspace, &route, goal, full, &cancel, None).is_err()
         );
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1534,7 +1539,7 @@ mod tests {
             Some(proof())
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &distinct_capture,
             &route,
             goal,
@@ -1543,7 +1548,7 @@ mod tests {
             Some(proof())
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &other_route,
             goal,
@@ -1552,7 +1557,7 @@ mod tests {
             Some(proof())
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             "changed goal",
@@ -1563,7 +1568,7 @@ mod tests {
         .is_err());
         let mut expired = proof();
         expired.expires_at = std::time::Instant::now();
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1572,7 +1577,7 @@ mod tests {
             Some(expired)
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1586,7 +1591,7 @@ mod tests {
             mode.snapshot().effective_sandbox(),
             TuiSandboxScope::ReadOnly
         );
-        assert!(prepare_tui_full_access_confirmation(
+        assert!(prepare_tui_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1596,7 +1601,7 @@ mod tests {
         .is_err());
         cancel.request();
         assert_eq!(
-            check_full_access_confirmation(&workspace, &route, goal, full, &cancel, Some(proof()))
+            check_full_access_authorization(&workspace, &route, goal, full, &cancel, Some(proof()))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted

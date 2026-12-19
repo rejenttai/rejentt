@@ -77,7 +77,7 @@ fn show_status_with_readiness(
             writeln!(output, "Approval policy: on-request (default)")?;
             writeln!(
                 output,
-                "danger-full-access: supported on Linux, macOS, and Windows; each task requires trusted confirmation"
+                "danger-full-access: supported on Linux, macOS, and Windows; requires explicit host selection"
             )?;
             return Ok(0);
         }
@@ -201,7 +201,7 @@ fn show_status_with_readiness(
                 "settings_file_must_be_outside_task_workspace": true,
             },
             "full_access_available": cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")),
-            "full_access_task_confirmation_required": true,
+            "full_access_explicit_host_selection_required": true,
             "config_override": has_config_override(),
         });
         if isolated_unavailable {
@@ -269,7 +269,7 @@ fn show_status_with_readiness(
     )?;
     writeln!(
         output,
-        "danger-full-access: direct-argv and shell host process; per-task trusted confirmation required"
+        "danger-full-access: direct-argv and shell host process; requires explicit host selection"
     )?;
     match readiness {
         Some(readiness) => writeln!(

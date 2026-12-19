@@ -53,7 +53,6 @@ pub struct TaskSession {
 #[derive(Debug)]
 pub(super) struct TaskPermissionSnapshot {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
-    full_access_confirmed: bool,
     generation: u64,
     task_cancellation: Arc<AtomicBool>,
     sandboxed_exec_command: Option<SandboxedExecCommandGrant>,
@@ -162,39 +161,31 @@ impl TaskSession {
         &self,
         task_id: Uuid,
         mode: crate::tools::permission_policy::PermissionMode,
-        full_access_confirmed: bool,
     ) -> Result<(), &'static str> {
         self.set_task_execution_policy(
             task_id,
             crate::tools::permission_policy::TaskExecutionPolicy::from_legacy_mode(mode),
-            full_access_confirmed,
         )
     }
 
-    /// Installs the shared task policy. Sandbox, approval, network and resource controls stay
-    /// independent; danger-full-access confirmation remains ephemeral host authorization.
+    /// Installs the shared task policy chosen by trusted host code. Sandbox, approval, network,
+    /// and resource controls stay independent; model actions cannot change this snapshot.
     pub(crate) fn set_task_execution_policy(
         &self,
         task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        full_access_confirmed: bool,
     ) -> Result<(), &'static str> {
         if self.get_task(task_id).is_none() {
             return Err("task not found");
         }
         policy.validate()?;
-        let requests_danger_full_access =
-            policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess;
-        if requests_danger_full_access != full_access_confirmed {
-            return Err("danger-full-access requires a trusted per-task confirmation");
-        }
         let mut snapshots = self
             .permission_modes
             .lock()
             .map_err(|_| "task permission state is unavailable")?;
-        let changed = snapshots.get(&task_id).is_none_or(|snapshot| {
-            snapshot.policy != policy || snapshot.full_access_confirmed != full_access_confirmed
-        });
+        let changed = snapshots
+            .get(&task_id)
+            .is_none_or(|snapshot| snapshot.policy != policy);
         if changed {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
                 snapshot.task_cancellation.store(true, Ordering::SeqCst);
@@ -203,7 +194,6 @@ impl TaskSession {
                 }
                 snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
                 snapshot.policy = policy;
-                snapshot.full_access_confirmed = full_access_confirmed;
                 snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
                 snapshot.sandboxed_exec_command = None;
             } else {
@@ -211,7 +201,6 @@ impl TaskSession {
                     task_id,
                     TaskPermissionSnapshot {
                         policy,
-                        full_access_confirmed,
                         generation: 1,
                         task_cancellation: Arc::new(AtomicBool::new(false)),
                         sandboxed_exec_command: None,
@@ -265,16 +254,6 @@ impl TaskSession {
     pub(crate) fn task_cancellation_requested(&self, task_id: Uuid) -> bool {
         self.task_cancellation_flag(task_id)
             .is_some_and(|cancellation| cancellation.load(Ordering::SeqCst))
-    }
-
-    pub(crate) fn task_has_confirmed_full_access(&self, task_id: Uuid) -> bool {
-        self.permission_modes.lock().ok().is_some_and(|snapshots| {
-            snapshots.get(&task_id).is_some_and(|snapshot| {
-                snapshot.policy.sandbox
-                    == crate::tools::permission_policy::SandboxMode::DangerFullAccess
-                    && snapshot.full_access_confirmed
-            })
-        })
     }
 
     pub(crate) fn task_sandbox_mode(
@@ -339,7 +318,6 @@ impl TaskSession {
             .get_mut(&task_id)
             .ok_or("task permission state is unavailable")?;
         if snapshot.policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
-            || snapshot.full_access_confirmed
             || snapshot.task_cancellation.load(Ordering::SeqCst)
             || snapshot.active_host_cancellation.is_some()
             || snapshot.host_process_recovery_hold
@@ -395,7 +373,6 @@ impl TaskSession {
         let now = std::time::Instant::now();
         let generation = snapshot.generation;
         if snapshot.policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
-            || snapshot.full_access_confirmed
             || snapshot.task_cancellation.load(Ordering::SeqCst)
             || snapshot.active_host_cancellation.is_some()
             || snapshot.host_process_recovery_hold
@@ -433,7 +410,6 @@ impl TaskSession {
         (snapshot.generation == grant.generation
             && snapshot.policy.sandbox
                 != crate::tools::permission_policy::SandboxMode::DangerFullAccess
-            && !snapshot.full_access_confirmed
             && !snapshot.task_cancellation.load(Ordering::SeqCst)
             && !snapshot.host_process_recovery_hold
             && snapshot.active_host_cancellation.is_none()
@@ -1554,7 +1530,6 @@ fn full_access_host_spawn_gate(
                     == crate::tools::permission_policy::SandboxMode::DangerFullAccess
                 && snapshot.policy.network
                     == crate::tools::permission_policy::NetworkPolicy::Enabled
-                && snapshot.full_access_confirmed
                 && snapshot
                     .active_host_cancellation
                     .as_ref()
@@ -1602,7 +1577,6 @@ fn sandboxed_exec_command_spawn_gate(
             snapshot.generation == generation
                 && snapshot.policy.sandbox
                     != crate::tools::permission_policy::SandboxMode::DangerFullAccess
-                && !snapshot.full_access_confirmed
                 && !snapshot.task_cancellation.load(Ordering::SeqCst)
                 && snapshot
                     .active_host_cancellation
@@ -1634,7 +1608,6 @@ fn sandboxed_exec_command_spawn_gate(
 fn full_access_host_start_available(snapshot: &TaskPermissionSnapshot) -> bool {
     snapshot.policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
         && snapshot.policy.network == crate::tools::permission_policy::NetworkPolicy::Enabled
-        && snapshot.full_access_confirmed
         && !snapshot.host_process_recovery_hold
         && snapshot.active_host_cancellation.is_none()
 }

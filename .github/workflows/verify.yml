@@ -112,16 +112,16 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 5
         run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
-      - name: Require a Windows console confirmation for Full Access
+      - name: Verify explicit Full Access selection without a second console prompt
         if: runner.os == 'Windows'
         timeout-minutes: 2
         run: cargo test --locked --test full_access_windows_cli -- --show-output
-      - name: Verify confirmed Full Access public HTTPS egress
+      - name: Verify explicitly selected Full Access public HTTPS egress
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 3
         run: >-
           cargo test --locked --test full_access_cli
-          exec_command_danger_full_access_reaches_public_https_only_after_confirmation
+          exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
           -- --ignored --exact --show-output
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py

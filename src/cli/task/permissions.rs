@@ -57,60 +57,6 @@ impl OfflinePermissionPrompter {
     }
 }
 
-fn confirm_full_access_with_terminal(terminal: Option<&mut dyn ReadWrite>) -> io::Result<bool> {
-    let Some(terminal) = terminal else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "no controlling terminal is available",
-        ));
-    };
-    writeln!(
-        terminal,
-        "danger-full-access can run direct-argv programs as your current OS user, read and change files you can access, inherit your environment, and use your network. Process output may be sent to the selected AI provider as part of the next request. Rejentt applies no process sandbox, workspace boundary, or network egress restriction. Your outer OS/container rules still apply; this does not grant root."
-    )?;
-    write!(
-        terminal,
-        "Confirm danger-full-access for this task only? Type yes to continue: "
-    )?;
-    terminal.flush()?;
-    let mut answer = Vec::with_capacity(4);
-    let mut byte = [0_u8; 1];
-    while answer.len() < 16 {
-        match terminal.read(&mut byte)? {
-            0 => break,
-            _ if byte[0] == b'\n' => break,
-            _ if byte[0] == b'\r' => continue,
-            _ => answer.push(byte[0]),
-        }
-    }
-    Ok(answer.eq_ignore_ascii_case(b"yes"))
-}
-
-pub(super) fn confirm_full_access_for_task() -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        let mut terminal = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-        confirm_full_access_with_terminal(Some(&mut terminal))
-    }
-    #[cfg(windows)]
-    {
-        use std::io::IsTerminal;
-        let input = io::stdin();
-        let output = io::stderr();
-        if !input.is_terminal() || !output.is_terminal() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "no controlling terminal is available",
-            ));
-        }
-        let mut terminal = TerminalPair {
-            input: input.lock(),
-            output: output.lock(),
-        };
-        confirm_full_access_with_terminal(Some(&mut terminal))
-    }
-}
-
 #[cfg(windows)]
 struct TerminalPair<R, W> {
     input: R,
@@ -287,58 +233,6 @@ fn confirm_offline_profile_action_with_terminal(
 
 fn escape_terminal_argument(value: &str) -> String {
     value.escape_debug().to_string()
-}
-
-#[cfg(test)]
-mod full_access_confirmation_tests {
-    use super::confirm_full_access_with_terminal;
-    use std::io::{self, Cursor, Read, Write};
-
-    struct ScriptedTerminal {
-        input: Cursor<Vec<u8>>,
-        output: Vec<u8>,
-    }
-
-    impl Read for ScriptedTerminal {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.input.read(buffer)
-        }
-    }
-
-    impl Write for ScriptedTerminal {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            self.output.extend_from_slice(buffer);
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn unavailable_terminal_fails_closed_and_decline_is_not_authorization() {
-        assert!(confirm_full_access_with_terminal(None).is_err());
-
-        let mut terminal = ScriptedTerminal {
-            input: Cursor::new(b"no\n".to_vec()),
-            output: Vec::new(),
-        };
-        assert!(!confirm_full_access_with_terminal(Some(&mut terminal)).unwrap());
-        assert!(String::from_utf8_lossy(&terminal.output).contains("no process sandbox"));
-    }
-
-    #[test]
-    fn exact_yes_confirms_only_after_the_full_risk_text_is_written() {
-        let mut terminal = ScriptedTerminal {
-            input: Cursor::new(b"yes\n".to_vec()),
-            output: Vec::new(),
-        };
-        assert!(confirm_full_access_with_terminal(Some(&mut terminal)).unwrap());
-        let warning = String::from_utf8_lossy(&terminal.output);
-        assert!(warning.contains("network egress restriction"));
-        assert!(warning.contains("may be sent to the selected AI provider"));
-    }
 }
 
 #[cfg(test)]

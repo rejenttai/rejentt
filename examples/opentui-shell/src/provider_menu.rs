@@ -365,7 +365,7 @@ impl Row {
                 "Never prompt; the sandbox still applies."
             }
             Target::SandboxScope(TuiSandboxScope::DangerFullAccess) => {
-                "Run without a sandbox after trusted confirmation."
+                "Run without a sandbox after explicitly selecting this scope."
             }
             Target::SandboxScope(TuiSandboxScope::ReadOnly) => "Read files without changes.",
             Target::SandboxScope(TuiSandboxScope::Workspace) => {

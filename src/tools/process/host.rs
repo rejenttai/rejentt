@@ -1,4 +1,4 @@
-//! Direct host execution for a task with explicit Full Access confirmation.
+//! Direct host execution for a task with an explicitly host-selected Full Access sandbox mode.
 //!
 //! This module does not create a filesystem, network, syscall, or credential sandbox. Direct argv
 //! remains literal. Shell text is accepted only through the separate Codex-compatible command

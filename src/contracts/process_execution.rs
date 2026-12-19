@@ -171,7 +171,7 @@ impl ProcessResult {
         let mut result = Self::empty(ProcessOutcome::Denied);
         result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic =
-            Some("host execution requires an explicitly confirmed Full Access task".into());
+            Some("host execution requires the trusted host to select danger-full-access".into());
         result
     }
 

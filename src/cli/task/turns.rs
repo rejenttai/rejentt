@@ -2072,7 +2072,7 @@ mod text_stream_tests {
                 (id, turn)
             };
             session
-                .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+                .set_task_permission_mode(task_id, PermissionMode::Ask)
                 .unwrap();
             let flag = session.task_cancellation_flag(task_id).unwrap();
             let mut prompts = 0;

@@ -625,7 +625,7 @@ impl Chat {
                 if scope == TuiSandboxScope::DangerFullAccess {
                     let granted = self.host.route.as_ref().is_some_and(|route| {
                         self.full_access_session
-                            .confirm(&self.host.workspace, route, self.mode.snapshot())
+                            .authorize_selection(&self.host.workspace, route, self.mode.snapshot())
                             .is_ok()
                     });
                     if !granted {
@@ -969,7 +969,7 @@ impl Chat {
         }
         let workspace = chat.host.workspace.clone();
         let access = chat.mode.snapshot();
-        let confirmation =
+        let authorization =
             if access.effective_sandbox() == rejentt::cli::TuiSandboxScope::DangerFullAccess {
                 let Ok(proof) = chat
                     .full_access_session
@@ -1035,7 +1035,7 @@ impl Chat {
                     reasoning,
                     &worker_control,
                     Some(approve),
-                    confirmation,
+                    authorization,
                     &mut |event| {
                         tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
