@@ -2611,6 +2611,49 @@ mod tests {
                     .all(|record| record.status == rejentt_sandbox::SandboxEvidenceStatus::Applied)
         }));
 
+        // A captured workspace whose pathname is replaced before launch must fail closed before
+        // the replacement directory can be treated as the authorized workspace.
+        let displaced_workspace = temporary_path.join("captured-workspace");
+        let replacement_workspace = temporary_path.join("replacement-workspace");
+        fs::create_dir(&replacement_workspace).unwrap();
+        fs::write(
+            replacement_workspace.join("canary.txt"),
+            "replacement remains intact",
+        )
+        .unwrap();
+        fs::rename(&workspace_path, &displaced_workspace).unwrap();
+        std::os::unix::fs::symlink(&replacement_workspace, &workspace_path).unwrap();
+        let replaced_path_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'rejentt-replaced-workspace-payload-started\\n'".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let replaced_path = run_sandboxed_exec_command_observed(
+            &replaced_path_request,
+            &workspace,
+            base_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        fs::remove_file(&workspace_path).unwrap();
+        fs::rename(&displaced_workspace, &workspace_path).unwrap();
+        assert_eq!(
+            replaced_path.outcome,
+            ProcessOutcome::SandboxSetupFailed,
+            "a replaced captured workspace must fail before payload execution: {replaced_path:?}"
+        );
+        assert!(replaced_path.stdout.is_empty(), "{replaced_path:?}");
+        assert!(replaced_path.cleanup_confirmed, "{replaced_path:?}");
+        assert_eq!(
+            fs::read_to_string(replacement_workspace.join("canary.txt")).unwrap(),
+            "replacement remains intact"
+        );
+
         let workspace_write_policy = TaskExecutionPolicy {
             sandbox: SandboxMode::WorkspaceWrite,
             ..base_policy
@@ -2697,6 +2740,48 @@ mod tests {
             }),
             "{timed_out:?}"
         );
+
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let cancellation_from_observer = Arc::clone(&cancellation);
+        const CANCELLATION_MARKER: &[u8] = b"rejentt-cancel-started";
+        let mut cancel_after_start = move |_, _, stream, bytes: &[u8]| {
+            if stream == rejentt_sandbox::ProcessOutputStream::Stdout
+                && bytes
+                    .windows(CANCELLATION_MARKER.len())
+                    .any(|window| window == CANCELLATION_MARKER)
+            {
+                cancellation_from_observer.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            std::ops::ControlFlow::Continue(())
+        };
+        let cancellation_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'rejentt-cancel-started\\n'; sleep 30".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let cancelled = run_sandboxed_exec_command_observed(
+            &cancellation_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::clone(&cancellation),
+            allow_spawn(),
+            &mut cancel_after_start,
+        );
+        assert!(cancellation.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            cancelled.outcome,
+            ProcessOutcome::Cancelled,
+            "{cancelled:?}"
+        );
+        assert!(
+            cancelled.stdout.contains("rejentt-cancel-started"),
+            "{cancelled:?}"
+        );
+        assert!(cancelled.cleanup_confirmed, "{cancelled:?}");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
