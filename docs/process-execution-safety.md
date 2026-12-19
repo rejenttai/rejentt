@@ -301,12 +301,17 @@ reach the shared action and TaskSession authority. CLI confirmation is terminal
 bound, while TUI confirmation is bound to the exact
 task, workspace, route, and session. The App Server remains initialization-only.
 
-The Unix supervisor uses a dedicated process group, an overridable five-minute
-default wall limit, a one-MiB combined output cap, and bounded cleanup polling.
-Windows uses a Job Object to terminate the process tree and applies the same
-per-request wall timeout through its bounded-output supervisor.
-Cancellation, timeout, output overflow, or unconfirmed cleanup cannot be
-reported as successful. On Unix, the cleanup flag covers only the launched
+The Unix supervisor uses a dedicated process group, no implicit wall timeout
+for `exec_command`, a fixed one-MiB combined output capture cap, and bounded
+cleanup polling. A caller-supplied `timeout_ms` is the wall limit; omitted means
+no additional Rejentt wall-clock limit. Output beyond the capture cap is drained
+and marked truncated while preserving the process exit status. Windows uses a
+Job Object to terminate the process tree and applies the caller-supplied timeout
+through the same bounded-output supervisor. The fixed byte cap and synchronous
+result still differ from Codex's token-based output budget and resumable session
+contract.
+Cancellation, explicit timeout, or unconfirmed cleanup cannot be reported as
+successful. On Unix, the cleanup flag covers only the launched
 process group and captured pipe EOF; a child that calls `setsid` or otherwise
 escapes the group can survive undetected, so the flag is not a tree-wide cleanup
 guarantee. Mode snapshots and confirmation are task-local and absent after

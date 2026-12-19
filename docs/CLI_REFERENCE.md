@@ -132,9 +132,11 @@ approval, sandbox, and network policies before provider work starts; a checkpoin
 does not restore older policy settings.
 
 `on-request` asks before a command runs under a restricted filesystem profile.
-Codex does not request sandbox escalation for `danger-full-access`, so this
-mode does not add a per-command prompt under `on-request`; Rejentt still asks
-for the required trusted task confirmation before provider startup.
+Codex does not request sandbox escalation for `danger-full-access`; ordinary
+commands therefore use that selected mode without a per-command prompt.
+Dangerous or unclassified commands still require command approval under
+`on-request`, and `never` denies them. Rejentt also requires its separate
+trusted task confirmation before provider startup for host execution.
 `untrusted` asks for every applicable process action. `granular` allows a
 category approval flow only when its switch is enabled and rejects it when
 disabled. `sandbox_approval` controls sandbox escalation; unrestricted
