@@ -513,6 +513,44 @@ mod full_access_exec_command_contract_tests {
     }
 
     #[test]
+    fn exec_command_direct_argv_preserves_shell_metacharacters_as_literal_arguments() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"executable":"printf", "argv":["%s", "literal; text", ""], "workdir":"."}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse direct argv form");
+        let expected = crate::tools::process::HostProcessRequest::new_direct_argv(
+            "printf".into(),
+            vec!["%s".into(), "literal; text".into(), String::new()],
+            Some(".".into()),
+        )
+        .expect("valid direct argv");
+        assert_eq!(action, WorkspaceAction::ExecCommand { request: expected });
+    }
+
+    #[test]
+    fn exec_command_rejects_missing_or_mixed_invocation_forms() {
+        for arguments in [
+            json!({}),
+            json!({"cmd":"true", "executable":"true", "argv":[]}),
+            json!({"cmd":"true", "argv":[]}),
+            json!({"executable":"true"}),
+            json!({"executable":"true", "argv":[], "shell":"cmd"}),
+        ] {
+            assert!(
+                action_from_call(
+                    "exec_command",
+                    &arguments,
+                    &AdvertisedToolNames::all_builtins(),
+                )
+                .is_err(),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
     fn exec_command_accepts_codex_timeout_ms() {
         let action = action_from_call(
             "exec_command",

@@ -423,6 +423,37 @@ fn is_powershell_executable(exe: &str) -> bool {
     )
 }
 
+pub(crate) fn is_shell_executable(exe: &str) -> bool {
+    is_powershell_executable(exe)
+        || matches!(
+            executable_basename(exe).as_deref(),
+            Some("cmd") | Some("cmd.exe")
+        )
+}
+
+/// Return true only when the shell invocation was lowered by the strict literal parser.
+/// CMD's dangerous-command detector is intentionally a heuristic, not a proof of safety, so CMD
+/// command bodies remain unclassified until a complete literal lowering is available.
+pub(crate) fn shell_invocation_is_fully_classifiable(command: &[String]) -> bool {
+    shell_invocation_commands(command).is_some()
+}
+
+pub(crate) fn shell_invocation_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
+    let Some((executable, arguments)) = command.split_first() else {
+        return None;
+    };
+    if is_powershell_executable(executable) {
+        let parsed = parse_powershell_invocation(arguments)?;
+        let script = parsed.script?;
+        let commands = try_parse_powershell_commands(script)?;
+        return powershell_commands_are_independent(script, &commands).then_some(commands);
+    }
+
+    // CMD is recognized as a shell, but its classifier only detects selected dangerous forms.
+    // It does not lower expansions, delayed expansion, batch calls or redirection completely.
+    None
+}
+
 fn is_browser_executable(name: &str) -> bool {
     matches!(
         name,
@@ -495,7 +526,7 @@ fn parse_powershell_invocation(args: &[String]) -> Option<ParsedPowershell<'_>> 
 
 #[cfg(test)]
 mod tests {
-    use super::is_dangerous_command_windows;
+    use super::{is_dangerous_command_windows, shell_invocation_is_fully_classifiable};
 
     fn vec_str(items: &[&str]) -> Vec<String> {
         items.iter().map(std::string::ToString::to_string).collect()
@@ -508,6 +539,27 @@ mod tests {
             "-NoLogo",
             "-Command",
             "Start-Process 'https://example.com'"
+        ])));
+    }
+
+    #[test]
+    fn only_strictly_lowered_powershell_scripts_are_classifiable() {
+        assert!(shell_invocation_is_fully_classifiable(&vec_str(&[
+            "pwsh",
+            "-NoProfile",
+            "-Command",
+            "Write-Output ok"
+        ])));
+        assert!(!shell_invocation_is_fully_classifiable(&vec_str(&[
+            "pwsh",
+            "-Command",
+            "$cmd = 'Remove-Item'; & $cmd -Force"
+        ])));
+        assert!(!shell_invocation_is_fully_classifiable(&vec_str(&[
+            "cmd.exe",
+            "/c",
+            "echo",
+            "%COMMAND%"
         ])));
     }
 

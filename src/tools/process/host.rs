@@ -22,6 +22,8 @@ use std::ffi::OsStr;
 use std::io;
 #[cfg(unix)]
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Command;
 #[cfg(unix)]
@@ -149,6 +151,48 @@ impl HostProcessRequest {
         })
     }
 
+    /// Validate direct argv for the shared `exec_command` contract without shell parsing.
+    pub fn new_direct_argv(
+        executable: String,
+        arguments: Vec<String>,
+        working_directory: Option<String>,
+    ) -> Result<Self, &'static str> {
+        if executable.trim().is_empty()
+            || executable.len() > MAX_HOST_EXEC_TEXT_BYTES
+            || executable.chars().any(char::is_control)
+        {
+            return Err("executable must be a nonempty bounded string without control characters");
+        }
+        if executable.contains('\0')
+            || arguments.len() > MAX_HOST_EXEC_ARGUMENTS
+            || arguments.iter().any(|argument| {
+                argument.contains('\0') || argument.len() > MAX_HOST_EXEC_ARGUMENT_BYTES
+            })
+            || arguments
+                .iter()
+                .map(String::len)
+                .try_fold(0_usize, usize::checked_add)
+                .is_none_or(|bytes| bytes > MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES)
+        {
+            return Err("argv exceeds the host process argument limits");
+        }
+        let working_directory =
+            working_directory.filter(|working_directory| !working_directory.is_empty());
+        if working_directory.as_ref().is_some_and(|working_directory| {
+            working_directory.len() > MAX_HOST_EXEC_TEXT_BYTES || working_directory.contains('\0')
+        }) {
+            return Err("workdir must be bounded and must not contain NUL bytes");
+        }
+        Ok(Self {
+            invocation: HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            },
+            working_directory: working_directory.map(PathBuf::from),
+            timeout_ms: None,
+        })
+    }
+
     /// Select a Codex-compatible per-command wall timeout. `None` leaves the caller's
     /// execution-lifetime default in force.
     pub(crate) fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
@@ -215,13 +259,11 @@ impl HostProcessRequest {
 
     pub(crate) fn resolve_working_directory(&self, workspace_root: &std::path::Path) -> Self {
         let mut request = self.clone();
-        if matches!(self.invocation, HostProcessInvocation::ShellCommand { .. }) {
-            request.working_directory = Some(match self.working_directory.as_deref() {
-                Some(path) if path.is_absolute() => path.to_path_buf(),
-                Some(path) => workspace_root.join(path),
-                None => workspace_root.to_path_buf(),
-            });
-        }
+        request.working_directory = Some(match self.working_directory.as_deref() {
+            Some(path) if path.is_absolute() => path.to_path_buf(),
+            Some(path) => workspace_root.join(path),
+            None => workspace_root.to_path_buf(),
+        });
         request
     }
 
@@ -255,9 +297,14 @@ impl HostProcessRequest {
     }
 
     pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
-        self.command_safety_argv().is_none_or(|argv| {
-            command_safety::is_dangerous_command::dangerous_command_match(&argv).is_some()
-        })
+        let Some(argv) = self.command_safety_argv() else {
+            return true;
+        };
+        command_safety::is_dangerous_command::dangerous_command_match(&argv).is_some()
+            || command_safety::is_dangerous_command::shell_invocation_is_unclassified(
+                &argv,
+                command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
+            )
     }
 }
 
@@ -422,6 +469,10 @@ impl ProcessGroupWatchdog {
 #[derive(Clone, Debug)]
 struct NestedProcessGroup {
     host_pid: Arc<AtomicI32>,
+    #[cfg(target_os = "linux")]
+    supervisor_pid: Arc<AtomicI32>,
+    #[cfg(target_os = "linux")]
+    pidfd: Arc<std::sync::Mutex<Option<OwnedFd>>>,
 }
 
 #[cfg(unix)]
@@ -435,6 +486,15 @@ impl NestedProcessGroup {
     fn new() -> Self {
         Self {
             host_pid: Arc::new(AtomicI32::new(Self::STATUS_PENDING)),
+            supervisor_pid: Arc::new(AtomicI32::new(0)),
+            pidfd: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_supervisor_pid(&self, supervisor_pid: u32) {
+        if let Ok(supervisor_pid) = i32::try_from(supervisor_pid) {
+            self.supervisor_pid.store(supervisor_pid, Ordering::SeqCst);
         }
     }
 
@@ -443,7 +503,7 @@ impl NestedProcessGroup {
         if host_pid <= 0 {
             return false;
         }
-        match self.host_pid.compare_exchange(
+        let published = match self.host_pid.compare_exchange(
             Self::STATUS_PENDING,
             host_pid,
             Ordering::SeqCst,
@@ -451,52 +511,144 @@ impl NestedProcessGroup {
         ) {
             Ok(_) => true,
             Err(existing) => existing == host_pid,
+        };
+        if published {
+            if let Ok(pidfd) = linux_pidfd_open(host_pid) {
+                if let Ok(mut slot) = self.pidfd.lock() {
+                    *slot = Some(pidfd);
+                }
+            }
         }
+        published
     }
 
     #[cfg(target_os = "linux")]
-    fn finish_status(&self, complete: bool) {
-        let terminal = if complete {
-            Self::STATUS_NO_CHILD
+    fn finish_status(&self, complete: bool, exit_reported: bool) {
+        if exit_reported {
+            self.host_pid.store(Self::STATUS_NO_CHILD, Ordering::SeqCst);
         } else {
-            Self::STATUS_UNKNOWN
-        };
-        let _ = self.host_pid.compare_exchange(
-            Self::STATUS_PENDING,
-            terminal,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+            let terminal = if complete {
+                Self::STATUS_NO_CHILD
+            } else {
+                Self::STATUS_UNKNOWN
+            };
+            let _ = self.host_pid.compare_exchange(
+                Self::STATUS_PENDING,
+                terminal,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
     }
 
     fn terminate(&self) {
         let host_pid = self.host_pid.load(Ordering::SeqCst);
-        let Ok(host_pid) = u32::try_from(host_pid) else {
-            return;
-        };
-        if !signal_process_group(host_pid, 0).is_ok_and(|exists| exists) {
-            return;
+        #[cfg(target_os = "linux")]
+        {
+            let supervisor_pid = self.supervisor_pid.load(Ordering::SeqCst);
+            let (Ok(host_pid), Ok(supervisor_pid)) =
+                (i32::try_from(host_pid), i32::try_from(supervisor_pid))
+            else {
+                return;
+            };
+            let Ok(pidfd) = self.pidfd.lock() else {
+                return;
+            };
+            let Some(pidfd) = pidfd.as_ref() else {
+                return;
+            };
+            if !linux_pidfd_is_bubblewrap_child(pidfd.as_raw_fd(), host_pid, supervisor_pid) {
+                return;
+            }
+            let _ = linux_pidfd_send_signal(pidfd.as_raw_fd(), libc::SIGKILL);
         }
-        let _ = signal_process_group(host_pid, libc::SIGKILL);
-        // The Bubblewrap status pipe reports its unreaped PID-namespace child in the host PID
-        // namespace. Keep the PID-1 child alive under bwrap's wait until this exact signal is
-        // sent; exiting namespace PID 1 also makes the kernel kill remaining namespace tasks.
-        // SAFETY: the PID came from the trusted Bubblewrap status pipe and stays unreaped until
-        // Bubblewrap's monitor reaps it, preventing the PID from being reused during cleanup.
-        unsafe {
-            libc::kill(host_pid as libc::pid_t, libc::SIGKILL);
-        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = host_pid;
     }
 
     fn cleaned(&self) -> bool {
         match self.host_pid.load(Ordering::SeqCst) {
             Self::STATUS_NO_CHILD => true,
+            #[cfg(target_os = "linux")]
+            host_pid if host_pid > 0 => {
+                let Ok(pidfd) = self.pidfd.lock() else {
+                    return false;
+                };
+                pidfd
+                    .as_ref()
+                    .is_some_and(|pidfd| linux_pidfd_has_exited(pidfd.as_raw_fd()))
+            }
+            #[cfg(not(target_os = "linux"))]
             host_pid if host_pid > 0 => {
                 signal_process_group(host_pid as u32, 0).is_ok_and(|exists| !exists)
             }
             _ => false,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_open(pid: i32) -> io::Result<OwnedFd> {
+    use std::os::fd::RawFd;
+
+    // SAFETY: pidfd_open takes a PID and flags, and returns a new descriptor on success.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    let descriptor = RawFd::try_from(descriptor).map_err(|_| io::Error::last_os_error())?;
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pidfd_open returned a new descriptor owned by this caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_send_signal(pidfd: i32, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: pidfd_send_signal receives a live descriptor and null optional siginfo/flags.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_is_bubblewrap_child(pidfd: i32, pid: i32, supervisor_pid: i32) -> bool {
+    // A pidfd pins identity across PID reuse. Also confirm the process is still the expected
+    // namespace PID 1 directly owned by this Bubblewrap monitor before signaling its descriptor.
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let mut parent_matches = false;
+    let mut namespace_init = false;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("PPid:") {
+            parent_matches = value.trim().parse::<i32>().ok() == Some(supervisor_pid);
+        } else if let Some(value) = line.strip_prefix("NSpid:") {
+            namespace_init = value.split_whitespace().last() == Some("1");
+        }
+    }
+    parent_matches && namespace_init && !linux_pidfd_has_exited(pidfd)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_has_exited(pidfd: i32) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll writes one pollfd result and has no pointer to caller-owned payload memory.
+    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    result > 0 && descriptor.revents & libc::POLLIN != 0
 }
 
 #[cfg(unix)]
@@ -825,7 +977,7 @@ fn read_bubblewrap_status(
         }
     }
     status.complete = complete;
-    nested_process_group.finish_status(complete);
+    nested_process_group.finish_status(complete, status.exit_reported);
     status
 }
 
@@ -1486,6 +1638,9 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         }
     };
     let process_group = child.id();
+    if let Some(nested_process_group) = &nested_process_group {
+        nested_process_group.set_supervisor_pid(process_group);
+    }
     let Some(mut stdout) = child.stdout.take() else {
         return finish_without_readers(
             &mut child,
@@ -2153,6 +2308,11 @@ mod tests {
         assert!(status.child_started);
         assert!(status.exit_reported);
         assert!(status.complete);
+        assert_eq!(
+            nested_process_group.host_pid.load(Ordering::SeqCst),
+            super::NestedProcessGroup::STATUS_NO_CHILD,
+            "retire the host PID once Bubblewrap reports that it reaped the namespace child"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -3244,6 +3404,23 @@ mod tests {
         )
         .expect("valid shell request");
         assert!(!ordinary_shell.has_dangerous_or_unclassified_command());
+
+        let dynamic_shell = HostProcessRequest::new_shell(
+            "cmd=rm; $cmd -rf /tmp/example".into(),
+            None,
+            Some("/bin/bash".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert!(dynamic_shell.has_dangerous_or_unclassified_command());
+
+        let literal_argv = HostProcessRequest::new_direct_argv(
+            "printf".into(),
+            vec!["%s".into(), "literal; text".into()],
+            Some("/tmp".into()),
+        )
+        .expect("valid direct argv");
+        assert!(!literal_argv.has_dangerous_or_unclassified_command());
     }
 
     #[cfg(unix)]

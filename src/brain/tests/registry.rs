@@ -87,8 +87,8 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
             },
             {
                 "name":"exec_command",
-                "description":"Run one shell command using the selected or default user shell. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
-                "parameters":{"type":"object","properties":{"cmd":{"type":"string"},"login":{"type":"boolean"},"shell":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0},"workdir":{"type":"string"}},"required":["cmd"],"additionalProperties":false}
+                "description":"Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
+                "parameters":{"type":"object","properties":{"argv":{"type":"array","minItems":0,"maxItems":32,"items":{"type":"string","maxLength":1024}},"cmd":{"type":"string"},"executable":{"type":"string","minLength":1,"maxLength":4096},"login":{"type":"boolean"},"shell":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0},"workdir":{"type":"string"}},"required":[],"additionalProperties":false}
             }
         ])
     );

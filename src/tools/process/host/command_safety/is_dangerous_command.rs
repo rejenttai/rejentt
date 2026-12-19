@@ -1,7 +1,7 @@
 // Adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962.
 // Apache-2.0; see repository LICENSE and docs/codex-exec-command-safety.md.
 
-use super::bash::parse_shell_lc_literal_commands;
+use super::bash::{parse_shell_lc_literal_commands, parse_shell_lc_plain_commands};
 #[path = "windows_dangerous_commands.rs"]
 mod windows_dangerous_commands;
 
@@ -47,6 +47,105 @@ pub fn dangerous_command_match_for_platform(
     platform: DangerousCommandPlatform,
 ) -> Option<DangerousCommandMatch> {
     dangerous_command_match_with_depth(command, /*wrapper_depth*/ 0, platform)
+}
+
+/// Return whether the shell syntax could not be fully classified by the pinned literal parsers.
+/// A missing dangerous-command match is not proof that a dynamic command is safe, so callers must
+/// keep this result separate from the dangerous match itself.
+pub(crate) fn shell_invocation_is_unclassified(
+    command: &[String],
+    platform: DangerousCommandPlatform,
+) -> bool {
+    command_is_unclassified(command, 0, platform)
+}
+
+fn command_is_unclassified(
+    command: &[String],
+    wrapper_depth: usize,
+    platform: DangerousCommandPlatform,
+) -> bool {
+    if wrapper_depth > MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH {
+        return true;
+    }
+    let Some(executable) = command.first() else {
+        return true;
+    };
+    let Some(executable) = executable_name_lookup_key(executable, platform) else {
+        return true;
+    };
+
+    match executable.as_str() {
+        "sudo" => {
+            let nested = &command[1..];
+            if nested
+                .first()
+                .is_some_and(|argument| argument.starts_with('-'))
+            {
+                return true;
+            }
+            return command_is_unclassified(nested, wrapper_depth + 1, platform);
+        }
+        "env" => {
+            let mut command_index = 1;
+            while let Some(argument) = command.get(command_index) {
+                if argument == "--" {
+                    command_index += 1;
+                    break;
+                }
+                if matches!(argument.as_str(), "-i" | "--ignore-environment")
+                    || argument
+                        .split_once('=')
+                        .is_some_and(|(name, _)| !name.is_empty() && !name.starts_with('-'))
+                {
+                    command_index += 1;
+                    continue;
+                }
+                if argument.starts_with('-') {
+                    return true;
+                }
+                break;
+            }
+            if command_index == command.len() {
+                return false;
+            }
+            return command_is_unclassified(&command[command_index..], wrapper_depth + 1, platform);
+        }
+        "trap" => {
+            let action_index = if command.get(1).is_some_and(|argument| argument == "--") {
+                2
+            } else {
+                1
+            };
+            let Some(action) = command.get(action_index) else {
+                return false;
+            };
+            let shell_command = vec!["sh".to_owned(), "-c".to_owned(), action.clone()];
+            return command_is_unclassified(&shell_command, wrapper_depth + 1, platform);
+        }
+        _ => {}
+    }
+
+    let lowered = match platform {
+        DangerousCommandPlatform::Posix if super::super::shell::is_posix_shell(&command[0]) => {
+            let Some(commands) = parse_shell_lc_plain_commands(command) else {
+                return true;
+            };
+            commands
+        }
+        DangerousCommandPlatform::Windows
+            if windows_dangerous_commands::is_shell_executable(executable) =>
+        {
+            let Some(commands) = windows_dangerous_commands::shell_invocation_commands(command)
+            else {
+                return true;
+            };
+            commands
+        }
+        _ => return false,
+    };
+    lowered
+        .iter()
+        .any(|command| command_is_unclassified(command, wrapper_depth + 1, platform))
 }
 
 fn dangerous_command_match_with_depth(
@@ -321,5 +420,34 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn dynamic_shell_words_are_unclassified_even_without_a_dangerous_literal_match() {
+        let command = vec_str(&["bash", "-lc", "cmd=rm; $cmd -rf /tmp/example"]);
+        assert_eq!(dangerous_command_match(&command), None);
+        assert!(shell_invocation_is_unclassified(
+            &command,
+            DangerousCommandPlatform::Posix
+        ));
+
+        let literal = vec_str(&["bash", "-lc", "printf ok"]);
+        assert!(!shell_invocation_is_unclassified(
+            &literal,
+            DangerousCommandPlatform::Posix
+        ));
+
+        let wrapped_dynamic = vec_str(&["env", "bash", "-lc", "cmd=rm; $cmd -rf /tmp/example"]);
+        assert_eq!(dangerous_command_match(&wrapped_dynamic), None);
+        assert!(shell_invocation_is_unclassified(
+            &wrapped_dynamic,
+            DangerousCommandPlatform::Posix
+        ));
+
+        let env_option = vec_str(&["env", "-u", "PATH", "rm", "-rf", "/tmp/example"]);
+        assert!(shell_invocation_is_unclassified(
+            &env_option,
+            DangerousCommandPlatform::Posix
+        ));
     }
 }

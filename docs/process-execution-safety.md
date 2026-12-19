@@ -290,8 +290,8 @@ An omitted or empty `workdir` uses the captured task workspace; a relative path
 is resolved from that root.
 
 The provider-visible `full_access_host_process` direct-argv action was removed;
-`exec_command` selects the same host supervisor from the independent sandbox
-policy. This avoids a second process permission channel and gives shell commands
+its direct-argv form now shares the single `exec_command` action and task
+policy with shell commands. This avoids a second process permission channel and gives both forms
 one shared approval, cancellation, output and lifecycle contract. CLI selection
 of `danger-full-access` still requires trusted per-task confirmation before
 provider startup; selecting `never` or approving a command cannot grant that

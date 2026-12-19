@@ -23,7 +23,6 @@ pub fn try_parse_shell(shell_lc_arg: &str) -> Option<Tree> {
 /// command and the parse tree does not contain disallowed constructs
 /// (parentheses, redirections, substitutions, control flow, etc.). Otherwise
 /// returns `None`.
-#[cfg(test)]
 pub fn try_parse_word_only_commands_sequence(tree: &Tree, src: &str) -> Option<Vec<Vec<String>>> {
     if tree.root_node().has_error() {
         return None;
@@ -93,7 +92,6 @@ pub fn try_parse_word_only_commands_sequence(tree: &Tree, src: &str) -> Option<V
 }
 
 /// Parses a shell script consisting only of plain commands joined by safe operators.
-#[cfg(test)]
 pub fn parse_shell_script_into_commands(script: &str) -> Option<Vec<Vec<String>>> {
     let tree = try_parse_shell(script)?;
     try_parse_word_only_commands_sequence(&tree, script)
@@ -112,7 +110,6 @@ pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {
 /// Returns the sequence of plain commands within a `bash -lc "..."` or
 /// `zsh -lc "..."` invocation when the script only contains word-only commands
 /// joined by safe operators.
-#[cfg(test)]
 pub fn parse_shell_lc_plain_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
     let (_, script) = extract_bash_command(command)?;
     parse_shell_script_into_commands(script)
@@ -151,7 +148,6 @@ pub(crate) fn parse_shell_lc_literal_commands(command: &[String]) -> Option<Vec<
     Some(commands)
 }
 
-#[cfg(test)]
 fn parse_plain_command_from_node(cmd: tree_sitter::Node, src: &str) -> Option<Vec<String>> {
     if cmd.kind() != "command" {
         return None;

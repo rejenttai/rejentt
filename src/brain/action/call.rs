@@ -130,23 +130,29 @@ pub(crate) fn action_from_call(
             Ok(WorkspaceAction::OfflineReadOnlyExec { request })
         }
         "exec_command" => {
-            let arguments = checked_arguments(
-                arguments,
-                &["cmd", "shell", "login", "workdir", "timeout_ms"],
-                &["cmd"],
-            )?;
-            let shell = arguments
-                .get("shell")
-                .map(|_| string_argument(arguments, "shell").map(str::to_owned))
-                .transpose()?;
-            let login = arguments
-                .get("login")
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .ok_or(ModelError::InvalidArguments("login must be a boolean"))
-                })
-                .transpose()?;
+            let object = arguments
+                .as_object()
+                .ok_or(ModelError::InvalidArguments("arguments must be an object"))?;
+            let command_form = object.contains_key("cmd");
+            let argv_form = object.contains_key("executable") || object.contains_key("argv");
+            if command_form == argv_form {
+                return Err(ModelError::InvalidArguments(
+                    "provide exactly one of cmd or executable with argv",
+                ));
+            }
+            let arguments = if command_form {
+                checked_arguments(
+                    arguments,
+                    &["cmd", "shell", "login", "workdir", "timeout_ms"],
+                    &["cmd"],
+                )?
+            } else {
+                checked_arguments(
+                    arguments,
+                    &["executable", "argv", "workdir", "timeout_ms"],
+                    &["executable", "argv"],
+                )?
+            };
             let workdir = arguments
                 .get("workdir")
                 .map(|_| string_argument(arguments, "workdir").map(str::to_owned))
@@ -166,12 +172,47 @@ pub(crate) fn action_from_call(
                         ))
                 })
                 .transpose()?;
-            let request = crate::tools::process::HostProcessRequest::new_shell(
-                string_argument(arguments, "cmd")?.to_owned(),
-                workdir,
-                shell,
-                login,
-            )
+            let request = if command_form {
+                let shell = arguments
+                    .get("shell")
+                    .map(|_| string_argument(arguments, "shell").map(str::to_owned))
+                    .transpose()?;
+                let login = arguments
+                    .get("login")
+                    .map(|value| {
+                        value
+                            .as_bool()
+                            .ok_or(ModelError::InvalidArguments("login must be a boolean"))
+                    })
+                    .transpose()?;
+                crate::tools::process::HostProcessRequest::new_shell(
+                    string_argument(arguments, "cmd")?.to_owned(),
+                    workdir,
+                    shell,
+                    login,
+                )
+            } else {
+                let executable = string_argument(arguments, "executable")?.to_owned();
+                let argv = arguments
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .filter(|argv| argv.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENTS)
+                    .ok_or(ModelError::InvalidArguments(
+                        "argv must be an array within the host process argument limit",
+                    ))?;
+                let argv = argv
+                    .iter()
+                    .map(|argument| {
+                        argument
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or(ModelError::InvalidArguments("argv items must be strings"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                crate::tools::process::HostProcessRequest::new_direct_argv(
+                    executable, argv, workdir,
+                )
+            }
             .map_err(ModelError::InvalidArguments)?
             .with_timeout_ms(timeout_ms);
             Ok(WorkspaceAction::ExecCommand { request })
