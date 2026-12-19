@@ -74,13 +74,10 @@ fn default_objects_deny_other_logons_even_with_the_same_owner() -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::io::FromRawHandle;
     use std::os::windows::io::OwnedHandle;
-    use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
     use windows_sys::Win32::Security::AccessCheck;
     use windows_sys::Win32::Security::DuplicateToken;
     use windows_sys::Win32::Security::GENERIC_MAPPING;
-    use windows_sys::Win32::Security::GetAce;
     use windows_sys::Win32::Security::InitializeSecurityDescriptor;
-    use windows_sys::Win32::Security::MapGenericMask;
     use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
     use windows_sys::Win32::Security::SecurityImpersonation;
     use windows_sys::Win32::Security::SetSecurityDescriptorDacl;
@@ -135,10 +132,15 @@ fn default_objects_deny_other_logons_even_with_the_same_owner() -> Result<()> {
         };
         // Object creation maps the token default DACL's generic ACE masks to
         // object-specific rights. AccessCheck expects that mapping already done.
-        for index in 0..u32::from((*default_dacl.default_dacl).AceCount) {
-            let mut ace = std::ptr::null_mut();
-            ensure!(GetAce(default_dacl.default_dacl, index, &mut ace) != 0);
-            MapGenericMask(&mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask, &mapping);
+        let checked_acl = crate::acl::CheckedAcl::new(default_dacl.default_dacl)
+            .ok_or_else(|| anyhow!("invalid token default DACL"))?;
+        for index in 0..checked_acl.ace_count() {
+            let ace = checked_acl
+                .ace(index)
+                .ok_or_else(|| anyhow!("invalid token default DACL ACE"))?;
+            // Object creation maps allowed and denied masks before AccessCheck.
+            // Leave unsupported audit ACE types unchanged rather than casting them.
+            unsafe { ace.map_generic_mask(&mapping) };
         }
         let mut owner = get_user_sid_bytes(base_raw)?;
         let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();

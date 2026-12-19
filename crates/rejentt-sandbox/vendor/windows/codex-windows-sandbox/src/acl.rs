@@ -23,8 +23,6 @@ use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
 use windows_sys::Win32::Security::ACCESS_DENIED_ACE;
 use windows_sys::Win32::Security::ACE_HEADER;
 use windows_sys::Win32::Security::ACL;
-use windows_sys::Win32::Security::ACL_SIZE_INFORMATION;
-use windows_sys::Win32::Security::AclSizeInformation;
 use windows_sys::Win32::Security::Authorization::ACCESS_MODE;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
@@ -44,8 +42,8 @@ use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GENERIC_MAPPING;
 use windows_sys::Win32::Security::GetAce;
-use windows_sys::Win32::Security::GetAclInformation;
 use windows_sys::Win32::Security::IsValidAcl;
+use windows_sys::Win32::Security::IsValidSid;
 use windows_sys::Win32::Security::MapGenericMask;
 use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::CreateFileW;
@@ -95,6 +93,153 @@ const STANDARD_USER_MUTATION_MASK: u32 = FILE_WRITE_DATA
     | FILE_DELETE_CHILD
     | WRITE_DAC
     | WRITE_OWNER;
+
+/// A checked view of one ACE inside an OS-owned ACL buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckedAce {
+    pointer: *mut u8,
+    header: ACE_HEADER,
+    size: usize,
+}
+
+impl CheckedAce {
+    /// # Safety
+    /// The caller must keep the ACL's OS-owned backing buffer alive and unmodified.
+    pub(crate) unsafe fn to_bytes(self) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(self.pointer, self.size) }.to_vec()
+    }
+
+    pub(crate) fn allowed(self) -> Option<ACCESS_ALLOWED_ACE> {
+        if self.header.AceType != ACCESS_ALLOWED_ACE_TYPE
+            || self.size < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+        {
+            return None;
+        }
+        // The size and bounds were validated before this typed, unaligned read.
+        Some(unsafe { std::ptr::read_unaligned(self.pointer.cast()) })
+    }
+
+    pub(crate) fn denied(self) -> Option<ACCESS_DENIED_ACE> {
+        if self.header.AceType != ACCESS_DENIED_ACE_TYPE
+            || self.size < std::mem::size_of::<ACCESS_DENIED_ACE>()
+        {
+            return None;
+        }
+        // The size and bounds were validated before this typed, unaligned read.
+        Some(unsafe { std::ptr::read_unaligned(self.pointer.cast()) })
+    }
+
+    /// Map the access mask of a supported ACE in place.
+    ///
+    /// # Safety
+    /// The caller must keep the ACL's OS-owned backing buffer alive and exclusively borrowed.
+    pub(crate) unsafe fn map_generic_mask(self, mapping: &GENERIC_MAPPING) -> bool {
+        let mask_offset = std::mem::size_of::<ACE_HEADER>();
+        if self.size < mask_offset + std::mem::size_of::<u32>() {
+            return false;
+        }
+        if self.header.AceType != ACCESS_ALLOWED_ACE_TYPE
+            && self.header.AceType != ACCESS_DENIED_ACE_TYPE
+        {
+            return false;
+        }
+        let mask_pointer = unsafe { self.pointer.add(mask_offset).cast::<u32>() };
+        let mut mask = unsafe { std::ptr::read_unaligned(mask_pointer) };
+        unsafe { MapGenericMask(&mut mask, mapping) };
+        unsafe { std::ptr::write_unaligned(mask_pointer, mask) };
+        true
+    }
+
+    /// Return the embedded SID only after validating its complete variable-sized extent.
+    unsafe fn sid(self) -> Option<*mut c_void> {
+        const SID_HEADER_BYTES: usize = 8;
+        const MAX_SID_SUBAUTHORITIES: u8 = 15;
+
+        let sid_offset = std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>();
+        let available = self.size.checked_sub(sid_offset)?;
+        if available < SID_HEADER_BYTES {
+            return None;
+        }
+        let sid = unsafe { self.pointer.add(sid_offset) };
+        let revision = unsafe { std::ptr::read(sid) };
+        let subauthority_count = unsafe { std::ptr::read(sid.add(1)) };
+        if revision != 1 || subauthority_count > MAX_SID_SUBAUTHORITIES {
+            return None;
+        }
+        let sid_size = SID_HEADER_BYTES.checked_add(usize::from(subauthority_count) * 4)?;
+        if sid_size > available || unsafe { IsValidSid(sid.cast()) } == 0 {
+            return None;
+        }
+        Some(sid.cast())
+    }
+}
+
+/// Validate the ACL header and each ACE pointer returned by `GetAce` against the
+/// ACL's declared byte extent before interpreting the ACE's typed fields.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckedAcl {
+    pointer: *mut ACL,
+    start: usize,
+    end: usize,
+    ace_count: u32,
+}
+
+impl CheckedAcl {
+    /// # Safety
+    /// `pointer` must be a readable ACL pointer whose backing buffer remains alive and
+    /// unmodified while this view is used.
+    pub(crate) unsafe fn new(pointer: *mut ACL) -> Option<Self> {
+        if pointer.is_null() || unsafe { IsValidAcl(pointer) } == 0 {
+            return None;
+        }
+        let start = pointer as usize;
+        let acl = unsafe { std::ptr::read_unaligned(pointer) };
+        let size = usize::from(acl.AclSize);
+        if size < std::mem::size_of::<ACL>() {
+            return None;
+        }
+        let end = start.checked_add(size)?;
+        Some(Self {
+            pointer,
+            start,
+            end,
+            ace_count: u32::from(acl.AceCount),
+        })
+    }
+
+    /// # Safety
+    /// The backing ACL buffer must remain alive and unmodified.
+    pub(crate) unsafe fn ace(self, index: u32) -> Option<CheckedAce> {
+        if index >= self.ace_count {
+            return None;
+        }
+        let mut pointer = std::ptr::null_mut();
+        if unsafe { GetAce(self.pointer, index, &mut pointer) } == 0 || pointer.is_null() {
+            return None;
+        }
+        let ace_start = pointer as usize;
+        let first_ace = self.start.checked_add(std::mem::size_of::<ACL>())?;
+        let header_end = ace_start.checked_add(std::mem::size_of::<ACE_HEADER>())?;
+        if ace_start < first_ace || header_end > self.end {
+            return None;
+        }
+        let header = unsafe { std::ptr::read_unaligned(pointer.cast::<ACE_HEADER>()) };
+        let size = usize::from(header.AceSize);
+        let ace_end = ace_start.checked_add(size)?;
+        if size < std::mem::size_of::<ACE_HEADER>() || ace_end > self.end {
+            return None;
+        }
+        Some(CheckedAce {
+            pointer: pointer.cast(),
+            header,
+            size,
+        })
+    }
+
+    pub(crate) const fn ace_count(self) -> u32 {
+        self.ace_count
+    }
+}
 
 fn acl_api_result(path: &Path, operation: &str, code: u32) -> Result<()> {
     if code == ERROR_SUCCESS {
@@ -178,48 +323,36 @@ unsafe fn dacl_mask_allows_with_scope(
     require_all_bits: bool,
     scope: AceScope,
 ) -> bool {
-    if p_dacl.is_null() {
+    let Some(acl) = (unsafe { CheckedAcl::new(p_dacl) }) else {
         return false;
-    }
-    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
-    let ok = GetAclInformation(
-        p_dacl as *const ACL,
-        &mut info as *mut _ as *mut c_void,
-        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-        AclSizeInformation,
-    );
-    if ok == 0 {
-        return false;
-    }
+    };
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
         GenericExecute: FILE_GENERIC_EXECUTE,
         GenericAll: FILE_ALL_ACCESS,
     };
-    for i in 0..(info.AceCount as usize) {
-        let mut p_ace: *mut c_void = std::ptr::null_mut();
-        if GetAce(p_dacl as *const ACL, i as u32, &mut p_ace) == 0 {
+    for i in 0..acl.ace_count {
+        let Some(ace) = (unsafe { acl.ace(i) }) else {
+            return false;
+        };
+        let Some(access) = ace.allowed() else {
             continue;
-        }
-        let hdr = &*(p_ace as *const ACE_HEADER);
-        if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE {
-            continue; // not ACCESS_ALLOWED
-        }
-        if (hdr.AceFlags & INHERIT_ONLY_ACE) != 0
+        };
+        if (ace.header.AceFlags & INHERIT_ONLY_ACE) != 0
             && (!matches!(scope, AceScope::EffectiveOrChildFile)
-                || (hdr.AceFlags & OBJECT_INHERIT_ACE_FLAG) == 0)
+                || (ace.header.AceFlags & OBJECT_INHERIT_ACE_FLAG) == 0)
         {
             continue;
         }
         // SET_ACCESS cannot replace an ACE inherited from an ancestor, so it cannot make
         // an explicit-only repair converge when that inherited ACE contains stale rights.
-        if matches!(scope, AceScope::Explicit) && (hdr.AceFlags & INHERITED_ACE) != 0 {
+        if matches!(scope, AceScope::Explicit) && (ace.header.AceFlags & INHERITED_ACE) != 0 {
             continue;
         }
-        let base = p_ace as usize;
-        let sid_ptr =
-            (base + std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>()) as *mut c_void;
+        let Some(sid_ptr) = (unsafe { ace.sid() }) else {
+            return false;
+        };
         let mut matched = false;
         for sid in psids {
             if EqualSid(sid_ptr, *sid) != 0 {
@@ -230,8 +363,7 @@ unsafe fn dacl_mask_allows_with_scope(
         if !matched {
             continue;
         }
-        let ace = &*(p_ace as *const ACCESS_ALLOWED_ACE);
-        let mut mask = ace.Mask;
+        let mut mask = access.Mask;
         MapGenericMask(&mut mask, &mapping);
         if (require_all_bits && (mask & desired_mask) == desired_mask)
             || (!require_all_bits && (mask & desired_mask) != 0)
@@ -375,40 +507,25 @@ fn path_mask_allows_with_scope(
 }
 
 pub unsafe fn dacl_has_write_allow_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -> bool {
-    if p_dacl.is_null() {
+    let Some(acl) = (unsafe { CheckedAcl::new(p_dacl) }) else {
         return false;
-    }
-    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
-    let ok = GetAclInformation(
-        p_dacl as *const ACL,
-        &mut info as *mut _ as *mut c_void,
-        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-        AclSizeInformation,
-    );
-    if ok == 0 {
-        return false;
-    }
-    let count = info.AceCount as usize;
-    for i in 0..count {
-        let mut p_ace: *mut c_void = std::ptr::null_mut();
-        if GetAce(p_dacl as *const ACL, i as u32, &mut p_ace) == 0 {
+    };
+    for i in 0..acl.ace_count {
+        let Some(ace) = (unsafe { acl.ace(i) }) else {
+            return false;
+        };
+        let Some(access) = ace.allowed() else {
             continue;
-        }
-        let hdr = &*(p_ace as *const ACE_HEADER);
-        if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE {
-            continue; // ACCESS_ALLOWED_ACE_TYPE
-        }
+        };
         // Ignore ACEs that are inherit-only (do not apply to the current object)
-        if (hdr.AceFlags & INHERIT_ONLY_ACE) != 0 {
+        if (ace.header.AceFlags & INHERIT_ONLY_ACE) != 0 {
             continue;
         }
-        let ace = &*(p_ace as *const ACCESS_ALLOWED_ACE);
-        let mask = ace.Mask;
-        let base = p_ace as usize;
-        let sid_ptr =
-            (base + std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>()) as *mut c_void;
+        let Some(sid_ptr) = (unsafe { ace.sid() }) else {
+            return false;
+        };
         let eq = EqualSid(sid_ptr, psid);
-        if eq != 0 && (mask & FILE_GENERIC_WRITE) != 0 {
+        if eq != 0 && (access.Mask & FILE_GENERIC_WRITE) != 0 {
             return true;
         }
     }
@@ -416,19 +533,9 @@ pub unsafe fn dacl_has_write_allow_for_sid(p_dacl: *mut ACL, psid: *mut c_void) 
 }
 
 pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -> bool {
-    if p_dacl.is_null() {
+    let Some(acl) = (unsafe { CheckedAcl::new(p_dacl) }) else {
         return false;
-    }
-    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
-    let ok = GetAclInformation(
-        p_dacl as *const ACL,
-        &mut info as *mut _ as *mut c_void,
-        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-        AclSizeInformation,
-    );
-    if ok == 0 {
-        return false;
-    }
+    };
     let deny_write_mask = FILE_GENERIC_WRITE
         | FILE_WRITE_DATA
         | FILE_APPEND_DATA
@@ -437,23 +544,20 @@ pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -
         | GENERIC_WRITE_MASK
         | DELETE
         | FILE_DELETE_CHILD;
-    for i in 0..info.AceCount {
-        let mut p_ace: *mut c_void = std::ptr::null_mut();
-        if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
+    for i in 0..acl.ace_count {
+        let Some(ace) = (unsafe { acl.ace(i) }) else {
+            return false;
+        };
+        let Some(denied) = ace.denied() else {
+            continue;
+        };
+        if (ace.header.AceFlags & INHERIT_ONLY_ACE) != 0 {
             continue;
         }
-        let hdr = &*(p_ace as *const ACE_HEADER);
-        if hdr.AceType != ACCESS_DENIED_ACE_TYPE {
-            continue; // ACCESS_DENIED_ACE_TYPE
-        }
-        if (hdr.AceFlags & INHERIT_ONLY_ACE) != 0 {
-            continue;
-        }
-        let ace = &*(p_ace as *const ACCESS_DENIED_ACE);
-        let base = p_ace as usize;
-        let sid_ptr =
-            (base + std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>()) as *mut c_void;
-        if EqualSid(sid_ptr, psid) != 0 && (ace.Mask & deny_write_mask) != 0 {
+        let Some(sid_ptr) = (unsafe { ace.sid() }) else {
+            return false;
+        };
+        if EqualSid(sid_ptr, psid) != 0 && (denied.Mask & deny_write_mask) != 0 {
             return true;
         }
     }
@@ -474,44 +578,36 @@ enum DenyAceScope {
 }
 
 unsafe fn dacl_has_deny_mask(p_dacl: *mut ACL, scope: DenyAceScope, deny_mask: u32) -> bool {
-    if p_dacl.is_null() {
-        return false;
-    }
-    let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
-    let ok = GetAclInformation(
-        p_dacl as *const ACL,
-        &mut info as *mut _ as *mut c_void,
-        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-        AclSizeInformation,
-    );
-    if ok == 0 {
-        return false;
-    }
+    let Some(acl) = (unsafe { CheckedAcl::new(p_dacl) }) else {
+        return true;
+    };
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
         GenericExecute: FILE_GENERIC_EXECUTE,
         GenericAll: FILE_ALL_ACCESS,
     };
-    for i in 0..info.AceCount {
-        let mut p_ace: *mut c_void = std::ptr::null_mut();
-        if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
+    for i in 0..acl.ace_count {
+        let Some(ace) = (unsafe { acl.ace(i) }) else {
+            return true;
+        };
+        let Some(denied) = ace.denied() else {
             continue;
+        };
+        if let DenyAceScope::EffectiveForSid(psid) = scope {
+            if (ace.header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                continue;
+            }
+            let Some(sid) = (unsafe { ace.sid() }) else {
+                return true;
+            };
+            if EqualSid(sid, psid) == 0 {
+                continue;
+            }
         }
-        let hdr = &*(p_ace as *const ACE_HEADER);
-        if hdr.AceType != ACCESS_DENIED_ACE_TYPE {
-            continue; // ACCESS_DENIED_ACE_TYPE
-        }
-        let ace = &*(p_ace as *const ACCESS_DENIED_ACE);
-        if let DenyAceScope::EffectiveForSid(psid) = scope
-            && ((hdr.AceFlags & INHERIT_ONLY_ACE) != 0
-                || EqualSid(std::ptr::addr_of!(ace.SidStart) as *mut c_void, psid) == 0)
-        {
-            continue;
-        }
-        let mut denied_mask = ace.Mask;
+        let mut denied_mask = denied.Mask;
         MapGenericMask(&mut denied_mask, &mapping);
-        if ((ace.Mask | denied_mask) & deny_mask) != 0 {
+        if ((denied.Mask | denied_mask) & deny_mask) != 0 {
             return true;
         }
     }
@@ -530,6 +626,9 @@ unsafe fn dacl_allow_mask_needs_refresh(
     allow_mask: u32,
     disallow_mask: u32,
 ) -> bool {
+    if !p_dacl.is_null() && unsafe { CheckedAcl::new(p_dacl) }.is_none() {
+        return false;
+    }
     !dacl_mask_allows(p_dacl, &[psid], allow_mask, /*require_all_bits*/ true)
         || dacl_mask_allows_with_scope(
             p_dacl,
@@ -592,6 +691,11 @@ impl<'a> UserProfile<'a> {
     pub(crate) unsafe fn set_listing(&self, sid: *mut c_void, list: bool) -> Result<()> {
         let (acl, sd) = fetch_dacl_from_handle(&self.dir, self.path)?;
         let _descriptor = Owned::new(LocalAllocHandle(sd));
+        let checked_acl = if acl.is_null() {
+            None
+        } else {
+            Some(unsafe { CheckedAcl::new(acl) }.context("validate profile DACL")?)
+        };
         let list = list
             && ensure_handle_is_not_filesystem_root(&self.dir, self.path).is_ok()
             && !dacl_has_deny_mask(acl, DenyAceScope::Any, u32::MAX);
@@ -601,16 +705,20 @@ impl<'a> UserProfile<'a> {
             (PROFILE_LOOKUP, FILE_READ_ATTRIBUTES)
         };
         let mut changed = false;
-        for i in 0..acl.as_ref().map_or(0, |acl| acl.AceCount) {
-            let mut entry = std::ptr::null_mut();
-            ensure!(GetAce(acl, i.into(), &mut entry) != 0, "read profile ACE");
-            let header = &*entry.cast::<ACE_HEADER>();
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags != 0 {
+        for i in 0..checked_acl.map_or(0, |acl| acl.ace_count) {
+            let entry = unsafe { checked_acl.unwrap().ace(i) }
+                .ok_or_else(|| anyhow!("read invalid profile ACE"))?;
+            if entry.header.AceType != ACCESS_ALLOWED_ACE_TYPE || entry.header.AceFlags != 0 {
                 continue;
             }
-            let ace = &mut *entry.cast::<ACCESS_ALLOWED_ACE>();
-            if ace.Mask == from && EqualSid((&raw mut ace.SidStart).cast(), sid) != 0 {
+            let mut ace = entry
+                .allowed()
+                .ok_or_else(|| anyhow!("invalid profile allow ACE"))?;
+            let entry_sid =
+                unsafe { entry.sid() }.ok_or_else(|| anyhow!("invalid profile ACE SID"))?;
+            if ace.Mask == from && EqualSid(entry_sid, sid) != 0 {
                 ace.Mask = to;
+                unsafe { std::ptr::write_unaligned(entry.pointer.cast(), ace) };
                 changed = true;
             }
         }

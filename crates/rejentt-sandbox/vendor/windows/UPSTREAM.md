@@ -19,7 +19,10 @@ and remove the telemetry-only `codex-utils-string` dependency from the Windows
 sandbox crate. Command-preview truncation remains local and respects UTF-8
 boundaries. The Codex protocol and process/PTY utility dependencies are still
 present in the imported source and have not yet been replaced by Rejentt-owned
-contracts.
+contracts. ACL parsing, provisioning metadata comparison, and the token test
+helper now use a checked ACL/ACE view that validates the returned ACE extent
+and embedded SID before typed reads or SID comparisons; malformed entries fail
+closed instead of being dereferenced unchecked.
 
 The adaptation must preserve Rejentt's authorization and process contract,
 select only a verified native backend, and fail closed if provisioning or

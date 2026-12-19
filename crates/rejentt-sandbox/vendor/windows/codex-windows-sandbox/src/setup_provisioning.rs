@@ -62,7 +62,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc;
-use windows::Win32::Foundation::BOOL;
 use windows::Win32::Foundation::HLOCAL as LocalAllocHandle;
 use windows::core::Owned;
 use windows_sys::Win32::Foundation::GetLastError;
@@ -496,15 +495,14 @@ fn metadata_policy_matches(
     directory: &impl AsRawHandle,
     expected: &ACL,
 ) -> Result<bool> {
-    unsafe fn entries(acl: &ACL) -> Result<Vec<&[u8]>> {
-        (0..u32::from(acl.AceCount))
+    unsafe fn entries(acl: &ACL) -> Result<Vec<Vec<u8>>> {
+        let view = unsafe { crate::acl::CheckedAcl::new(acl as *const ACL as *mut ACL) }
+            .ok_or_else(|| anyhow::anyhow!("validate ACL entries"))?;
+        (0..view.ace_count())
             .map(|index| {
-                let mut ace = std::ptr::null_mut();
-                unsafe {
-                    BOOL(security::GetAce(acl, index, &mut ace)).ok()?;
-                }
-                let size = unsafe { (*ace.cast::<security::ACE_HEADER>()).AceSize };
-                Ok(unsafe { std::slice::from_raw_parts(ace.cast(), usize::from(size)) })
+                let ace =
+                    unsafe { view.ace(index) }.ok_or_else(|| anyhow::anyhow!("read ACL entry"))?;
+                Ok(unsafe { ace.to_bytes() })
             })
             .collect()
     }

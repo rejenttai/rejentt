@@ -1,3 +1,4 @@
+use super::CheckedAcl;
 use super::UserProfile;
 use super::acl_api_result;
 use super::deny_ace_already_present;
@@ -14,6 +15,9 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::ACE_HEADER;
+use windows_sys::Win32::Security::ACL;
+use windows_sys::Win32::Security::ACL_REVISION;
 use windows_sys::Win32::Security::ACL_SIZE_INFORMATION;
 use windows_sys::Win32::Security::AclSizeInformation;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -29,6 +33,45 @@ use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+#[test]
+fn checked_acl_rejects_truncated_ace_before_reading_typed_fields() {
+    let mut storage = [0_u32; 4];
+    unsafe {
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        std::ptr::write_unaligned(
+            acl,
+            ACL {
+                AclRevision: ACL_REVISION as u8,
+                Sbz1: 0,
+                AclSize: (storage.len() * std::mem::size_of::<u32>()) as u16,
+                AceCount: 1,
+                Sbz2: 0,
+            },
+        );
+        let ace = acl
+            .cast::<u8>()
+            .add(std::mem::size_of::<ACL>())
+            .cast::<ACE_HEADER>();
+        std::ptr::write_unaligned(
+            ace,
+            ACE_HEADER {
+                AceType: 0,
+                AceFlags: 0,
+                AceSize: std::mem::size_of::<ACE_HEADER>() as u16,
+            },
+        );
+
+        if let Some(view) = CheckedAcl::new(acl)
+            && let Some(entry) = view.ace(0)
+        {
+            assert!(
+                entry.allowed().is_none(),
+                "truncated access ACE must be rejected"
+            );
+        }
+    }
+}
 
 #[test]
 fn deny_ace_update_failure_is_an_error() {
