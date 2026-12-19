@@ -2761,7 +2761,9 @@ def smoke_chat_reuses_core_conversation(binary):
                     os.write(master, goal.encode())
                     screen.wait_for(master, b"   " + goal.encode(), row=22)
                     os.write(master, b"\r")
-                    provider.step(index, expected_metadata_requests=1 if index == 1 else 0)
+                    # The fixture counters are cumulative across both turns;
+                    # the title request from the first turn remains counted.
+                    provider.step(index, expected_metadata_requests=1)
                     # Ratatui may patch the response with cursor-positioned
                     # writes, so assert the rendered row instead of requiring
                     # the terminal byte stream to contain one contiguous span.
