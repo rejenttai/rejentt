@@ -475,7 +475,11 @@ fn decode(frames: &[u8]) -> Option<Observed> {
             StreamEvent::TurnStarted { .. } => observed.started = true,
             StreamEvent::TaskLifecycleChanged { .. }
             | StreamEvent::ActivityPositionUpdated { .. } => {}
-            _ => return None,
+            // The shared Runtime emits bounded decision/item progress events in
+            // addition to the task lifecycle events projected above. The
+            // capture layer validates them while keeping this status projection
+            // limited to an authoritative TaskOutcome.
+            _ => {}
         }
         observed.capture.apply(event).ok()?;
     }
@@ -618,6 +622,56 @@ mod tests {
             assert_eq!(result.state, None);
             assert_eq!(result.text, expected);
         }
+    }
+
+    #[test]
+    fn shared_runtime_progress_events_do_not_hide_the_terminal_task_outcome() {
+        use rejentt::streaming::{ItemKind, StreamEnvelope, TaskPhase};
+
+        let task_id = uuid::Uuid::new_v4();
+        let turn_id = uuid::Uuid::new_v4();
+        let events = [
+            StreamEvent::TurnStarted {
+                task_id: task_id.to_string(),
+                turn_id: turn_id.to_string(),
+            },
+            StreamEvent::TaskPhaseChanged {
+                task_id: task_id.to_string(),
+                turn_id: turn_id.to_string(),
+                decision: 1,
+                phase: TaskPhase::SelectingAction,
+            },
+            StreamEvent::ItemStarted {
+                item_id: "answer".into(),
+                kind: ItemKind::Message,
+            },
+            StreamEvent::TextDelta {
+                item_id: "answer".into(),
+                text: "fixture completed".into(),
+            },
+            StreamEvent::TaskOutcome {
+                task_id: task_id.to_string(),
+                turn_id: turn_id.to_string(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        ];
+        let mut frames = Vec::new();
+        for (index, event) in events.into_iter().enumerate() {
+            serde_json::to_writer(
+                &mut frames,
+                &StreamEnvelope {
+                    version: 1,
+                    sequence: index as u64 + 1,
+                    event,
+                },
+            )
+            .unwrap();
+            frames.push(b'\n');
+        }
+
+        let result = present(&frames, 0).expect("terminal outcome is authoritative");
+        assert_eq!(result.state, Some(TaskState::Succeeded));
+        assert_eq!(result.text, "fixture completed");
     }
 
     #[test]
