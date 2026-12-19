@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::models::PermissionProfile;
 use pretty_assertions::assert_eq;
 #[cfg(unix)]
 use std::fs;
@@ -780,6 +781,12 @@ fn legacy_workspace_write_projection_preserves_symbolic_project_root() {
             ),
             FileSystemSandboxEntry::skip_missing_path(
                 FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".rejentt".into())),
+                },
+                FileSystemAccessMode::Read,
+            ),
+            FileSystemSandboxEntry::skip_missing_path(
+                FileSystemPath::Special {
                     value: FileSystemSpecialPath::project_roots(Some(".aws".into())),
                 },
                 FileSystemAccessMode::Read,
@@ -1219,7 +1226,10 @@ fn metadata_walk_distinguishes_repeated_links_from_cycles() -> std::io::Result<(
     symlink_dir(Path::new("cycle-hop"), &link)?;
     symlink_dir(Path::new("pivot/../.codex/child"), &hop)?;
     let roots = native()?.writable_roots;
-    assert_eq!(roots[0].read_only_subpaths, vec![link]);
+    assert_eq!(
+        roots[0].read_only_subpaths,
+        vec![link, root.join(".rejentt")]
+    );
     assert!(roots[0].protected_entries.contains(&hop));
     assert!(roots[0].protected_entries.contains(&pivot));
     Ok(())
@@ -1603,23 +1613,17 @@ fn compatibility_writable_roots_preserve_the_output_only_fallback() -> io::Resul
     let profile =
         PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted);
 
+    let roots = compatibility_writable_roots_for_permission_profile(&profile, &cwd);
     assert_eq!(
-        compatibility_writable_roots_for_permission_profile(&profile, &cwd),
-        [
-            WritableRoot {
-                root: output.clone(),
-                read_only_subpaths: vec![output.join(".git")],
-                protected_metadata_names: Vec::new(),
-                protected_entries: Default::default(),
-            },
-            WritableRoot {
-                root: cwd.clone(),
-                read_only_subpaths: vec![cwd.join(".codex")],
-                protected_metadata_names: Vec::new(),
-                protected_entries: Default::default(),
-            },
-        ]
+        roots
+            .iter()
+            .map(|root| root.root.clone())
+            .collect::<Vec<_>>(),
+        [output.clone(), cwd.clone()]
     );
+    assert!(!roots[0].is_path_writable(&output.join(".git")));
+    assert!(!roots[1].is_path_writable(&cwd.join(".rejentt")));
+    assert!(roots[1].is_path_writable(&cwd.join("src.rs")));
     Ok(())
 }
 

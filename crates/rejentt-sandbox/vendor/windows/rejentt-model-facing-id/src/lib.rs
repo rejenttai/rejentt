@@ -59,8 +59,21 @@ impl ModelFacingId {
     }
 }
 
-fn padded_digits(value: u64) -> impl fmt::Display {
-    fmt::from_fn(move |f| write!(f, "{value:0width$}", width = decimal_width(value)))
+struct PaddedDigits(u64);
+
+impl fmt::Display for PaddedDigits {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{:0width$}",
+            self.0,
+            width = decimal_width(self.0)
+        )
+    }
+}
+
+fn padded_digits(value: u64) -> PaddedDigits {
+    PaddedDigits(value)
 }
 
 fn decimal_width(value: u64) -> usize {

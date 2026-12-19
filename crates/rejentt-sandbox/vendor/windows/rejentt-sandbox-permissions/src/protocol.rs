@@ -56,6 +56,16 @@ pub enum SandboxPolicy {
 }
 
 impl SandboxPolicy {
+    /// Returns the Codex-compatible workspace-write defaults.
+    pub fn new_workspace_write_policy() -> Self {
+        Self::WorkspaceWrite {
+            writable_roots: Vec::new(),
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+        }
+    }
+
     pub fn has_full_network_access(&self) -> bool {
         match self {
             Self::DangerFullAccess => true,
@@ -125,4 +135,40 @@ pub struct WritableRoot {
     pub read_only_subpaths: Vec<AbsolutePathBuf>,
     pub protected_entries: BTreeSet<AbsolutePathBuf>,
     pub protected_metadata_names: Vec<String>,
+}
+
+impl WritableRoot {
+    pub fn is_path_writable(&self, path: &Path) -> bool {
+        if !path.starts_with(&self.root) {
+            return false;
+        }
+
+        if self
+            .read_only_subpaths
+            .iter()
+            .any(|subpath| path.starts_with(subpath))
+        {
+            return false;
+        }
+
+        !self
+            .protected_entries
+            .iter()
+            .any(|entry| entry.as_path() == path)
+            && !self.path_contains_protected_metadata_name(path)
+    }
+
+    fn path_contains_protected_metadata_name(&self, path: &Path) -> bool {
+        let Ok(relative_path) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+
+        let Some(first_component) = relative_path.components().next() else {
+            return false;
+        };
+
+        self.protected_metadata_names
+            .iter()
+            .any(|name| first_component.as_os_str() == std::ffi::OsStr::new(name))
+    }
 }

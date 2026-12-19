@@ -54,10 +54,14 @@ impl ModelIdKey {
         maps: &mut Vec<ModelIdMap>,
         seed: impl FnOnce() -> u64,
     ) -> Result<ModelFacingId, RestoreError> {
-        let map = match maps.iter().position(|map| map.initial.salt() == self.kind) {
-            Some(index) => &mut maps[index],
-            None => maps.push_mut(ModelIdMap::new(seed(), self.kind)),
+        let index = match maps.iter().position(|map| map.initial.salt() == self.kind) {
+            Some(index) => index,
+            None => {
+                maps.push(ModelIdMap::new(seed(), self.kind));
+                maps.len() - 1
+            }
         };
+        let map = &mut maps[index];
         if let Some(id) = map.lookup(&self.key)? {
             return Ok(id);
         }
