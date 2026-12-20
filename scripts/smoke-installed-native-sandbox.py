@@ -17,22 +17,51 @@ from tui_loopback_fixture import OllamaFixture
 OUTPUT_NAME = "sandbox-write-probe.txt"
 GOAL = "Run the installed sandbox filesystem fixture."
 COMPLETION = "Installed sandbox fixture completed."
-NETWORK_GOAL = "Check that the restricted sandbox blocks local network access."
-NETWORK_COMPLETION = "Restricted network fixture completed."
+NETWORK_GOAL = "Check the sandbox network policy against a local listener."
+NETWORK_COMPLETION = "Network fixture completed."
+UDP_PROBE_CODE = """
+import errno
+import socket
+import sys
+
+address, port = sys.argv[1], int(sys.argv[2])
+family = socket.AF_INET6 if ":" in address else socket.AF_INET
+try:
+    with socket.socket(family, socket.SOCK_DGRAM) as client:
+        client.settimeout(2)
+        client.sendto(b"probe", (address, port))
+        response, _ = client.recvfrom(16)
+except TimeoutError:
+    sys.exit(7)
+except OSError as error:
+    denied = {
+        errno.EACCES,
+        errno.EPERM,
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+        errno.ECONNREFUSED,
+        errno.ETIMEDOUT,
+    }
+    sys.exit(7 if error.errno in denied else 1)
+sys.exit(0 if response == b"ok" else 1)
+"""
 
 
 class LoopbackProbe:
     """Detect any sandboxed command that reaches a host-local listener."""
 
-    def __init__(self, address):
+    def __init__(self, address, transport):
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
-        self.listener = socket.socket(family, socket.SOCK_STREAM)
+        kind = socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM
+        self.listener = socket.socket(family, kind)
         if family == socket.AF_INET6:
             self.listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         self.listener.bind((address, 0))
-        self.listener.listen(1)
+        if transport == "tcp":
+            self.listener.listen(1)
         self.listener.settimeout(0.1)
         self.port = self.listener.getsockname()[1]
+        self.transport = transport
         self.stop_requested = threading.Event()
         self.connected = threading.Event()
         self.worker = threading.Thread(target=self._serve, daemon=True)
@@ -48,6 +77,19 @@ class LoopbackProbe:
 
     def _serve(self):
         while not self.stop_requested.is_set():
+            if self.transport == "udp":
+                try:
+                    _, peer = self.listener.recvfrom(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                self.connected.set()
+                try:
+                    self.listener.sendto(b"ok", peer)
+                except OSError:
+                    pass
+                return
             try:
                 client, _ = self.listener.accept()
             except TimeoutError:
@@ -159,19 +201,29 @@ def verify_mode(cli, mode, bundle_only, codex):
                 verify_reference(codex, workspace, root, writable)
 
 
-def verify_restricted_network(cli, mode, bundle_only, codex, address):
-    curl = shutil.which("curl")
-    if not curl:
-        raise RuntimeError("curl is required for the native network boundary comparison")
-    with LoopbackProbe(address) as probe:
+def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy, transport):
+    if transport == "tcp":
+        executable = shutil.which("curl")
+        if not executable:
+            raise RuntimeError("curl is required for the native network boundary comparison")
+    else:
+        executable = sys.executable
+    network_enabled = network_policy == "enabled"
+    expected_exit = 0 if network_enabled else 7
+    with LoopbackProbe(address, transport) as probe:
         host = f"[{address}]" if ":" in address else address
         url = f"http://{host}:{probe.port}/sandbox-network-probe"
+        command = (
+            [executable, "--connect-timeout", "1", "--max-time", "2", url]
+            if transport == "tcp"
+            else [executable, "-c", UDP_PROBE_CODE, address, str(probe.port)]
+        )
         replies = [
             (
                 "exec_command",
                 {
-                    "executable": curl,
-                    "argv": ["--connect-timeout", "1", "--max-time", "2", url],
+                    "executable": executable,
+                    "argv": command[1:],
                 },
             ),
             ("complete_task", {"result": NETWORK_COMPLETION}),
@@ -185,7 +237,7 @@ def verify_restricted_network(cli, mode, bundle_only, codex, address):
             with OllamaFixture(
                 replies,
                 literal_goal=NETWORK_GOAL,
-                expected_messages=[(), ("Exited(7)",)],
+                expected_messages=[(), (f"Exited({expected_exit})",)],
             ) as model:
                 profile = config / "provider-profiles.json"
                 with os.fdopen(
@@ -225,7 +277,7 @@ def verify_restricted_network(cli, mode, bundle_only, codex, address):
                         "--sandbox-mode",
                         mode,
                         "--network-policy",
-                        "restricted",
+                        network_policy,
                         "--approval-policy",
                         "never",
                     ],
@@ -253,32 +305,46 @@ def verify_restricted_network(cli, mode, bundle_only, codex, address):
                 if (
                     child.returncode != 0
                     or NETWORK_COMPLETION not in stdout
-                    or "sandboxed command Exited(7); cleanup=true recovery_hold=false" not in stdout
-                    or probe.connected.is_set()
+                    or (
+                        f"sandboxed command Exited({expected_exit}); "
+                        "cleanup=true recovery_hold=false"
+                    ) not in stdout
+                    or probe.connected.is_set() != network_enabled
                 ):
                     raise RuntimeError(
-                        f"installed {mode} sandbox did not deny host loopback access\n"
-                        f"{stdout}\n{stderr}\nconnected={probe.connected.is_set()}"
+                        f"installed {mode} {network_policy} {transport} policy did not match "
+                        f"the expected {address} loopback effect\n{stdout}\n{stderr}\n"
+                        f"connected={probe.connected.is_set()}"
                     )
             if codex is not None:
                 codex_home = root / "codex-reference"
                 codex_home.mkdir(mode=0o700)
-                result = subprocess.run(
+                base_profile = ":workspace" if mode == "workspace-write" else ":read-only"
+                profile_name = base_profile
+                if network_enabled:
+                    profile_name = "loopback-network-enabled"
+                    config = codex_home / "config.toml"
+                    config_text = (
+                        f"[permissions.{profile_name}]\n"
+                        f'extends = "{base_profile}"\n'
+                        f"[permissions.{profile_name}.network]\n"
+                        "enabled = true\n"
+                    )
+                    with os.fdopen(
+                        os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+                    ) as file:
+                        file.write(config_text)
+                codex_command = [str(codex), "sandbox", "-P", profile_name]
+                codex_command.extend(
                     [
-                        str(codex),
-                        "sandbox",
-                        "-P",
-                        ":workspace" if mode == "workspace-write" else ":read-only",
                         "--cd",
                         str(workspace),
                         "--",
-                        curl,
-                        "--connect-timeout",
-                        "1",
-                        "--max-time",
-                        "2",
-                        url,
-                    ],
+                        *command,
+                    ]
+                )
+                result = subprocess.run(
+                    codex_command,
                     cwd=workspace,
                     env={
                         "HOME": str(root),
@@ -291,18 +357,27 @@ def verify_restricted_network(cli, mode, bundle_only, codex, address):
                     text=True,
                     timeout=15,
                 )
-                if result.returncode != 7 or probe.connected.is_set():
+                if (
+                    result.returncode != expected_exit
+                    or probe.connected.is_set() != network_enabled
+                ):
                     raise RuntimeError(
-                        f"pinned Codex {mode} did not deny host loopback access\n"
+                        f"pinned Codex {mode} {network_policy} {transport} policy did not match "
+                        f"the expected {address} loopback effect\n"
                         f"{result.stdout}\n{result.stderr}\n"
                         f"connected={probe.connected.is_set()}"
                     )
                 print(
-                    f"Pinned Codex and installed Rejentt both denied {address} loopback in {mode}.",
+                    f"Pinned Codex and installed Rejentt matched {network_policy} {transport} "
+                    f"{address} loopback behavior in {mode}.",
                     flush=True,
                 )
             else:
-                print(f"Installed CLI denied {address} loopback in {mode}.", flush=True)
+                print(
+                    f"Installed CLI matched {network_policy} {transport} {address} loopback "
+                    f"behavior in {mode}.",
+                    flush=True,
+                )
 
 
 def main():
@@ -318,7 +393,16 @@ def main():
     for mode in ("read-only", "workspace-write"):
         verify_mode(cli, mode, args.bundled_bwrap, codex)
         for address in ("127.0.0.1", "::1"):
-            verify_restricted_network(cli, mode, args.bundled_bwrap, codex, address)
+            for transport in ("tcp", "udp"):
+                verify_network_policy(
+                    cli, mode, args.bundled_bwrap, codex, address, "restricted", transport
+                )
+        if mode == "workspace-write":
+            for address in ("127.0.0.1", "::1"):
+                for transport in ("tcp", "udp"):
+                    verify_network_policy(
+                        cli, mode, args.bundled_bwrap, codex, address, "enabled", transport
+                    )
 
 
 if __name__ == "__main__":
