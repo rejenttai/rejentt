@@ -14,7 +14,7 @@ CHECK = SCRIPTS / "check-linux-bundle-target.py"
 PACKAGER = SCRIPTS / "smoke-linux-binary-bundle.sh"
 NATIVE_MACHINES = {"x86_64": (62, 183), "aarch64": (183, 62)}
 BINARY_NAMES = (
-    "rejentt", "rejentt-tui", "rejentt-sandbox-runner",
+    "rejentt", "rejentt-tui", "rejentt-sandbox-runner", "rejentt-bwrap",
 )
 PACKAGING_TOOLS = ("bash", "git", "python3", "gzip", "tar", "chmod", "sha256sum")
 
@@ -109,6 +109,7 @@ class LinuxBundleTargetTest(unittest.TestCase):
                 ("rejentt", native),
                 ("rejentt-tui", native),
                 ("rejentt-sandbox-runner", wrong),
+                ("rejentt-bwrap", native),
             ):
                 path = inputs / name
                 path.write_bytes(elf_header(machine))

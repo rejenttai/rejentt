@@ -30,14 +30,6 @@ for executable in rejentt rejentt-tui rejentt-sandbox-runner rejentt-bwrap; do
   fi
 done
 bwrap_digest="$(sha256sum "$bin/rejentt-bwrap" | cut -d' ' -f1)"
-if [[ ! "$bwrap_digest" =~ ^[a-f0-9]{64}$ || "${REJENTT_BWRAP_SHA256:-}" != "$bwrap_digest" ]]; then
-  printf 'Bundled Bubblewrap does not match the SHA-256 pin embedded in Rejentt.\n' >&2
-  exit 1
-fi
-work="$(mktemp -d)"
-printf 'Linux bundle dry-run directory: %s\n' "$work"
-"$bin/rejentt-bwrap" --version > "$work/bwrap-version"
-grep -Fxq 'Bubblewrap 0.11.2 (Rejentt)' "$work/bwrap-version"
 python3_path="$(command -v python3)"
 architecture="$(uname -m)"
 check_bundle_target() {
@@ -50,6 +42,14 @@ check_bundle_target() {
   esac
 }
 check_bundle_target "$bin"
+if [[ ! "$bwrap_digest" =~ ^[a-f0-9]{64}$ || "${REJENTT_BWRAP_SHA256:-}" != "$bwrap_digest" ]]; then
+  printf 'Bundled Bubblewrap does not match the SHA-256 pin embedded in Rejentt.\n' >&2
+  exit 1
+fi
+work="$(mktemp -d)"
+printf 'Linux bundle dry-run directory: %s\n' "$work"
+"$bin/rejentt-bwrap" --version > "$work/bwrap-version"
+grep -Fxq 'Bubblewrap 0.11.2 (Rejentt)' "$work/bwrap-version"
 cd -- "$checkout"
 
 bundle="$work/bundle"
