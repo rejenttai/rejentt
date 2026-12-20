@@ -225,9 +225,12 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                     "executable": executable,
                     "argv": command[1:],
                 },
-            ),
-            ("complete_task", {"result": NETWORK_COMPLETION}),
+            )
         ]
+        expected_messages = [()]
+        if network_enabled:
+            replies.append(("complete_task", {"result": NETWORK_COMPLETION}))
+            expected_messages.append((f"Exited({expected_exit})",))
         with tempfile.TemporaryDirectory(prefix="rejentt-native-network-") as directory:
             root = Path(directory).resolve()
             workspace = root / "workspace"
@@ -237,7 +240,7 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
             with OllamaFixture(
                 replies,
                 literal_goal=NETWORK_GOAL,
-                expected_messages=[(), (f"Exited({expected_exit})",)],
+                expected_messages=expected_messages,
             ) as model:
                 profile = config / "provider-profiles.json"
                 with os.fdopen(
@@ -303,8 +306,8 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                             child.kill()
                             child.communicate()
                 if (
-                    child.returncode != 0
-                    or NETWORK_COMPLETION not in stdout
+                    child.returncode != (0 if network_enabled else 1)
+                    or (NETWORK_COMPLETION in stdout) != network_enabled
                     or (
                         f"sandboxed command Exited({expected_exit}); "
                         "cleanup=true recovery_hold=false"
