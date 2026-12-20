@@ -22,6 +22,10 @@ const NESTED_GUIDANCE_MARKER: &str = "\n\n--- AGENTS.md: ";
 pub(crate) fn capture_workspace_root() -> Result<WorkspaceRoot, CliError> {
     let descriptor = open_current_directory()
         .map_err(|error| CliError::from_io(&error, "unable to open current directory"))?;
+    #[cfg(windows)]
+    let path = super::syscalls::final_directory_path(&descriptor)
+        .map_err(|error| CliError::from_io(&error, "unable to resolve current directory"))?;
+    #[cfg(not(windows))]
     let path = fs::canonicalize(".")
         .map_err(|error| CliError::new(format!("unable to resolve current directory: {error}")))?;
     verify_root_descriptor(&descriptor, &path).map_err(|error| {
@@ -38,8 +42,18 @@ pub(crate) fn capture_workspace_root_at(path: &Path) -> Result<WorkspaceRoot, Cl
 }
 
 pub(crate) fn capture_workspace_root_at_with_error(path: &Path) -> Result<WorkspaceRoot, CliError> {
+    #[cfg(windows)]
+    let (descriptor, path) = {
+        let descriptor = open_directory_path(path)
+            .map_err(|error| CliError::from_io(&error, "unable to open workspace path"))?;
+        let path = super::syscalls::final_directory_path(&descriptor)
+            .map_err(|error| CliError::from_io(&error, "unable to resolve workspace path"))?;
+        (descriptor, path)
+    };
+    #[cfg(not(windows))]
     let path = fs::canonicalize(path)
         .map_err(|error| CliError::new(format!("unable to resolve workspace path: {error}")))?;
+    #[cfg(not(windows))]
     let descriptor = open_directory_path(&path)
         .map_err(|error| CliError::from_io(&error, "unable to open workspace path"))?;
     verify_root_descriptor(&descriptor, &path).map_err(|error| {
