@@ -1180,7 +1180,10 @@ pub(super) fn run_with_limits_and_observer(
 #[cfg(test)]
 mod tests {
     use super::super::{run, run_with_limits, HostProcessRequest};
-    use super::{path_within_windows_root, run_sandboxed_exec_command_observed};
+    use super::{
+        normalize_windows_process_path, path_within_windows_root,
+        run_sandboxed_exec_command_observed,
+    };
     use crate::ProcessOutcome;
     use rejentt_sandbox::{SpawnAction, SpawnGateError};
     use std::process::Command;
