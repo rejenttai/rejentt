@@ -46,29 +46,21 @@ use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-use windows_sys::Win32::Security::LOGON32_LOGON_INTERACTIVE;
-use windows_sys::Win32::Security::LOGON32_PROVIDER_DEFAULT;
-use windows_sys::Win32::Security::LogonUserW;
 use windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode;
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
-use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
+use windows_sys::Win32::System::Threading::CreateProcessWithLogonW;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetCurrentThread;
+use windows_sys::Win32::System::Threading::LOGON_WITH_PROFILE;
 use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
 use windows_sys::Win32::System::Threading::STARTF_FORCEOFFFEEDBACK;
 use windows_sys::Win32::System::Threading::STARTUPINFOW;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
-use windows_sys::Win32::UI::Shell::LoadUserProfileW;
-use windows_sys::Win32::UI::Shell::PROFILEINFOW;
-use windows_sys::Win32::UI::Shell::UnloadUserProfile;
 
 const RUNNER_SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNNER_PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNNER_ERROR_MODE_FLAGS: u32 = 0x0001 | 0x0002;
-const PROFILE_INFO_NO_UI: u32 = 0x0000_0001;
 const WAIT_OBJECT_0: u32 = 0;
 
 struct NonOwningHandle(HANDLE);
@@ -90,7 +82,7 @@ pub(crate) struct RunnerLogonError {
 
 impl std::fmt::Display for RunnerLogonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LogonUserW failed: {}", self.code)?;
+        write!(f, "CreateProcessWithLogonW failed: {}", self.code)?;
         if self.code == ERROR_LOGON_TYPE_NOT_GRANTED {
             f.write_str(". Windows security policy blocked the sandbox account from signing in. Check the “Allow log on locally” and “Deny log on locally” permissions. Contact your administrator if this PC is managed.")?;
         }
@@ -169,143 +161,32 @@ fn classify_startup_error(
 pub struct RunnerTransport {
     pipe_write: File,
     pipe_read: File,
-    runner_process: RunnerProcess,
-}
-
-/// Keeps the authenticated sandbox token and optional user profile pinned until
-/// the runner process has stopped. Releasing this lease after a confirmed stop
-/// lets LSA discard the command's temporary interactive logon session.
-pub(crate) struct RunnerProcess {
-    handle: OwnedHandle,
-    logon: Option<SandboxLogon>,
-}
-
-struct SandboxLogon {
-    token: OwnedHandle,
-    profile: Option<usize>,
-}
-
-impl SandboxLogon {
-    fn authenticate(
-        username: *const u16,
-        domain: *const u16,
-        password: *const u16,
-    ) -> Result<Self> {
-        let mut token = ptr::null_mut();
-        if unsafe {
-            LogonUserW(
-                username,
-                domain,
-                password,
-                LOGON32_LOGON_INTERACTIVE,
-                LOGON32_PROVIDER_DEFAULT,
-                &mut token,
-            )
-        } == 0
-        {
-            return Err(RunnerLogonError {
-                code: unsafe { GetLastError() },
-            }
-            .into());
-        }
-        Ok(Self {
-            token: unsafe { OwnedHandle::from_raw_handle(token as _) },
-            profile: None,
-        })
-    }
-
-    fn load_profile(&mut self, username: *mut u16) -> Result<()> {
-        let mut profile = PROFILEINFOW {
-            dwSize: std::mem::size_of::<PROFILEINFOW>() as u32,
-            // PI_NOUI: the sandbox must not show a host-owned logon dialog.
-            dwFlags: PROFILE_INFO_NO_UI,
-            lpUserName: username,
-            ..PROFILEINFOW::default()
-        };
-        if unsafe { LoadUserProfileW(self.token.as_raw_handle() as HANDLE, &mut profile) } == 0 {
-            return Err(std::io::Error::last_os_error()).context("load sandbox account profile");
-        }
-        if profile.hProfile.is_null() {
-            return Err(anyhow::anyhow!(
-                "LoadUserProfileW succeeded without returning a profile handle"
-            ));
-        }
-        self.profile = Some(profile.hProfile as usize);
-        Ok(())
-    }
-
-    fn release(&mut self) -> Result<()> {
-        if let Some(profile) = self.profile {
-            if unsafe { UnloadUserProfile(self.token.as_raw_handle() as HANDLE, profile as HANDLE) }
-                == 0
-            {
-                return Err(std::io::Error::last_os_error())
-                    .context("unload sandbox account profile");
-            }
-            self.profile = None;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SandboxLogon {
-    fn drop(&mut self) {
-        let _ = self.release();
-    }
-}
-
-impl RunnerProcess {
-    fn raw(&self) -> HANDLE {
-        self.handle.as_raw_handle() as HANDLE
-    }
-
-    fn release_logon(&mut self) -> Result<()> {
-        if let Some(mut logon) = self.logon.take() {
-            if let Err(error) = logon.release() {
-                self.logon = Some(logon);
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
+    runner_process: OwnedHandle,
 }
 
 /// Wait for the one-shot runner after it reports the command's exit. If it does
 /// not exit, terminate it and confirm the process handle is signaled. Returns
 /// `Ok(false)` when termination was needed and `Err` only when it could not be
 /// confirmed stopped.
-pub(crate) fn stop_runner_process(process: &mut RunnerProcess) -> Result<bool> {
-    let handle = process.raw();
-    let gracefully_stopped = match unsafe {
-        WaitForSingleObject(handle, Duration::from_secs(5).as_millis() as u32)
-    } {
-        WAIT_OBJECT_0 => true,
-        WAIT_TIMEOUT => false,
+pub(crate) fn stop_runner_process(process: &OwnedHandle) -> Result<bool> {
+    let process = process.as_raw_handle() as HANDLE;
+    match unsafe { WaitForSingleObject(process, Duration::from_secs(5).as_millis() as u32) } {
+        WAIT_OBJECT_0 => return Ok(true),
+        WAIT_TIMEOUT => {}
         _ => return Err(std::io::Error::last_os_error()).context("wait for sandbox runner exit"),
-    };
+    }
 
-    let gracefully_stopped = if !gracefully_stopped {
-        let terminated = unsafe { TerminateProcess(handle, 1) } != 0;
-        if !terminated && unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
-            return Err(std::io::Error::last_os_error()).context("terminate sandbox runner");
-        }
-        match unsafe { WaitForSingleObject(handle, Duration::from_secs(5).as_millis() as u32) } {
-            WAIT_OBJECT_0 => false,
-            WAIT_TIMEOUT => {
-                return Err(anyhow::anyhow!(
-                    "sandbox runner did not exit after termination"
-                ));
-            }
-            _ => {
-                return Err(std::io::Error::last_os_error())
-                    .context("confirm sandbox runner termination");
-            }
-        }
-    } else {
-        true
-    };
-    process.release_logon()?;
-    Ok(gracefully_stopped)
+    let terminated = unsafe { TerminateProcess(process, 1) } != 0;
+    if !terminated && unsafe { WaitForSingleObject(process, 0) } != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error()).context("terminate sandbox runner");
+    }
+    match unsafe { WaitForSingleObject(process, Duration::from_secs(5).as_millis() as u32) } {
+        WAIT_OBJECT_0 => Ok(false),
+        WAIT_TIMEOUT => Err(anyhow::anyhow!(
+            "sandbox runner did not exit after termination"
+        )),
+        _ => Err(std::io::Error::last_os_error()).context("confirm sandbox runner termination"),
+    }
 }
 
 fn is_refreshable_windows_error(code: u32) -> bool {
@@ -396,7 +277,7 @@ impl RunnerTransport {
         }
     }
 
-    pub(crate) fn into_files(self) -> (File, File, RunnerProcess) {
+    pub(crate) fn into_files(self) -> (File, File, OwnedHandle) {
         (self.pipe_write, self.pipe_read, self.runner_process)
     }
 }
@@ -600,43 +481,41 @@ pub(crate) fn spawn_runner_transport(
     si.dwFlags = STARTF_FORCEOFFFEEDBACK;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-    let mut sandbox_logon =
-        SandboxLogon::authenticate(user_w.as_ptr(), domain_w.as_ptr(), password_w.as_ptr())?;
-    // Execution aliases require the registered account's profile. Other launches
-    // remain profile-free and both paths use the same explicitly owned logon token.
-    if registered_alias.is_some() {
-        sandbox_logon.load_profile(user_w.as_ptr() as *mut u16)?;
-    }
     let previous_error_mode = unsafe { SetErrorMode(RUNNER_ERROR_MODE_FLAGS) };
+    // Execution aliases require the registered account's profile.
+    // Other launches retain their existing profile-free behavior.
     let spawn_res = unsafe {
-        CreateProcessAsUserW(
-            sandbox_logon.token.as_raw_handle() as HANDLE,
+        CreateProcessWithLogonW(
+            user_w.as_ptr(),
+            domain_w.as_ptr(),
+            password_w.as_ptr(),
+            if registered_alias.is_some() {
+                LOGON_WITH_PROFILE
+            } else {
+                0
+            },
             exe_w.as_ptr(),
             cmdline_vec.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            0,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
+                | windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
             ptr::null(),
             cwd_w.as_ptr(),
             &si,
             &mut pi,
         )
     };
-    let spawn_error = (spawn_res == 0).then(std::io::Error::last_os_error);
+    // Preserve the failure code before SetErrorMode can overwrite it.
+    let spawn_error = (spawn_res == 0).then(|| unsafe { GetLastError() });
     unsafe {
         SetErrorMode(previous_error_mode);
     }
-    if let Some(error) = spawn_error {
-        return Err(error).context("CreateProcessAsUserW for sandbox command runner");
+    if let Some(err) = spawn_error {
+        return Err(RunnerLogonError { code: err }.into());
     }
     // Keep the process pinned through the transport lifetime so callers can
     // confirm runner shutdown after payload completion. Pipes close automatically
     // on every startup error, including failure to create the second pipe.
-    let runner_process = RunnerProcess {
-        handle: unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) },
-        logon: Some(sandbox_logon),
-    };
+    let runner_process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
     let _runner_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
     let expected_runner_pid = pi.dwProcessId;
     let mut transport = RunnerTransport {
@@ -664,7 +543,7 @@ pub(crate) fn spawn_runner_transport(
         unsafe {
             let _ = TerminateProcess(pi.hProcess, 1);
         }
-        let runner_stopped = stop_runner_process(&mut transport.runner_process).is_ok();
+        let runner_stopped = stop_runner_process(&transport.runner_process).is_ok();
         return Err(classify_startup_error(err, spawn_requested, runner_stopped));
     }
 
