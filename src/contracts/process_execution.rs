@@ -17,7 +17,7 @@ pub enum ProcessOutcome {
     NoTestsMatched,
     SandboxUnavailable,
     SandboxSetupFailed,
-    /// The requested direct host process is unavailable on this platform.
+    /// The host process or one of its required resource controls is unavailable.
     HostExecutionUnavailable,
     SpawnFailed,
     Exited(i32),

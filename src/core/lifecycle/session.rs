@@ -1131,7 +1131,7 @@ impl TaskSession {
                     })?;
             request.resolve_working_directory(workspace.path())
         };
-        let (generation, cancellation) = {
+        let (generation, cancellation, resources) = {
             let Ok(mut snapshots) = self.permission_modes.lock() else {
                 return Ok(crate::ProcessResult::denied_host_process());
             };
@@ -1146,7 +1146,7 @@ impl TaskSession {
             }
             let cancellation = Arc::clone(&snapshot.task_cancellation);
             snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
-            (snapshot.generation, cancellation)
+            (snapshot.generation, cancellation, snapshot.policy.resources)
         };
 
         let spawn_gate = full_access_host_spawn_gate(
@@ -1158,6 +1158,7 @@ impl TaskSession {
 
         let result = crate::tools::process::run_host_process_observed(
             &request,
+            resources,
             Arc::clone(&cancellation),
             spawn_gate,
             observer,

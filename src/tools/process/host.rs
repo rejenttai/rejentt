@@ -12,6 +12,7 @@ mod windows;
 pub(crate) use windows::run_sandboxed_exec_command_observed;
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
+use crate::tools::permission_policy::ProcessResourcePolicy;
 #[cfg(target_os = "linux")]
 use rejentt_sandbox::LinuxExecReadOnlyPath;
 #[cfg(unix)]
@@ -43,6 +44,33 @@ use std::time::Duration;
 use std::time::Instant;
 
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn command_resource_limits(
+    request: &HostProcessRequest,
+    resources: ProcessResourcePolicy,
+    output_ceiling: usize,
+) -> Result<(Option<Duration>, usize), &'static str> {
+    let request_timeout = request.wall_limit();
+    let ProcessResourcePolicy::HostSelected(limits) = resources else {
+        return Ok((request_timeout, output_ceiling));
+    };
+    if limits.cpu_ms.is_some() || limits.memory_bytes.is_some() || limits.process_count.is_some() {
+        return Err("this exec_command backend cannot enforce the selected CPU, memory, or process-count limit");
+    }
+    if limits.timeout_ms == Some(0) || limits.output_bytes == Some(0) {
+        return Err("explicit host resource limits must be greater than zero");
+    }
+    let host_timeout = limits.timeout_ms.map(Duration::from_millis);
+    let wall_limit = match (request_timeout, host_timeout) {
+        (Some(requested), Some(host)) => Some(requested.min(host)),
+        (requested, host) => requested.or(host),
+    };
+    let output_limit = limits
+        .output_bytes
+        .unwrap_or(output_ceiling)
+        .min(output_ceiling);
+    Ok((wall_limit, output_limit))
+}
 #[cfg(unix)]
 const MAX_PIPE_DRAIN_READS_PER_POLL: usize = 8;
 #[cfg(unix)]
@@ -635,6 +663,7 @@ pub(crate) fn run(
 ) -> ProcessResult {
     run_observed(
         request,
+        ProcessResourcePolicy::ReferenceDefaults,
         cancelled,
         spawn_gate,
         &mut super::discard_process_output,
@@ -643,16 +672,31 @@ pub(crate) fn run(
 
 pub(crate) fn run_observed(
     request: &HostProcessRequest,
+    resources: ProcessResourcePolicy,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
+    let (wall_limit, output_limit) =
+        match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return host_result(
+                    HostResultDetails::empty(
+                        ProcessOutcome::HostExecutionUnavailable,
+                        HOST_EXEC_OUTPUT_LIMIT,
+                        0,
+                    )
+                    .with_diagnostic(error),
+                );
+            }
+        };
     run_with_limits_and_observer(
         request,
         cancelled,
         spawn_gate,
-        request.wall_limit(),
-        HOST_EXEC_OUTPUT_LIMIT,
+        wall_limit,
+        output_limit,
         observer,
     )
 }
@@ -686,6 +730,11 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     if cancelled.load(Ordering::SeqCst) {
         return empty_sandbox_result(ProcessOutcome::Cancelled);
     }
+    let (wall_limit, output_limit) =
+        match command_resource_limits(request, policy.resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => return setup_failed(error.into()),
+        };
     let filesystem = match policy.sandbox {
         crate::tools::permission_policy::SandboxMode::ReadOnly => {
             LinuxExecFilesystemAccess::ReadOnly
@@ -809,8 +858,8 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         command,
         cancelled,
         spawn_gate,
-        wall_limit: request.wall_limit(),
-        output_limit: HOST_EXEC_OUTPUT_LIMIT,
+        wall_limit,
+        output_limit,
         observer,
         started,
         run_id,
@@ -1044,6 +1093,11 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     if cancelled.load(Ordering::SeqCst) {
         return empty_sandbox_result(ProcessOutcome::Cancelled);
     }
+    let (wall_limit, output_limit) =
+        match command_resource_limits(request, policy.resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => return setup_failed(error.into()),
+        };
     if !std::path::Path::new(rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE).is_file() {
         let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
         result.diagnostic = Some(format!(
@@ -1197,8 +1251,8 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         command,
         cancelled,
         spawn_gate,
-        wall_limit: request.wall_limit(),
-        output_limit: HOST_EXEC_OUTPUT_LIMIT,
+        wall_limit,
+        output_limit,
         observer,
         started,
         run_id,
@@ -2227,6 +2281,75 @@ mod tests {
     use super::{host_result, HostProcessRequest, HostResultDetails};
     use crate::contracts::process_execution::ProcessOutcome;
 
+    #[test]
+    fn command_limits_keep_both_caps_and_refuse_unsupported_controls() {
+        use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+        use std::time::Duration;
+
+        let request = HostProcessRequest::new_shell("printf example".into(), None, None, None)
+            .unwrap()
+            .with_timeout_ms(Some(200));
+        for (host_timeout, effective_timeout) in [(50, 50), (500, 200)] {
+            let resources = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(host_timeout),
+                output_bytes: Some(5),
+                ..ProcessResourceLimits::default()
+            });
+            assert_eq!(
+                super::command_resource_limits(&request, resources, 8),
+                Ok((Some(Duration::from_millis(effective_timeout)), 5))
+            );
+        }
+        let unsupported = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            process_count: Some(1),
+            ..ProcessResourceLimits::default()
+        });
+        let result = super::run_observed(
+            &request,
+            unsupported,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Box::new(|_, _| panic!("unsupported resource policy reached process creation")),
+            &mut crate::tools::process::discard_process_output,
+        );
+        assert_eq!(result.outcome, ProcessOutcome::HostExecutionUnavailable);
+        assert!(result.cleanup_confirmed);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_native_exec_output_cap(workspace: &crate::tools::WorkspaceRoot) {
+        use crate::tools::permission_policy::{
+            ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy,
+        };
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let request = HostProcessRequest::new(
+            "/usr/bin/printf".into(),
+            vec!["12345678".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let result = super::run_sandboxed_exec_command_observed(
+            &request,
+            workspace,
+            TaskExecutionPolicy {
+                resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                    output_bytes: Some(5),
+                    ..ProcessResourceLimits::default()
+                }),
+                ..TaskExecutionPolicy::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            &mut crate::tools::process::discard_process_output,
+        );
+        assert!(result.succeeded(), "{result:?}");
+        assert_eq!(result.stdout, "12345");
+        assert_eq!(result.output_bytes, 5);
+        assert!(result.truncated);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn bubblewrap_namespace_denials_are_matched_as_exact_startup_errors() {
@@ -2689,17 +2812,26 @@ mod tests {
             workspace.path().display().to_string(),
         )
         .unwrap()
-        .with_timeout_ms(Some(50));
+        .with_timeout_ms(Some(5_000));
         let timed_out = run_sandboxed_exec_command_observed(
             &timeout_request,
             &workspace,
-            workspace_write_policy,
+            TaskExecutionPolicy {
+                resources: ProcessResourcePolicy::HostSelected(
+                    crate::tools::permission_policy::ProcessResourceLimits {
+                        timeout_ms: Some(50),
+                        ..Default::default()
+                    },
+                ),
+                ..workspace_write_policy
+            },
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
         );
         assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
         assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(timed_out.elapsed_ms < 4_000, "{timed_out:?}");
         assert!(
             timed_out.sandbox_evidence.as_ref().is_some_and(|evidence| {
                 evidence.backend() == Some(rejentt_sandbox::SandboxBackend::Seatbelt)
@@ -2709,6 +2841,7 @@ mod tests {
             }),
             "{timed_out:?}"
         );
+        assert_native_exec_output_cap(&workspace);
 
         let cancellation = Arc::new(AtomicBool::new(false));
         let cancellation_from_observer = Arc::clone(&cancellation);
@@ -3206,18 +3339,26 @@ mod tests {
             workspace.path().display().to_string(),
         )
         .unwrap()
-        .with_timeout_ms(Some(50));
+        .with_timeout_ms(Some(5_000));
         let timed_out = run_sandboxed_exec_command_observed(
             &timeout_request,
             &workspace,
-            workspace_write_enabled,
+            TaskExecutionPolicy {
+                resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                    timeout_ms: Some(50),
+                    ..ProcessResourceLimits::default()
+                }),
+                ..workspace_write_enabled
+            },
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
         );
         assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
         assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(timed_out.elapsed_ms < 4_000, "{timed_out:?}");
         assert!(timed_out.sandbox_evidence.is_some(), "{timed_out:?}");
+        assert_native_exec_output_cap(&workspace);
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();

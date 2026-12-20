@@ -6,7 +6,7 @@
 //! closed if that lifecycle cannot be established. This is process cleanup for an explicitly
 //! explicitly selected Full Access launch; it does not claim filesystem, network, or syscall confinement.
 
-use super::HOST_EXEC_OUTPUT_LIMIT;
+use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
 use super::{host_result, HostProcessRequest, HostResultDetails};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 use rejentt_sandbox::{
@@ -65,45 +65,20 @@ pub(crate) fn run_sandboxed_exec_command_observed(
 
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
-    let output_limit = match policy.resources {
-        crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults => {
-            HOST_EXEC_OUTPUT_LIMIT
-        }
-        crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) => {
-            if limits.cpu_ms.is_some()
-                || limits.memory_bytes.is_some()
-                || limits.process_count.is_some()
-            {
+    let output_ceiling = HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES);
+    let (wall_limit, output_limit) =
+        match command_resource_limits(request, policy.resources, output_ceiling) {
+            Ok(limits) => limits,
+            Err(error) => {
                 return windows_sandbox_empty_result(
                     ProcessOutcome::SandboxSetupFailed,
-                    HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES),
+                    output_ceiling,
                     started,
-                    Some(
-                        "the selected CPU, memory, or process-count limit is not supported by the native Windows exec sandbox; the command was not started".into(),
-                    ),
+                    Some(error.into()),
                     true,
                 );
             }
-            limits
-                .output_bytes
-                .unwrap_or(HOST_EXEC_OUTPUT_LIMIT)
-                .min(HOST_EXEC_OUTPUT_LIMIT)
-                .min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES)
-        }
-    };
-    let wall_limit = match policy.resources {
-        crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults => {
-            request.wall_limit()
-        }
-        crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) => {
-            let selected = limits.timeout_ms.map(Duration::from_millis);
-            match (request.wall_limit(), selected) {
-                (Some(left), Some(right)) => Some(left.min(right)),
-                (Some(limit), None) | (None, Some(limit)) => Some(limit),
-                (None, None) => None,
-            }
-        }
-    };
+        };
     if cancelled.load(Ordering::SeqCst) {
         return windows_sandbox_empty_result(
             ProcessOutcome::Cancelled,

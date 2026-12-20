@@ -17,6 +17,12 @@ Source inspection is not native execution evidence.
 | Resource and process lifetime | The reference command contract supports yield/resume, interactive sessions, cancellation, and reference output handling. It does not impose mandatory cgroup or systemd prerequisites for ordinary sandboxed commands. | General `exec_command` runs synchronously with a bounded output capture and optional wall timeout. Rejentt's separate host-selected CPU, memory, or process limits are not default requirements. Persistent sessions and PTY are not implemented. | Compare timeout, output, yield/resume, session lifetime, cancellation, process-tree termination and cleanup against the pinned source. Keep optional stricter host-selected resource controls separate from the reference defaults. |
 | Packaging and license | Codex supports a compatible system helper and pinned bundled components on supported platforms. | Linux bundles the adapted Bubblewrap source, executable, digest and notices. No Codex installation or runtime dependency is used. Linux/macOS/Windows package acceptance is not yet closed. | Install and execute each supported native package without Codex installed. Verify helper identity, tamper rejection, runtime prerequisites, dependency pins, Apache-2.0 notices and Bubblewrap LGPL source/license obligations. |
 
+All general command backends use the narrower of the host and request wall
+limits and enforce the host output cap when selected. A selected CPU, memory
+or process count cap currently requires an enforcing backend. General
+commands fail before launch when that control is unavailable. The fixed
+offline Cargo profile retains its own resource controls.
+
 ## Verification evidence and remaining gaps
 
 At exact head `aef0971545ea732681a549609ab8ebffe15b0eb8`, full-platform
