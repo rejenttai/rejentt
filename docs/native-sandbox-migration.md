@@ -29,10 +29,10 @@ rewrite is out of scope.
 | Checkpoint | Required result |
 | --- | --- |
 | Reference and provenance | Pin Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`; record adapted source paths, helper/dependency versions, host prerequisites, license duties, and deliberate differences. |
-| Integrated authorization and execution | Trace the actual Brain/Harness/Core/Tools path through the shared Runtime and applicable CLI/TUI/App Server entry points. Prove approval remains separate from sandbox, network, and resource policy; scoped authorization, escalation/retry, process/session lifecycle, output, timeout, cancellation and cleanup reach one backend. No frontend-owned authorization, duplicate dispatcher, or unrestricted fallback. |
+| Integrated authorization and execution | Trace the actual Brain/Harness/Core/Tools path through the shared Runtime and applicable CLI/TUI/App Server entry points. Prove approval remains separate from sandbox, network, and resource policy; scoped authorization, escalation/retry, interactive PTY and persistent process/session lifecycle, output, timeout, cancellation and cleanup reach one selected backend. No frontend-owned authorization, duplicate dispatcher, or unrestricted fallback. |
 | Linux | Native exact-head allowed/denied filesystem, protected-path, network, process/syscall and descendant behavior; cancellation/timeout cleanup; system and bundled Bubblewrap selection; extracted standalone package without Codex. |
 | macOS | Native exact-head allowed/denied filesystem and network behavior, protected paths, child inheritance, cancellation/timeout cleanup and standalone package. |
-| Windows | Native exact-head filesystem/network sandbox boundary against the selected modes, including provisioning/identity/ACL/firewall lifecycle, cancellation/timeout and cleanup. Job Object process-lifecycle tests alone are insufficient. No Host Security Policy change. |
+| Windows | Native exact-head filesystem/network sandbox boundary against every supported selectable backend, including provisioning/identity/ACL/firewall lifecycle, cancellation/timeout and cleanup. Job Object process-lifecycle tests alone are insufficient. No Host Security Policy change. |
 | Comparative parity | Run pinned Codex and Rejentt with equivalent host, modes, defaults and inputs; verify actual payload effects and report all mismatches and unsupported cases. Source comparison alone is insufficient. |
 | Regression, dependency and license | Existing authorization, execution outcome, cleanup/recovery and selected stricter Rejentt policies remain covered. Locked dependencies and MSRV pass. Apache-2.0, Bubblewrap LGPL source/license obligations, notices and package contents are verified. |
 | Final review | Required exact-head CI is green and independent review is complete. `SandboxUnavailable`, setup failure, skipped fixtures, or results from an older head are not passes. Keep the Product PR Draft until then. |
@@ -49,9 +49,9 @@ license and must ship with the corresponding source and notices.
 
 | Platform | Adaptation and remaining gap |
 | --- | --- |
-| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head forced-bundle native tests must still pass. |
-| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Prior macOS fixtures are older-head evidence and do not close this checkpoint. |
-| Windows | Rejentt adapts the pinned `windows-sandbox-rs` and `mxc-sandbox` mechanisms with a native runner, temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. Head `5da7ff2` proved read-only and workspace-write effects and passed a host loopback control. It did not prove network policy: the fixture listener closed after 3 seconds while sandbox setup took about 24 seconds, so both restricted and enabled probes lacked a live listener. The next revision keeps the listener alive until each sandbox process returns. No developer machine or Host Security Policy has been changed. |
+| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head forced-bundle native tests must still pass. Interactive PTY and persistent command sessions are not yet integrated. |
+| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Prior macOS fixtures are older-head evidence and do not close this checkpoint. Interactive PTY and persistent command sessions are not yet integrated. |
+| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable, so MXC parity remains open. Prior runs found a fixture-lifetime issue in network probes; exact-head runs must prove allowed and denied network effects and cleanup. No developer machine or Host Security Policy has been changed. Interactive PTY and persistent command sessions are not yet integrated. |
 
 ## Verification evidence and open acceptance
 
@@ -73,6 +73,7 @@ full-platform run is required to verify the corrected allowed and denied
 network checks.
 
 Matched-host execution comparison against pinned Codex, external-sandbox mode,
-final standalone package/license verification and independent review remain
-open. The PR remains Draft. Do not close a criterion using older-head evidence,
-source inspection, a skipped fixture or an unavailable backend.
+Windows MXC selection, interactive PTY and persistent command sessions, final
+standalone package/license verification and independent review remain open.
+The PR remains Draft. Do not close a criterion using older-head evidence, source
+inspection, a skipped fixture or an unavailable backend.
