@@ -95,79 +95,98 @@ const STANDARD_USER_MUTATION_MASK: u32 = FILE_WRITE_DATA
     | WRITE_OWNER;
 
 /// A checked view of one ACE inside an OS-owned ACL buffer.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct CheckedAce {
     pointer: *mut u8,
+    bytes: Vec<u8>,
     header: ACE_HEADER,
-    size: usize,
 }
 
 impl CheckedAce {
-    /// # Safety
-    /// The caller must keep the ACL's OS-owned backing buffer alive and unmodified.
-    pub(crate) unsafe fn to_bytes(self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self.pointer, self.size) }.to_vec()
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        self.bytes.clone()
     }
 
-    pub(crate) fn allowed(self) -> Option<ACCESS_ALLOWED_ACE> {
+    pub(crate) fn allowed(&self) -> Option<ACCESS_ALLOWED_ACE> {
         if self.header.AceType != ACCESS_ALLOWED_ACE_TYPE
-            || self.size < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            || self.bytes.len() < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
         {
             return None;
         }
-        // The size and bounds were validated before this typed, unaligned read.
-        Some(unsafe { std::ptr::read_unaligned(self.pointer.cast()) })
+        let mask = u32::from_ne_bytes(self.bytes.get(4..8)?.try_into().ok()?);
+        let sid_start = u32::from_ne_bytes(self.bytes.get(8..12)?.try_into().ok()?);
+        Some(ACCESS_ALLOWED_ACE {
+            Header: self.header,
+            Mask: mask,
+            SidStart: sid_start,
+        })
     }
 
-    pub(crate) fn denied(self) -> Option<ACCESS_DENIED_ACE> {
+    pub(crate) fn denied(&self) -> Option<ACCESS_DENIED_ACE> {
         if self.header.AceType != ACCESS_DENIED_ACE_TYPE
-            || self.size < std::mem::size_of::<ACCESS_DENIED_ACE>()
+            || self.bytes.len() < std::mem::size_of::<ACCESS_DENIED_ACE>()
         {
             return None;
         }
-        // The size and bounds were validated before this typed, unaligned read.
-        Some(unsafe { std::ptr::read_unaligned(self.pointer.cast()) })
+        let mask = u32::from_ne_bytes(self.bytes.get(4..8)?.try_into().ok()?);
+        let sid_start = u32::from_ne_bytes(self.bytes.get(8..12)?.try_into().ok()?);
+        Some(ACCESS_DENIED_ACE {
+            Header: self.header,
+            Mask: mask,
+            SidStart: sid_start,
+        })
     }
 
     /// Map the access mask of a supported ACE in place.
     ///
     /// # Safety
     /// The caller must keep the ACL's OS-owned backing buffer alive and exclusively borrowed.
-    pub(crate) unsafe fn map_generic_mask(self, mapping: &GENERIC_MAPPING) -> bool {
+    pub(crate) unsafe fn map_generic_mask(mut self, mapping: &GENERIC_MAPPING) -> bool {
         let mask_offset = std::mem::size_of::<ACE_HEADER>();
-        if self.size < mask_offset + std::mem::size_of::<u32>() {
+        let Some(mask_bytes) = self
+            .bytes
+            .get(mask_offset..mask_offset + std::mem::size_of::<u32>())
+        else {
             return false;
-        }
+        };
         if self.header.AceType != ACCESS_ALLOWED_ACE_TYPE
             && self.header.AceType != ACCESS_DENIED_ACE_TYPE
         {
             return false;
         }
-        let mask_pointer = unsafe { self.pointer.add(mask_offset).cast::<u32>() };
-        let mut mask = unsafe { std::ptr::read_unaligned(mask_pointer) };
+        let mut mask = u32::from_ne_bytes(mask_bytes.try_into().expect("validated mask width"));
         unsafe { MapGenericMask(&mut mask, mapping) };
-        unsafe { std::ptr::write_unaligned(mask_pointer, mask) };
+        let mask = mask.to_ne_bytes();
+        self.bytes[mask_offset..mask_offset + mask.len()].copy_from_slice(&mask);
+        // The ACE address and full extent were checked when this owned snapshot was made.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pointer.add(mask_offset), mask.len())
+                .copy_from_slice(&mask)
+        };
         true
     }
 
     /// Return the embedded SID only after validating its complete variable-sized extent.
-    unsafe fn sid(self) -> Option<*mut c_void> {
+    unsafe fn sid(&self) -> Option<*mut c_void> {
         const SID_HEADER_BYTES: usize = 8;
         const MAX_SID_SUBAUTHORITIES: u8 = 15;
 
         let sid_offset = std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>();
-        let available = self.size.checked_sub(sid_offset)?;
+        let available = self.bytes.len().checked_sub(sid_offset)?;
         if available < SID_HEADER_BYTES {
             return None;
         }
-        let sid = unsafe { self.pointer.add(sid_offset) };
-        let revision = unsafe { std::ptr::read(sid) };
-        let subauthority_count = unsafe { std::ptr::read(sid.add(1)) };
+        let revision = *self.bytes.get(sid_offset)?;
+        let subauthority_count = *self.bytes.get(sid_offset + 1)?;
         if revision != 1 || subauthority_count > MAX_SID_SUBAUTHORITIES {
             return None;
         }
         let sid_size = SID_HEADER_BYTES.checked_add(usize::from(subauthority_count) * 4)?;
-        if sid_size > available || unsafe { IsValidSid(sid.cast()) } == 0 {
+        if sid_size > available {
+            return None;
+        }
+        let sid = unsafe { self.pointer.add(sid_offset) };
+        if unsafe { IsValidSid(sid.cast()) } == 0 {
             return None;
         }
         Some(sid.cast())
@@ -223,16 +242,27 @@ impl CheckedAcl {
         if ace_start < first_ace || header_end > self.end {
             return None;
         }
-        let header = unsafe { std::ptr::read_unaligned(pointer.cast::<ACE_HEADER>()) };
+        // GetAce returns the ACE address inside the validated ACL. Copy the header
+        // into owned bytes before interpreting fields so no typed reference is made
+        // through a foreign pointer.
+        let header_bytes = unsafe {
+            std::slice::from_raw_parts(pointer.cast::<u8>(), std::mem::size_of::<ACE_HEADER>())
+        };
+        let header = ACE_HEADER {
+            AceType: header_bytes[0],
+            AceFlags: header_bytes[1],
+            AceSize: u16::from_ne_bytes([header_bytes[2], header_bytes[3]]),
+        };
         let size = usize::from(header.AceSize);
         let ace_end = ace_start.checked_add(size)?;
         if size < std::mem::size_of::<ACE_HEADER>() || ace_end > self.end {
             return None;
         }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec();
         Some(CheckedAce {
             pointer: pointer.cast(),
+            bytes,
             header,
-            size,
         })
     }
 
@@ -711,14 +741,18 @@ impl<'a> UserProfile<'a> {
             if entry.header.AceType != ACCESS_ALLOWED_ACE_TYPE || entry.header.AceFlags != 0 {
                 continue;
             }
-            let mut ace = entry
+            let ace = entry
                 .allowed()
                 .ok_or_else(|| anyhow!("invalid profile allow ACE"))?;
             let entry_sid =
                 unsafe { entry.sid() }.ok_or_else(|| anyhow!("invalid profile ACE SID"))?;
             if ace.Mask == from && EqualSid(entry_sid, sid) != 0 {
-                ace.Mask = to;
-                unsafe { std::ptr::write_unaligned(entry.pointer.cast(), ace) };
+                let mask = to.to_ne_bytes();
+                let offset = std::mem::size_of::<ACE_HEADER>();
+                unsafe {
+                    std::slice::from_raw_parts_mut(entry.pointer.add(offset), mask.len())
+                        .copy_from_slice(&mask)
+                };
                 changed = true;
             }
         }

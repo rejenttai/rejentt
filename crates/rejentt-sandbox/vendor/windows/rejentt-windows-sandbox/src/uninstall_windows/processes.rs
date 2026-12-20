@@ -8,6 +8,7 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
+use std::ptr::NonNull;
 use std::ptr::null_mut;
 use std::time::Duration;
 use std::time::Instant;
@@ -194,14 +195,16 @@ fn blocking_logon_session(
             bail!("read sandbox logon session for uninstall: {status:#x}");
         }
         // Keep protections when LSA returns no session data.
-        if data.is_null() {
+        let Some(data_pointer) = NonNull::new(data.cast::<SECURITY_LOGON_SESSION_DATA>()) else {
             return Ok(Some(format!(
                 "LSA returned no data for logon {:08x}:{:08x}",
                 logon.HighPart, logon.LowPart
             )));
-        }
-        let data = LsaBuffer(data.cast());
-        let data = unsafe { &*data.0.cast::<SECURITY_LOGON_SESSION_DATA>() };
+        };
+        let _data_buffer = LsaBuffer(data_pointer.as_ptr().cast());
+        // SAFETY: LSA returned this non-null record on success; its owner above
+        // keeps the allocation live through every field access in this iteration.
+        let data = unsafe { data_pointer.as_ref() };
         // LSA also lists sessions without a user SID, even before sandbox accounts exist.
         // Only sessions identified as sandbox users are evidence of remaining sandbox tokens.
         if is_sandbox_user(users, data.Sid) && !retained.contains(*logon) {

@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::{LUID, STATUS_SUCCESS};
 use windows_sys::Win32::Security::Authentication::Identity::{
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData,
@@ -39,9 +40,14 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
             if status != STATUS_SUCCESS || session.is_null() {
                 continue;
             }
-            let session = LsaBuffer::<SECURITY_LOGON_SESSION_DATA>(session);
-            // SAFETY: LSA returned a non-null session record whose allocation is still held.
-            let data = unsafe { &*session.0 };
+            let Some(session_pointer) = NonNull::new(session.cast::<SECURITY_LOGON_SESSION_DATA>())
+            else {
+                continue;
+            };
+            let _session_buffer = LsaBuffer(session_pointer.as_ptr());
+            // SAFETY: LSA returned this non-null record on success; its owner above
+            // keeps the allocation live through every field access in this iteration.
+            let data = unsafe { session_pointer.as_ref() };
             let name = data.UserName;
             if name.Buffer.is_null() || name.Length == 0 || name.Length % 2 != 0 {
                 continue;

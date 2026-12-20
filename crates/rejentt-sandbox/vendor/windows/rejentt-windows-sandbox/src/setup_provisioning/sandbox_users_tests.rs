@@ -56,7 +56,8 @@ fn repairs_existing_account_password_without_changing_account_policy() -> Result
     // Setup can create the account before returning an error.
     let account = TestAccount(name.clone());
     let mut log = Vec::new();
-    ensure_local_user(&name, "Old-Test-Password-93!", UF_ACCOUNTDISABLE, &mut log)?;
+    let original_password = random_password();
+    ensure_local_user(&name, &original_password, UF_ACCOUNTDISABLE, &mut log)?;
     let initial_flags = local_user_flags(&account.0)?.unwrap();
     set_local_user_flags(&account.0, initial_flags & !UF_DONT_EXPIRE_PASSWD)?;
     // A level-1008 flags write does not set the dedicated must-change field.
@@ -71,6 +72,10 @@ fn repairs_existing_account_password_without_changing_account_policy() -> Result
         )
     };
     anyhow::ensure!(status == 0, "read USER_INFO_4 failed: {status}");
+    anyhow::ensure!(
+        !buffer.is_null(),
+        "read USER_INFO_4 succeeded without returning data"
+    );
     let status = unsafe {
         (*buffer.cast::<USER_INFO_4>()).usri4_password_expired = 1;
         let status = NetUserSetInfo(
@@ -87,9 +92,10 @@ fn repairs_existing_account_password_without_changing_account_policy() -> Result
     let expired_flags = local_user_flags(&account.0)?.unwrap();
     assert_eq!(expired_flags & UF_PASSWORD_EXPIRED, UF_PASSWORD_EXPIRED);
 
+    let replacement_password = random_password();
     ensure_local_user(
         &account.0,
-        "New-Test-Password-94!",
+        &replacement_password,
         /*new_user_flags*/ 0,
         &mut log,
     )?;

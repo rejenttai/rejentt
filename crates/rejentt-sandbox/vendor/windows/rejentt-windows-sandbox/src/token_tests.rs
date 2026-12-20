@@ -140,7 +140,7 @@ fn default_objects_deny_other_logons_even_with_the_same_owner() -> Result<()> {
                 .ok_or_else(|| anyhow!("invalid token default DACL ACE"))?;
             // Object creation maps allowed and denied masks before AccessCheck.
             // Leave unsupported audit ACE types unchanged rather than casting them.
-            unsafe { ace.map_generic_mask(&mapping) };
+            ace.map_generic_mask(&mapping);
         }
         let mut owner = get_user_sid_bytes(base_raw)?;
         let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();

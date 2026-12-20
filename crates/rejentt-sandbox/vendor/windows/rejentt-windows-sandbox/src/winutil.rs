@@ -197,6 +197,11 @@ pub fn local_user_flags(name: &str) -> Result<Option<u32>> {
         return Err(std::io::Error::from_raw_os_error(status as i32))
             .with_context(|| format!("read local sandbox user {name}"));
     }
+    if buffer.is_null() {
+        return Err(anyhow::anyhow!(
+            "read local sandbox user {name}: NetUserGetInfo returned no data"
+        ));
+    }
     let flags = unsafe { (*buffer.cast::<USER_INFO_1>()).usri1_flags };
     unsafe { NetApiBufferFree(buffer.cast()) };
     Ok(Some(flags))

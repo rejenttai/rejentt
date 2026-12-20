@@ -502,7 +502,7 @@ fn metadata_policy_matches(
             .map(|index| {
                 let ace =
                     unsafe { view.ace(index) }.ok_or_else(|| anyhow::anyhow!("read ACL entry"))?;
-                Ok(unsafe { ace.to_bytes() })
+                Ok(ace.to_bytes())
             })
             .collect()
     }
