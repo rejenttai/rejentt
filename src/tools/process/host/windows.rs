@@ -448,10 +448,18 @@ fn sandbox_windows_result(
 
 fn path_within_windows_root(candidate: &std::path::Path, root: &std::path::Path) -> bool {
     let key = |path: &std::path::Path| {
-        path.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
+        let path = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let path = if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            format!(r"\\{unc}")
+        } else if let Some(plain) = path.strip_prefix(r"\\?\") {
+            plain.to_owned()
+        } else {
+            path
+        };
+        path.replace('\\', "/").trim_end_matches('/').to_owned()
     };
     let candidate = key(candidate);
     let root = key(root);
@@ -1195,6 +1203,21 @@ mod tests {
         assert!(!path_within_windows_root(
             &std::env::temp_dir().join("rejentt-workspace-escape"),
             &root
+        ));
+    }
+
+    #[test]
+    fn windows_sandbox_cwd_check_normalizes_extended_path_prefixes() {
+        let root = std::path::Path::new(r"D:\a\runner\workspace");
+        let extended_child = std::path::Path::new(r"\\?\D:\a\runner\workspace\src");
+        assert!(path_within_windows_root(extended_child, root));
+
+        let unc_root = std::path::Path::new(r"\\server\share\workspace");
+        let extended_unc_child = std::path::Path::new(r"\\?\UNC\server\share\workspace\src");
+        assert!(path_within_windows_root(extended_unc_child, unc_root));
+        assert!(!path_within_windows_root(
+            std::path::Path::new(r"\\?\D:\a\runner\workspace-escape"),
+            root
         ));
     }
 
