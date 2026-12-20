@@ -64,6 +64,10 @@ class LoopbackProbe:
         self.transport = transport
         self.stop_requested = threading.Event()
         self.connected = threading.Event()
+        self.request_received = threading.Event()
+        self.response_sent = threading.Event()
+        self.request_bytes = 0
+        self.response_error = None
         self.worker = threading.Thread(target=self._serve, daemon=True)
 
     def __enter__(self):
@@ -98,13 +102,23 @@ class LoopbackProbe:
                 return
             self.connected.set()
             with client:
+                client.settimeout(0.25)
+                try:
+                    request = client.recv(4096)
+                    self.request_bytes = len(request)
+                    self.request_received.set()
+                except TimeoutError:
+                    pass
+                except OSError as error:
+                    self.response_error = f"read: {error}"
                 try:
                     client.sendall(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
                         b"Connection: close\r\n\r\nok"
                     )
-                except OSError:
-                    pass
+                    self.response_sent.set()
+                except OSError as error:
+                    self.response_error = f"write: {error}"
             return
 
 
@@ -369,7 +383,10 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                         f"pinned Codex {mode} {network_policy} {transport} policy did not match "
                         f"the expected {address} loopback effect\n"
                         f"{result.stdout}\n{result.stderr}\n"
-                        f"connected={probe.connected.is_set()}"
+                        f"connected={probe.connected.is_set()} "
+                        f"request_bytes={probe.request_bytes} "
+                        f"response_sent={probe.response_sent.is_set()} "
+                        f"response_error={probe.response_error}"
                     )
                 print(
                     f"Pinned Codex and installed Rejentt matched {network_policy} {transport} "
