@@ -176,15 +176,12 @@ fn decode_mount_path(value: &[u8]) -> Result<PathBuf, &'static str> {
 }
 
 // Mount roots are kernel-reported filesystem-relative paths, not paths to open from this process.
-// A namespace boundary can legitimately expose parent components (for example, `/../../..` for
-// a cgroup2 mount). Preserve that spelling and reject it later only if a queried path actually
-// resolves through that mount; mountpoints themselves must remain canonical and absolute.
+// A namespace boundary can expose parent components (for example, `../../..` for a cgroup2 mount)
+// and some kernels omit the leading slash for that namespace-relative spelling. Preserve it and
+// reject it later only if a queried path actually resolves through that mount. Mountpoints
+// themselves must remain canonical and absolute.
 fn decode_mount_root(value: &[u8]) -> Result<PathBuf, &'static str> {
-    let path = decode_mount_path_bytes(value)?;
-    if !path.is_absolute() {
-        return Err("Linux mount information contains an invalid root path");
-    }
-    Ok(path)
+    decode_mount_path_bytes(value)
 }
 
 fn decode_mount_path_bytes(value: &[u8]) -> Result<PathBuf, &'static str> {
@@ -239,6 +236,16 @@ mod tests {
         let input = concat!(
             "1 0 8:1 / / rw - ext4 /dev/root rw\n",
             "2 1 0:28 /../../.. /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+        );
+        assert!(!paths_overlap_with_mounts_from(input, "/workspace", "/private").unwrap());
+        assert!(paths_overlap_with_mounts_from(input, "/sys/fs/cgroup/agent", "/private").is_err());
+    }
+
+    #[test]
+    fn relative_namespace_mount_roots_do_not_poison_unrelated_path_checks() {
+        let input = concat!(
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+            "2 1 0:28 ../../.. /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
         );
         assert!(!paths_overlap_with_mounts_from(input, "/workspace", "/private").unwrap());
         assert!(paths_overlap_with_mounts_from(input, "/sys/fs/cgroup/agent", "/private").is_err());
