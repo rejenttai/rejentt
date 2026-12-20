@@ -547,6 +547,23 @@ mod full_access_exec_command_contract_tests {
     }
 
     #[test]
+    fn exec_command_accepts_long_direct_executable_and_workdir_values() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({
+                "executable": "x".repeat(4_097),
+                "argv": [],
+                "workdir": "w".repeat(4_097),
+            }),
+            &AdvertisedToolNames::all_builtins(),
+        );
+        assert!(
+            action.is_ok(),
+            "exec_command must leave path-length validation to the host OS: {action:?}"
+        );
+    }
+
+    #[test]
     fn exec_command_rejects_missing_or_mixed_invocation_forms() {
         for arguments in [
             json!({}),

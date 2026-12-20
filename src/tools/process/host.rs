@@ -42,8 +42,6 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-pub(crate) const MAX_HOST_EXEC_TEXT_BYTES: usize = 4_096;
-
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
 #[cfg(unix)]
 const MAX_PIPE_DRAIN_READS_PER_POLL: usize = 8;
@@ -80,11 +78,8 @@ impl HostProcessRequest {
         arguments: Vec<String>,
         working_directory: String,
     ) -> Result<Self, &'static str> {
-        if executable.trim().is_empty()
-            || executable.len() > MAX_HOST_EXEC_TEXT_BYTES
-            || executable.chars().any(char::is_control)
-        {
-            return Err("executable must be a nonempty bounded string without control characters");
+        if executable.trim().is_empty() || executable.chars().any(char::is_control) {
+            return Err("executable must be a nonempty string without control characters");
         }
         if arguments
             .iter()
@@ -92,12 +87,9 @@ impl HostProcessRequest {
         {
             return Err("argv must not contain control characters");
         }
-        if working_directory.trim().is_empty()
-            || working_directory.len() > MAX_HOST_EXEC_TEXT_BYTES
-            || working_directory.chars().any(char::is_control)
-        {
+        if working_directory.trim().is_empty() || working_directory.chars().any(char::is_control) {
             return Err(
-                "working_directory must be a nonempty bounded host path without control characters",
+                "working_directory must be a nonempty host path without control characters",
             );
         }
         Ok(Self {
@@ -149,21 +141,19 @@ impl HostProcessRequest {
         arguments: Vec<String>,
         working_directory: Option<String>,
     ) -> Result<Self, &'static str> {
-        if executable.trim().is_empty()
-            || executable.len() > MAX_HOST_EXEC_TEXT_BYTES
-            || executable.chars().any(char::is_control)
-        {
-            return Err("executable must be a nonempty bounded string without control characters");
+        if executable.trim().is_empty() || executable.chars().any(char::is_control) {
+            return Err("executable must be a nonempty string without control characters");
         }
         if executable.contains('\0') || arguments.iter().any(|argument| argument.contains('\0')) {
             return Err("argv and executable must not contain NUL bytes");
         }
         let working_directory =
             working_directory.filter(|working_directory| !working_directory.is_empty());
-        if working_directory.as_ref().is_some_and(|working_directory| {
-            working_directory.len() > MAX_HOST_EXEC_TEXT_BYTES || working_directory.contains('\0')
-        }) {
-            return Err("workdir must be bounded and must not contain NUL bytes");
+        if working_directory
+            .as_ref()
+            .is_some_and(|working_directory| working_directory.contains('\0'))
+        {
+            return Err("workdir must not contain NUL bytes");
         }
         Ok(Self {
             invocation: HostProcessInvocation::DirectArgv {
@@ -3551,6 +3541,19 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(HostProcessRequest::new("echo".into(), arguments.clone(), "/tmp".into()).is_ok());
         assert!(HostProcessRequest::new_direct_argv("echo".into(), arguments, None).is_ok());
+    }
+
+    #[test]
+    fn direct_argv_request_does_not_add_fixed_executable_or_workdir_limits() {
+        let request = HostProcessRequest::new_direct_argv(
+            "x".repeat(4_097),
+            Vec::new(),
+            Some("w".repeat(4_097)),
+        );
+        assert!(
+            request.is_ok(),
+            "the operating system should decide whether long process paths are valid: {request:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

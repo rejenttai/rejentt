@@ -242,6 +242,14 @@ const fn optional_string(name: &'static str) -> ArgumentDefinition {
     }
 }
 
+const fn optional_non_empty_string(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::NonEmptyString,
+        required: false,
+    }
+}
+
 const fn optional_string_array(name: &'static str) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -467,7 +475,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
             optional_string("cmd"),
-            optional_bounded_string("executable", crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES),
+            optional_non_empty_string("executable"),
             optional_string_array("argv"),
             optional_string("shell"),
             optional_boolean("login"),
@@ -627,6 +635,9 @@ mod tests {
         assert_eq!(argv["type"], "array");
         assert!(argv.get("maxItems").is_none());
         assert!(argv["items"].get("maxLength").is_none());
+        assert!(operation.parameters()["properties"]["executable"]
+            .get("maxLength")
+            .is_none());
     }
 
     #[test]
@@ -698,8 +709,8 @@ mod tests {
                 "type":"object",
                 "properties":{
                     "cmd":{"type":"string"},
-                    "executable":{"type":"string","minLength":1,"maxLength":4096},
-                    "argv":{"type":"array","minItems":0,"maxItems":32,"items":{"type":"string","maxLength":1024}},
+                    "executable":{"type":"string","minLength":1},
+                    "argv":{"type":"array","items":{"type":"string"}},
                     "shell":{"type":"string"},
                     "login":{"type":"boolean"},
                     "workdir":{"type":"string"},
