@@ -9,7 +9,7 @@ import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/verify.yml"
 PLATFORMS = [
-    {"os": "ubuntu-latest", "run_catalog": True},
+    {"os": "ubuntu-22.04", "run_catalog": True},
     {"os": "macos-15", "run_catalog": False},
     {"os": "windows-latest", "run_catalog": False},
 ]

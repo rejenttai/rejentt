@@ -43,13 +43,13 @@ jobs:
             *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
           esac
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FULL_PLATFORMS" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
             echo 'scope=full' >> "$GITHUB_OUTPUT"
             echo '### Platform selection: full (explicit manual qualification)' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [[ "$MACOS_CI_PAUSED" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
             echo 'scope=macos-paused' >> "$GITHUB_OUTPUT"
             {
               echo '### Platform selection: Linux and Windows'
@@ -58,7 +58,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
           echo 'scope=full' >> "$GITHUB_OUTPUT"
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
