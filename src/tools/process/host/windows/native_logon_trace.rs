@@ -8,6 +8,7 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData,
     SECURITY_LOGON_SESSION_DATA,
 };
+use windows_sys::Win32::Security::GetLengthSid;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
 };
@@ -48,6 +49,20 @@ fn wide_string(pointer: *mut u16) -> String {
     }
 }
 
+fn sid_hex(pointer: *mut c_void) -> Option<String> {
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: LSA and WTS return valid SID pointers in their owned result buffers.
+    let length = unsafe { GetLengthSid(pointer) } as usize;
+    if !(8..=68).contains(&length) {
+        return None;
+    }
+    // SAFETY: GetLengthSid reports the byte extent of the valid SID in the result buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) };
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub(super) fn trace_sandbox_logons(stage: &str) {
     let mut count = 0;
     let mut ids = null_mut();
@@ -59,6 +74,7 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
     }
     let ids = LsaBuffer::<LUID>(ids);
     let mut sessions = Vec::new();
+    let mut sandbox_sids = Vec::new();
     if count > 0 && !ids.0.is_null() {
         // SAFETY: On success, LSA returns an array of count logon IDs.
         for id in unsafe { std::slice::from_raw_parts(ids.0, count as usize) } {
@@ -88,8 +104,10 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
                 .into_iter()
                 .find(|account| account.encode_utf16().eq(name.iter().copied()))
             {
+                let sid = sid_hex(data.Sid).unwrap_or_else(|| "invalid".into());
+                sandbox_sids.push(sid.clone());
                 sessions.push(format!(
-                    "{account} {:08x}:{:08x} type={} session={}",
+                    "{account} sid={sid} {:08x}:{:08x} type={} session={}",
                     id.HighPart, id.LowPart, data.LogonType, data.Session
                 ));
             }
@@ -119,14 +137,11 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
         // SAFETY: On success, WTS returns an array of process_count records.
         for process in unsafe { std::slice::from_raw_parts(process_info.0, process_count as usize) }
         {
-            let account = wide_string(process.pUserName);
-            if ["RejenttSandboxOff", "RejenttSandboxOnline"]
-                .iter()
-                .any(|expected| account.eq_ignore_ascii_case(expected))
+            let sid = sid_hex(process.pUserSid.cast());
+            if let Some(sid) = sid.filter(|sid| sandbox_sids.iter().any(|expected| expected == sid))
             {
                 processes.push(format!(
-                    "{} pid={} session={} image={}",
-                    account,
+                    "sid={sid} pid={} session={} image={}",
                     process.ProcessId,
                     process.SessionId,
                     wide_string(process.pProcessName)
