@@ -94,6 +94,10 @@ pub struct ElevatedSandboxCaptureResult {
     pub truncated: bool,
     pub observer_stopped: bool,
     pub observer_panicked: bool,
+    /// False when the caller had to terminate the command runner after its
+    /// exit frame. This is not sufficient evidence that the runner's logon
+    /// session was released cleanly.
+    pub runner_stopped_gracefully: bool,
     pub cleanup_confirmed: bool,
 }
 
@@ -235,10 +239,14 @@ mod windows_impl {
             terminate_and_confirm_capture_tree(&mut pipe_write, &mut pipe_read);
         drop(pipe_write);
         drop(pipe_read);
-        let runner_stopped = crate::runner_client::stop_runner_process(&runner_process).is_ok();
+        let runner_stopped = crate::runner_client::stop_runner_process(&runner_process);
+        let runner_stopped_gracefully = runner_stopped.as_ref().is_ok_and(|stopped| *stopped);
         super::ElevatedSandboxCaptureError::OutcomeUnknown {
-            message: format!("{error:#}"),
-            cleanup_confirmed: process_tree_stopped && runner_stopped,
+            message: format!(
+                "{error:#}; runner exited gracefully={}",
+                runner_stopped_gracefully
+            ),
+            cleanup_confirmed: process_tree_stopped && runner_stopped_gracefully,
         }
     }
 
@@ -579,8 +587,9 @@ mod windows_impl {
             };
             drop(pipe_write);
             drop(pipe_read);
-            let runner_stopped = crate::runner_client::stop_runner_process(&runner_process).is_ok();
+            let runner_stopped = crate::runner_client::stop_runner_process(&runner_process);
             drop(runner_process);
+            let runner_stopped_gracefully = matches!(runner_stopped, Ok(true));
 
             if exit_code == 0 {
                 log_success(&command, logs_base_dir);
@@ -603,7 +612,8 @@ mod windows_impl {
                 truncated,
                 observer_stopped,
                 observer_panicked,
-                cleanup_confirmed: process_tree_stopped && runner_stopped,
+                runner_stopped_gracefully,
+                cleanup_confirmed: process_tree_stopped && runner_stopped_gracefully,
             })
         })()
     }

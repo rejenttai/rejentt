@@ -323,8 +323,13 @@ pub(crate) fn run_sandboxed_exec_command_observed(
                 capture.truncated,
                 capture.cleanup_confirmed,
                 (!capture.cleanup_confirmed).then(|| {
-                    "Windows sandbox runner did not confirm payload process-tree and runner-process cleanup"
-                        .to_owned()
+                    if capture.runner_stopped_gracefully {
+                        "Windows sandbox runner did not confirm payload process-tree cleanup"
+                            .to_owned()
+                    } else {
+                        "Windows sandbox runner required forced termination after its exit frame; runner logon cleanup is unconfirmed"
+                            .to_owned()
+                    }
                 }),
             );
             let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
