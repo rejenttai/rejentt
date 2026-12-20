@@ -1,4 +1,4 @@
-"""Verify filesystem confinement through an installed Unix CLI without credentials."""
+"""Verify filesystem and network confinement through an installed Unix CLI."""
 
 import argparse
 import json
@@ -24,9 +24,12 @@ NETWORK_COMPLETION = "Restricted network fixture completed."
 class LoopbackProbe:
     """Detect any sandboxed command that reaches a host-local listener."""
 
-    def __init__(self):
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.bind(("127.0.0.1", 0))
+    def __init__(self, address):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        self.listener = socket.socket(family, socket.SOCK_STREAM)
+        if family == socket.AF_INET6:
+            self.listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        self.listener.bind((address, 0))
         self.listener.listen(1)
         self.listener.settimeout(0.1)
         self.port = self.listener.getsockname()[1]
@@ -156,12 +159,13 @@ def verify_mode(cli, mode, bundle_only, codex):
                 verify_reference(codex, workspace, root, writable)
 
 
-def verify_restricted_network(cli, mode, bundle_only, codex):
+def verify_restricted_network(cli, mode, bundle_only, codex, address):
     curl = shutil.which("curl")
     if not curl:
         raise RuntimeError("curl is required for the native network boundary comparison")
-    with LoopbackProbe() as probe:
-        url = f"http://127.0.0.1:{probe.port}/sandbox-network-probe"
+    with LoopbackProbe(address) as probe:
+        host = f"[{address}]" if ":" in address else address
+        url = f"http://{host}:{probe.port}/sandbox-network-probe"
         replies = [
             (
                 "exec_command",
@@ -294,11 +298,11 @@ def verify_restricted_network(cli, mode, bundle_only, codex):
                         f"connected={probe.connected.is_set()}"
                     )
                 print(
-                    f"Pinned Codex and installed Rejentt both denied host loopback in {mode}.",
+                    f"Pinned Codex and installed Rejentt both denied {address} loopback in {mode}.",
                     flush=True,
                 )
             else:
-                print(f"Installed CLI denied host loopback in {mode}.", flush=True)
+                print(f"Installed CLI denied {address} loopback in {mode}.", flush=True)
 
 
 def main():
@@ -313,7 +317,8 @@ def main():
     codex = Path(reference).resolve(strict=True) if reference else None
     for mode in ("read-only", "workspace-write"):
         verify_mode(cli, mode, args.bundled_bwrap, codex)
-        verify_restricted_network(cli, mode, args.bundled_bwrap, codex)
+        for address in ("127.0.0.1", "::1"):
+            verify_restricted_network(cli, mode, args.bundled_bwrap, codex, address)
 
 
 if __name__ == "__main__":
