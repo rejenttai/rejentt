@@ -291,7 +291,8 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
         return;
     }
 
-    let mut inaccessible_processes = 0usize;
+    let mut inaccessible_processes = Vec::new();
+    let mut process_names = std::collections::HashMap::new();
     let mut owners = Vec::new();
     // SAFETY: PROCESSENTRY32W is a plain C output struct and Process32FirstW initializes it.
     let mut process: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
@@ -300,11 +301,15 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
     while found != 0 {
         let process_id = process.th32ProcessID;
         let process_name = wide_string(process.szExeFile.as_mut_ptr());
+        process_names.insert(process_id, process_name.clone());
         // SAFETY: OpenProcess creates an owned query-only handle for this enumerated PID.
         let process_handle =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
         if process_handle.is_null() {
-            inaccessible_processes += 1;
+            inaccessible_processes.push(format!(
+                "pid={process_id} image={process_name} OpenProcess error={}",
+                unsafe { GetLastError() }
+            ));
         } else {
             // SAFETY: OpenProcess returned this owned process handle.
             let process_handle = unsafe { OwnedHandle::from_raw_handle(process_handle as _) };
@@ -317,18 +322,25 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
                 )
             } == 0
             {
-                inaccessible_processes += 1;
+                inaccessible_processes.push(format!(
+                    "pid={process_id} image={process_name} OpenProcessToken error={}",
+                    unsafe { GetLastError() }
+                ));
             } else {
                 // SAFETY: OpenProcessToken returned this owned token handle.
                 let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
-                if let Some(id) = token_authentication_id(token.as_raw_handle() as HANDLE) {
-                    if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
-                        owners.push(format!(
-                            "primary-token account={account} pid={process_id} image={process_name}"
-                        ));
+                match token_authentication_id(token.as_raw_handle() as HANDLE) {
+                    Some(id) => {
+                        if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
+                            owners.push(format!(
+                                "primary-token account={account} pid={process_id} image={process_name}"
+                            ));
+                        }
                     }
-                } else {
-                    inaccessible_processes += 1;
+                    None => inaccessible_processes.push(format!(
+                        "pid={process_id} image={process_name} TokenStatistics error={}",
+                        unsafe { GetLastError() }
+                    )),
                 }
             }
         }
@@ -336,7 +348,7 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
     }
 
     let thread_snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) });
-    let mut inaccessible_threads = 0usize;
+    let mut inaccessible_threads = std::collections::HashMap::<u32, usize>::new();
     if thread_snapshot.0 != INVALID_HANDLE_VALUE {
         // SAFETY: THREADENTRY32 is a plain C output struct and Thread32First initializes it.
         let mut thread: THREADENTRY32 = unsafe { std::mem::zeroed() };
@@ -347,7 +359,9 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
             let thread_handle =
                 unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, thread.th32ThreadID) };
             if thread_handle.is_null() {
-                inaccessible_threads += 1;
+                *inaccessible_threads
+                    .entry(thread.th32OwnerProcessID)
+                    .or_default() += 1;
             } else {
                 // SAFETY: OpenThread returned this owned thread handle.
                 let thread_handle = unsafe { OwnedHandle::from_raw_handle(thread_handle as _) };
@@ -363,18 +377,25 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
                 {
                     // SAFETY: OpenThreadToken returned this owned impersonation token.
                     let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
-                    if let Some(id) = token_authentication_id(token.as_raw_handle() as HANDLE) {
-                        if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
-                            owners.push(format!(
-                                "impersonation-token account={account} pid={} tid={}",
-                                thread.th32OwnerProcessID, thread.th32ThreadID
-                            ));
+                    match token_authentication_id(token.as_raw_handle() as HANDLE) {
+                        Some(id) => {
+                            if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
+                                owners.push(format!(
+                                    "impersonation-token account={account} pid={} tid={}",
+                                    thread.th32OwnerProcessID, thread.th32ThreadID
+                                ));
+                            }
                         }
-                    } else {
-                        inaccessible_threads += 1;
+                        None => {
+                            *inaccessible_threads
+                                .entry(thread.th32OwnerProcessID)
+                                .or_default() += 1;
+                        }
                     }
                 } else if unsafe { GetLastError() } != ERROR_NO_TOKEN {
-                    inaccessible_threads += 1;
+                    *inaccessible_threads
+                        .entry(thread.th32OwnerProcessID)
+                        .or_default() += 1;
                 }
             }
             found = unsafe { Thread32Next(thread_snapshot.0, &mut thread) };
@@ -384,8 +405,22 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
     }
 
     owners.sort_unstable();
+    inaccessible_processes.sort_unstable();
+    let mut inaccessible_thread_owners: Vec<_> = inaccessible_threads
+        .into_iter()
+        .map(|(process_id, count)| {
+            format!(
+                "pid={process_id} image={} unreadable_threads={count}",
+                process_names
+                    .get(&process_id)
+                    .map(String::as_str)
+                    .unwrap_or("unknown")
+            )
+        })
+        .collect();
+    inaccessible_thread_owners.sort_unstable();
     eprintln!(
-        "Windows sandbox token-owner trace ({stage}): matching={owners:?} inaccessible_processes={inaccessible_processes} inaccessible_threads={inaccessible_threads}"
+        "Windows sandbox token-owner trace ({stage}): matching={owners:?} inaccessible_processes={inaccessible_processes:?} inaccessible_thread_owners={inaccessible_thread_owners:?}"
     );
 }
 
