@@ -3,14 +3,23 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::ptr::NonNull;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Foundation::{LUID, STATUS_SUCCESS};
 use windows_sys::Win32::Security::Authentication::Identity::{
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData,
     SECURITY_LOGON_SESSION_DATA,
 };
-use windows_sys::Win32::Security::GetLengthSid;
+use windows_sys::Win32::Security::{
+    GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 struct LsaBuffer<T>(*mut T);
@@ -31,6 +40,17 @@ impl<T> Drop for WtsBuffer<T> {
         if !self.0.is_null() {
             // SAFETY: The pointer was allocated by WTSEnumerateProcessesW.
             unsafe { WTSFreeMemory(self.0.cast()) };
+        }
+    }
+}
+
+struct Snapshot(HANDLE);
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: CreateToolhelp32Snapshot returned this owned snapshot handle.
+            unsafe { CloseHandle(self.0) };
         }
     }
 }
@@ -152,4 +172,67 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
     processes.sort_unstable();
     eprintln!("Windows sandbox process trace ({stage}): {processes:?}");
     eprintln!("Windows sandbox logon trace ({stage}): {sessions:?}");
+    trace_all_processes_for_sandbox_sids(stage, &sandbox_sids);
+}
+
+fn trace_all_processes_for_sandbox_sids(stage: &str, sandbox_sids: &[String]) {
+    let snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if snapshot.0 == INVALID_HANDLE_VALUE {
+        eprintln!("Windows sandbox all-process trace ({stage}): snapshot failed");
+        return;
+    }
+    // SAFETY: PROCESSENTRY32W is a plain C output struct and Process32FirstW initializes it.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    let mut processes = Vec::new();
+    while found != 0 {
+        if let Some(sid) = process_user_sid(entry.th32ProcessID)
+            .filter(|sid| sandbox_sids.iter().any(|expected| expected == sid))
+        {
+            processes.push(format!(
+                "sid={sid} pid={} image={}",
+                entry.th32ProcessID,
+                wide_string(entry.szExeFile.as_mut_ptr())
+            ));
+        }
+        found = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    processes.sort_unstable();
+    eprintln!("Windows sandbox all-process trace ({stage}): {processes:?}");
+}
+
+fn process_user_sid(process_id: u32) -> Option<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    // SAFETY: OpenProcess creates an owned query-only handle for this enumerated PID.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if process.is_null() {
+        return None;
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process as _) };
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process.as_raw_handle() as HANDLE, TOKEN_QUERY, &mut token) } == 0
+    {
+        return None;
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
+    // TOKEN_USER contains a SID pointer into this aligned output buffer.
+    let mut buffer = [0u64; 64];
+    let mut returned = 0;
+    let result = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle() as HANDLE,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut returned,
+        )
+    };
+    if result == 0 || returned < std::mem::size_of::<TOKEN_USER>() as u32 {
+        return None;
+    }
+    // SAFETY: GetTokenInformation initialized TOKEN_USER within the aligned buffer above.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    sid_hex(user.User.Sid)
 }

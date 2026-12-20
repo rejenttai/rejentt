@@ -120,6 +120,7 @@ syn = { version = "3.0.9", features = ["full", "visit"] }
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Security_Authentication_Identity",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_RemoteDesktop",
 ] }
 
