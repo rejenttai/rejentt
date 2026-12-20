@@ -528,7 +528,7 @@ jobs:
         if: runner.os == 'macOS'
         run: >-
           python3 scripts/smoke-portable-bundle.py target/release/rejentt
-          target/release/rejentt-tui --native-pty --native-sandbox
+          target/release/rejentt-tui --native-pty
       - name: Compare native macOS Seatbelt effects with pinned Codex
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 15

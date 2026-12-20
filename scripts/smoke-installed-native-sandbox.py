@@ -19,32 +19,34 @@ GOAL = "Run the installed sandbox filesystem fixture."
 COMPLETION = "Installed sandbox fixture completed."
 NETWORK_GOAL = "Check the sandbox network policy against a local listener."
 NETWORK_COMPLETION = "Network fixture completed."
-UDP_PROBE_CODE = """
-import errno
-import socket
-import sys
+UDP_PROBE_RS = r'''
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
-address, port = sys.argv[1], int(sys.argv[2])
-family = socket.AF_INET6 if ":" in address else socket.AF_INET
-try:
-    with socket.socket(family, socket.SOCK_DGRAM) as client:
-        client.settimeout(2)
-        client.sendto(b"probe", (address, port))
-        response, _ = client.recvfrom(16)
-except TimeoutError:
-    sys.exit(7)
-except OSError as error:
-    denied = {
-        errno.EACCES,
-        errno.EPERM,
-        errno.ENETUNREACH,
-        errno.EHOSTUNREACH,
-        errno.ECONNREFUSED,
-        errno.ETIMEDOUT,
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let address = args.next().expect("missing address");
+    let port: u16 = args.next().expect("missing port")
+        .parse().expect("invalid port");
+    let target = SocketAddr::new(address.parse::<IpAddr>().expect("invalid address"), port);
+    let bind = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = UdpSocket::bind(bind).expect("bind probe socket");
+    socket.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set timeout");
+    if socket.send_to(b"probe", target).is_err() {
+        std::process::exit(7);
     }
-    sys.exit(7 if error.errno in denied else 1)
-sys.exit(0 if response == b"ok" else 1)
-"""
+    let mut response = [0; 16];
+    match socket.recv_from(&mut response) {
+        Ok((length, _)) if &response[..length] == b"ok" => std::process::exit(0),
+        Err(error) if matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) => std::process::exit(7),
+        _ => std::process::exit(1),
+    }
+}
+'''
 
 
 class LoopbackProbe:
@@ -217,44 +219,43 @@ def verify_mode(cli, mode, bundle_only, codex):
                 verify_reference(codex, workspace, root, writable)
 
 
-def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy, transport):
+def verify_network_policy(
+    cli, mode, bundle_only, codex, address, network_policy, transport, udp_probe
+):
     if transport == "tcp":
         executable = shutil.which("curl")
         if not executable:
             raise RuntimeError("curl is required for the native network boundary comparison")
     else:
-        # Use the interpreter already running this fixture. On macOS, /usr/bin/python3
-        # dispatches through xcrun and needs a writable host cache path.
-        executable = sys.executable
+        executable = None
     network_enabled = network_policy == "enabled"
     expected_exit = 0 if network_enabled else 7
 
-    def command_for(port):
+    def command_for(port, workspace):
         host = f"[{address}]" if ":" in address else address
         url = f"http://{host}:{port}/sandbox-network-probe"
-        command = (
-            [executable, "--connect-timeout", "1", "--max-time", "2", url]
-            if transport == "tcp"
-            else [executable, "-c", UDP_PROBE_CODE, address, str(port)]
-        )
-        return command
+        if transport == "tcp":
+            return [executable, "--connect-timeout", "1", "--max-time", "2", url]
+        probe = workspace / "rejentt-udp-probe"
+        shutil.copy2(udp_probe, probe)
+        return [str(probe), address, str(port)]
 
     expected_messages = [(NETWORK_GOAL,)]
 
     with LoopbackProbe(address, transport) as rejentt_probe:
-        command = command_for(rejentt_probe.port)
-        replies = [
-            (
-                "exec_command",
-                {"executable": executable, "argv": command[1:]},
-            )
-        ]
-        if network_enabled:
-            replies.append(("complete_task", {"result": NETWORK_COMPLETION}))
         with tempfile.TemporaryDirectory(prefix="rejentt-native-network-") as directory:
             root = Path(directory).resolve()
             workspace = root / "workspace"
             workspace.mkdir()
+            command = command_for(rejentt_probe.port, workspace)
+            replies = [
+                (
+                    "exec_command",
+                    {"executable": command[0], "argv": command[1:]},
+                )
+            ]
+            if network_enabled:
+                replies.append(("complete_task", {"result": NETWORK_COMPLETION}))
             config = root / "rejentt"
             config.mkdir(mode=0o700)
             with OllamaFixture(replies, expected_messages=expected_messages) as model:
@@ -355,11 +356,11 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
         return
 
     with LoopbackProbe(address, transport) as codex_probe:
-        command = command_for(codex_probe.port)
         with tempfile.TemporaryDirectory(prefix="codex-native-network-") as directory:
             root = Path(directory).resolve()
             workspace = root / "workspace"
             workspace.mkdir()
+            command = command_for(codex_probe.port, workspace)
             codex_home = root / "codex-reference"
             codex_home.mkdir(mode=0o700)
             base_profile = ":workspace" if mode == "workspace-write" else ":read-only"
@@ -459,29 +460,47 @@ def main():
         parser.error("this full-platform comparison requires the pinned Codex reference binary")
     codex = Path(reference).resolve(strict=True) if reference else None
     failures = []
-    for mode in ("read-only", "workspace-write"):
-        try:
-            verify_mode(cli, mode, args.bundled_bwrap, codex)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"{mode} filesystem comparison: {error}")
-            print(f"Comparison mismatch: {failures[-1]}", file=sys.stderr, flush=True)
-        for network_policy in ("restricted", "enabled"):
-            for address in ("127.0.0.1", "::1"):
-                for transport in ("tcp", "udp"):
-                    try:
-                        verify_network_policy(
-                            cli,
-                            mode,
-                            args.bundled_bwrap,
-                            codex,
-                            address,
-                            network_policy,
-                            transport,
-                        )
-                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                        label = f"{mode} {network_policy} {transport} {address}: {error}"
-                        failures.append(label)
-                        print(f"Comparison mismatch: {label}", file=sys.stderr, flush=True)
+    rustc = shutil.which("rustc")
+    if not rustc:
+        raise RuntimeError("rustc is required to build the native UDP boundary probe")
+    with tempfile.TemporaryDirectory(prefix="rejentt-udp-probe-build-") as directory:
+        source = Path(directory) / "udp-probe.rs"
+        udp_probe = Path(directory) / "udp-probe"
+        source.write_text(UDP_PROBE_RS, encoding="utf-8")
+        build = subprocess.run(
+            [rustc, "--edition=2021", "-O", str(source), "-o", str(udp_probe)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if build.returncode != 0 or not udp_probe.is_file():
+            raise RuntimeError(
+                f"native UDP boundary probe build failed\n{build.stdout}\n{build.stderr}"
+            )
+        for mode in ("read-only", "workspace-write"):
+            try:
+                verify_mode(cli, mode, args.bundled_bwrap, codex)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                failures.append(f"{mode} filesystem comparison: {error}")
+                print(f"Comparison mismatch: {failures[-1]}", file=sys.stderr, flush=True)
+            for network_policy in ("restricted", "enabled"):
+                for address in ("127.0.0.1", "::1"):
+                    for transport in ("tcp", "udp"):
+                        try:
+                            verify_network_policy(
+                                cli,
+                                mode,
+                                args.bundled_bwrap,
+                                codex,
+                                address,
+                                network_policy,
+                                transport,
+                                udp_probe,
+                            )
+                        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                            label = f"{mode} {network_policy} {transport} {address}: {error}"
+                            failures.append(label)
+                            print(f"Comparison mismatch: {label}", file=sys.stderr, flush=True)
     if failures:
         raise SystemExit(
             f"{len(failures)} pinned Codex native sandbox comparison(s) diverged; see the "
