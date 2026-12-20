@@ -227,7 +227,7 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                 },
             )
         ]
-        expected_messages = [()]
+        expected_messages = [(NETWORK_GOAL,)]
         if network_enabled:
             replies.append(("complete_task", {"result": NETWORK_COMPLETION}))
             expected_messages.append((f"Exited({expected_exit})",))
@@ -239,7 +239,6 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
             config.mkdir(mode=0o700)
             with OllamaFixture(
                 replies,
-                literal_goal=NETWORK_GOAL,
                 expected_messages=expected_messages,
             ) as model:
                 profile = config / "provider-profiles.json"
@@ -395,16 +394,11 @@ def main():
     codex = Path(reference).resolve(strict=True) if reference else None
     for mode in ("read-only", "workspace-write"):
         verify_mode(cli, mode, args.bundled_bwrap, codex)
-        for address in ("127.0.0.1", "::1"):
-            for transport in ("tcp", "udp"):
-                verify_network_policy(
-                    cli, mode, args.bundled_bwrap, codex, address, "restricted", transport
-                )
-        if mode == "workspace-write":
+        for network_policy in ("restricted", "enabled"):
             for address in ("127.0.0.1", "::1"):
                 for transport in ("tcp", "udp"):
                     verify_network_policy(
-                        cli, mode, args.bundled_bwrap, codex, address, "enabled", transport
+                        cli, mode, args.bundled_bwrap, codex, address, network_policy, transport
                     )
 
 
