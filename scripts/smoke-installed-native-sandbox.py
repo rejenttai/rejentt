@@ -207,7 +207,11 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
         if not executable:
             raise RuntimeError("curl is required for the native network boundary comparison")
     else:
-        executable = sys.executable
+        executable = shutil.which("python3", path="/usr/bin:/bin")
+        if not executable:
+            raise RuntimeError(
+                "python3 from /usr/bin or /bin is required for the UDP boundary probe"
+            )
     network_enabled = network_policy == "enabled"
     expected_exit = 0 if network_enabled else 7
     with LoopbackProbe(address, transport) as probe:
