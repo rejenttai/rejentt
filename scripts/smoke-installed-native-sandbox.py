@@ -455,6 +455,8 @@ def main():
         parser.error("this fixture requires a native Unix sandbox")
     cli = args.cli.resolve(strict=True)
     reference = os.environ.get("REJENTT_CODEX_REFERENCE_BINARY")
+    if os.environ.get("REJENTT_REQUIRE_CODEX_REFERENCE") == "1" and not reference:
+        parser.error("this full-platform comparison requires the pinned Codex reference binary")
     codex = Path(reference).resolve(strict=True) if reference else None
     failures = []
     for mode in ("read-only", "workspace-write"):

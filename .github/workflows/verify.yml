@@ -496,6 +496,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           REJENTT_REAL_SANDBOX: '1'
+          REJENTT_REQUIRE_CODEX_REFERENCE: '1'
         run: bash scripts/smoke-linux-binary-bundle.sh target/release
       - name: Exercise the opt-in TUI in a native Windows pseudoconsole
         if: runner.os == 'Windows'
@@ -528,6 +529,14 @@ jobs:
         run: >-
           python3 scripts/smoke-portable-bundle.py target/release/rejentt
           target/release/rejentt-tui --native-pty --native-sandbox
+      - name: Compare native macOS Seatbelt effects with pinned Codex
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 15
+        env:
+          REJENTT_REQUIRE_CODEX_REFERENCE: '1'
+        run: >-
+          python3 -B scripts/smoke-installed-native-sandbox.py
+          target/release/rejentt
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked
