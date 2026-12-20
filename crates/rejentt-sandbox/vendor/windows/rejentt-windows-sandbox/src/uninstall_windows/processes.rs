@@ -1,4 +1,7 @@
 //! Stops sandbox processes and drains logins except exact, pinned cleanup-owned tokens.
+//!
+//! Adapted from OpenAI Codex at commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`
+//! (Apache-2.0). Rejentt extends the deadline while preserving the original drain checks.
 
 use std::ffi::c_void;
 use std::io;

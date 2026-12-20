@@ -1,3 +1,6 @@
+//! Adapted from OpenAI Codex at commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0).
+//! Rejentt retains the runner handle and distinguishes uncertain launches from retryable rejection.
+
 use crate::app_package::registered_core_requested;
 use crate::app_package::verify_registered_core_runner;
 use crate::desktop::DesktopPolicy;

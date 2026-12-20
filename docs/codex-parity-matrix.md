@@ -46,6 +46,12 @@ and post-cleanup host-state check passed on two runners in
 That change added diagnostics without changing teardown behavior. These passes
 do not establish the cause of the earlier failures.
 
+On `eb37dab6b0acc299b74f32b306215b5ab1daf52e`, all three platforms passed
+[full-platform Verify](https://github.com/rejenttai/rejentt/actions/runs/50581360212).
+The Windows fixture confirmed that a running sandbox payload stopped after its
+controller was forcibly terminated. The runner also verified that temporary
+accounts, firewall rules, WFP filters, and fixture files were absent after cleanup.
+
 Manual Verify with `full_platforms: true` and `compare_codex_unix: true`
 builds the pinned Codex CLI from source on the same Linux and macOS runners
 used by the installed Rejentt CLI probes. It compares a write attempt in
