@@ -10,10 +10,6 @@ on:
         description: 'Run all three platforms (required for release qualification)'
         type: boolean
         default: false
-      compare_codex_unix:
-        description: 'Build pinned Codex and compare Unix filesystem probes on the same runners'
-        type: boolean
-        default: false
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
 concurrency:
@@ -67,7 +63,7 @@ jobs:
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_codex_unix && matrix.os != 'windows-latest' && 120 || 45 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && matrix.os != 'windows-latest' && 120 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -471,7 +467,7 @@ jobs:
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           -- --ignored --exact --show-output
       - name: Build the pinned Codex reference for the Unix comparison
-        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.compare_codex_unix
+        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 70
         shell: bash
         env:
