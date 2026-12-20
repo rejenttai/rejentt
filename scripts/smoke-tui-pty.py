@@ -1691,11 +1691,19 @@ def smoke_signal(binary, signum, active=False, stall=False):
         # Keep a non-orphaned group for signals with a job-control stop
         # disposition; otherwise an unhandled stop may be silently ignored.
         if signum in (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
-            grouping = {"process_group": 0}
+            command = [
+                sys.executable,
+                "-c",
+                "import os, sys; os.setpgrp(); os.execv(sys.argv[1], sys.argv[1:])",
+                str(binary),
+                "--take-terminal",
+            ]
+            grouping = {}
         else:
+            command = [str(binary), "--take-terminal"]
             grouping = {"start_new_session": True}
         proc = subprocess.Popen(
-            [str(binary), "--take-terminal"],
+            command,
             stdin=slave, stdout=slave, stderr=slave,
             env={**os.environ, "TERM": "xterm-256color"},
             **grouping,
