@@ -42,8 +42,12 @@ use super::principals::DisabledSandboxUsers;
 use super::retained_logons::RetainedLogons;
 use crate::token::get_user_sid_bytes;
 
+// Windows may keep an interactive logon session briefly after its final runner process exits.
+// Keep sandbox protections installed while waiting for LSA to release the session.
+const SANDBOX_LOGON_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) fn stop(users: &DisabledSandboxUsers, retained: &RetainedLogons) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SANDBOX_LOGON_DRAIN_TIMEOUT;
     loop {
         let processes = sandbox_processes(users)?;
         for process in &processes {

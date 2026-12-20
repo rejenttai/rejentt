@@ -30,6 +30,12 @@ embedded SID before typed reads or SID comparisons; malformed entries fail
 closed instead of being dereferenced unchecked.
 The offline local account name is shortened to fit the 20-character limit
 enforced by Windows local-user provisioning APIs.
+Sandbox teardown retains the upstream process and logon checks but extends the
+LSA logon drain deadline from five to thirty seconds. Recent disposable-runner
+evidence found interactive sandbox logon sessions remaining after five seconds;
+cleanup keeps accounts disabled and protections installed until the session is
+gone, and still fails closed at the extended deadline. The change requires a
+new exact-head Windows native cleanup result.
 The kernel null-device ACL path is corrected to the Windows device namespace
 syntax so its capability grant and authenticated cleanup can open the same
 object.

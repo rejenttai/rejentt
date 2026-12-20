@@ -12,29 +12,25 @@ Source inspection is not native execution evidence.
 | Command and session contract | The pinned `exec_command` accepts shell, working directory, PTY selection, yield time, output-token budget, shell, and login options. Long-running commands return session identifiers and `write_stdin` streams output, accepts input, and polls or resumes sessions. | Rejentt currently supports synchronous shell or literal direct-argv execution, working directory, shell/login, and an optional wall timeout. It has no `tty`, yield/resume, persistent `exec_command` session, or `write_stdin` operation. | Exercise ordinary pipes and PTY commands through the shared sandbox path. Verify session IDs are task-bound, stdin and output streaming work, yield/resume preserves process state, and cancellation or session teardown confirms process-tree cleanup on all supported backends. |
 | Linux | The pinned launcher selects compatible system Bubblewrap or its bundled helper, builds namespace/filesystem/network policy, drops capabilities and applies syscall restrictions. The default sandbox does not require systemd or cgroup resource control. | Adapted Linux `exec_command` and existing contained-run entry points share system-first, bundled-second selection. Rejentt builds pinned Bubblewrap source as `rejentt-bwrap`; packaged images are SHA-256 checked, copied to sealed memfd and retained through launch. Workspace/cwd mounts are descriptor-pinned; protected metadata and external hardlink aliases are read-only; new hardlinks are denied. | On an exact head, force both system and bundled helper paths where supported. Require actual payload start, allowed and denied filesystem/network/syscall effects, protected-path and descendant checks, cleanup, timeout and cancellation. A setup failure or unavailable result fails the check. |
 | macOS | The pinned launcher applies the native Seatbelt filesystem and network profile for the selected mode. | Adapted `exec_command` uses `/usr/bin/sandbox-exec`, Codex-derived policy fragments, an empty child environment and a private per-run temporary root. Path-based workspace and captured-path checks still need mutation-race review. | On macOS, require actual payload start and allowed/denied filesystem and network effects, protected paths, child inheritance, timeout/cancellation and cleanup on the exact head. |
-| Windows backend selection | The pinned implementation supports native restricted-token execution and can explicitly select MXC ProcessContainer when the host probe and policy permit it. Explicit selection is strict; backend failure does not fall back. | Rejentt's adapted native elevated sandbox is integrated and exercised. The pinned MXC adapter source is present in the vendor snapshot but is not built or selectable, so MXC parity is missing. | On a disposable supported Windows runner, verify each selectable backend against the same filesystem/network cases, record availability and host prerequisites, and prove a selected backend failure does not launch through another backend. |
+| Windows backend selection | The pinned implementation supports native restricted-token execution and can explicitly select MXC ProcessContainer when the host probe and policy permit it. Explicit selection is strict; backend failure does not fall back. | Rejentt's adapted native elevated sandbox is integrated and exercised. The pinned MXC adapter source is present in the vendor snapshot but is not built or selectable, so MXC parity is missing. Exact-head tests have proved filesystem/network behavior, but cleanup intermittently leaves an LSA interactive logon session after the source's five-second drain deadline; the current change waits up to 30 seconds while retaining protections. | On a disposable supported Windows runner, verify each selectable backend against the same filesystem/network cases, record availability and host prerequisites, and prove a selected backend failure does not launch through another backend. Verify session drain and complete host cleanup on the exact head. |
 | Modes and policy | Read-only and workspace-write control filesystem access; network restrictions are independent; Full Access is explicit; external sandbox represents a caller-provided outer boundary. | Read-only, workspace-write and explicitly authorized danger-full-access are present. External-sandbox is not represented. Approval is separate from sandbox selection. | Verify read-only, workspace-write, explicit Full Access and external-sandbox behavior. External-sandbox must be tied to a trusted caller-owned boundary and cannot mean ordinary host execution. |
 | Resource and process lifetime | The reference command contract supports yield/resume, interactive sessions, cancellation, and reference output handling. It does not impose mandatory cgroup or systemd prerequisites for ordinary sandboxed commands. | General `exec_command` runs synchronously with a bounded output capture and optional wall timeout. Rejentt's separate host-selected CPU, memory, or process limits are not default requirements. Persistent sessions and PTY are not implemented. | Compare timeout, output, yield/resume, session lifetime, cancellation, process-tree termination and cleanup against the pinned source. Keep optional stricter host-selected resource controls separate from the reference defaults. |
 | Packaging and license | Codex supports a compatible system helper and pinned bundled components on supported platforms. | Linux bundles the adapted Bubblewrap source, executable, digest and notices. No Codex installation or runtime dependency is used. Linux/macOS/Windows package acceptance is not yet closed. | Install and execute each supported native package without Codex installed. Verify helper identity, tamper rejection, runtime prerequisites, dependency pins, Apache-2.0 notices and Bubblewrap LGPL source/license obligations. |
 
 ## Verification evidence and remaining gaps
 
-At exact head `5da7ff219a820ec9b390430970553954004292dc`, manual full-platform
-Verify run [50564357465](https://github.com/rejenttai/rejentt/actions/runs/50564357465)
-passed the native macOS Seatbelt filesystem/network fixture and failed the
-Linux and Windows native fixtures. Linux Bubblewrap failed before payload
-execution with `bwrap: setting up uid map: Permission denied`; this is not an
-unavailable or skipped pass, and no host policy was changed. The Windows run
-proved read-only and workspace-write effects and a host loopback control, then
-failed its enabled network probe. Its output identified the online sandbox
-account, but the test listener had already closed: it had a 3-second lifetime
-while sandbox setup took about 24 seconds. The restricted-network assertion
-used the same invalid listener lifetime, so neither network result counts as
-boundary evidence. Cleanup retry and host-state removal passed.
-
-The next Windows test revision keeps the listener open for the duration of each
-sandbox probe and closes it only after the process returns. This provides a
-valid opportunity to observe both an allowed connection and a denied one.
+At exact head `aef0971545ea732681a549609ab8ebffe15b0eb8`, full-platform
+Verify run [50575896901](https://github.com/rejenttai/rejentt/actions/runs/50575896901)
+passed native Linux and macOS. The Windows boundary probes completed, including
+filesystem and network cases, but cleanup failed on two attempts: LSA continued
+to report an interactive logon session (`logon type 2`, `session 0`) after the
+Codex source's five-second drain deadline. The emergency cleanup retry found
+the same session, and post-test host-state verification found remaining
+installation state. This is a failure, not cleanup evidence. An earlier head
+passed Windows with the same code, so cleanup is intermittent. The current
+change extends the wait to 30 seconds while retaining account disablement and
+all ACL, WFP, and firewall protections until no sandbox logon remains. Exact-head
+Windows CI must verify this change. No host security policy was changed.
 
 Matched-host execution comparison against pinned Codex, external-sandbox mode,
 Windows MXC selection, interactive PTY and persistent command sessions, complete
