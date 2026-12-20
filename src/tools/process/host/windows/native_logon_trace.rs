@@ -4,23 +4,27 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_SUCH_LOGON_SESSION, HANDLE, INVALID_HANDLE_VALUE, LUID, STATUS_SUCCESS,
+    CloseHandle, GetLastError, ERROR_NO_SUCH_LOGON_SESSION, ERROR_NO_TOKEN, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData, LsaNtStatusToWinError,
     SECURITY_LOGON_SESSION_DATA,
 };
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    GetLengthSid, GetTokenInformation, TokenStatistics, TokenUser, TOKEN_QUERY, TOKEN_STATISTICS,
+    TOKEN_USER,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
+    PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, OpenProcessToken, OpenThread, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_QUERY_INFORMATION,
 };
 
 struct LsaBuffer<T>(*mut T);
@@ -187,6 +191,7 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
     let ids = LsaBuffer::<LUID>(ids);
     let mut sessions = Vec::new();
     let mut sandbox_sids = Vec::new();
+    let mut sandbox_logon_ids = Vec::new();
     if count > 0 && !ids.0.is_null() {
         // SAFETY: On success, LSA returns an array of count logon IDs.
         for id in unsafe { std::slice::from_raw_parts(ids.0, count as usize) } {
@@ -218,6 +223,7 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
             {
                 let sid = sid_hex(data.Sid).unwrap_or_else(|| "invalid".into());
                 sandbox_sids.push(sid.clone());
+                sandbox_logon_ids.push((account.to_owned(), *id));
                 sessions.push(format!(
                     "{account} sid={sid} {:08x}:{:08x} type={} session={}",
                     id.HighPart, id.LowPart, data.LogonType, data.Session
@@ -265,6 +271,142 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
     eprintln!("Windows sandbox process trace ({stage}): {processes:?}");
     eprintln!("Windows sandbox logon trace ({stage}): {sessions:?}");
     trace_all_processes_for_sandbox_sids(stage, &sandbox_sids);
+    if !sandbox_logon_ids.is_empty() {
+        trace_token_owners(stage, &sandbox_logon_ids);
+    }
+}
+
+/// Find accessible process and impersonation tokens that reference a lingering sandbox LSA
+/// session. A SID-only process scan misses tokens duplicated into another account's process.
+fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    let expected: std::collections::HashMap<(u32, i32), &str> = logon_ids
+        .iter()
+        .map(|(account, id)| ((id.LowPart, id.HighPart), account.as_str()))
+        .collect();
+    let process_snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if process_snapshot.0 == INVALID_HANDLE_VALUE {
+        eprintln!("Windows sandbox token-owner trace ({stage}): process snapshot failed");
+        return;
+    }
+
+    let mut inaccessible_processes = 0usize;
+    let mut owners = Vec::new();
+    // SAFETY: PROCESSENTRY32W is a plain C output struct and Process32FirstW initializes it.
+    let mut process: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    process.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = unsafe { Process32FirstW(process_snapshot.0, &mut process) };
+    while found != 0 {
+        let process_id = process.th32ProcessID;
+        let process_name = wide_string(process.szExeFile.as_mut_ptr());
+        // SAFETY: OpenProcess creates an owned query-only handle for this enumerated PID.
+        let process_handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+        if process_handle.is_null() {
+            inaccessible_processes += 1;
+        } else {
+            // SAFETY: OpenProcess returned this owned process handle.
+            let process_handle = unsafe { OwnedHandle::from_raw_handle(process_handle as _) };
+            let mut token = null_mut();
+            if unsafe {
+                OpenProcessToken(
+                    process_handle.as_raw_handle() as HANDLE,
+                    TOKEN_QUERY,
+                    &mut token,
+                )
+            } == 0
+            {
+                inaccessible_processes += 1;
+            } else {
+                // SAFETY: OpenProcessToken returned this owned token handle.
+                let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
+                if let Some(id) = token_authentication_id(token.as_raw_handle() as HANDLE) {
+                    if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
+                        owners.push(format!(
+                            "primary-token account={account} pid={process_id} image={process_name}"
+                        ));
+                    }
+                } else {
+                    inaccessible_processes += 1;
+                }
+            }
+        }
+        found = unsafe { Process32NextW(process_snapshot.0, &mut process) };
+    }
+
+    let thread_snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) });
+    let mut inaccessible_threads = 0usize;
+    if thread_snapshot.0 != INVALID_HANDLE_VALUE {
+        // SAFETY: THREADENTRY32 is a plain C output struct and Thread32First initializes it.
+        let mut thread: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        thread.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut found = unsafe { Thread32First(thread_snapshot.0, &mut thread) };
+        while found != 0 {
+            // SAFETY: OpenThread creates a query-only handle for this enumerated TID.
+            let thread_handle =
+                unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, thread.th32ThreadID) };
+            if thread_handle.is_null() {
+                inaccessible_threads += 1;
+            } else {
+                // SAFETY: OpenThread returned this owned thread handle.
+                let thread_handle = unsafe { OwnedHandle::from_raw_handle(thread_handle as _) };
+                let mut token = null_mut();
+                if unsafe {
+                    OpenThreadToken(
+                        thread_handle.as_raw_handle() as HANDLE,
+                        TOKEN_QUERY,
+                        1,
+                        &mut token,
+                    )
+                } != 0
+                {
+                    // SAFETY: OpenThreadToken returned this owned impersonation token.
+                    let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
+                    if let Some(id) = token_authentication_id(token.as_raw_handle() as HANDLE) {
+                        if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
+                            owners.push(format!(
+                                "impersonation-token account={account} pid={} tid={}",
+                                thread.th32OwnerProcessID, thread.th32ThreadID
+                            ));
+                        }
+                    } else {
+                        inaccessible_threads += 1;
+                    }
+                } else if unsafe { GetLastError() } != ERROR_NO_TOKEN {
+                    inaccessible_threads += 1;
+                }
+            }
+            found = unsafe { Thread32Next(thread_snapshot.0, &mut thread) };
+        }
+    } else {
+        eprintln!("Windows sandbox token-owner trace ({stage}): thread snapshot failed");
+    }
+
+    owners.sort_unstable();
+    eprintln!(
+        "Windows sandbox token-owner trace ({stage}): matching={owners:?} inaccessible_processes={inaccessible_processes} inaccessible_threads={inaccessible_threads}"
+    );
+}
+
+fn token_authentication_id(token: HANDLE) -> Option<LUID> {
+    // TOKEN_STATISTICS is naturally aligned by the u64 backing storage.
+    let mut buffer = [0u64; 32];
+    let mut returned = 0;
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenStatistics,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut returned,
+        )
+    };
+    if result == 0 || returned < std::mem::size_of::<TOKEN_STATISTICS>() as u32 {
+        return None;
+    }
+    // SAFETY: GetTokenInformation initialized TOKEN_STATISTICS within the aligned buffer above.
+    Some(unsafe { (*buffer.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId })
 }
 
 fn trace_all_processes_for_sandbox_sids(stage: &str, sandbox_sids: &[String]) {
