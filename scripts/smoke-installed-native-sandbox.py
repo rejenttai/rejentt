@@ -99,7 +99,6 @@ class LoopbackProbe:
             self.connected.set()
             with client:
                 try:
-                    client.recv(4096)
                     client.sendall(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
                         b"Connection: close\r\n\r\nok"
