@@ -3,8 +3,8 @@
 # filesystem boundary. The outer Bubblewrap process is the enforcement authority.
 set -euo pipefail
 
-if [[ "$(uname -s)" != Linux ]] || ! command -v bwrap >/dev/null 2>&1; then
-  printf '%s\n' 'A Linux host with Bubblewrap is required for this boundary check.' >&2
+if [[ "$(uname -s)" != Linux ]]; then
+  printf '%s\n' 'A Linux host is required for this boundary check.' >&2
   exit 1
 fi
 
@@ -21,6 +21,26 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$root"
+if [[ -n "${REJENTT_EXTERNAL_SANDBOX_BWRAP:-}" ]]; then
+  bwrap_path="$REJENTT_EXTERNAL_SANDBOX_BWRAP"
+  if [[ "$bwrap_path" != /* ]]; then
+    bwrap_path="$root/$bwrap_path"
+  fi
+  if [[ ! -x "$bwrap_path" ]]; then
+    printf 'Configured Bubblewrap helper is not executable: %s\n' "$bwrap_path" >&2
+    exit 1
+  fi
+else
+  bwrap_path="$root/target/debug/rejentt-bwrap"
+  if [[ ! -x "$bwrap_path" ]]; then
+    if command -v bwrap >/dev/null 2>&1; then
+      bwrap_path="$(command -v bwrap)"
+    else
+      cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+    fi
+  fi
+fi
+
 cargo test --locked --lib external_sandbox_payload_inherits_callers_outer_filesystem_boundary \
   --no-run --message-format=json >"$artifacts"
 test_binary="$(python3 - "$artifacts" <<'PYTHON'
@@ -57,7 +77,7 @@ outside_marker_created=1
 rm -- "$outside_path"
 outside_marker_created=0
 
-bwrap \
+"$bwrap_path" \
   --ro-bind / / \
   --tmpfs /tmp \
   --proc /proc \

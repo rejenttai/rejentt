@@ -339,6 +339,8 @@ jobs:
       - name: Verify external sandbox inherits a caller-owned Linux boundary
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
+        env:
+          REJENTT_EXTERNAL_SANDBOX_BWRAP: target/debug/rejentt-bwrap
         run: bash scripts/verify-external-sandbox-outer-boundary.sh
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
