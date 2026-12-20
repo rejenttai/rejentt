@@ -244,6 +244,7 @@ def main():
         cli_name: args.cli,
         tui_name: args.tui,
         "LICENSE": ROOT / "LICENSE",
+        "NOTICE": ROOT / "NOTICE",
         "notices/crossterm/LICENSE": ROOT / "vendor/crossterm-0.29.0/LICENSE",
         "notices/models-dev/LICENSE": ROOT / "snapshots/models-dev/LICENSE",
         "notices/models-dev/metadata.json": ROOT / "snapshots/models-dev/metadata.json",

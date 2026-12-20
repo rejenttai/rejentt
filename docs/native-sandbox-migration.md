@@ -44,7 +44,8 @@ The source baseline is OpenAI Codex commit
 The relevant source areas are `codex-rs/sandboxing`,
 `codex-rs/linux-sandbox`, `codex-rs/bwrap`,
 `codex-rs/windows-sandbox-rs`, `codex-rs/mxc-sandbox`, and the platform policy
-files. Codex is Apache-2.0. The pinned Bubblewrap source retains its LGPL
+files. Codex is Apache-2.0. The source archive and each platform bundle carry
+the upstream attribution in [NOTICE](../NOTICE). The pinned Bubblewrap source retains its LGPL
 license and must ship with the corresponding source and notices.
 
 | Platform | Adaptation and remaining gap |

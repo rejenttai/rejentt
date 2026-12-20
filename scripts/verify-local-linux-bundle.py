@@ -42,6 +42,7 @@ FILES = {
     "bin/rejentt-sandbox-runner": MAX_EXECUTABLE,
     "bin/rejentt-bwrap": 8 * MIB,
     "LICENSE": MIB,
+    "NOTICE": 16 * 1024,
     "SOURCE_COMMIT": 41,
     "BWRAP_SHA256": 65,
     "VERSION": 128,

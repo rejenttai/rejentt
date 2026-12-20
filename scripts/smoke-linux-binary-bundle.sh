@@ -60,6 +60,7 @@ cp "$bin/rejentt" "$bin/rejentt-tui" "$bin/rejentt-sandbox-runner" \
 mkdir -p "$bundle/notices/models-dev" "$bundle/notices/crossterm" \
   "$bundle/notices/bubblewrap/src" "$bundle/notices/bubblewrap/vendor/bubblewrap"
 source_git show "$revision:LICENSE" > "$bundle/LICENSE"
+source_git show "$revision:NOTICE" > "$bundle/NOTICE"
 source_git show "$revision:snapshots/models-dev/LICENSE" > "$bundle/notices/models-dev/LICENSE"
 source_git show "$revision:snapshots/models-dev/metadata.json" > "$bundle/notices/models-dev/metadata.json"
 source_git show "$revision:vendor/crossterm-0.29.0/LICENSE" > "$bundle/notices/crossterm/LICENSE"
@@ -78,7 +79,7 @@ env -i HOME="$work/home" PATH="$work/runtime-path" \
 printf '%s\n' "$revision" > "$bundle/SOURCE_COMMIT"
 chmod 0755 "$bundle/bin/rejentt" "$bundle/bin/rejentt-tui" \
   "$bundle/bin/rejentt-sandbox-runner" "$bundle/bin/rejentt-bwrap"
-chmod 0644 "$bundle/LICENSE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/BWRAP_SHA256" \
+chmod 0644 "$bundle/LICENSE" "$bundle/NOTICE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/BWRAP_SHA256" \
   "$bundle/notices/models-dev/LICENSE" "$bundle/notices/models-dev/metadata.json" \
   "$bundle/notices/crossterm/LICENSE" "$bundle/notices/bubblewrap/UPSTREAM.md" \
   "$bundle/notices/bubblewrap/Cargo.toml" "$bundle/notices/bubblewrap/build.rs" \
@@ -88,7 +89,7 @@ chmod 0644 "$bundle/LICENSE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/
 env -u TAR_OPTIONS -u GZIP LC_ALL=C tar --format=ustar --sort=name \
   --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --mode='a=rX,u+w,a-s,a-t' \
   --use-compress-program='gzip -n -6' -cf "$work/$name.partial" \
-  -C "$bundle" bin LICENSE VERSION SOURCE_COMMIT BWRAP_SHA256 notices
+  -C "$bundle" bin LICENSE NOTICE VERSION SOURCE_COMMIT BWRAP_SHA256 notices
 mv -- "$work/$name.partial" "$work/$name"
 python3 "$checkout/scripts/release_checksums.py" --write "$work" "$name"
 (cd "$work" && sha256sum --check SHA256SUMS)
@@ -114,7 +115,7 @@ else
     "$work/$name" --expected-sha256 "$expected_archive_hash" --stage-under "$work")"
   printf '%s\n' 'Local bundle SHA-256, layout and private staging verified'
 fi
-for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt-bwrap LICENSE \
+for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt-bwrap LICENSE NOTICE \
   BWRAP_SHA256 notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE \
   notices/bubblewrap/UPSTREAM.md notices/bubblewrap/Cargo.toml notices/bubblewrap/build.rs \
   notices/bubblewrap/src/main.rs notices/bubblewrap/COPYING \

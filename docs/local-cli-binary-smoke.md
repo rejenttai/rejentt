@@ -6,7 +6,8 @@ the extracted bundle with a fresh home and an empty directory as PATH. A
 Linux pseudo-terminal (PTY) then exercises the packaged TUI and local CLI
 event delivery using the existing fixture. The build host needs Bash, Git,
 Rust/Cargo, Python 3, and standard Linux tools including gzip, GNU tar,
-chmod, and sha256sum. The bundle retains the project's Apache-2.0 license and the
+chmod, and sha256sum. The bundle retains the project's Apache-2.0 license, the
+Codex attribution in `NOTICE`, and the
 MIT notices for the embedded models.dev catalog and Crossterm, along with
 recorded provenance for the catalog. This is not an installer, a signed artifact, or proof the
 binaries run on another Linux distribution.
@@ -168,8 +169,8 @@ python3 scripts/portable_zip_verifier.py ./rejentt-cli-tui-smoke.zip \
   --expected-sha256 "$EXPECTED_SHA256" --target macos
 ```
 
-The check verifies the digest, exact bundle members, source revision and
-version format, and member CRCs. It only accepts the stored ZIP format used
+The check verifies the digest, exact bundle members including `NOTICE`, source
+revision and version format, and member CRCs. It only accepts the stored ZIP format used
 by the CI rehearsal. It neither extracts nor executes files. The target
 option selects the expected layout, not a CPU or runtime compatibility check.
 The digest does not authenticate the publisher, and no download or installer

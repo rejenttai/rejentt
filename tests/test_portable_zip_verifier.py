@@ -25,6 +25,7 @@ class PortableZipVerificationTest(unittest.TestCase):
         suffix = ".exe" if target == "windows" else ""
         members = {
             "LICENSE": b"license",
+            "NOTICE": b"source notice",
             "SOURCE_COMMIT": b"a" * 40 + b"\n",
             "VERSION": b"rejentt 0.1.0\n",
             "notices/crossterm/LICENSE": b"license",
@@ -95,6 +96,12 @@ class PortableZipVerificationTest(unittest.TestCase):
         del entries["LICENSE"]
         self.write_zip(entries)
         self.assert_refused("macos", "unexpected, duplicate or missing")
+        for target in ("macos", "windows"):
+            with self.subTest(target=target):
+                entries = self.members(target)
+                del entries["NOTICE"]
+                self.write_zip(entries)
+                self.assert_refused(target, "unexpected, duplicate or missing")
 
     def test_reject_noncanonical_member_types_and_versions(self):
         entries = self.members("windows")

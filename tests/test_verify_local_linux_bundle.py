@@ -34,6 +34,7 @@ FILES = {
     "bin/rejentt-sandbox-runner": b"fixture",
     "bin/rejentt-bwrap": BUBBLEWRAP_BINARY,
     "LICENSE": b"fixture",
+    "NOTICE": b"source notice",
     "VERSION": b"rejentt 0.1.0\n",
     "SOURCE_COMMIT": b"a" * 40 + b"\n",
     "BWRAP_SHA256": hashlib.sha256(BUBBLEWRAP_BINARY).hexdigest().encode() + b"\n",
@@ -118,6 +119,7 @@ class LocalLinuxBundleTest(unittest.TestCase):
     def test_rejects_missing_duplicate_and_unexpected_members(self):
         for mode, options, expected in (
             ("missing", {"missing": "bin/rejentt-tui"}, "required bundle members are missing"),
+            ("missing notice", {"missing": "NOTICE"}, "required bundle members are missing"),
             ("duplicate", {"extra": tarfile.TarInfo("VERSION")}, "duplicate bundle member"),
             ("unknown", {"extra": tarfile.TarInfo("other.txt")}, "unexpected bundle member"),
         ):
