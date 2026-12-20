@@ -284,16 +284,19 @@ fn finalize_exit(
     };
 
     let _ = output_join.join();
-    let _ = exit_tx.send(exit_code);
-
+    // Callers use completion as the cleanup fence, so close owned process
+    // handles before publishing the exit result.
     drop(thread_handle);
-    if let Ok(mut guard) = process_handle.lock()
-        && let Some(handle) = guard.take()
-    {
+    let process = match process_handle.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(handle) = process {
         unsafe {
             CloseHandle(handle.raw());
         }
     }
+    let _ = exit_tx.send(exit_code);
 
     if exit_code == 0 {
         log_success(&command, logs_base_dir);
