@@ -1353,7 +1353,7 @@ mod tests {
 
             let denied_write = HostProcessRequest::new(
                 "cmd.exe".into(),
-                vec!["/d".into(), "/c".into(), "echo denied > effect.txt".into()],
+                vec!["/d".into(), "/c".into(), "echo denied>effect.txt".into()],
                 cwd.clone(),
             )
             .map_err(str::to_owned)?;
@@ -1385,11 +1385,12 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
+            let written_effect = std::fs::read(&output_path).ok();
             if allowed_write.outcome != ProcessOutcome::Exited(0)
-                || std::fs::read(&output_path).ok().as_deref() != Some(b"denied\r\n")
+                || written_effect.as_deref() != Some(b"denied\r\n")
             {
                 return Err(format!(
-                    "workspace-write allowed effect failed: {allowed_write:?}"
+                    "workspace-write allowed effect failed: {allowed_write:?}; effect={written_effect:?}"
                 ));
             }
 
