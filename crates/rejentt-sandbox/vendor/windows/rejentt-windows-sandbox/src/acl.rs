@@ -1302,7 +1302,7 @@ pub unsafe fn revoke_ace(path: &Path, psid: *mut c_void) -> Result<()> {
 pub unsafe fn allow_null_device(psid: *mut c_void) {
     let desired = 0x00020000 | 0x00040000; // READ_CONTROL | WRITE_DAC
     let h = CreateFileW(
-        to_wide(r"\\\\.\\NUL").as_ptr(),
+        to_wide(r"\\.\NUL").as_ptr(),
         desired,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         std::ptr::null_mut(),
@@ -1370,7 +1370,7 @@ pub unsafe fn allow_null_device(psid: *mut c_void) {
 /// # Safety
 /// Caller must ensure `psid` is a valid SID pointer and that no sandbox process uses it.
 pub unsafe fn revoke_null_device_access(psid: *mut c_void) -> Result<bool> {
-    let path = Path::new(r"\\\\.\\NUL");
+    let path = Path::new(r"\\.\NUL");
     let handle = CreateFileW(
         to_wide(path).as_ptr(),
         READ_CONTROL | WRITE_DAC,

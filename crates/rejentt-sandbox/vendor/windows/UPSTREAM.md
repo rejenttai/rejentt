@@ -30,6 +30,9 @@ embedded SID before typed reads or SID comparisons; malformed entries fail
 closed instead of being dereferenced unchecked.
 The offline local account name is shortened to fit the 20-character limit
 enforced by Windows local-user provisioning APIs.
+The kernel null-device ACL path is corrected to the Windows device namespace
+syntax so its capability grant and authenticated cleanup can open the same
+object.
 
 Local package dependencies are version-pinned. Tokio is advanced to 1.53.3 to
 include the upstream `AsyncFd` I/O-safety fix; Windows sandbox timestamp
