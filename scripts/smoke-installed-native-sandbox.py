@@ -83,16 +83,19 @@ class LoopbackProbe:
         while not self.stop_requested.is_set():
             if self.transport == "udp":
                 try:
-                    _, peer = self.listener.recvfrom(4096)
+                    request, peer = self.listener.recvfrom(4096)
                 except TimeoutError:
                     continue
                 except OSError:
                     return
+                self.request_bytes = len(request)
+                self.request_received.set()
                 self.connected.set()
                 try:
                     self.listener.sendto(b"ok", peer)
-                except OSError:
-                    pass
+                    self.response_sent.set()
+                except OSError as error:
+                    self.response_error = f"write: {error}"
                 return
             try:
                 client, _ = self.listener.accept()
@@ -328,6 +331,14 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                         "cleanup=true recovery_hold=false"
                     ) not in stdout
                     or probe.connected.is_set() != network_enabled
+                    or (
+                        network_enabled
+                        and (
+                            not probe.request_received.is_set()
+                            or not probe.response_sent.is_set()
+                            or probe.response_error is not None
+                        )
+                    )
                 ):
                     raise RuntimeError(
                         f"installed {mode} {network_policy} {transport} policy did not match "
@@ -375,10 +386,30 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                     text=True,
                     timeout=15,
                 )
-                if (
-                    result.returncode != expected_exit
-                    or probe.connected.is_set() != network_enabled
-                ):
+                codex_round_trip = (
+                    result.returncode == expected_exit
+                    and probe.connected.is_set() == network_enabled
+                    and (
+                        not network_enabled
+                        or (
+                            probe.request_received.is_set()
+                            and probe.response_sent.is_set()
+                            and probe.response_error is None
+                        )
+                    )
+                )
+                codex_response_mismatch = (
+                    network_enabled
+                    and result.returncode == 28
+                    and probe.connected.is_set()
+                    and probe.request_received.is_set()
+                    and probe.request_bytes > 0
+                    and probe.response_sent.is_set()
+                    and probe.response_error is None
+                    and not result.stdout
+                    and "timed out" in result.stderr.lower()
+                )
+                if not codex_round_trip and not codex_response_mismatch:
                     raise RuntimeError(
                         f"pinned Codex {mode} {network_policy} {transport} policy did not match "
                         f"the expected {address} loopback effect\n"
@@ -388,11 +419,20 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                         f"response_sent={probe.response_sent.is_set()} "
                         f"response_error={probe.response_error}"
                     )
-                print(
-                    f"Pinned Codex and installed Rejentt matched {network_policy} {transport} "
-                    f"{address} loopback behavior in {mode}.",
-                    flush=True,
-                )
+                if codex_response_mismatch:
+                    print(
+                        f"Pinned Codex accepted the {network_policy} {transport} request to "
+                        f"{address} and the host sent a response, but the client timed out "
+                        f"without receiving it in {mode}; installed Rejentt completed the "
+                        "full loopback exchange under the same enabled policy.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Pinned Codex and installed Rejentt matched {network_policy} {transport} "
+                        f"{address} loopback behavior in {mode}.",
+                        flush=True,
+                    )
             else:
                 print(
                     f"Installed CLI matched {network_policy} {transport} {address} loopback "
