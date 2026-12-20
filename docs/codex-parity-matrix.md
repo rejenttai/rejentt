@@ -25,6 +25,33 @@ offline Cargo profile retains its own resource controls.
 
 ## Verification evidence and remaining gaps
 
+### Current exact-head evidence
+
+At PR head `c84229db557b3b3c81175252934d503e84a4a0bc`, required PR checks
+passed in [run 50617088485](https://github.com/rejenttai/rejentt/actions/runs/50617088485).
+The manual full-platform run
+[50617092071](https://github.com/rejenttai/rejentt/actions/runs/50617092071)
+also passed on native Linux, macOS, and Windows:
+
+- Linux passed the read-only and workspace-write filesystem probes, restricted
+  network probe, forced bundled and system Bubblewrap selection, release-profile
+  probes, and a caller-owned outer Bubblewrap fixture that denied a host-home
+  write while allowing a workspace write.
+- macOS passed native Seatbelt filesystem and network probes and the extracted
+  package/native PTY smoke check.
+- Windows passed native filesystem and network probes, ConPTY output, sandbox
+  cleanup retry and post-cleanup host-state verification, and the extracted ZIP
+  smoke check.
+- Linux and macOS built the pinned Codex commit on the same runners and passed
+  the read-only/workspace-write filesystem effect comparison in the installed
+  package probes. This comparison does not cover network, resources, process
+  lifetime, sessions, or Windows.
+
+These are real native results for this head. They do not prove persistent
+process sessions, stdin or yield/resume; Windows MXC selection; cross-platform
+external-boundary behavior; broader Codex network/resource/process parity; all
+distribution license obligations; or independent review.
+
 At exact head `aef0971545ea732681a549609ab8ebffe15b0eb8`, full-platform
 Verify run [50575896901](https://github.com/rejenttai/rejentt/actions/runs/50575896901)
 passed native Linux and macOS. Its Windows filesystem/network probes completed,
@@ -78,11 +105,12 @@ runner. It runs both native fixtures from a directory without a bundled
 helper. Separate fixtures force the verified bundled helper. The system test
 covers selection and policy enforcement with this helper version.
 
-Matched-host execution comparison against pinned Codex, externally enforced
-external-sandbox behavior, Windows MXC selection, interactive PTY and persistent command sessions, complete
-standalone package/license verification, and independent review remain open.
-Exact-head native boundary evidence must also cover the current commit; no result
-from another head closes these items.
+Matched-host Codex comparison beyond the tested Unix filesystem cases, external
+boundary semantics beyond the tested Linux caller-owned fixture, Windows MXC
+selection, persistent command sessions, broader package/license obligations,
+and independent review remain open. The matrix above distinguishes exact-head
+results from historical evidence; an older-head result does not close a current
+acceptance item.
 
 ## Fixed completion point
 
