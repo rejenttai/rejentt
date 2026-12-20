@@ -163,17 +163,13 @@ async fn high_stdio_descriptors_use_compatible_fallback() -> anyhow::Result<()> 
     let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 3) };
     anyhow::ensure!(raw >= 3, "{}", io::Error::last_os_error());
     let sentinel = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut occupied = Vec::new();
-    loop {
-        let descriptor = file.try_clone()?;
-        let raw = descriptor.as_raw_fd();
-        occupied.push(descriptor);
-        // Darwin's spawn file actions reject valid descriptors >= OPEN_MAX
-        // (10240), even when RLIMIT_NOFILE allows the descriptor to be opened.
-        if raw >= 10_240 {
-            break;
-        }
-    }
+    // Allocate one sparse high descriptor directly. Filling every descriptor
+    // below OPEN_MAX first can hit Darwin's per-process open-file count before
+    // reaching this descriptor number, even when RLIMIT_NOFILE permits it.
+    // SAFETY: F_DUPFD returns a new descriptor for this live file, or -1.
+    let high_raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 10_240) };
+    anyhow::ensure!(high_raw >= 10_240, "{}", io::Error::last_os_error());
+    let _high_descriptor = unsafe { OwnedFd::from_raw_fd(high_raw) };
 
     let mut strict = Command::new("/usr/bin/true");
     strict.fallback(SpawnFallback::ReturnError);

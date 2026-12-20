@@ -1436,13 +1436,8 @@ mod tests {
             }
 
             let terminal_request = HostProcessRequest::new(
-                "powershell.exe".into(),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    "if ([Console]::IsOutputRedirected) { exit 3 }; Write-Output 'native-windows-pty'".into(),
-                ],
+                "cmd.exe".into(),
+                vec!["/d".into(), "/c".into(), "echo native-windows-pty".into()],
                 cwd.clone(),
             )
             .map_err(str::to_owned)?

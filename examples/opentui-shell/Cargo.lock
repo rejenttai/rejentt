@@ -1766,6 +1766,7 @@ dependencies = [
  "once_cell",
  "ratatui",
  "regex",
+ "rejentt-pty",
  "rejentt-sandbox",
  "ring",
  "rpassword",
