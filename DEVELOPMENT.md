@@ -12,8 +12,10 @@ Linux, macOS, and Windows CLI also support Full Access direct-argv and `exec_com
 shell actions after trusted task confirmation. They run with the host user's
 environment, filesystem and network, without a Rejentt sandbox, workspace
 boundary or egress restriction. Direct argv remains literal; shell parsing is
-explicitly selected through the shell-command action. This shell action is
-synchronous and does not yet support PTY or resumable process sessions.
+explicitly selected through the shell-command action. The optional `tty`
+argument captures output through a private PTY on Unix or through ConPTY
+under the native Windows sandbox. Commands still run synchronously, and
+there is no follow-up terminal input or resume operation.
 Sandboxed general `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
 and the native Windows sandbox when its required setup is available. See the
 [process-execution safety record](docs/process-execution-safety.md) and

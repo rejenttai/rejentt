@@ -88,6 +88,9 @@ url = "=2.5.9"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+rejentt-pty = { version = "=0.0.0-dev.1", path = "crates/rejentt-sandbox/vendor/windows/rejentt-pty" }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 keyring-core = "1.1"
 

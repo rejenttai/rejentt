@@ -13,6 +13,8 @@ mod process;
 pub mod process_group;
 pub mod pty;
 pub use pty::ChildFds;
+#[cfg(all(test, unix))]
+mod test_fixtures;
 #[cfg(test)]
 mod tests;
 #[cfg(unix)]

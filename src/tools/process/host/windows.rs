@@ -284,6 +284,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             cwd: std::path::Path::new(cwd_text),
             env_map,
             timeout_ms,
+            tty: request.tty,
             cancellation: Some(rejentt_sandbox::WindowsSandboxCancellationToken::new(
                 move || cancellation.load(Ordering::SeqCst),
             )),
@@ -1431,6 +1432,34 @@ mod tests {
             {
                 return Err(format!(
                     "workspace-write allowed effect failed: {allowed_write:?}; effect={written_effect:?}"
+                ));
+            }
+
+            let terminal_request = HostProcessRequest::new(
+                "powershell.exe".into(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "if ([Console]::IsOutputRedirected) { exit 3 }; Write-Output 'native-windows-pty'".into(),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?
+            .with_timeout_ms(Some(5_000))
+            .with_tty(true);
+            let terminal = run_sandboxed_exec_command_observed(
+                &terminal_request,
+                &workspace,
+                TaskExecutionPolicy::default(),
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            trace_sandbox_logons("after ConPTY output");
+            if !terminal.succeeded() || !terminal.stdout.contains("native-windows-pty") {
+                return Err(format!(
+                    "native Windows sandbox ConPTY probe failed: {terminal:?}"
                 ));
             }
 

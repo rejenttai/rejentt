@@ -133,6 +133,9 @@ jobs:
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
+      - name: Test the adapted Unix PTY substrate
+        if: runner.os != 'Windows'
+        run: cargo test -p rejentt-pty --lib --locked
       - name: Prepare native exec fixture with the bundled Bubblewrap helper
         if: runner.os == 'Linux'
         shell: bash
@@ -467,6 +470,7 @@ jobs:
         shell: bash
         env:
           CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
         run: |
           set -euo pipefail
           reference="$RUNNER_TEMP/codex-native-reference"

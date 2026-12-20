@@ -84,7 +84,7 @@ async fn socket_stdin_preserves_bidirectional_io_and_custom_argv0() -> anyhow::R
 async fn native_launch_can_reject_executable_text_without_shell_fallback() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let script = directory.path().join("no-shebang");
-    codex_utils_cargo_bin::write_executable(&script, "printf unexpected-fallback\n")?;
+    crate::test_fixtures::write_executable(&script, "printf unexpected-fallback\n")?;
     let mut command = Command::new(script);
     command.fallback(SpawnFallback::ReturnError);
     let error = command.spawn().err().expect("executable text must fail");
@@ -112,7 +112,7 @@ async fn inherited_descriptors_survive_native_and_executable_text_spawns() -> an
             command
         } else {
             let script = directory.path().join("executable-text");
-            codex_utils_cargo_bin::write_executable(&script, &format!("/bin/cat {descriptor}\n"))?;
+            crate::test_fixtures::write_executable(&script, &format!("/bin/cat {descriptor}\n"))?;
             Command::new(script)
         };
         command

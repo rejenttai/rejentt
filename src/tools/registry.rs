@@ -470,7 +470,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
     },
     OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
-        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Runtime applies the task's host-selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
+        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Set tty to use a private terminal for output. The command still runs to completion in one call. Runtime applies the task's host-selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
         effect_class: EffectClass::ExecCommand,
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
@@ -481,6 +481,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
             optional_boolean("login"),
             optional_string("workdir"),
             optional_nonnegative_integer("timeout_ms"),
+            optional_boolean("tty"),
         ],
     },
 ];
@@ -714,7 +715,8 @@ mod tests {
                     "shell":{"type":"string"},
                     "login":{"type":"boolean"},
                     "workdir":{"type":"string"},
-                    "timeout_ms":{"type":"integer","minimum":0}
+                    "timeout_ms":{"type":"integer","minimum":0},
+                    "tty":{"type":"boolean"}
                 },
                 "required":[],
                 "additionalProperties":false

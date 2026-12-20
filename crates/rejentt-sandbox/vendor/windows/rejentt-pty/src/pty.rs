@@ -1,3 +1,6 @@
+//! Adapted from OpenAI Codex at commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0).
+//! Rejentt adds private terminal output to prepared commands and opens both ends with CLOEXEC.
+
 use std::collections::HashMap;
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -442,7 +445,59 @@ async fn spawn_process_unix(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_unix_pty(size: TerminalSize) -> Result<(File, File)> {
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // Both descriptors must start with CLOEXEC. Setting it after openpty would
+    // allow a concurrent command launch to inherit another command's terminal.
+    // SAFETY: The master path is the OS terminal multiplexer.
+    let master = unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) };
+    if master < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: open returned a new descriptor owned by this scope.
+    let master = unsafe { File::from_raw_fd(master) };
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0
+        || unsafe { libc::unlockpt(master.as_raw_fd()) } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+
+    #[cfg(target_os = "linux")]
+    // SAFETY: The master is open and TIOCGPTPEER opens its specific slave with the supplied flags.
+    let slave = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER, flags) };
+    #[cfg(target_os = "macos")]
+    let slave = {
+        // Darwin's TIOCPTYGNAME is _IOC(IOC_OUT, 't', 83, 128).
+        const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
+        let mut path = [0u8; 128];
+        // SAFETY: The open master and the 128-byte output buffer are valid for this ioctl.
+        if unsafe { libc::ioctl(master.as_raw_fd(), TIOCPTYGNAME, path.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let path = std::ffi::CStr::from_bytes_until_nul(&path)?;
+        // SAFETY: The kernel provided the slave pathname in the caller's buffer.
+        unsafe { libc::open(path.as_ptr(), flags | libc::O_NOFOLLOW) }
+    };
+    if slave < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: The platform operation returned a new slave descriptor.
+    let slave = unsafe { File::from_raw_fd(slave) };
+    let size = libc::winsize {
+        ws_row: size.rows,
+        ws_col: size.cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: The slave is open and points to a terminal. The ioctl reads this winsize.
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((master, slave))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn open_unix_pty(size: TerminalSize) -> Result<(File, File)> {
     let mut master: RawFd = -1;
     let mut slave: RawFd = -1;
@@ -467,13 +522,38 @@ fn open_unix_pty(size: TerminalSize) -> Result<(File, File)> {
         anyhow::bail!("failed to openpty: {:?}", std::io::Error::last_os_error());
     }
 
-    set_cloexec(master)?;
-    set_cloexec(slave)?;
+    // Take ownership before either CLOEXEC call can fail.
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    set_cloexec(master.as_raw_fd())?;
+    set_cloexec(slave.as_raw_fd())?;
 
-    Ok(unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) })
+    Ok((master, slave))
 }
 
+/// Attach a private PTY to a prepared command's output streams.
+///
+/// Rejentt can keep its existing authorized spawn and process tree supervisor
+/// with this variant of the source PTY setup. Stdin retains the caller's policy.
+/// The returned file is owned by the supervisor and only reads terminal output.
 #[cfg(unix)]
+pub fn attach_output_terminal(
+    command: &mut std::process::Command,
+    size: TerminalSize,
+) -> Result<File> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let (master, slave) = open_unix_pty(size)?;
+    command
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    // SAFETY: The terminal and signal configuration uses only child-local
+    // operations on stdout, which refers to the private PTY slave.
+    unsafe { command.pre_exec(|| configure_child_terminal_on(1)) };
+    Ok(master)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags == -1 {
@@ -608,6 +688,11 @@ pub(crate) fn close_inherited_fds_except(preserved_fds: &[RawFd]) {
 /// This also runs in the legacy pre-exec callback, so it must stay async-signal-safe.
 #[cfg(unix)]
 pub(crate) fn configure_child_terminal() -> std::io::Result<()> {
+    configure_child_terminal_on(0)
+}
+
+#[cfg(unix)]
+fn configure_child_terminal_on(fd: RawFd) -> std::io::Result<()> {
     // SAFETY: These operations only change the calling child's signal/session state.
     unsafe {
         for signo in &[
@@ -628,11 +713,9 @@ pub(crate) fn configure_child_terminal() -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
 
-        // stdin now refers to the PTY slave, so make that fd the
-        // controlling terminal for the child's new session. stdout and
-        // stderr point at clones of the same slave device.
+        // The selected standard descriptor refers to the PTY slave.
         #[allow(clippy::cast_lossless)]
-        if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+        if libc::ioctl(fd, libc::TIOCSCTTY as _, 0) == -1 {
             return Err(std::io::Error::last_os_error());
         }
     }
@@ -642,3 +725,15 @@ pub(crate) fn configure_child_terminal() -> std::io::Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "pty_linux_tests.rs"]
 mod linux_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn terminal_pair_is_close_on_exec() {
+    let (master, slave) = open_unix_pty(TerminalSize::default()).expect("open private PTY");
+    for file in [master, slave] {
+        // SAFETY: Each file owns its descriptor for the duration of the query.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+}

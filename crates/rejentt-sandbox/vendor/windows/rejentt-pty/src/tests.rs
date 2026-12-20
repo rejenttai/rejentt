@@ -1370,7 +1370,7 @@ async fn pty_with_dispatch_name_uses_child_cwd_and_path() -> anyhow::Result<()> 
 
     // A script can still find itself via $0 after changing directories.
     let script = cwd.path().join("script");
-    codex_utils_cargo_bin::write_executable(&script, "#!/bin/sh\ncd / && test -f \"$0\"\n")?;
+    crate::test_fixtures::write_executable(&script, "#!/bin/sh\ncd / && test -f \"$0\"\n")?;
     let child = spawn("./script", &env).await?;
     assert_eq!(child.exit_rx.await?, 0);
     Ok(())

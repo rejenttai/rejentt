@@ -67,6 +67,9 @@ formatting uses `time` 0.3.55 instead of the unmaintained pinned `chrono` crate.
 The license audit allows BSD-2-Clause and MPL-2.0 only for the exact transitive
 utility packages required by this source snapshot, without changing the general
 license allowlist.
+The adapted PTY package also attaches output streams to a private terminal
+for Rejentt's existing Unix process supervisor. The Windows capture path
+passes the requested terminal flag to the source runner's ConPTY branch.
 
 The adapted Windows package is wired into `rejentt-sandbox` and Rejentt's shared
 `exec_command` process boundary. Product authorization gates the elevated runner

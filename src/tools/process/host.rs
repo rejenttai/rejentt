@@ -84,6 +84,7 @@ pub struct HostProcessRequest {
     invocation: HostProcessInvocation,
     working_directory: Option<PathBuf>,
     timeout_ms: Option<u64>,
+    tty: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,6 +128,7 @@ impl HostProcessRequest {
             },
             working_directory: Some(PathBuf::from(working_directory)),
             timeout_ms: None,
+            tty: false,
         })
     }
 
@@ -160,6 +162,7 @@ impl HostProcessRequest {
             },
             working_directory: working_directory.map(PathBuf::from),
             timeout_ms: None,
+            tty: false,
         })
     }
 
@@ -190,6 +193,7 @@ impl HostProcessRequest {
             },
             working_directory: working_directory.map(PathBuf::from),
             timeout_ms: None,
+            tty: false,
         })
     }
 
@@ -197,6 +201,11 @@ impl HostProcessRequest {
     /// execution-lifetime default in force.
     pub(crate) fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
         self.timeout_ms = timeout_ms;
+        self
+    }
+
+    pub(crate) fn with_tty(mut self, tty: bool) -> Self {
+        self.tty = tty;
         self
     }
 
@@ -233,8 +242,13 @@ impl HostProcessRequest {
                 command
             ),
         };
+        let terminal = if self.tty {
+            "; terminal output: PTY"
+        } else {
+            ""
+        };
         format!(
-            "{invocation}; workdir: {:?}",
+            "{invocation}; workdir: {:?}{terminal}",
             self.working_directory
                 .as_deref()
                 .unwrap_or_else(|| std::path::Path::new("workspace"))
@@ -714,7 +728,6 @@ pub(crate) fn run_sandboxed_exec_command_observed(
 ) -> ProcessResult {
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
 
     let empty_sandbox_result = |outcome| {
         ProcessResult::empty_for_profile(
@@ -853,9 +866,13 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.process_group(0);
+    let terminal = match prepare_native_output(&mut command, request.tty) {
+        Ok(terminal) => terminal,
+        Err(error) => return setup_failed(error.to_string()),
+    };
     let mut result = run_prepared_command(PreparedHostProcess {
         command,
+        terminal,
         cancelled,
         spawn_gate,
         wall_limit,
@@ -1231,7 +1248,10 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.process_group(0);
+    let terminal = match prepare_native_output(&mut command, request.tty) {
+        Ok(terminal) => terminal,
+        Err(error) => return setup_failed(error.to_string()),
+    };
     // Keep the marker pipe private to sandbox-exec and its short-lived shell trampoline. The
     // shell closes it before `exec`, so payload descendants cannot hold the host reader open.
     // SAFETY: this pre-exec callback uses only async-signal-safe fcntl on a descriptor owned by
@@ -1249,6 +1269,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     let run_id = uuid::Uuid::new_v4();
     let mut result = run_prepared_command(PreparedHostProcess {
         command,
+        terminal,
         cancelled,
         spawn_gate,
         wall_limit,
@@ -1543,8 +1564,6 @@ fn run_with_limits_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
-    use std::os::unix::process::CommandExt;
-
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     if cancelled.load(Ordering::SeqCst) {
@@ -1585,9 +1604,18 @@ fn run_with_limits_and_observer(
         .stderr(Stdio::piped());
     // A private process group enables cleanup of ordinary descendants. Full Access still permits
     // a child to deliberately escape the group; incomplete cleanup must never report success.
-    command.process_group(0);
+    let terminal = match prepare_native_output(&mut command, request.tty) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            return host_result(
+                HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
+                    .with_diagnostic(error.to_string()),
+            );
+        }
+    };
     run_prepared_command(PreparedHostProcess {
         command,
+        terminal,
         cancelled,
         spawn_gate,
         wall_limit: wall_limit.into(),
@@ -1603,6 +1631,7 @@ fn run_with_limits_and_observer(
 #[cfg(unix)]
 struct PreparedHostProcess<'a> {
     command: Command,
+    terminal: Option<TerminalOutput>,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     wall_limit: Option<Duration>,
@@ -1615,11 +1644,64 @@ struct PreparedHostProcess<'a> {
 }
 
 #[cfg(unix)]
-fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
+struct TerminalOutput(std::fs::File);
+
+#[cfg(unix)]
+impl Read for TerminalOutput {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buffer) {
+            // Linux reports hangup as EIO once the last slave descriptor closes.
+            Err(error) if cfg!(target_os = "linux") && error.raw_os_error() == Some(libc::EIO) => {
+                Ok(0)
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn prepare_native_output(command: &mut Command, tty: bool) -> io::Result<Option<TerminalOutput>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    if !tty {
+        command.process_group(0);
+        return Ok(None);
+    }
+    let terminal = rejentt_pty::pty::attach_output_terminal(command, Default::default())
+        .map_err(io::Error::other)?;
+    set_nonblocking(terminal.as_raw_fd())?;
+    Ok(Some(TerminalOutput(terminal)))
+}
+
+#[cfg(unix)]
+fn take_native_output(
+    child: &mut Child,
+    terminal: Option<TerminalOutput>,
+) -> io::Result<(Box<dyn Read>, Box<dyn Read>)> {
     use std::os::fd::AsRawFd;
 
+    if let Some(terminal) = terminal {
+        return Ok((Box::new(terminal), Box::new(io::empty())));
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
+    set_nonblocking(stdout.as_raw_fd())?;
+    set_nonblocking(stderr.as_raw_fd())?;
+    Ok((Box::new(stdout), Box::new(stderr)))
+}
+
+#[cfg(unix)]
+fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     let PreparedHostProcess {
         command,
+        terminal,
         cancelled,
         spawn_gate,
         wall_limit,
@@ -1666,40 +1748,20 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     if let Some(nested_process_group) = &nested_process_group {
         nested_process_group.set_supervisor_pid(process_group);
     }
-    let Some(mut stdout) = child.stdout.take() else {
-        return finish_without_readers(
-            &mut child,
-            process_group,
-            started,
-            output_limit,
-            profile,
-            nested_process_group.as_ref(),
-            "host process stdout pipe was unavailable",
-        );
+    let (mut stdout, mut stderr) = match take_native_output(&mut child, terminal) {
+        Ok(output) => output,
+        Err(error) => {
+            return finish_without_readers(
+                &mut child,
+                process_group,
+                started,
+                output_limit,
+                profile,
+                nested_process_group.as_ref(),
+                &format!("host process output could not be supervised: {error}"),
+            );
+        }
     };
-    let Some(mut stderr) = child.stderr.take() else {
-        return finish_without_readers(
-            &mut child,
-            process_group,
-            started,
-            output_limit,
-            profile,
-            nested_process_group.as_ref(),
-            "host process stderr pipe was unavailable",
-        );
-    };
-    if set_nonblocking(stdout.as_raw_fd()).is_err() || set_nonblocking(stderr.as_raw_fd()).is_err()
-    {
-        return finish_without_readers(
-            &mut child,
-            process_group,
-            started,
-            output_limit,
-            profile,
-            nested_process_group.as_ref(),
-            "host process output could not be supervised",
-        );
-    }
 
     let mut output = CapturedOutput::default();
     let mut stdout_eof = false;
@@ -1945,6 +2007,12 @@ fn run_with_limits_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
+    if request.tty {
+        return host_result(
+            HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
+                .with_diagnostic("PTY output requires the native Windows sandbox on this backend"),
+        );
+    }
     windows::run_with_limits_and_observer(
         request,
         cancelled,
@@ -2281,6 +2349,30 @@ mod tests {
     use super::{host_result, HostProcessRequest, HostResultDetails};
     use crate::contracts::process_execution::ProcessOutcome;
 
+    #[cfg(unix)]
+    #[test]
+    fn host_terminal_output_uses_one_private_pty() {
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "test -t 1 && test -t 2 || exit 31; printf out; printf err >&2".into(),
+            ],
+            std::env::temp_dir().display().to_string(),
+        )
+        .unwrap()
+        .with_timeout_ms(Some(5_000))
+        .with_tty(true);
+        let result = super::run(
+            &request,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unrestricted_test_gate(),
+        );
+        assert!(result.succeeded(), "{result:?}");
+        assert_eq!(result.stdout, "outerr");
+        assert!(result.stderr.is_empty());
+    }
+
     #[test]
     fn command_limits_keep_both_caps_and_refuse_unsupported_controls() {
         use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
@@ -2323,11 +2415,12 @@ mod tests {
         use std::sync::{atomic::AtomicBool, Arc};
 
         let request = HostProcessRequest::new(
-            "/usr/bin/printf".into(),
-            vec!["12345678".into()],
+            "/bin/sh".into(),
+            vec!["-c".into(), "test -t 1 && printf 12345678".into()],
             workspace.path().display().to_string(),
         )
-        .unwrap();
+        .unwrap()
+        .with_tty(true);
         let result = super::run_sandboxed_exec_command_observed(
             &request,
             workspace,

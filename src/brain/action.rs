@@ -611,6 +611,26 @@ mod full_access_exec_command_contract_tests {
     }
 
     #[test]
+    fn exec_command_carries_an_explicit_terminal_request() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"executable":"echo", "argv":["example"], "tty":true}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .unwrap();
+        let WorkspaceAction::ExecCommand { request } = action else {
+            panic!("expected exec_command action");
+        };
+        assert!(request.approval_summary().contains("terminal output: PTY"));
+        assert!(action_from_call(
+            "exec_command",
+            &json!({"cmd":"echo example", "tty":"false"}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn exec_command_timeout_range_matches_the_platform_instant_capacity() {
         let timeout_ms = u64::MAX;
         let platform_supports_timeout = std::time::Instant::now()

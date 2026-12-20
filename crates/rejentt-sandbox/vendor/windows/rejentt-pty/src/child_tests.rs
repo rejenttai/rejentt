@@ -218,7 +218,7 @@ async fn process_mode_is_preserved_by_both_backends() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     std::os::unix::fs::symlink("/bin/cat", root.path().join("server"))?;
     let script = root.path().join("executable-text");
-    codex_utils_cargo_bin::write_executable(&script, "exec /bin/cat\n")?;
+    crate::test_fixtures::write_executable(&script, "exec /bin/cat\n")?;
     for program in ["./server", "/bin/cat", "./executable-text"] {
         for mode in [
             ProcessMode::Inherit,
@@ -373,7 +373,7 @@ async fn detached_spawn_preserves_exec_errors_and_executable_text_handling() -> 
     let error = missing.spawn().err().expect("missing executable must fail");
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 
-    codex_utils_cargo_bin::write_executable(&program, "printf '%s' \"$1\"")?;
+    crate::test_fixtures::write_executable(&program, "printf '%s' \"$1\"")?;
     // Match the existing libc behavior: glibc/macOS retry executable text through
     // a shell, whereas musl returns ENOEXEC.
     let mut baseline = tokio::process::Command::new(&program);

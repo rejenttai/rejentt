@@ -143,13 +143,13 @@ pub(crate) fn action_from_call(
             let arguments = if command_form {
                 checked_arguments(
                     arguments,
-                    &["cmd", "shell", "login", "workdir", "timeout_ms"],
+                    &["cmd", "shell", "login", "workdir", "timeout_ms", "tty"],
                     &["cmd"],
                 )?
             } else {
                 checked_arguments(
                     arguments,
-                    &["executable", "argv", "workdir", "timeout_ms"],
+                    &["executable", "argv", "workdir", "timeout_ms", "tty"],
                     &["executable", "argv"],
                 )?
             };
@@ -157,6 +157,15 @@ pub(crate) fn action_from_call(
                 .get("workdir")
                 .map(|_| string_argument(arguments, "workdir").map(str::to_owned))
                 .transpose()?;
+            let tty = arguments
+                .get("tty")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or(ModelError::InvalidArguments("tty must be a boolean"))
+                })
+                .transpose()?
+                .unwrap_or(false);
             let timeout_ms = arguments
                 .get("timeout_ms")
                 .map(|value| {
@@ -210,7 +219,8 @@ pub(crate) fn action_from_call(
                 )
             }
             .map_err(ModelError::InvalidArguments)?
-            .with_timeout_ms(timeout_ms);
+            .with_timeout_ms(timeout_ms)
+            .with_tty(tty);
             Ok(WorkspaceAction::ExecCommand { request })
         }
         "read_file" => {

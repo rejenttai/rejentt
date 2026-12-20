@@ -11,7 +11,7 @@ async fn path_search_stops_at_invalid_candidates() -> anyhow::Result<()> {
     std::fs::create_dir(root.path().join("bin"))?;
     std::os::unix::fs::symlink("loop", root.path().join("loop"))?;
     let script = root.path().join("bin/server");
-    codex_utils_cargo_bin::write_executable(&script, "#!/bin/sh\nprintf later\n")?;
+    crate::test_fixtures::write_executable(&script, "#!/bin/sh\nprintf later\n")?;
     for candidate in ["loop".to_owned(), "x".repeat(256)] {
         let mut command = Command::new("server");
         command
@@ -46,7 +46,7 @@ async fn empty_path_entries_preserve_script_argv0() -> anyhow::Result<()> {
     }
     let root = tempfile::tempdir()?;
     let script = root.path().join("server");
-    codex_utils_cargo_bin::write_executable(&script, "#!/bin/sh\nprintf '%s' \"$0\"\n")?;
+    crate::test_fixtures::write_executable(&script, "#!/bin/sh\nprintf '%s' \"$0\"\n")?;
     for path in ["", ":missing", "missing:", ".", "./"] {
         let mut command = Command::new("server");
         command.current_dir(root.path()).env("PATH", path);
