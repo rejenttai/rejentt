@@ -425,4 +425,27 @@ mod execution_policy_tests {
         assert_eq!(resolved.execution_policy.sandbox, SandboxMode::ReadOnly);
         assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
     }
+
+    #[test]
+    fn external_sandbox_preserves_the_other_policy_axes() {
+        let resolved = resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "external-sandbox",
+        ])
+        .expect("external sandbox uses the common execution policy");
+
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::OnRequest
+        );
+        assert_eq!(
+            resolved.execution_policy.sandbox,
+            SandboxMode::ExternalSandbox
+        );
+        assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
+    }
 }

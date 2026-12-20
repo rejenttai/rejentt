@@ -7,6 +7,7 @@ use crate::set_local_user_flags;
 use crate::to_wide;
 use anyhow::Result;
 use pretty_assertions::assert_eq;
+use std::ptr::NonNull;
 use windows_sys::Win32::NetworkManagement::NetManagement::NetApiBufferFree;
 use windows_sys::Win32::NetworkManagement::NetManagement::NetUserDel;
 use windows_sys::Win32::NetworkManagement::NetManagement::NetUserGetInfo;
@@ -76,16 +77,22 @@ fn repairs_existing_account_password_without_changing_account_policy() -> Result
         !buffer.is_null(),
         "read USER_INFO_4 succeeded without returning data"
     );
+    // NetUserGetInfo returns a NetAPI-owned USER_INFO_4 buffer on success. Keep its non-null
+    // validation explicit before updating the disposable fixture's password-expired field.
+    let mut user_info = NonNull::new(buffer.cast::<USER_INFO_4>())
+        .ok_or_else(|| anyhow::anyhow!("read USER_INFO_4 succeeded without returning data"))?;
+    // SAFETY: NetUserGetInfo returned success; its USER_INFO_4 allocation stays valid until the
+    // NetApiBufferFree call below, and this test owns the disposable account.
     let status = unsafe {
-        (*buffer.cast::<USER_INFO_4>()).usri4_password_expired = 1;
+        user_info.as_mut().usri4_password_expired = 1;
         let status = NetUserSetInfo(
             std::ptr::null(),
             to_wide(&account.0).as_ptr(),
             /*level*/ 4,
-            buffer,
+            user_info.as_ptr().cast(),
             std::ptr::null_mut(),
         );
-        NetApiBufferFree(buffer.cast());
+        NetApiBufferFree(user_info.as_ptr().cast());
         status
     };
     anyhow::ensure!(status == 0, "expire test account password failed: {status}");

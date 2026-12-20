@@ -175,6 +175,8 @@ pub(crate) struct GranularApprovalPolicy {
 pub(crate) enum SandboxMode {
     ReadOnly,
     WorkspaceWrite,
+    /// The trusted caller asserts that an outer sandbox already contains the process.
+    ExternalSandbox,
     DangerFullAccess,
 }
 
@@ -190,6 +192,7 @@ impl SandboxMode {
         match self {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
+            Self::ExternalSandbox => "external-sandbox",
             Self::DangerFullAccess => "danger-full-access",
         }
     }
@@ -198,8 +201,9 @@ impl SandboxMode {
         match value {
             "read-only" => Ok(Self::ReadOnly),
             "workspace-write" => Ok(Self::WorkspaceWrite),
+            "external-sandbox" => Ok(Self::ExternalSandbox),
             "danger-full-access" => Ok(Self::DangerFullAccess),
-            _ => Err("sandbox mode must be read-only, workspace-write, or danger-full-access"),
+            _ => Err("sandbox mode must be read-only, workspace-write, external-sandbox, or danger-full-access"),
         }
     }
 }
@@ -556,11 +560,13 @@ mod tests {
             [
                 SandboxMode::parse("read-only").unwrap(),
                 SandboxMode::parse("workspace-write").unwrap(),
+                SandboxMode::parse("external-sandbox").unwrap(),
                 SandboxMode::parse("danger-full-access").unwrap(),
             ],
             [
                 SandboxMode::ReadOnly,
                 SandboxMode::WorkspaceWrite,
+                SandboxMode::ExternalSandbox,
                 SandboxMode::DangerFullAccess,
             ]
         );

@@ -57,6 +57,8 @@ pub enum ProcessExecutionProfile {
     OfflineBoundedWorkspaceExecV1,
     /// `exec_command` launched without filesystem/network sandboxing after explicit task consent.
     DangerFullAccessExecCommandV1,
+    /// `exec_command` delegated to an explicitly selected caller-owned outer sandbox.
+    ExternalSandboxExecCommandV1,
     /// General command execution within a selected native sandbox profile.
     SandboxedExecCommandV1,
 }
@@ -226,6 +228,7 @@ impl ProcessResult {
                 || matches!(
                     self.profile,
                     ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                        | ProcessExecutionProfile::ExternalSandboxExecCommandV1
                         | ProcessExecutionProfile::SandboxedExecCommandV1
                 ))
             && self.cleanup_confirmed

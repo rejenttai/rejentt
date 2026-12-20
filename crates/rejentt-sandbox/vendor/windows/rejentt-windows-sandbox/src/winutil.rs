@@ -202,8 +202,14 @@ pub fn local_user_flags(name: &str) -> Result<Option<u32>> {
             "read local sandbox user {name}: NetUserGetInfo returned no data"
         ));
     }
-    let flags = unsafe { (*buffer.cast::<USER_INFO_1>()).usri1_flags };
-    unsafe { NetApiBufferFree(buffer.cast()) };
+    // NetUserGetInfo owns this level-1 record until NetApiBufferFree. Preserve the checked
+    // pointer wrapper across the read and release so the FFI lifetime stays explicit.
+    let user_info = std::ptr::NonNull::new(buffer.cast::<USER_INFO_1>())
+        .ok_or_else(|| anyhow::anyhow!("read local sandbox user {name}: no USER_INFO_1 data"))?;
+    // SAFETY: NetUserGetInfo returned success and allocated this level-1 record; it remains valid
+    // until the matching NetApiBufferFree call below.
+    let flags = unsafe { user_info.as_ref().usri1_flags };
+    unsafe { NetApiBufferFree(user_info.as_ptr().cast()) };
     Ok(Some(flags))
 }
 

@@ -423,11 +423,12 @@ impl TuiApprovalMode {
     }
 }
 
-/// A bounded workspace scope independent of the edit-approval policy.
+/// A filesystem sandbox selection independent of the edit-approval policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TuiSandboxScope {
     ReadOnly,
     Workspace,
+    ExternalSandbox,
     DangerFullAccess,
 }
 
@@ -436,6 +437,7 @@ impl TuiSandboxScope {
         match self {
             Self::ReadOnly => "Read-only",
             Self::Workspace => "Workspace",
+            Self::ExternalSandbox => "External Sandbox",
             Self::DangerFullAccess => "Danger Full Access",
         }
     }
@@ -1325,6 +1327,9 @@ fn session_turn_arguments_with_policy(
     let (sandbox, network) = match sandbox_scope {
         TuiSandboxScope::ReadOnly => (SandboxMode::ReadOnly, NetworkPolicy::Restricted),
         TuiSandboxScope::Workspace => (SandboxMode::WorkspaceWrite, NetworkPolicy::Restricted),
+        TuiSandboxScope::ExternalSandbox => {
+            (SandboxMode::ExternalSandbox, NetworkPolicy::Restricted)
+        }
         TuiSandboxScope::DangerFullAccess => {
             (SandboxMode::DangerFullAccess, NetworkPolicy::Enabled)
         }
@@ -1791,6 +1796,7 @@ mod tests {
         let scopes = [
             TuiSandboxScope::ReadOnly,
             TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
             TuiSandboxScope::DangerFullAccess,
         ];
         state.select(TuiWorkMode::Build, true).unwrap();
@@ -2070,6 +2076,7 @@ mod tests {
         let sandbox_scopes = [
             TuiSandboxScope::ReadOnly,
             TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
             TuiSandboxScope::DangerFullAccess,
         ];
         for approval in approval_modes {
@@ -2086,6 +2093,7 @@ mod tests {
                     match scope {
                         TuiSandboxScope::ReadOnly => "read-only",
                         TuiSandboxScope::Workspace => "workspace-write",
+                        TuiSandboxScope::ExternalSandbox => "external-sandbox",
                         TuiSandboxScope::DangerFullAccess => "danger-full-access",
                     }
                 );

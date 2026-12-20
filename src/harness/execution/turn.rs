@@ -42,6 +42,9 @@ fn process_result_summary(result: &crate::ProcessResult) -> String {
         crate::contracts::process_execution::ProcessExecutionProfile::DangerFullAccessExecCommandV1 => {
             format!("danger-full-access command {:?}", result.outcome)
         }
+        crate::contracts::process_execution::ProcessExecutionProfile::ExternalSandboxExecCommandV1 => {
+            format!("external-sandbox command {:?}", result.outcome)
+        }
         crate::contracts::process_execution::ProcessExecutionProfile::SandboxedExecCommandV1 => {
             format!("sandboxed command {:?}", result.outcome)
         }

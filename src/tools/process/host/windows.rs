@@ -1,13 +1,13 @@
-//! Windows implementation of the selected danger-full-access command supervisor.
+//! Windows implementation of the shared host-backed command supervisor.
 //!
 //! Process-tree containment and cleanup adapt `codex-rs/utils/pty/src/win/job.rs` at pinned
 //! Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). Rejentt starts the
 //! payload suspended, assigns it to a non-breakaway Job Object before resuming it, and fails
-//! closed if that lifecycle cannot be established. This is process cleanup for an explicitly
-//! explicitly selected Full Access launch; it does not claim filesystem, network, or syscall confinement.
+//! closed if that lifecycle cannot be established. This provides process cleanup, not filesystem,
+//! network, or syscall confinement; External Sandbox relies on the caller's outer boundary.
 
 use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
-use super::{host_result, HostProcessRequest, HostResultDetails};
+use super::{host_result_for_profile, HostProcessRequest, HostResultDetails};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 use rejentt_sandbox::{
     ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream, SpawnAction,
@@ -94,6 +94,17 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             output_limit,
             started,
             Some("Full Access does not select a native sandbox profile".into()),
+            true,
+        );
+    }
+    if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::SandboxSetupFailed,
+            output_limit,
+            started,
+            Some(
+                "external-sandbox was sent to the Windows managed backend instead of the trusted caller-boundary path".into(),
+            ),
             true,
         );
     }
@@ -818,6 +829,27 @@ pub(super) fn run_with_limits_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
+    run_with_profile_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    )
+}
+
+pub(super) fn run_with_profile_and_observer(
+    request: &HostProcessRequest,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: Option<Duration>,
+    output_limit: usize,
+    observer: &mut dyn ProcessOutputObserver,
+    profile: crate::ProcessExecutionProfile,
+) -> ProcessResult {
+    let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     if cancelled.load(Ordering::SeqCst) {
@@ -1188,6 +1220,30 @@ mod tests {
         let executable = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         HostProcessRequest::new(executable, args, std::env::temp_dir().display().to_string())
             .expect("bounded Windows command")
+    }
+
+    #[test]
+    fn external_sandbox_uses_the_windows_supervisor_with_its_own_profile() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::discard_process_output;
+
+        let request = cmd_request(vec!["/C".into(), "echo".into(), "external".into()]);
+        let result = super::super::run_external_sandbox_exec_command_observed(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+        );
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(!result.recovery_hold);
+        assert!(result.sandbox_evidence.is_none());
     }
 
     fn allow_sandbox_spawn(

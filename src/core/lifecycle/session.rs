@@ -1181,8 +1181,8 @@ impl TaskSession {
     }
 
     /// Run `exec_command` through the shared task policy. Danger Full Access uses its
-    /// separately confirmed host backend; other modes require an exact one-shot native-sandbox
-    /// grant.
+    /// separately confirmed host backend; external-sandbox delegates confinement to the caller;
+    /// managed modes require an exact one-shot native-sandbox grant.
     pub(crate) fn run_exec_command(
         &self,
         task_id: Uuid,
@@ -1212,6 +1212,16 @@ impl TaskSession {
                 task_id, turn_id, request, observer,
             );
         }
+        let denied = || {
+            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+                crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::Denied,
+                    crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1,
+                )
+            } else {
+                crate::ProcessResult::denied_sandbox_exec_command()
+            }
+        };
 
         let task = self.running_workspace_task(task_id, turn_id)?;
         let root = task
@@ -1221,15 +1231,15 @@ impl TaskSession {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
         if !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root) {
-            return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            return Ok(denied());
         }
         let (revision_lease, workspace_revision) = match task.workspace_revision.begin_read() {
             Ok(lease) => lease,
-            Err(()) => return Ok(crate::ProcessResult::denied_sandbox_exec_command()),
+            Err(()) => return Ok(denied()),
         };
         let workspace_identity = match root.identity() {
             Ok(identity) => identity,
-            Err(_) => return Ok(crate::ProcessResult::denied_sandbox_exec_command()),
+            Err(_) => return Ok(denied()),
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let (generation, cancellation) = match self.consume_sandboxed_exec_command_once(
@@ -1240,9 +1250,9 @@ impl TaskSession {
             workspace_revision,
         ) {
             Ok(grant) => grant,
-            Err(_) => return Ok(crate::ProcessResult::denied_sandbox_exec_command()),
+            Err(_) => return Ok(denied()),
         };
-        let spawn_gate = sandboxed_exec_command_spawn_gate(SandboxedExecCommandSpawnGateContext {
+        let spawn_gate_context = SandboxedExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&self.permission_modes),
             task_id,
             turn_id,
@@ -1251,15 +1261,28 @@ impl TaskSession {
             workspace_identity,
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
-        });
-        let mut result = crate::tools::process::run_sandboxed_exec_command_observed(
-            &resolved_request,
-            root,
-            policy,
-            Arc::clone(&cancellation),
-            spawn_gate,
-            observer,
-        );
+        };
+        let mut result =
+            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+                let spawn_gate = sandboxed_exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_external_sandbox_exec_command_observed(
+                    &resolved_request,
+                    policy.resources,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                )
+            } else {
+                let spawn_gate = sandboxed_exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_sandboxed_exec_command_observed(
+                    &resolved_request,
+                    root,
+                    policy,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                )
+            };
         drop(revision_lease);
 
         if process_may_have_changed_workspace(&result.outcome)

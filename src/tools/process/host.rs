@@ -1,8 +1,8 @@
-//! Direct host execution for a task with an explicitly host-selected Full Access sandbox mode.
+//! Direct host execution for explicitly host-selected Full Access and External Sandbox modes.
 //!
 //! This module does not create a filesystem, network, syscall, or credential sandbox. Direct argv
 //! remains literal. Shell text is accepted only through the separate Codex-compatible command
-//! request and only reaches the host after TaskSession's Full Access authorization.
+//! request and reaches the host only through TaskSession's task-bound process authorization.
 
 mod command_safety;
 mod shell;
@@ -36,7 +36,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU8;
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -715,6 +714,46 @@ pub(crate) fn run_observed(
     )
 }
 
+/// Execute under an explicitly selected caller-owned outer sandbox. This mode does not start a
+/// Rejentt filesystem or network sandbox and is never selected as a native-backend fallback.
+pub(crate) fn run_external_sandbox_exec_command_observed(
+    request: &HostProcessRequest,
+    resources: ProcessResourcePolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    use crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1;
+
+    let result_with_diagnostic = |outcome, diagnostic: Option<String>| {
+        let mut result = ProcessResult::empty_for_profile(outcome, ExternalSandboxExecCommandV1);
+        result.diagnostic = diagnostic;
+        result
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return result_with_diagnostic(ProcessOutcome::Cancelled, None);
+    }
+    let (wall_limit, output_limit) =
+        match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return result_with_diagnostic(
+                    ProcessOutcome::HostExecutionUnavailable,
+                    Some(error.into()),
+                );
+            }
+        };
+    run_with_profile_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        ExternalSandboxExecCommandV1,
+    )
+}
+
 /// Execute through the task's selected native sandbox profile. This path never routes to the
 /// Full Access host executor when setup fails.
 #[cfg(target_os = "linux")]
@@ -757,6 +796,11 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         }
         crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
             return empty_sandbox_result(ProcessOutcome::Denied);
+        }
+        crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+            return setup_failed(
+                "external-sandbox was sent to the Linux managed backend instead of the trusted caller-boundary path".into(),
+            );
         }
     };
     let network = match policy.network {
@@ -1130,6 +1174,11 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         }
         crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
             return empty_sandbox_result(ProcessOutcome::Denied);
+        }
+        crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+            return setup_failed(
+                "external-sandbox was sent to the macOS managed backend instead of the trusted caller-boundary path".into(),
+            );
         }
     };
     let network = match policy.network {
@@ -1564,6 +1613,28 @@ fn run_with_limits_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
+    run_with_profile_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    )
+}
+
+#[cfg(unix)]
+fn run_with_profile_and_observer(
+    request: &HostProcessRequest,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: impl Into<Option<Duration>>,
+    output_limit: usize,
+    observer: &mut dyn ProcessOutputObserver,
+    profile: crate::ProcessExecutionProfile,
+) -> ProcessResult {
+    let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     if cancelled.load(Ordering::SeqCst) {
@@ -1623,7 +1694,7 @@ fn run_with_limits_and_observer(
         observer,
         started,
         run_id,
-        profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        profile,
         nested_process_group: None,
     })
 }
@@ -2007,34 +2078,79 @@ fn run_with_limits_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
+    run_with_profile_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    )
+}
+
+#[cfg(windows)]
+fn run_with_profile_and_observer(
+    request: &HostProcessRequest,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: impl Into<Option<Duration>>,
+    output_limit: usize,
+    observer: &mut dyn ProcessOutputObserver,
+    profile: crate::ProcessExecutionProfile,
+) -> ProcessResult {
     if request.tty {
-        return host_result(
+        return host_result_for_profile(
             HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
                 .with_diagnostic("PTY output requires the native Windows sandbox on this backend"),
+            profile,
         );
     }
-    windows::run_with_limits_and_observer(
+    windows::run_with_profile_and_observer(
         request,
         cancelled,
         spawn_gate,
         wall_limit.into(),
         output_limit,
         observer,
+        profile,
     )
 }
 
 #[cfg(not(any(unix, windows)))]
 fn run_with_limits_and_observer(
+    request: &HostProcessRequest,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: Option<Duration>,
+    output_limit: usize,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    run_with_profile_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn run_with_profile_and_observer(
     _request: &HostProcessRequest,
     _cancelled: Arc<AtomicBool>,
     _spawn_gate: SpawnAuthorizationGate,
     _wall_limit: Option<Duration>,
     output_limit: usize,
     _observer: &mut dyn ProcessOutputObserver,
+    profile: crate::ProcessExecutionProfile,
 ) -> ProcessResult {
-    host_result(
+    host_result_for_profile(
         HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
             .with_diagnostic("direct host execution is supported only on Unix platforms"),
+        profile,
     )
 }
 
@@ -2313,7 +2429,6 @@ fn host_result(details: HostResultDetails) -> ProcessResult {
     )
 }
 
-#[cfg(any(unix, windows))]
 fn host_result_for_profile(
     details: HostResultDetails,
     profile: crate::ProcessExecutionProfile,
@@ -2405,6 +2520,77 @@ mod tests {
         );
         assert_eq!(result.outcome, ProcessOutcome::HostExecutionUnavailable);
         assert!(result.cleanup_confirmed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_sandbox_uses_the_shared_supervisor_and_keeps_its_profile() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::discard_process_output;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new_shell(
+            "printf external".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+        let result = super::run_external_sandbox_exec_command_observed(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+        );
+        assert_eq!(result.stdout, "external");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(!result.recovery_hold);
+        assert!(result.sandbox_evidence.is_none());
+        assert!(!result.diagnostic.as_deref().is_some_and(|text| {
+            text.contains("no Rejentt sandbox") || text.contains("egress restriction")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_sandbox_cancellation_before_spawn_does_not_launch_a_process() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::discard_process_output;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let directory = crate::test_support::TempDir::with_prefix("external-sandbox-cancel-");
+        let marker = directory.path().join("must-not-exist");
+        let request = HostProcessRequest::new(
+            "/usr/bin/touch".into(),
+            vec![marker.display().to_string()],
+            std::env::temp_dir().display().to_string(),
+        )
+        .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let result = super::run_external_sandbox_exec_command_observed(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::clone(&cancelled),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Cancelled, "{result:?}");
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+        );
+        assert!(result.cleanup_confirmed);
+        assert!(!marker.exists());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

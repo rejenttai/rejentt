@@ -162,7 +162,7 @@ pub(super) fn parse_task_arguments(
                 }
                 let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
                     return Err(Cow::Borrowed(
-                        "--sandbox-mode needs read-only, workspace-write, or danger-full-access",
+                        "--sandbox-mode needs read-only, workspace-write, external-sandbox, or danger-full-access",
                     ));
                 };
                 requested_sandbox_mode = Some(SandboxMode::parse(value).map_err(Cow::Borrowed)?);
@@ -574,6 +574,16 @@ mod usage_tests {
         assert_eq!(
             parsed.requested_network_policy,
             Some(NetworkPolicy::Enabled)
+        );
+    }
+
+    #[test]
+    fn task_parser_accepts_external_sandbox_as_a_distinct_selection() {
+        let args = ["--sandbox-mode", "external-sandbox"].map(OsString::from);
+        let parsed = parse_task_arguments(&args).expect("external sandbox mode is valid");
+        assert_eq!(
+            parsed.requested_sandbox_mode,
+            Some(SandboxMode::ExternalSandbox)
         );
     }
 

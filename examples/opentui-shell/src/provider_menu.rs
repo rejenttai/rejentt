@@ -371,6 +371,9 @@ impl Row {
             Target::SandboxScope(TuiSandboxScope::Workspace) => {
                 "Write inside the workspace sandbox."
             }
+            Target::SandboxScope(TuiSandboxScope::ExternalSandbox) => {
+                "Use caller-enforced outer sandbox; Rejentt does not verify it."
+            }
             Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
             Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
             Target::Reasoning(TuiReasoning::Thinking) => "Enable model reasoning.",
@@ -1417,6 +1420,7 @@ impl ProviderMenu {
         let choices = [
             TuiSandboxScope::ReadOnly,
             TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
             TuiSandboxScope::DangerFullAccess,
         ];
         let (cols, height) = app.size();
@@ -1433,6 +1437,9 @@ impl ProviderMenu {
                 description: match scope {
                     TuiSandboxScope::ReadOnly => "Read files without changes",
                     TuiSandboxScope::Workspace => "Write inside the workspace sandbox",
+                    TuiSandboxScope::ExternalSandbox => {
+                        "Caller must enforce the outer sandbox; Rejentt does not verify it"
+                    }
                     TuiSandboxScope::DangerFullAccess => "Disable sandbox for this session",
                 }
                 .into(),
@@ -2501,6 +2508,39 @@ mod tests {
             MenuAction::SetSandboxScope(TuiSandboxScope::DangerFullAccess)
         ));
         assert_eq!(menu.build_approval, TuiApprovalMode::OnRequest);
+    }
+
+    #[test]
+    fn external_sandbox_choice_discloses_the_caller_owned_boundary() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_build_sandbox(TuiSandboxScope::ExternalSandbox);
+
+        menu.open_sandbox(&app);
+        menu.navigate_list(&app, "end");
+        let frame = app.render().text();
+        assert!(frame.contains("✓ External Sandbox"));
+        let browser = menu.browser.borrow();
+        assert_eq!(
+            browser.selected_target,
+            Some(Target::SandboxScope(TuiSandboxScope::ExternalSandbox))
+        );
+        assert!(browser.rows.iter().any(|row| {
+            row.target == Target::SandboxScope(TuiSandboxScope::ExternalSandbox)
+                && row.description
+                    == "Caller must enforce the outer sandbox; Rejentt does not verify it"
+        }));
+        assert!(browser.items[browser.selected_index].detail.is_visible());
+        assert_eq!(
+            browser.items[browser.selected_index].detail.text(),
+            "Use caller-enforced outer sandbox; Rejentt does not verify it."
+        );
+        drop(browser);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetSandboxScope(TuiSandboxScope::ExternalSandbox)
+        ));
     }
 
     #[test]

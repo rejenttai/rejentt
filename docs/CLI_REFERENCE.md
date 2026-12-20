@@ -109,7 +109,7 @@ rejentt task --goal "Inspect this workspace" --max-actions 5 --approval-policy o
 ```
 
 Task-level `--approval-policy untrusted|on-request|granular[:CATEGORIES]|never`,
-`--sandbox-mode read-only|workspace-write|danger-full-access`, and
+`--sandbox-mode read-only|workspace-write|external-sandbox|danger-full-access`, and
 `--network-policy restricted|enabled` select independent policy axes. The former `--permission-mode ask|risk-based` spelling remains a compatibility
 alias (`ask` maps to `on-request`; `risk-based` maps to granular with all five
 categories enabled); new settings should use `--approval-policy`.
@@ -118,6 +118,9 @@ The legacy `full-access` permission preset is not an approval policy; select
 execution for this invocation. `--approval-policy never` does not select or
 escalate the sandbox mode. The CLI flag is the trusted host selection; the TUI
 requires selecting the disclosed Danger Full Access scope in its Sandbox menu.
+`external-sandbox` is a distinct caller-owned mode: the outer boundary must already
+be in place, and Rejentt does not create or verify it. The TUI describes this
+responsibility in its Sandbox menu. It is never selected automatically.
 `granular` enables all five Codex approval categories;
 `granular:none` disables their prompts, and
 `granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`

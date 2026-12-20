@@ -290,6 +290,7 @@ impl Shell {
                     TuiSandboxScope::Workspace => {
                         ("Write", RejenttDark::WORKSPACE_PERMISSION_LABEL)
                     }
+                    TuiSandboxScope::ExternalSandbox => ("Outer", Color::hex(0x5bc0eb)),
                     TuiSandboxScope::DangerFullAccess => {
                         ("Danger", RejenttDark::FULL_PERMISSION_LABEL)
                     }
@@ -639,6 +640,7 @@ mod tests {
         for (sandbox, label) in [
             (TuiSandboxScope::ReadOnly, "Read"),
             (TuiSandboxScope::Workspace, "Write"),
+            (TuiSandboxScope::ExternalSandbox, "Outer"),
             (TuiSandboxScope::DangerFullAccess, "Danger"),
         ] {
             shell.set_work_mode(Some("Build"), Some(sandbox));
@@ -655,6 +657,7 @@ mod tests {
                     }
                     TuiSandboxScope::ReadOnly => RejenttDark::COMPOSER_BORDER,
                     TuiSandboxScope::Workspace => Color::hex(0xffc107),
+                    TuiSandboxScope::ExternalSandbox => Color::hex(0x5bc0eb),
                     TuiSandboxScope::DangerFullAccess => Color::hex(0xff7133),
                 };
                 assert_eq!(cell.fg, color);

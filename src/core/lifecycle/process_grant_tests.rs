@@ -1428,3 +1428,80 @@ fn exec_command_without_a_current_sandbox_grant_never_uses_the_host_process_rout
     assert!(!result.succeeded());
     assert!(!marker.exists());
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
+    let workspace = TempDir::with_prefix("external-sandbox-task-grant-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("external sandbox command").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy {
+                approval: ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ExternalSandbox,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+        )
+        .unwrap();
+    let request = {
+        #[cfg(unix)]
+        {
+            crate::tools::process::HostProcessRequest::new(
+                "/usr/bin/printf".into(),
+                vec!["shared-grant".into()],
+                workspace.path().display().to_string(),
+            )
+            .unwrap()
+        }
+        #[cfg(windows)]
+        {
+            crate::tools::process::HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec!["/C".into(), "echo".into(), "shared-grant".into()],
+                workspace.path().display().to_string(),
+            )
+            .unwrap()
+        }
+    };
+
+    let denied = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("a missing grant is represented as a denied result");
+    assert_eq!(denied.outcome, crate::ProcessOutcome::Denied);
+    assert_eq!(
+        denied.profile,
+        crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+    );
+
+    session
+        .authorize_sandboxed_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let result = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("an exact one-shot grant dispatches the selected mode");
+
+    assert_eq!(
+        result.outcome,
+        crate::ProcessOutcome::Exited(0),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.profile,
+        crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+    );
+    assert!(result.cleanup_confirmed, "{result:?}");
+    assert!(!result.recovery_hold);
+}
