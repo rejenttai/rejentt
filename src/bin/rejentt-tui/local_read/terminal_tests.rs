@@ -417,11 +417,14 @@ fn wait_for_output(
             return Ok(());
         }
     }
+    let tail_start = collected.len().saturating_sub(2048);
+    let output_tail = String::from_utf8_lossy(&collected[tail_start..]);
     Err(io::Error::other(format!(
-        "timeout waiting for {:?}",
+        "timeout waiting for {:?}; terminal output tail: {:?}",
         markers
             .iter()
             .map(|marker| String::from_utf8_lossy(marker))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
+        output_tail
     )))
 }
