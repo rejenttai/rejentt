@@ -35,7 +35,7 @@ def verify_reference(codex, workspace, root, writable):
         # A nonzero launcher result alone does not establish a native denial.
         passed = (
             result.returncode == 1 and not effect.exists()
-            and any(line.startswith("touch:") and OUTPUT_NAME in line
+            and any(line.startswith(("touch:", "/usr/bin/touch:")) and OUTPUT_NAME in line
                     for line in result.stderr.splitlines())
         )
     if not passed:
