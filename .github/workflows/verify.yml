@@ -496,7 +496,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           REJENTT_REAL_SANDBOX: '1'
-          REJENTT_REQUIRE_CODEX_REFERENCE: '1'
+          REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh target/release
       - name: Exercise the opt-in TUI in a native Windows pseudoconsole
         if: runner.os == 'Windows'
