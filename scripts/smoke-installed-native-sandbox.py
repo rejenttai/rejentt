@@ -413,7 +413,8 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                     raise RuntimeError(
                         f"pinned Codex {mode} {network_policy} {transport} policy did not match "
                         f"the expected {address} loopback effect\n"
-                        f"{result.stdout}\n{result.stderr}\n"
+                        f"Codex exit code: {result.returncode}\n"
+                        f"Codex stdout:\n{result.stdout}\nCodex stderr:\n{result.stderr}\n"
                         f"connected={probe.connected.is_set()} "
                         f"request_bytes={probe.request_bytes} "
                         f"response_sent={probe.response_sent.is_set()} "
@@ -451,14 +452,35 @@ def main():
     cli = args.cli.resolve(strict=True)
     reference = os.environ.get("REJENTT_CODEX_REFERENCE_BINARY")
     codex = Path(reference).resolve(strict=True) if reference else None
+    failures = []
     for mode in ("read-only", "workspace-write"):
-        verify_mode(cli, mode, args.bundled_bwrap, codex)
+        try:
+            verify_mode(cli, mode, args.bundled_bwrap, codex)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            failures.append(f"{mode} filesystem comparison: {error}")
+            print(f"Comparison mismatch: {failures[-1]}", file=sys.stderr, flush=True)
         for network_policy in ("restricted", "enabled"):
             for address in ("127.0.0.1", "::1"):
                 for transport in ("tcp", "udp"):
-                    verify_network_policy(
-                        cli, mode, args.bundled_bwrap, codex, address, network_policy, transport
-                    )
+                    try:
+                        verify_network_policy(
+                            cli,
+                            mode,
+                            args.bundled_bwrap,
+                            codex,
+                            address,
+                            network_policy,
+                            transport,
+                        )
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        label = f"{mode} {network_policy} {transport} {address}: {error}"
+                        failures.append(label)
+                        print(f"Comparison mismatch: {label}", file=sys.stderr, flush=True)
+    if failures:
+        raise SystemExit(
+            f"{len(failures)} pinned Codex native sandbox comparison(s) diverged; see the "
+            "individual scenario evidence above. Divergences are not parity passes."
+        )
 
 
 if __name__ == "__main__":
