@@ -39,7 +39,11 @@ that form as a working directory.
 The elevated capture adapter records sandbox startup from the returned runner
 transport because `spawn_runner_transport` already consumes the runner's
 `SpawnReady` handshake; awaiting a duplicate acknowledgement would incorrectly
-classify a launched and confined payload as a setup failure.
+classify a launched and confined payload as a setup failure. The adapted
+one-shot runner transport retains its process handle through payload completion,
+waits for the runner to exit after its exit frame, and terminates it with a
+bounded wait if it remains alive. The result combines payload-tree and runner
+shutdown evidence before reporting cleanup as confirmed.
 
 Local package dependencies are version-pinned. Tokio is advanced to 1.53.3 to
 include the upstream `AsyncFd` I/O-safety fix; Windows sandbox timestamp

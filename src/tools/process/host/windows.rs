@@ -347,7 +347,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
                 capture.truncated,
                 capture.cleanup_confirmed,
                 (!capture.cleanup_confirmed).then(|| {
-                    "Windows sandbox runner did not confirm that its process Job Object is empty"
+                    "Windows sandbox runner did not confirm payload process-tree and runner-process cleanup"
                         .to_owned()
                 }),
             );
@@ -1639,7 +1639,14 @@ mod tests {
         } else {
             std::env::remove_var("XDG_CONFIG_HOME");
         }
-        cleanup.expect("remove temporary Windows sandbox accounts, filters, and ACL state");
+        if let Err(error) = &cases {
+            eprintln!("Windows native sandbox probe failed before cleanup: {error}");
+        }
+        cleanup.unwrap_or_else(|error| {
+            panic!(
+                "remove temporary Windows sandbox accounts, filters, and ACL state: {error:#}; boundary probes={cases:?}"
+            )
+        });
         let cleanup_report = cleanup_report.into_inner().expect("cleanup report lock");
         let removed_null_device_aces = cleanup_report
             .iter()

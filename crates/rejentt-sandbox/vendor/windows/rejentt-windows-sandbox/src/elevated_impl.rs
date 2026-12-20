@@ -431,7 +431,7 @@ mod windows_impl {
                     return Err(super::ElevatedSandboxCaptureError::Failed(error.into()));
                 }
             };
-            let (pipe_write, mut pipe_read) = transport.into_files();
+            let (pipe_write, mut pipe_read, runner_process) = transport.into_files();
             let stop_requested = Arc::new(AtomicBool::new(false));
             let stop_for_cancel = Arc::clone(&stop_requested);
             let user_cancellation = cancellation.clone();
@@ -532,15 +532,18 @@ mod windows_impl {
                     result
                 }
                 Err(error) => {
-                    let cleanup_confirmed =
+                    let process_tree_stopped =
                         terminate_and_confirm_capture_tree(&pipe_write, &mut pipe_read);
                     drop(pipe_write);
+                    let runner_stopped =
+                        crate::runner_client::stop_runner_process(&runner_process).is_ok();
                     return Err(super::ElevatedSandboxCaptureError::OutcomeUnknown {
                         message: format!("{error:#}"),
-                        cleanup_confirmed,
+                        cleanup_confirmed: process_tree_stopped && runner_stopped,
                     });
                 }
             };
+            let runner_stopped = crate::runner_client::stop_runner_process(&runner_process).is_ok();
 
             if exit_code == 0 {
                 log_success(&command, logs_base_dir);
@@ -563,7 +566,7 @@ mod windows_impl {
                 truncated,
                 observer_stopped,
                 observer_panicked,
-                cleanup_confirmed: process_tree_stopped,
+                cleanup_confirmed: process_tree_stopped && runner_stopped,
             })
         })()
     }

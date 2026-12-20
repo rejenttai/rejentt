@@ -42,6 +42,7 @@ use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
 use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode;
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::CreateProcessWithLogonW;
@@ -122,6 +123,32 @@ impl std::error::Error for RunnerStartupError {}
 pub struct RunnerTransport {
     pipe_write: File,
     pipe_read: File,
+    runner_process: OwnedHandle,
+}
+
+/// Wait for the one-shot runner after it reports the command's exit. If it does
+/// not exit, terminate it and confirm the process handle is signaled. Returns
+/// `Ok(false)` when termination was needed and `Err` only when it could not be
+/// confirmed stopped.
+pub(crate) fn stop_runner_process(process: &OwnedHandle) -> Result<bool> {
+    let process = process.as_raw_handle() as HANDLE;
+    match unsafe { WaitForSingleObject(process, Duration::from_secs(5).as_millis() as u32) } {
+        WAIT_OBJECT_0 => return Ok(true),
+        WAIT_TIMEOUT => {}
+        _ => return Err(std::io::Error::last_os_error()).context("wait for sandbox runner exit"),
+    }
+
+    let terminated = unsafe { TerminateProcess(process, 1) } != 0;
+    if !terminated && unsafe { WaitForSingleObject(process, 0) } != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error()).context("terminate sandbox runner");
+    }
+    match unsafe { WaitForSingleObject(process, Duration::from_secs(5).as_millis() as u32) } {
+        WAIT_OBJECT_0 => Ok(false),
+        WAIT_TIMEOUT => Err(anyhow::anyhow!(
+            "sandbox runner did not exit after termination"
+        )),
+        _ => Err(std::io::Error::last_os_error()).context("confirm sandbox runner termination"),
+    }
 }
 
 fn is_refreshable_windows_error(code: u32) -> bool {
@@ -212,8 +239,8 @@ impl RunnerTransport {
         }
     }
 
-    pub(crate) fn into_files(self) -> (File, File) {
-        (self.pipe_write, self.pipe_read)
+    pub(crate) fn into_files(self) -> (File, File, OwnedHandle) {
+        (self.pipe_write, self.pipe_read, self.runner_process)
     }
 }
 
@@ -447,14 +474,16 @@ pub(crate) fn spawn_runner_transport(
     if let Some(err) = spawn_error {
         return Err(RunnerLogonError { code: err }.into());
     }
-    // Keep the process pinned through the entire startup handshake. Pipes close
-    // automatically on every error, including failure to create the second pipe.
-    let _runner_process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
+    // Keep the process pinned through the transport lifetime so callers can
+    // confirm runner shutdown after payload completion. Pipes close automatically
+    // on every startup error, including failure to create the second pipe.
+    let runner_process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
     let _runner_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
     let expected_runner_pid = pi.dwProcessId;
     let mut transport = RunnerTransport {
         pipe_write,
         pipe_read,
+        runner_process,
     };
     let startup_result = (|| -> Result<()> {
         // An update can retarget the alias after setup. Check the selected image
@@ -472,6 +501,7 @@ pub(crate) fn spawn_runner_transport(
         unsafe {
             let _ = TerminateProcess(pi.hProcess, 1);
         }
+        let _ = stop_runner_process(&transport.runner_process);
         return Err(err);
     }
 
