@@ -8,15 +8,14 @@ decision-source boundary in `src/brain/` is implemented; broader **Core** and
 **Brain** layout remains proposed.
 
 Process access is enforced by registered Tools and TaskSession profiles. The
-Linux and macOS CLI also support Full Access direct-argv and `exec_command`
+Linux, macOS, and Windows CLI also support Full Access direct-argv and `exec_command`
 shell actions after trusted task confirmation. They run with the host user's
 environment, filesystem and network, without a Rejentt sandbox, workspace
 boundary or egress restriction. Direct argv remains literal; shell parsing is
 explicitly selected through the shell-command action. This shell action is
-synchronous and does not yet support PTY or resumable process sessions. Linux
-and macOS also support sandboxed general `exec_command` under read-only and
-workspace-write policies through Bubblewrap and Seatbelt respectively. Windows
-general filesystem/network sandboxing remains unavailable. See the
+synchronous and does not yet support PTY or resumable process sessions.
+Sandboxed general `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
+and the native Windows sandbox when its required setup is available. See the
 [process-execution safety record](docs/process-execution-safety.md) and
 [profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
 
@@ -32,13 +31,12 @@ Seatbelt. macOS does not provide the Linux-only Cargo sandbox and returns
 `ProcessOutcome::SandboxUnavailable` for that profile; MCP stdio remains
 available through its POSIX process-group and nonblocking-pipe implementation.
 
-Windows workspace operations remain unavailable: its workspace backend is a
-typed stub, `TaskSession::new_in_workspace` reports
-`TaskSessionWorkspaceErrorKind::PlatformUnavailable`, and MCP stdio returns
-`McpLifecycleError::PlatformUnavailable` before creating a child process. The
-Linux process sandbox and supervisor are not compiled there. Do not replace
-these outcomes with an unconfined implementation; native containment and
-process supervision require a separate reviewed port.
+Windows captures workspace directory identity for task binding and native
+sandboxed process execution. The descriptor-relative workspace file tools
+and MCP stdio still return typed unavailable outcomes on Windows. The native
+Windows sandbox has separate provisioning and teardown requirements from the
+Linux sandbox. See the [parity matrix](docs/codex-parity-matrix.md) for observed
+runner results and remaining coverage.
 
 The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native

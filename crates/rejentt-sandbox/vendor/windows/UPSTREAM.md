@@ -38,6 +38,11 @@ the deadline expires, preparation fails before protection removal and attempts
 to restore the original account flags. The 30-second deadline did not eliminate
 the teardown failures on disposable runners. See the parity matrix for run
 results.
+The capture adapter treats a cancellation monitor failure after the runner's
+startup acknowledgement as an unknown outcome of an already started
+command. It requests explicit process tree cleanup and waits for runner
+shutdown. The capture side closes both pipe endpoints before draining the
+runner so the endpoints cannot retain client state across teardown.
 The kernel null-device ACL path is corrected to the Windows device namespace
 syntax so its capability grant and authenticated cleanup can open the same
 object.

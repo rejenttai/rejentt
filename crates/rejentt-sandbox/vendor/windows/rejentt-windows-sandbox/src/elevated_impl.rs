@@ -148,6 +148,7 @@ mod windows_impl {
     use rejentt_absolute_path::AbsolutePathBuf;
     use std::fs::File;
     use std::io;
+    use std::os::windows::io::OwnedHandle;
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
@@ -161,21 +162,18 @@ mod windows_impl {
     /// The 50 ms park bounds cancellation latency without busy-waiting.
     fn spawn_cancel_writer(
         pipe_write: &File,
-        cancellation: Option<crate::WindowsSandboxCancellationToken>,
-    ) -> Result<Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>> {
-        let Some(cancellation) = cancellation else {
-            return Ok(None);
-        };
+        cancellation: crate::WindowsSandboxCancellationToken,
+    ) -> Result<(std::thread::JoinHandle<()>, Arc<AtomicBool>)> {
         let mut pipe_write = pipe_write.try_clone()?;
         let done = Arc::new(AtomicBool::new(false));
         let done_for_thread = Arc::clone(&done);
-        let handle = std::thread::spawn(move || {
+        let handle = std::thread::Builder::new().spawn(move || {
             while !done_for_thread.load(Ordering::SeqCst) {
                 if cancellation.is_cancelled() {
                     let _ = write_frame(
                         &mut pipe_write,
                         &FramedMessage {
-                            version: 1,
+                            version: crate::ipc_framed::IPC_PROTOCOL_VERSION,
                             message: Message::Terminate {
                                 payload: EmptyPayload::default(),
                             },
@@ -185,20 +183,17 @@ mod windows_impl {
                 }
                 std::thread::park_timeout(Duration::from_millis(50));
             }
-        });
-        Ok(Some((handle, done)))
+        })?;
+        Ok((handle, done))
     }
 
     /// Ask the already-started one-shot runner to terminate the complete Job Object and wait a
     /// bounded interval for its explicit empty-tree acknowledgement.
-    fn terminate_and_confirm_capture_tree(pipe_write: &File, pipe_read: &mut File) -> bool {
+    fn terminate_and_confirm_capture_tree(pipe_write: &mut File, pipe_read: &mut File) -> bool {
         use crate::ipc_framed::{EmptyPayload, FramedMessage, Message, read_frame, write_frame};
 
-        let Ok(mut writer) = pipe_write.try_clone() else {
-            return false;
-        };
         if write_frame(
-            &mut writer,
+            pipe_write,
             &FramedMessage {
                 version: crate::ipc_framed::IPC_PROTOCOL_VERSION,
                 message: Message::Terminate {
@@ -223,6 +218,23 @@ mod windows_impl {
                 },
                 _ => return false,
             }
+        }
+    }
+
+    fn stop_failed_capture(
+        mut pipe_write: File,
+        mut pipe_read: File,
+        runner_process: OwnedHandle,
+        error: anyhow::Error,
+    ) -> super::ElevatedSandboxCaptureError {
+        let process_tree_stopped =
+            terminate_and_confirm_capture_tree(&mut pipe_write, &mut pipe_read);
+        drop(pipe_write);
+        drop(pipe_read);
+        let runner_stopped = crate::runner_client::stop_runner_process(&runner_process).is_ok();
+        super::ElevatedSandboxCaptureError::OutcomeUnknown {
+            message: format!("{error:#}"),
+            cleanup_confirmed: process_tree_stopped && runner_stopped,
         }
     }
 
@@ -441,7 +453,19 @@ mod windows_impl {
                         .as_ref()
                         .is_some_and(crate::WindowsSandboxCancellationToken::is_cancelled)
             });
-            let cancel_writer = spawn_cancel_writer(&pipe_write, Some(cancellation_token))?;
+            let (cancel_handle, done) = match spawn_cancel_writer(&pipe_write, cancellation_token) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    // SpawnReady has already arrived. A supervisor failure here can
+                    // follow payload effects, so shut it down and preserve that uncertainty.
+                    return Err(stop_failed_capture(
+                        pipe_write,
+                        pipe_read,
+                        runner_process,
+                        error.context("start Windows sandbox cancellation monitoring"),
+                    ));
+                }
+            };
 
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -521,29 +545,24 @@ mod windows_impl {
                     }
                 }
             };
-            if let Some((cancel_handle, done)) = cancel_writer {
-                done.store(true, Ordering::SeqCst);
-                cancel_handle.thread().unpark();
-                let _ = cancel_handle.join();
-            }
+            done.store(true, Ordering::SeqCst);
+            cancel_handle.thread().unpark();
+            let _ = cancel_handle.join();
             let (exit_code, timed_out, process_tree_stopped) = match result {
-                Ok(result) => {
-                    drop(pipe_write);
-                    result
-                }
+                Ok(result) => result,
                 Err(error) => {
-                    let process_tree_stopped =
-                        terminate_and_confirm_capture_tree(&pipe_write, &mut pipe_read);
-                    drop(pipe_write);
-                    let runner_stopped =
-                        crate::runner_client::stop_runner_process(&runner_process).is_ok();
-                    return Err(super::ElevatedSandboxCaptureError::OutcomeUnknown {
-                        message: format!("{error:#}"),
-                        cleanup_confirmed: process_tree_stopped && runner_stopped,
-                    });
+                    return Err(stop_failed_capture(
+                        pipe_write,
+                        pipe_read,
+                        runner_process,
+                        error,
+                    ));
                 }
             };
+            drop(pipe_write);
+            drop(pipe_read);
             let runner_stopped = crate::runner_client::stop_runner_process(&runner_process).is_ok();
+            drop(runner_process);
 
             if exit_code == 0 {
                 log_success(&command, logs_base_dir);

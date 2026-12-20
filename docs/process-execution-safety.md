@@ -65,7 +65,15 @@ Requested requirements are distinct from `SandboxIsolationEvidence`, which remai
 
 ### Current unknowns
 
-The general sandboxed `exec_command` backend uses Bubblewrap on Linux and Seatbelt on macOS; Windows returns a typed unavailable result for filesystem/network sandboxing. The macOS launcher starts with an empty environment, a private per-run `HOME` and `TMPDIR`, and no broad shared temporary-directory grant. Strict native Linux Bubblewrap filesystem/network and macOS Seatbelt filesystem/network fixtures passed on implementation head `1aca2f3` in [full-platform run 50445321950](https://github.com/rejenttai/rejentt/actions/runs/50445321950). A Linux test in that run also reached public HTTPS under the explicitly selected `danger-full-access` sandbox mode. These results establish only the tested runner behavior, not complete Codex parity or race-free path identity. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Windows sandbox behavior remains unverified.
+General sandboxed `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
+and temporary sandbox identities, filesystem ACLs and network filters on
+Windows. The macOS launcher clears the inherited environment and supplies
+private per-run `HOME` and `TMPDIR` paths. The
+[native sandbox parity matrix](codex-parity-matrix.md) records the observed
+runner results, their exact revisions, and the outstanding coverage.
+Process output uses bounded per-run sequence identifiers through the opt-in
+TaskSession observer described in [`offline-cargo-profile.md`](offline-cargo-profile.md).
+Durable history and checkpoints exclude process output.
 
 ## C3 direct-argv update
 
@@ -198,7 +206,7 @@ The proposed default sandbox has no network access. A future profile requiring n
 
 Before starting any child, the host must establish all required isolation and resource controls for the selected platform: private filesystem view, workspace-only write access, non-privileged identity, process-tree containment, network policy, and hard resource ceilings. Verify setup results, not just the presence/version of a sandbox executable. If a required namespace, mount, policy, limit, or containment primitive is unavailable or cannot be verified, return `sandbox_unavailable`/`sandbox_setup_failed` and start no child. Never fall back to direct `Command::spawn`, a shell, a weaker profile, or “best effort” confinement.
 
-For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. Sandboxed general shell execution and macOS/Windows sandbox equivalents remain unimplemented; Linux architectures outside the fixed profile fail closed.
+For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. Linux architectures outside this fixed profile fail closed. General sandboxed execution uses a separate policy within the same process boundary.
 
 ## Bounds, output, lifecycle, and outcomes
 
@@ -347,13 +355,11 @@ sibling-temp read denial and parent-environment exclusion. No Host security
 settings were changed and no automatic unconfined fallback is provided when a
 sandboxed request is unavailable.
 
-This adaptation is not yet Codex unified-exec parity: custom filesystem roots and
-the complete path-alias policy, bundled Bubblewrap, native Windows filesystem/
-network sandboxing, rules/scoped grants, PTY, `write_stdin`, yield/resume,
-background process sessions, managed-proxy behavior and direct Codex differential
-tests remain open. Linux and macOS native boundary evidence exists for the tested
-runner configurations; equivalent Windows evidence does not. The App Server is
-still initialization-only.
+The [parity matrix](codex-parity-matrix.md) tracks the remaining path policy,
+scoped permission, interactive PTY, `write_stdin`, yield and background session
+coverage. It also distinguishes native runner evidence from comparisons
+against the pinned Codex source. The App Server exposes an initialization
+handshake only.
 
 ## Disposable bounded-workspace update
 
