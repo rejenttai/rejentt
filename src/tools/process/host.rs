@@ -42,9 +42,6 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-pub(crate) const MAX_HOST_EXEC_ARGUMENTS: usize = 32;
-pub(crate) const MAX_HOST_EXEC_ARGUMENT_BYTES: usize = 1_024;
-pub(crate) const MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES: usize = 4_096;
 pub(crate) const MAX_HOST_EXEC_TEXT_BYTES: usize = 4_096;
 
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -89,18 +86,11 @@ impl HostProcessRequest {
         {
             return Err("executable must be a nonempty bounded string without control characters");
         }
-        if arguments.len() > MAX_HOST_EXEC_ARGUMENTS
-            || arguments.iter().any(|argument| {
-                argument.len() > MAX_HOST_EXEC_ARGUMENT_BYTES
-                    || argument.chars().any(char::is_control)
-            })
-            || arguments
-                .iter()
-                .map(String::len)
-                .try_fold(0_usize, usize::checked_add)
-                .is_none_or(|bytes| bytes > MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES)
+        if arguments
+            .iter()
+            .any(|argument| argument.chars().any(char::is_control))
         {
-            return Err("argv exceeds the host process argument limits");
+            return Err("argv must not contain control characters");
         }
         if working_directory.trim().is_empty()
             || working_directory.len() > MAX_HOST_EXEC_TEXT_BYTES
@@ -165,18 +155,8 @@ impl HostProcessRequest {
         {
             return Err("executable must be a nonempty bounded string without control characters");
         }
-        if executable.contains('\0')
-            || arguments.len() > MAX_HOST_EXEC_ARGUMENTS
-            || arguments.iter().any(|argument| {
-                argument.contains('\0') || argument.len() > MAX_HOST_EXEC_ARGUMENT_BYTES
-            })
-            || arguments
-                .iter()
-                .map(String::len)
-                .try_fold(0_usize, usize::checked_add)
-                .is_none_or(|bytes| bytes > MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES)
-        {
-            return Err("argv exceeds the host process argument limits");
+        if executable.contains('\0') || arguments.iter().any(|argument| argument.contains('\0')) {
+            return Err("argv and executable must not contain NUL bytes");
         }
         let working_directory =
             working_directory.filter(|working_directory| !working_directory.is_empty());
@@ -2254,10 +2234,7 @@ fn host_result_for_profile(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        host_result, HostProcessRequest, HostResultDetails, MAX_HOST_EXEC_ARGUMENTS,
-        MAX_HOST_EXEC_ARGUMENT_BYTES,
-    };
+    use super::{host_result, HostProcessRequest, HostResultDetails};
     use crate::contracts::process_execution::ProcessOutcome;
 
     #[cfg(target_os = "linux")]
@@ -3561,20 +3538,19 @@ mod tests {
     }
 
     #[test]
-    fn host_request_rejects_control_characters_and_oversized_argv() {
+    fn host_request_rejects_control_characters_and_accepts_native_scale_argv() {
         assert!(HostProcessRequest::new("echo\n".into(), vec![], "/tmp".into()).is_err());
-        assert!(HostProcessRequest::new(
-            "echo".into(),
-            vec!["x".repeat(MAX_HOST_EXEC_ARGUMENT_BYTES + 1)],
-            "/tmp".into(),
-        )
-        .is_err());
-        assert!(HostProcessRequest::new(
-            "echo".into(),
-            vec![String::new(); MAX_HOST_EXEC_ARGUMENTS + 1],
-            "/tmp".into(),
-        )
-        .is_err());
+        let arguments = (0..33)
+            .map(|index| {
+                if index == 0 {
+                    "x".repeat(2_048)
+                } else {
+                    format!("arg-{index}")
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(HostProcessRequest::new("echo".into(), arguments.clone(), "/tmp".into()).is_ok());
+        assert!(HostProcessRequest::new_direct_argv("echo".into(), arguments, None).is_ok());
     }
 
     #[cfg(target_os = "linux")]

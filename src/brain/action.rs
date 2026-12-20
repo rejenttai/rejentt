@@ -530,6 +530,23 @@ mod full_access_exec_command_contract_tests {
     }
 
     #[test]
+    fn exec_command_accepts_native_scale_direct_argv() {
+        let mut argv = (0..33)
+            .map(|index| json!(format!("arg-{index}")))
+            .collect::<Vec<_>>();
+        argv[0] = json!("x".repeat(2_048));
+        let action = action_from_call(
+            "exec_command",
+            &json!({"executable":"printf", "argv":argv}),
+            &AdvertisedToolNames::all_builtins(),
+        );
+        assert!(
+            action.is_ok(),
+            "Codex-compatible direct argv was rejected: {action:?}"
+        );
+    }
+
+    #[test]
     fn exec_command_rejects_missing_or_mixed_invocation_forms() {
         for arguments in [
             json!({}),

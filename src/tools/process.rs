@@ -20,11 +20,9 @@ mod tests;
 // Keep the historical module paths available to internal callers.
 pub(crate) use self::host::run_sandboxed_exec_command_observed;
 pub use self::host::HostProcessRequest;
+pub(crate) use self::host::MAX_HOST_EXEC_TEXT_BYTES;
 #[allow(dead_code, unused_imports)]
 pub(crate) use self::host::{run as run_host_process, run_observed as run_host_process_observed};
-pub(crate) use self::host::{
-    MAX_HOST_EXEC_ARGUMENTS, MAX_HOST_EXEC_ARGUMENT_BYTES, MAX_HOST_EXEC_TEXT_BYTES,
-};
 #[allow(unused_imports)]
 pub use self::outcome::{ProcessOutcome, ProcessResource};
 pub(crate) use self::policy::{validate_test_filter, ProcessPolicyFacts, MAX_TEST_FILTER_BYTES};

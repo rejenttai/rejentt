@@ -193,13 +193,9 @@ pub(crate) fn action_from_call(
                 )
             } else {
                 let executable = string_argument(arguments, "executable")?.to_owned();
-                let argv = arguments
-                    .get("argv")
-                    .and_then(Value::as_array)
-                    .filter(|argv| argv.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENTS)
-                    .ok_or(ModelError::InvalidArguments(
-                        "argv must be an array within the host process argument limit",
-                    ))?;
+                let argv = arguments.get("argv").and_then(Value::as_array).ok_or(
+                    ModelError::InvalidArguments("argv must be an array of strings"),
+                )?;
                 let argv = argv
                     .iter()
                     .map(|argument| {

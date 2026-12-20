@@ -67,7 +67,7 @@ impl EffectClass {
                 "bounded sandboxed direct-argv execution with one exact hostname and TCP port through a host-managed CONNECT route; direct egress and other destinations are denied"
             }
             Self::ExecCommand => {
-                "shell command routed through the task's selected sandbox, network, approval, resource, and cancellation policies"
+                "shell command or literal direct argv routed through the task's selected sandbox, network, approval, resource, and cancellation policies"
             }
         }
     }
@@ -93,6 +93,7 @@ impl AuthorizationPrerequisite {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ArgumentSchema {
     String,
+    StringArray,
     NonEmptyString,
     BoundedString {
         max_length: usize,
@@ -118,6 +119,7 @@ impl ArgumentSchema {
     fn as_json(self) -> Value {
         match self {
             Self::String => json!({"type":"string"}),
+            Self::StringArray => json!({"type":"array","items":{"type":"string"}}),
             Self::NonEmptyString => json!({"type":"string","minLength":1}),
             Self::BoundedString { max_length } => {
                 json!({"type":"string","minLength":1,"maxLength":max_length})
@@ -240,6 +242,14 @@ const fn optional_string(name: &'static str) -> ArgumentDefinition {
     }
 }
 
+const fn optional_string_array(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::StringArray,
+        required: false,
+    }
+}
+
 const fn bounded_string(name: &'static str, max_length: usize) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -278,23 +288,6 @@ const fn optional_bounded_string(name: &'static str, max_length: usize) -> Argum
     ArgumentDefinition {
         name,
         schema: ArgumentSchema::BoundedString { max_length },
-        required: false,
-    }
-}
-
-const fn optional_bounded_string_array(
-    name: &'static str,
-    max_items: usize,
-    max_item_length: usize,
-) -> ArgumentDefinition {
-    ArgumentDefinition {
-        name,
-        schema: ArgumentSchema::BoundedStringArray {
-            min_items: 0,
-            max_items,
-            min_item_length: 0,
-            max_item_length,
-        },
         required: false,
     }
 }
@@ -475,11 +468,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         arguments: &[
             optional_string("cmd"),
             optional_bounded_string("executable", crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES),
-            optional_bounded_string_array(
-                "argv",
-                crate::tools::process::MAX_HOST_EXEC_ARGUMENTS,
-                crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES,
-            ),
+            optional_string_array("argv"),
             optional_string("shell"),
             optional_boolean("login"),
             optional_string("workdir"),
@@ -626,6 +615,18 @@ mod tests {
             effect_class_for("offline_read_only_exec"),
             Some(EffectClass::SandboxedOfflineReadOnlyExec)
         );
+    }
+
+    #[test]
+    fn exec_command_schema_does_not_add_fixed_direct_argv_caps() {
+        let operation = workspace_operations()
+            .iter()
+            .find(|operation| operation.name() == "exec_command")
+            .expect("exec_command is registered");
+        let argv = operation.parameters()["properties"]["argv"].clone();
+        assert_eq!(argv["type"], "array");
+        assert!(argv.get("maxItems").is_none());
+        assert!(argv["items"].get("maxLength").is_none());
     }
 
     #[test]
