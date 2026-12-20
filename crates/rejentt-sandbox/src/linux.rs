@@ -167,6 +167,8 @@ mod internal_outcome_tests {
     use std::sync::Arc;
     use uuid::Uuid;
 
+    static RUN_WITH_CONTAINMENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cancellation_after_probe_resolves_before_any_child_launch() {
         let path = std::env::temp_dir().join(format!("rejentt-sandbox-cancel-{}", Uuid::new_v4()));
@@ -188,6 +190,7 @@ mod internal_outcome_tests {
 
     #[test]
     fn missing_containment_never_launches_workspace_code() {
+        let _serial = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
         let workspace =
             std::env::temp_dir().join(format!("rejentt-sandbox-uncontained-{}", Uuid::new_v4()));
         std::fs::create_dir(&workspace).unwrap();
@@ -228,6 +231,7 @@ mod internal_outcome_tests {
 
     #[test]
     fn requested_landlock_remains_unknown_when_containment_is_not_reached() {
+        let _serial = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
         let request = SandboxRunRequest::new(
             Uuid::new_v4(),
             None,
@@ -251,6 +255,7 @@ mod internal_outcome_tests {
 
     #[test]
     fn busy_supervisor_keeps_the_unlaunched_result_shape() {
+        let _serial = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
         let workspace =
             std::env::temp_dir().join(format!("rejentt-sandbox-busy-{}", Uuid::new_v4()));
         std::fs::create_dir(&workspace).unwrap();
