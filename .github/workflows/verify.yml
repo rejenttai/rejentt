@@ -475,10 +475,16 @@ jobs:
           git -C "$reference" checkout --detach FETCH_HEAD
           test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
           cd "$reference/codex-rs"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo build --locked -p codex-cli --bin codex
-          test -x "$RUNNER_TEMP/codex-native-target/debug/codex"
-          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$RUNNER_TEMP/codex-native-target/debug/codex" >> "$GITHUB_ENV"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
+          export CARGO_PROFILE_DEV_DEBUG=0
+          cargo build --locked -p codex-cli --bin codex
+          test -x "$CARGO_TARGET_DIR/debug/codex"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo build --locked -p codex-bwrap --bin bwrap
+            install -D -m 0755 "$CARGO_TARGET_DIR/debug/bwrap" "$CARGO_TARGET_DIR/debug/codex-resources/bwrap"
+            "$CARGO_TARGET_DIR/debug/codex-resources/bwrap" --version
+          fi
+          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/debug/codex" >> "$GITHUB_ENV"
           printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
