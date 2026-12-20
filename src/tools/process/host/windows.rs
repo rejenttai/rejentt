@@ -1300,7 +1300,7 @@ mod tests {
     #[test]
     #[ignore = "requires native Windows sandbox provisioning and explicit runner authorization"]
     fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
-        use super::native_logon_trace::trace_sandbox_logons;
+        use super::native_logon_trace::{trace_sandbox_logons, wait_for_sandbox_logons_to_clear};
         use crate::tools::capture_workspace_root_at;
         use crate::tools::permission_policy::{
             NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
@@ -1365,6 +1365,10 @@ mod tests {
                 .map_err(|_| "network listener panicked".to_owned())
         }
 
+        fn assert_no_sandbox_logons(stage: &str) -> Result<(), String> {
+            wait_for_sandbox_logons_to_clear(stage, Duration::from_secs(2))
+        }
+
         let temporary = tempfile::tempdir().expect("native Windows sandbox fixture");
         let test_root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
             .map(std::path::PathBuf::from)
@@ -1417,11 +1421,14 @@ mod tests {
                     .any(|message| message == "removed null-device capability ACL"),
                 "first emergency cleanup left a null-device capability ACL behind: {retry_report:?}"
             );
+            wait_for_sandbox_logons_to_clear("after emergency cleanup", Duration::from_secs(2))
+                .expect("emergency cleanup must release all sandbox LSA logon sessions");
             std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
             return;
         }
 
         let cases = (|| -> Result<(), String> {
+            assert_no_sandbox_logons("before native sandbox launch")?;
             let workspace_path = test_root.join("workspace");
             std::fs::create_dir_all(&workspace_path).map_err(|error| error.to_string())?;
             std::fs::write(workspace_path.join("readable.txt"), b"readable")
@@ -1450,6 +1457,7 @@ mod tests {
                 &mut observer,
             );
             trace_sandbox_logons("after read-only read");
+            assert_no_sandbox_logons("after read-only read")?;
             if read_result.outcome != ProcessOutcome::Exited(0)
                 || !read_result.stdout.contains("readable")
                 || !read_result
@@ -1480,6 +1488,7 @@ mod tests {
                 &mut observer,
             );
             trace_sandbox_logons("after read-only denied write");
+            assert_no_sandbox_logons("after read-only denied write")?;
             if denied_result.outcome != ProcessOutcome::Exited(1) || output_path.exists() {
                 return Err(format!(
                     "read-only denied effect was not enforced: {denied_result:?}"
@@ -1498,6 +1507,7 @@ mod tests {
                 &mut observer,
             );
             trace_sandbox_logons("after workspace write");
+            assert_no_sandbox_logons("after workspace write")?;
             let written_effect = std::fs::read(&output_path).ok();
             if allowed_write.outcome != ProcessOutcome::Exited(0)
                 || written_effect.as_deref() != Some(b"denied\r\n")
@@ -1524,6 +1534,7 @@ mod tests {
                 &mut observer,
             );
             trace_sandbox_logons("after ConPTY output");
+            assert_no_sandbox_logons("after ConPTY output")?;
             if !terminal.succeeded() || !terminal.stdout.contains("native-windows-pty") {
                 return Err(format!(
                     "native Windows sandbox ConPTY probe failed: {terminal:?}"
@@ -1572,6 +1583,7 @@ mod tests {
             );
             let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
             trace_sandbox_logons("after restricted network");
+            assert_no_sandbox_logons("after restricted network")?;
             if restricted.outcome != ProcessOutcome::Exited(1)
                 || accepted
                 || !restricted.stdout.contains("RejenttSandboxOff")
@@ -1611,6 +1623,7 @@ mod tests {
             );
             let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
             trace_sandbox_logons("after enabled network");
+            assert_no_sandbox_logons("after enabled network")?;
             if enabled.outcome != ProcessOutcome::Exited(0)
                 || !accepted
                 || !enabled.stdout.contains("RejenttSandboxOnline")
@@ -1636,6 +1649,7 @@ mod tests {
                 &mut observer,
             );
             trace_sandbox_logons("after timeout");
+            assert_no_sandbox_logons("after timeout")?;
             if timeout.outcome != ProcessOutcome::TimedOut || !timeout.cleanup_confirmed {
                 return Err(format!(
                     "timed Windows sandbox command did not terminate and confirm cleanup: {timeout:?}"
@@ -1670,6 +1684,7 @@ mod tests {
                 &mut cancel_after_start,
             );
             trace_sandbox_logons("after cancellation");
+            assert_no_sandbox_logons("after cancellation")?;
             if cancelled_result.outcome != ProcessOutcome::Cancelled
                 || !cancelled_result.cleanup_confirmed
             {
@@ -1680,6 +1695,7 @@ mod tests {
 
             super::native_crash_probe::verify_controller_crash(&test_root)?;
             trace_sandbox_logons("after controller crash");
+            assert_no_sandbox_logons("after controller crash recovery")?;
 
             let output_request = HostProcessRequest::new(
                 "cmd.exe".into(),
@@ -1706,6 +1722,7 @@ mod tests {
                 &mut observer,
             );
             trace_sandbox_logons("after bounded output");
+            assert_no_sandbox_logons("after bounded output")?;
             if output_limited.outcome != ProcessOutcome::Exited(0)
                 || !output_limited.truncated
                 || output_limited.output_bytes > 4096

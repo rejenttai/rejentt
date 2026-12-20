@@ -20,13 +20,22 @@ pub(super) fn run_with_containment(
     contained: bool,
     observer: &mut dyn ProcessOutputObserver,
 ) -> SandboxRunResult {
+    run_with_containment_and_lock_acquirer(request, contained, observer, try_active_lock)
+}
+
+fn run_with_containment_and_lock_acquirer(
+    request: SandboxRunRequest,
+    contained: bool,
+    observer: &mut dyn ProcessOutputObserver,
+    acquire_active_lock: impl FnOnce() -> Result<std::sync::MutexGuard<'static, ()>, ActiveLockError>,
+) -> SandboxRunResult {
     let run_id = request.run_id;
     if is_cleanup_uncertain() {
         let mut result = SandboxRunResult::empty(run_id, SandboxOutcome::SandboxUnavailable, 0);
         hold_for_recovery(&mut result, "previous process cleanup is unconfirmed");
         return result;
     }
-    let guard = match try_active_lock() {
+    let guard = match acquire_active_lock() {
         Ok(guard) => guard,
         Err(ActiveLockError::Busy) => {
             return SandboxRunResult::empty(run_id, SandboxOutcome::Denied, 0);
@@ -52,6 +61,16 @@ pub(super) fn run_with_containment(
         Err(result) => return *result,
     };
     active.run(observer)
+}
+
+#[cfg(test)]
+pub(super) fn run_with_containment_for_test_lock_result(
+    request: SandboxRunRequest,
+    contained: bool,
+    observer: &mut dyn ProcessOutputObserver,
+    lock_result: Result<std::sync::MutexGuard<'static, ()>, ActiveLockError>,
+) -> SandboxRunResult {
+    run_with_containment_and_lock_acquirer(request, contained, observer, || lock_result)
 }
 
 struct PreparedRun {

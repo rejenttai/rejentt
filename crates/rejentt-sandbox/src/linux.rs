@@ -64,11 +64,6 @@ impl SandboxExecutionBackend for Backend {
     }
 }
 
-#[cfg(test)]
-fn run_without_containment(request: SandboxRunRequest) -> SandboxRunResult {
-    run_with_containment(request, false, &mut crate::DiscardProcessOutputObserver)
-}
-
 fn confirm_setup(
     evidence: &mut SandboxIsolationEvidence,
     readiness_output: io::Result<String>,
@@ -158,9 +153,8 @@ pub(super) fn landlock_runner_command_args(
 
 #[cfg(test)]
 mod internal_outcome_tests {
-    use super::{
-        record_event, resolve_outcome, run_without_containment, SandboxRunRequest, StopReason,
-    };
+    use super::recovery::ActiveLockError;
+    use super::{record_event, resolve_outcome, SandboxRunRequest, StopReason};
     use crate::{RunLimits, SandboxOutcome, SandboxResource, SpawnGateError};
     use std::fs::File;
     use std::sync::atomic::AtomicBool;
@@ -190,7 +184,7 @@ mod internal_outcome_tests {
 
     #[test]
     fn missing_containment_never_launches_workspace_code() {
-        let _serial = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
+        let test_lock = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
         let workspace =
             std::env::temp_dir().join(format!("rejentt-sandbox-uncontained-{}", Uuid::new_v4()));
         std::fs::create_dir(&workspace).unwrap();
@@ -222,7 +216,12 @@ mod internal_outcome_tests {
         .with_spawn_gate(Box::new(|command, spawn| {
             spawn(command).map_err(SpawnGateError::Spawn)
         }));
-        let result = run_without_containment(request);
+        let result = super::contained_run::run_with_containment_for_test_lock_result(
+            request,
+            false,
+            &mut crate::DiscardProcessOutputObserver,
+            Ok(test_lock),
+        );
         assert_eq!(result.outcome, SandboxOutcome::SandboxUnavailable);
         assert!(result.cleanup_confirmed);
         assert!(!marker.exists(), "no workspace code may launch");
@@ -231,7 +230,7 @@ mod internal_outcome_tests {
 
     #[test]
     fn requested_landlock_remains_unknown_when_containment_is_not_reached() {
-        let _serial = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
+        let test_lock = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
         let request = SandboxRunRequest::new(
             Uuid::new_v4(),
             None,
@@ -244,7 +243,12 @@ mod internal_outcome_tests {
             spawn(command).map_err(SpawnGateError::Spawn)
         }));
 
-        let result = run_without_containment(request);
+        let result = super::contained_run::run_with_containment_for_test_lock_result(
+            request,
+            false,
+            &mut crate::DiscardProcessOutputObserver,
+            Ok(test_lock),
+        );
         assert_eq!(result.outcome, SandboxOutcome::SandboxUnavailable);
         let evidence = result.sandbox_evidence.expect("Landlock evidence");
         assert!(evidence.controls().iter().any(|record| {
@@ -255,7 +259,6 @@ mod internal_outcome_tests {
 
     #[test]
     fn busy_supervisor_keeps_the_unlaunched_result_shape() {
-        let _serial = RUN_WITH_CONTAINMENT_TEST_LOCK.lock().unwrap();
         let workspace =
             std::env::temp_dir().join(format!("rejentt-sandbox-busy-{}", Uuid::new_v4()));
         std::fs::create_dir(&workspace).unwrap();
@@ -275,10 +278,12 @@ mod internal_outcome_tests {
             spawn(command).map_err(SpawnGateError::Spawn)
         }));
 
-        let result = {
-            let _guard = super::recovery::try_active_lock().unwrap();
-            super::run_with_containment(request, true, &mut crate::DiscardProcessOutputObserver)
-        };
+        let result = super::contained_run::run_with_containment_for_test_lock_result(
+            request,
+            true,
+            &mut crate::DiscardProcessOutputObserver,
+            Err(ActiveLockError::Busy),
+        );
 
         assert_eq!(result.outcome, SandboxOutcome::Denied);
         assert_eq!(result.output_limit, 0);

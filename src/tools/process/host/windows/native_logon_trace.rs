@@ -3,10 +3,11 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::ptr::NonNull;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Foundation::{LUID, STATUS_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NO_SUCH_LOGON_SESSION, HANDLE, INVALID_HANDLE_VALUE, LUID, STATUS_SUCCESS,
+};
 use windows_sys::Win32::Security::Authentication::Identity::{
-    LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData,
+    LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData, LsaNtStatusToWinError,
     SECURITY_LOGON_SESSION_DATA,
 };
 use windows_sys::Win32::Security::{
@@ -81,6 +82,97 @@ fn sid_hex(pointer: *mut c_void) -> Option<String> {
     // SAFETY: GetLengthSid reports the byte extent of the valid SID in the result buffer.
     let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) };
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Return live logon sessions owned by the disposable sandbox accounts.
+///
+/// This query is intentionally separate from the diagnostic trace below so native tests can
+/// assert that cancellation and crash recovery release every LSA session, not only every process.
+pub(super) fn sandbox_logon_sessions() -> Result<Vec<String>, String> {
+    let mut count = 0;
+    let mut ids = null_mut();
+    // SAFETY: Both out parameters are valid and the returned allocation is owned below.
+    let status = unsafe { LsaEnumerateLogonSessions(&mut count, &mut ids) };
+    if status != STATUS_SUCCESS {
+        return Err(format!(
+            "LSA logon-session enumeration failed ({status:#x})"
+        ));
+    }
+    let ids = LsaBuffer::<LUID>(ids);
+    if count > 0 && ids.0.is_null() {
+        return Err("LSA returned a null logon-session list".into());
+    }
+
+    let mut sessions = Vec::new();
+    if count > 0 {
+        // SAFETY: On success, LSA returns an array of count logon IDs.
+        for id in unsafe { std::slice::from_raw_parts(ids.0, count as usize) } {
+            // LocalSystem uses this reserved logon ID and has no ordinary session record.
+            if id.HighPart == 0 && id.LowPart == 0x3e7 {
+                continue;
+            }
+            let mut session = null_mut();
+            // SAFETY: The logon ID and the output pointer are valid during the call.
+            let status = unsafe { LsaGetLogonSessionData(id, &mut session) };
+            if status != STATUS_SUCCESS {
+                if unsafe { LsaNtStatusToWinError(status) } == ERROR_NO_SUCH_LOGON_SESSION {
+                    continue;
+                }
+                return Err(format!(
+                    "LSA logon-session query failed for {:08x}:{:08x} ({status:#x})",
+                    id.HighPart, id.LowPart
+                ));
+            }
+            let Some(session_pointer) = NonNull::new(session.cast::<SECURITY_LOGON_SESSION_DATA>())
+            else {
+                return Err(format!(
+                    "LSA returned no data for logon {:08x}:{:08x}",
+                    id.HighPart, id.LowPart
+                ));
+            };
+            let _session_buffer = LsaBuffer(session_pointer.as_ptr());
+            // SAFETY: LSA returned this non-null record on success; its owner above
+            // keeps the allocation live through every field access in this iteration.
+            let data = unsafe { session_pointer.as_ref() };
+            let name = data.UserName;
+            if name.Buffer.is_null() || name.Length == 0 || name.Length % 2 != 0 {
+                continue;
+            }
+            // SAFETY: The name is part of the live LSA record and Length is in bytes.
+            let name =
+                unsafe { std::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2) };
+            if let Some(account) = ["RejenttSandboxOff", "RejenttSandboxOnline"]
+                .into_iter()
+                .find(|account| account.encode_utf16().eq(name.iter().copied()))
+            {
+                sessions.push(format!(
+                    "{account} {:08x}:{:08x} type={} session={}",
+                    id.HighPart, id.LowPart, data.LogonType, data.Session
+                ));
+            }
+        }
+    }
+    sessions.sort_unstable();
+    Ok(sessions)
+}
+
+pub(super) fn wait_for_sandbox_logons_to_clear(
+    stage: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let sessions = sandbox_logon_sessions()?;
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "sandbox LSA logon sessions remained {stage}: {sessions:?}"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 pub(super) fn trace_sandbox_logons(stage: &str) {
