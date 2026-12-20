@@ -5,7 +5,7 @@ use crate::Shell;
 use opentui::prelude::*;
 use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiApprovalMode,
-    TuiGranularApprovals, TuiReasoning, TuiSandboxScope, TuiWorkMode,
+    TuiGranularApprovals, TuiNetworkScope, TuiReasoning, TuiSandboxScope, TuiWorkMode,
 };
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
@@ -197,10 +197,11 @@ pub(crate) enum Command {
     Reasoning,
     Permissions,
     Sandbox,
+    Network,
 }
 
 impl Command {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
@@ -208,6 +209,7 @@ impl Command {
         Self::Reasoning,
         Self::Permissions,
         Self::Sandbox,
+        Self::Network,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -218,6 +220,7 @@ impl Command {
             Self::Reasoning => "/reasoning",
             Self::Permissions => "/permissions",
             Self::Sandbox => "/sandbox",
+            Self::Network => "/network",
             Self::Settings => "/settings",
         }
     }
@@ -230,6 +233,7 @@ impl Command {
             Self::Reasoning => "Reasoning",
             Self::Permissions => "Permissions",
             Self::Sandbox => "Sandbox",
+            Self::Network => "Network",
             Self::Settings => "Open settings",
         }
     }
@@ -261,6 +265,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Reasoning,
             Command::Permissions,
             Command::Sandbox,
+            Command::Network,
         ]
     };
     order
@@ -283,6 +288,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
                     Command::Reasoning => "Choose model reasoning",
                     Command::Permissions => "Choose approval policy",
                     Command::Sandbox => "Choose sandbox scope",
+                    Command::Network => "Choose network access",
                     Command::Settings => "Choose follow-up behavior",
                 }
             }
@@ -324,6 +330,7 @@ enum Target {
     Reasoning(TuiReasoning),
     ApprovalMode(TuiApprovalMode),
     SandboxScope(TuiSandboxScope),
+    NetworkScope(TuiNetworkScope),
 }
 
 #[derive(Clone)]
@@ -344,6 +351,7 @@ impl Row {
             Target::Command(Command::Reasoning) => "See model-supported reasoning.",
             Target::Command(Command::Permissions) => "Choose an approval policy.",
             Target::Command(Command::Sandbox) => "Choose the sandbox scope.",
+            Target::Command(Command::Network) => "Choose the network policy.",
             Target::Connect => "Find a provider to connect.",
             Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
@@ -373,6 +381,15 @@ impl Row {
             }
             Target::SandboxScope(TuiSandboxScope::ExternalSandbox) => {
                 "Use caller-enforced outer sandbox; Rejentt does not verify it."
+            }
+            Target::NetworkScope(TuiNetworkScope::Default) => {
+                "Use the default network policy for the selected sandbox scope."
+            }
+            Target::NetworkScope(TuiNetworkScope::Restricted) => {
+                "Restrict network access; unavailable in Danger Full Access."
+            }
+            Target::NetworkScope(TuiNetworkScope::Enabled) => {
+                "Allow network access through the selected sandbox policy."
             }
             Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
             Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
@@ -870,6 +887,7 @@ pub(crate) enum MenuAction {
     SetReasoning(TuiReasoning),
     SetApprovalMode(TuiApprovalMode),
     SetSandboxScope(TuiSandboxScope),
+    SetNetworkScope(TuiNetworkScope),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -883,6 +901,7 @@ enum BrowseView {
     Reasoning,
     Permissions,
     Sandbox,
+    Network,
 }
 
 impl BrowseView {
@@ -897,6 +916,7 @@ impl BrowseView {
             Self::Reasoning => "Search reasoning options",
             Self::Permissions => "Search permissions",
             Self::Sandbox => "Search sandbox scopes",
+            Self::Network => "Search network policies",
         }
     }
 }
@@ -931,6 +951,7 @@ pub(crate) struct ProviderMenu {
     work_mode: TuiWorkMode,
     build_approval: TuiApprovalMode,
     build_sandbox: TuiSandboxScope,
+    build_network: TuiNetworkScope,
     full_access_available: bool,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
@@ -1057,6 +1078,7 @@ impl ProviderMenu {
             work_mode: TuiWorkMode::Plan,
             build_approval: TuiApprovalMode::OnRequest,
             build_sandbox: TuiSandboxScope::Workspace,
+            build_network: TuiNetworkScope::Default,
             full_access_available: false,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
@@ -1285,6 +1307,7 @@ impl ProviderMenu {
             Command::Mode => self.open_mode(app),
             Command::Permissions => self.open_permissions(app),
             Command::Sandbox => self.open_sandbox(app),
+            Command::Network => self.open_network(app),
             Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
@@ -1305,6 +1328,10 @@ impl ProviderMenu {
 
     pub(crate) fn set_build_sandbox(&mut self, sandbox: TuiSandboxScope) {
         self.build_sandbox = sandbox;
+    }
+
+    pub(crate) fn set_build_network(&mut self, network: TuiNetworkScope) {
+        self.build_network = network;
     }
 
     pub(crate) fn set_full_access_available(&mut self, available: bool) {
@@ -1453,6 +1480,45 @@ impl ProviderMenu {
         let mut browser = self.browser.borrow_mut();
         if let Some(chosen) = browser.matches.iter().position(|&index| {
             browser.rows[index].target == Target::SandboxScope(self.build_sandbox)
+        }) {
+            browser.select(app, &self.list, chosen);
+        }
+    }
+
+    fn open_network(&mut self, app: &App) {
+        let choices = [
+            TuiNetworkScope::Default,
+            TuiNetworkScope::Restricted,
+            TuiNetworkScope::Enabled,
+        ];
+        let rows = choices
+            .into_iter()
+            .filter(|scope| {
+                *scope != TuiNetworkScope::Restricted
+                    || self.build_sandbox != TuiSandboxScope::DangerFullAccess
+            })
+            .map(|scope| Row {
+                label: if scope == self.build_network {
+                    format!("✓ {}", scope.label())
+                } else {
+                    scope.label().into()
+                },
+                description: match scope {
+                    TuiNetworkScope::Default => {
+                        "Use the network default for the selected sandbox scope"
+                    }
+                    TuiNetworkScope::Restricted => "Deny network access in the selected sandbox",
+                    TuiNetworkScope::Enabled => "Allow network access through the selected policy",
+                }
+                .into(),
+                category: "Network".into(),
+                target: Target::NetworkScope(scope),
+            })
+            .collect();
+        self.show_rows(app, BrowseView::Network, rows);
+        let mut browser = self.browser.borrow_mut();
+        if let Some(chosen) = browser.matches.iter().position(|&index| {
+            browser.rows[index].target == Target::NetworkScope(self.build_network)
         }) {
             browser.select(app, &self.list, chosen);
         }
@@ -1863,6 +1929,14 @@ impl ProviderMenu {
                                     && full_notice_fits(app.size().0, app.size().1)))
                         {
                             return MenuAction::SetSandboxScope(scope);
+                        }
+                    }
+                    Some(Target::NetworkScope(scope)) => {
+                        if !(self.busy
+                            || scope == TuiNetworkScope::Restricted
+                                && self.build_sandbox == TuiSandboxScope::DangerFullAccess)
+                        {
+                            return MenuAction::SetNetworkScope(scope);
                         }
                     }
                     Some(Target::WorkMode(mode)) => {
@@ -2352,7 +2426,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 7);
+        assert_eq!(menu.browser.borrow().rows.len(), 8);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -2362,7 +2436,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 7);
+        assert_eq!(menu.browser.borrow().rows.len(), 8);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -2508,6 +2582,38 @@ mod tests {
             MenuAction::SetSandboxScope(TuiSandboxScope::DangerFullAccess)
         ));
         assert_eq!(menu.build_approval, TuiApprovalMode::OnRequest);
+    }
+
+    #[test]
+    fn network_picker_is_independent_and_hides_unenforceable_full_access_restriction() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert_eq!(Command::parse("/network"), Some(Command::Network));
+
+        menu.open_network(&app);
+        let browser = menu.browser.borrow();
+        assert!(browser.rows.iter().any(|row| {
+            row.target == Target::NetworkScope(TuiNetworkScope::Restricted)
+        }));
+        assert_eq!(
+            browser.selected_target,
+            Some(Target::NetworkScope(TuiNetworkScope::Default))
+        );
+        drop(browser);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetNetworkScope(TuiNetworkScope::Default)
+        ));
+
+        menu.set_build_sandbox(TuiSandboxScope::DangerFullAccess);
+        menu.open_network(&app);
+        assert!(menu.browser.borrow().rows.iter().all(|row| {
+            row.target != Target::NetworkScope(TuiNetworkScope::Restricted)
+        }));
+        assert!(menu.browser.borrow().rows.iter().any(|row| {
+            row.target == Target::NetworkScope(TuiNetworkScope::Enabled)
+        }));
     }
 
     #[test]

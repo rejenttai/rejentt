@@ -382,8 +382,10 @@ impl Chat {
             chat.menu.set_mode(mode);
             let approval = chat.mode.build_approval();
             let sandbox = chat.mode.build_sandbox();
+            let network = chat.mode.build_network();
             chat.menu.set_build_approval(approval);
             chat.menu.set_build_sandbox(sandbox);
+            chat.menu.set_build_network(network);
             chat.refresh_full_access_availability();
             chat.refresh_access_display();
         }
@@ -580,7 +582,9 @@ impl Chat {
                     if self.host.route.as_ref() != Some(&route) {
                         self.full_access_session.revoke();
                         if self.mode.build_sandbox() == TuiSandboxScope::DangerFullAccess {
-                            self.mode.select_build_sandbox(TuiSandboxScope::Workspace);
+                            self.mode
+                                .select_build_sandbox(TuiSandboxScope::Workspace)
+                                .expect("workspace scope permits the current network policy");
                             self.menu.set_build_sandbox(self.mode.build_sandbox());
                         }
                         self.reasoning.clear();
@@ -621,7 +625,10 @@ impl Chat {
                     return;
                 }
                 let previous_sandbox = self.mode.build_sandbox();
-                self.mode.select_build_sandbox(scope);
+                if let Err(error) = self.mode.select_build_sandbox(scope) {
+                    self.notice(app, error.to_string());
+                    return;
+                }
                 if scope == TuiSandboxScope::DangerFullAccess {
                     let granted = self.host.route.as_ref().is_some_and(|route| {
                         self.full_access_session
@@ -629,7 +636,9 @@ impl Chat {
                             .is_ok()
                     });
                     if !granted {
-                        self.mode.select_build_sandbox(previous_sandbox);
+                        self.mode
+                            .select_build_sandbox(previous_sandbox)
+                            .expect("restoring the previous sandbox scope is valid");
                         self.notice(
                             app,
                             "danger-full-access could not be granted for this session",
@@ -640,6 +649,18 @@ impl Chat {
                     self.full_access_session.revoke();
                 }
                 self.menu.set_build_sandbox(scope);
+                self.close_menu(app);
+                self.refresh_access_display();
+            }
+            MenuAction::SetNetworkScope(network) => {
+                if self.running.is_some() {
+                    return;
+                }
+                if let Err(error) = self.mode.select_build_network(network) {
+                    self.notice(app, error.to_string());
+                    return;
+                }
+                self.menu.set_build_network(network);
                 self.close_menu(app);
                 self.refresh_access_display();
             }
@@ -691,7 +712,9 @@ impl Chat {
         let available = self.full_access_available();
         self.menu.set_full_access_available(available);
         if !available && self.mode.build_sandbox() == TuiSandboxScope::DangerFullAccess {
-            self.mode.select_build_sandbox(TuiSandboxScope::Workspace);
+            self.mode
+                .select_build_sandbox(TuiSandboxScope::Workspace)
+                .expect("workspace scope permits the current network policy");
             self.full_access_session.revoke();
             self.menu.set_build_sandbox(self.mode.build_sandbox());
         }
@@ -2258,6 +2281,36 @@ mod tests {
         chat.refresh_access_display();
         assert!(app.render().text().contains("Write • Build"));
         assert!(!chat.shell.footer.text().contains("Read-only"));
+    }
+
+    #[test]
+    fn network_command_updates_the_shared_turn_access() {
+        use rejentt::cli::{TuiNetworkScope, TuiSandboxScope, TuiWorkMode};
+
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        assert!(chat.menu.open_command(
+            &app,
+            Command::Network,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        ));
+        chat.menu.navigate_list(&app, "end");
+        assert!(matches!(
+            chat.menu.activate(&app),
+            MenuAction::SetNetworkScope(TuiNetworkScope::Enabled)
+        ));
+        chat.activate_menu(&app);
+        assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
+        assert_eq!(chat.mode.snapshot().effective_network(), TuiNetworkScope::Enabled);
+        assert_eq!(chat.mode.snapshot().effective_sandbox(), TuiSandboxScope::ReadOnly);
+
+        chat.mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess).unwrap();
+        chat.mode.select_build_network(TuiNetworkScope::Restricted).unwrap_err();
+        assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(chat.mode.snapshot().effective_network(), TuiNetworkScope::Enabled);
     }
 
     #[test]

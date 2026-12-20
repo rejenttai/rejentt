@@ -443,11 +443,32 @@ impl TuiSandboxScope {
     }
 }
 
+/// A session-level network selection that remains separate from the filesystem sandbox.
+/// `Default` keeps the existing mode-specific default; an explicit choice is carried through
+/// the same task policy as the selected sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiNetworkScope {
+    Default,
+    Restricted,
+    Enabled,
+}
+
+impl TuiNetworkScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Restricted => "Restricted",
+            Self::Enabled => "Enabled",
+        }
+    }
+}
+
 /// Immutable work mode and effective permissions for a single submitted turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TuiTurnAccess {
     mode: TuiWorkMode,
     build_scope: TuiSandboxScope,
+    build_network: TuiNetworkScope,
     build_approval: TuiApprovalMode,
 }
 
@@ -462,6 +483,18 @@ impl TuiTurnAccess {
     pub const fn effective_approval(self) -> TuiApprovalMode {
         self.build_approval
     }
+
+    pub const fn effective_network(self) -> TuiNetworkScope {
+        match self.build_network {
+            TuiNetworkScope::Default => match self.effective_sandbox() {
+                TuiSandboxScope::DangerFullAccess => TuiNetworkScope::Enabled,
+                TuiSandboxScope::ReadOnly
+                | TuiSandboxScope::Workspace
+                | TuiSandboxScope::ExternalSandbox => TuiNetworkScope::Restricted,
+            },
+            selected => selected,
+        }
+    }
 }
 
 /// Runtime-owned session selection. It does not change saved preferences or
@@ -473,6 +506,7 @@ impl TuiWorkModeState {
         Self(TuiTurnAccess {
             mode: TuiWorkMode::Plan,
             build_scope: TuiSandboxScope::Workspace,
+            build_network: TuiNetworkScope::Default,
             build_approval: TuiApprovalMode::OnRequest,
         })
     }
@@ -485,13 +519,41 @@ impl TuiWorkModeState {
         self.0.build_scope
     }
 
+    pub fn build_network(&self) -> TuiNetworkScope {
+        self.0.build_network
+    }
+
     pub fn build_approval(&self) -> TuiApprovalMode {
         self.0.build_approval
     }
 
-    pub fn select_build_sandbox(&mut self, scope: TuiSandboxScope) -> TuiSandboxScope {
+    pub fn select_build_sandbox(&mut self, scope: TuiSandboxScope) -> io::Result<TuiSandboxScope> {
+        if scope == TuiSandboxScope::DangerFullAccess
+            && self.0.build_network == TuiNetworkScope::Restricted
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Full Access cannot enforce restricted networking; choose Default or Enabled first",
+            ));
+        }
         self.0.build_scope = scope;
-        self.0.effective_sandbox()
+        Ok(self.0.effective_sandbox())
+    }
+
+    pub fn select_build_network(
+        &mut self,
+        network: TuiNetworkScope,
+    ) -> io::Result<TuiNetworkScope> {
+        if network == TuiNetworkScope::Restricted
+            && self.0.build_scope == TuiSandboxScope::DangerFullAccess
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Full Access cannot enforce restricted networking",
+            ));
+        }
+        self.0.build_network = network;
+        Ok(self.0.effective_network())
     }
 
     /// Set how a Workspace-scoped Build requests permission for a file edit.
@@ -527,6 +589,15 @@ impl TuiWorkModeState {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Build with this approval policy requires approval-channel support",
+            ));
+        }
+        if mode == TuiWorkMode::Build
+            && self.0.build_scope == TuiSandboxScope::DangerFullAccess
+            && self.0.build_network == TuiNetworkScope::Restricted
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Full Access cannot enforce restricted networking",
             ));
         }
         self.0.mode = mode;
@@ -567,6 +638,7 @@ pub fn run_tui_work_mode_message_events(
         TuiTurnAccess {
             mode,
             build_scope: TuiSandboxScope::Workspace,
+            build_network: TuiNetworkScope::Default,
             build_approval: TuiApprovalMode::OnRequest,
         },
         None,
@@ -597,6 +669,7 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
         TuiTurnAccess {
             mode,
             build_scope: TuiSandboxScope::Workspace,
+            build_network: TuiNetworkScope::Default,
             build_approval: TuiApprovalMode::OnRequest,
         },
         reasoning,
@@ -906,6 +979,7 @@ fn run_tui_access_message_events_internal(
         reasoning,
         access.effective_approval(),
         access.effective_sandbox(),
+        access.effective_network(),
         approval,
     )
 }
@@ -1185,6 +1259,7 @@ fn run_session_message_turn(
         None,
         TuiApprovalMode::OnRequest,
         TuiSandboxScope::ReadOnly,
+        TuiNetworkScope::Default,
         None,
     )
 }
@@ -1201,6 +1276,7 @@ fn run_session_message_turn_with_mode(
     reasoning: Option<bool>,
     approval_mode: TuiApprovalMode,
     sandbox_scope: TuiSandboxScope,
+    network_scope: TuiNetworkScope,
     approval: Option<&mut TuiActionApproval<'_>>,
 ) -> io::Result<MessageTurn> {
     #[cfg(not(feature = "tui"))]
@@ -1250,7 +1326,13 @@ fn run_session_message_turn_with_mode(
     } else {
         goal
     };
-    let args = session_turn_arguments_with_policy(route, goal, approval_mode, sandbox_scope);
+    let args = session_turn_arguments_with_policy(
+        route,
+        goal,
+        approval_mode,
+        sandbox_scope,
+        network_scope,
+    );
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
     let mut approval = approval;
@@ -1313,6 +1395,7 @@ fn session_turn_arguments(
         goal,
         TuiApprovalMode::OnRequest,
         TuiSandboxScope::ReadOnly,
+        TuiNetworkScope::Default,
     )
 }
 
@@ -1321,10 +1404,11 @@ fn session_turn_arguments_with_policy(
     goal: &str,
     approval_mode: TuiApprovalMode,
     sandbox_scope: TuiSandboxScope,
+    network_scope: TuiNetworkScope,
 ) -> Vec<std::ffi::OsString> {
     // This sink carries bounded metadata. The host delivers the final reply
     // separately, so raw provider deltas must never compete with the outcome.
-    let (sandbox, network) = match sandbox_scope {
+    let (sandbox, default_network) = match sandbox_scope {
         TuiSandboxScope::ReadOnly => (SandboxMode::ReadOnly, NetworkPolicy::Restricted),
         TuiSandboxScope::Workspace => (SandboxMode::WorkspaceWrite, NetworkPolicy::Restricted),
         TuiSandboxScope::ExternalSandbox => {
@@ -1333,6 +1417,11 @@ fn session_turn_arguments_with_policy(
         TuiSandboxScope::DangerFullAccess => {
             (SandboxMode::DangerFullAccess, NetworkPolicy::Enabled)
         }
+    };
+    let network = match network_scope {
+        TuiNetworkScope::Default => default_network,
+        TuiNetworkScope::Restricted => NetworkPolicy::Restricted,
+        TuiNetworkScope::Enabled => NetworkPolicy::Enabled,
     };
     let approval = approval_mode.setting_value();
     [
@@ -1429,7 +1518,8 @@ mod tests {
         let mut mode = TuiWorkModeState::default();
         let plan = mode.snapshot();
         mode.select(TuiWorkMode::Build, true).unwrap();
-        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess);
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
         let access = mode.snapshot();
         let mut grant = TuiFullAccessSession::default();
         assert!(grant.authorize_selection(&workspace, &route, plan).is_err());
@@ -1515,7 +1605,8 @@ mod tests {
         let cancel = LocalReadCancellation::default();
         assert!(tui_full_access_supported(&route));
         assert!(tui_full_access_supported(&hosted));
-        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess);
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
         let plan = mode.snapshot();
         assert!(
             prepare_tui_full_access_authorization(&workspace, &route, goal, plan, "yes").is_err()
@@ -1590,7 +1681,8 @@ mod tests {
             Some(proof())
         )
         .is_ok());
-        mode.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        mode.select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
         assert_eq!(
             mode.snapshot().effective_sandbox(),
             TuiSandboxScope::ReadOnly
@@ -1626,7 +1718,8 @@ mod tests {
             connection_binding: None,
         };
         let mut mode = TuiWorkModeState::default();
-        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess);
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
         mode.select(TuiWorkMode::Build, true).unwrap();
         let cancel = LocalReadCancellation::default();
         let result = run_tui_access_message_events(
@@ -1655,7 +1748,9 @@ mod tests {
         assert!(state.select(TuiWorkMode::Build, false).is_err());
         state.select(TuiWorkMode::Build, true).unwrap();
         let turn = state.snapshot();
-        state.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        state
+            .select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
         assert_eq!(
             state.snapshot().effective_sandbox(),
             TuiSandboxScope::ReadOnly
@@ -1714,6 +1809,7 @@ mod tests {
             "Fixture goal",
             approval,
             TuiSandboxScope::Workspace,
+            TuiNetworkScope::Default,
         );
         let index = args
             .iter()
@@ -1761,7 +1857,9 @@ mod tests {
         assert_eq!(state.build_sandbox(), TuiSandboxScope::Workspace);
         assert_eq!(state.build_approval(), TuiApprovalMode::OnRequest);
         state.select(TuiWorkMode::Build, true).unwrap();
-        state.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        state
+            .select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
         let readonly = state.snapshot();
         state
             .select_build_approval(TuiApprovalMode::Never, false)
@@ -1772,7 +1870,9 @@ mod tests {
             state.snapshot().effective_sandbox(),
             TuiSandboxScope::ReadOnly
         );
-        state.select_build_sandbox(TuiSandboxScope::Workspace);
+        state
+            .select_build_sandbox(TuiSandboxScope::Workspace)
+            .unwrap();
         assert_eq!(
             state.snapshot().effective_sandbox(),
             TuiSandboxScope::Workspace
@@ -1788,6 +1888,111 @@ mod tests {
             state.snapshot().effective_approval(),
             TuiApprovalMode::Never
         );
+    }
+
+    #[test]
+    fn network_selection_is_independent_and_full_access_rejects_unenforceable_restriction() {
+        let mut state = TuiWorkModeState::default();
+        state.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(state.build_network(), TuiNetworkScope::Default);
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Restricted
+        );
+
+        state
+            .select_build_network(TuiNetworkScope::Enabled)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        state
+            .select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+
+        state
+            .select_build_network(TuiNetworkScope::Restricted)
+            .unwrap();
+        assert!(state
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .is_err());
+        assert_eq!(state.build_sandbox(), TuiSandboxScope::ReadOnly);
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Restricted
+        );
+
+        state
+            .select_build_network(TuiNetworkScope::Default)
+            .unwrap();
+        state
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        assert!(state
+            .select_build_network(TuiNetworkScope::Restricted)
+            .is_err());
+        assert_eq!(state.build_network(), TuiNetworkScope::Default);
+
+        let mut planned = TuiWorkModeState::default();
+        planned
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        assert!(planned
+            .select_build_network(TuiNetworkScope::Restricted)
+            .is_err());
+        planned
+            .select_build_network(TuiNetworkScope::Enabled)
+            .unwrap();
+        planned.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(
+            planned.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+    }
+
+    #[test]
+    fn explicit_network_policy_reaches_every_enforceable_sandbox_scope() {
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        for sandbox in [
+            TuiSandboxScope::ReadOnly,
+            TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
+        ] {
+            for (network, expected) in [
+                (TuiNetworkScope::Restricted, "restricted"),
+                (TuiNetworkScope::Enabled, "enabled"),
+            ] {
+                let args = session_turn_arguments_with_policy(
+                    &route,
+                    "Fixture goal",
+                    TuiApprovalMode::OnRequest,
+                    sandbox,
+                    network,
+                );
+                let index = args
+                    .iter()
+                    .position(|argument| argument == "--network-policy")
+                    .expect("network policy argument");
+                assert_eq!(args[index + 1], expected, "{sandbox:?} {network:?}");
+            }
+        }
     }
 
     #[test]
@@ -1813,11 +2018,13 @@ mod tests {
             }),
             TuiApprovalMode::Never,
         ] {
-            state.select_build_sandbox(TuiSandboxScope::Workspace);
+            state
+                .select_build_sandbox(TuiSandboxScope::Workspace)
+                .unwrap();
             state.select_build_approval(approval, true).unwrap();
             assert_eq!(state.snapshot().effective_approval(), approval);
             for scope in scopes {
-                state.select_build_sandbox(scope);
+                state.select_build_sandbox(scope).unwrap();
                 assert_eq!(state.snapshot().effective_sandbox(), scope);
                 assert_eq!(state.snapshot().effective_approval(), approval);
             }
@@ -2042,6 +2249,7 @@ mod tests {
             "Fixture goal",
             TuiApprovalMode::Never,
             TuiSandboxScope::DangerFullAccess,
+            TuiNetworkScope::Default,
         );
 
         let value_after = |flag: &str| {
@@ -2081,8 +2289,13 @@ mod tests {
         ];
         for approval in approval_modes {
             for scope in sandbox_scopes {
-                let args =
-                    session_turn_arguments_with_policy(&route, "Fixture goal", approval, scope);
+                let args = session_turn_arguments_with_policy(
+                    &route,
+                    "Fixture goal",
+                    approval,
+                    scope,
+                    TuiNetworkScope::Default,
+                );
                 let value_after = |flag: &str| {
                     let index = args.iter().position(|arg| arg == flag).expect("flag");
                     args[index + 1].to_str().expect("UTF-8 value")

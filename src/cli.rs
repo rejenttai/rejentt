@@ -49,7 +49,7 @@ pub use self::session_host::{
     LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiActionApproval,
     TuiApprovalMode, TuiBuildApproval, TuiChatMessageTurn, TuiFinalMessage,
     TuiFullAccessAuthorization, TuiFullAccessSession, TuiGranularApprovals, TuiMessageTurn,
-    TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
+    TuiNetworkScope, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
 };
 #[cfg(feature = "tui")]
 pub use self::session_host::{
