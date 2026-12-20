@@ -116,6 +116,41 @@ impl std::fmt::Display for RunnerStartupError {
 
 impl std::error::Error for RunnerStartupError {}
 
+#[derive(Debug)]
+pub(crate) struct RunnerLaunchUncertain(anyhow::Error);
+
+impl std::fmt::Display for RunnerLaunchUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Windows sandbox launch could not be confirmed: {:#}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for RunnerLaunchUncertain {}
+
+fn classify_startup_error(
+    error: anyhow::Error,
+    spawn_requested: bool,
+    runner_stopped: bool,
+) -> anyhow::Error {
+    let prelaunch_rejection = error
+        .downcast_ref::<RunnerStartupError>()
+        .is_some_and(|error| {
+            matches!(
+                error.payload.stage,
+                ErrorStage::ReadSpawnRequest | ErrorStage::SpawnChild
+            )
+        });
+    if runner_stopped && (!spawn_requested || prelaunch_rejection) {
+        error
+    } else {
+        RunnerLaunchUncertain(error).into()
+    }
+}
+
 /// Opaque authenticated channel to one elevated sandbox command runner.
 ///
 /// This is public only so the product-owned authorization gate can wrap the
@@ -485,6 +520,7 @@ pub(crate) fn spawn_runner_transport(
         pipe_read,
         runner_process,
     };
+    let mut spawn_requested = false;
     let startup_result = (|| -> Result<()> {
         // An update can retarget the alias after setup. Check the selected image
         // and authenticate its pipes before sending it the command.
@@ -493,6 +529,9 @@ pub(crate) fn spawn_runner_transport(
         }
         connect_pipe_with_timeout(h_pipe_in, expected_runner_pid, "pipe-in")?;
         connect_pipe_with_timeout(h_pipe_out, expected_runner_pid, "pipe-out")?;
+        // A pipe error may follow a complete write. From here on, only an
+        // explicit rejection before payload launch can authorize retry.
+        spawn_requested = true;
         transport.send_spawn_request(spawn_request)?;
         transport.read_spawn_ready()?;
         Ok(())
@@ -501,8 +540,8 @@ pub(crate) fn spawn_runner_transport(
         unsafe {
             let _ = TerminateProcess(pi.hProcess, 1);
         }
-        let _ = stop_runner_process(&transport.runner_process);
-        return Err(err);
+        let runner_stopped = stop_runner_process(&transport.runner_process).is_ok();
+        return Err(classify_startup_error(err, spawn_requested, runner_stopped));
     }
 
     if registered_alias.is_some() {
@@ -519,8 +558,10 @@ pub(crate) fn spawn_runner_transport(
 
 #[cfg(test)]
 mod tests {
+    use super::RunnerLaunchUncertain;
     use super::RunnerLogonError;
     use super::RunnerStartupError;
+    use super::classify_startup_error;
     use super::is_refreshable_sandbox_creds_error;
     use super::retry_runner_spawn_once;
     use crate::identity::SandboxCreds;
@@ -528,6 +569,31 @@ mod tests {
     use crate::ipc_framed::ErrorStage;
     use pretty_assertions::assert_eq;
     use windows_sys::Win32::Foundation::ERROR_ACCOUNT_DISABLED;
+
+    #[test]
+    fn unacknowledged_launch_cannot_retry_or_report_a_setup_rejection() {
+        let explicit = |stage| {
+            RunnerStartupError::new(ErrorPayload {
+                stage,
+                windows_error_code: Some(ERROR_ACCOUNT_DISABLED),
+                message: "fixture".into(),
+            })
+            .into()
+        };
+        assert!(
+            classify_startup_error(explicit(ErrorStage::SpawnChild), true, true)
+                .downcast_ref::<RunnerStartupError>()
+                .is_some()
+        );
+        for error in [
+            classify_startup_error(explicit(ErrorStage::WriteSpawnReady), true, true),
+            classify_startup_error(anyhow::anyhow!("lost startup reply"), true, true),
+            classify_startup_error(explicit(ErrorStage::SpawnChild), true, false),
+        ] {
+            assert!(error.downcast_ref::<RunnerLaunchUncertain>().is_some());
+            assert!(!is_refreshable_sandbox_creds_error(&error, &[]));
+        }
+    }
     use windows_sys::Win32::Foundation::ERROR_LOGON_FAILURE;
     use windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION;
     use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;

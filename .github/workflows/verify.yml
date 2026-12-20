@@ -269,6 +269,18 @@ jobs:
           Remove-Item $wfpState -Force
           'Pre-test Rejentt sandbox accounts, firewall rules and WFP state were absent.' >> $env:GITHUB_STEP_SUMMARY
           "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
+      - name: Verify Windows startup uncertainty cannot retry the payload
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $output = cargo test --locked -p rejentt-windows-sandbox --lib elevated::runner_client::tests::unacknowledged_launch_cannot_retry_or_report_a_setup_rejection -- --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Windows startup uncertainty regression test did not run'
+          }
       - name: Verify native Windows sandbox filesystem, network and cleanup
         if: runner.os == 'Windows' && steps.native-windows-sandbox-build.outcome == 'success'
         timeout-minutes: 20

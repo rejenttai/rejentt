@@ -43,6 +43,9 @@ startup acknowledgement as an unknown outcome of an already started
 command. It requests explicit process tree cleanup and waits for runner
 shutdown. The capture side closes both pipe endpoints before draining the
 runner so the endpoints cannot retain client state across teardown.
+After a spawn request may have been delivered, a lost acknowledgement is
+an unknown launch outcome. Only an authenticated rejection before payload
+launch can enter the credential refresh and retry path.
 The kernel null-device ACL path is corrected to the Windows device namespace
 syntax so its capability grant and authenticated cleanup can open the same
 object.

@@ -432,7 +432,12 @@ mod windows_impl {
                         )
                     },
                 )
-                .map_err(|error| io::Error::other(format!("{error:#}")))
+                .map_err(|error| match error
+                    .downcast::<crate::runner_client::RunnerLaunchUncertain>(
+                ) {
+                    Ok(uncertain) => io::Error::other(uncertain),
+                    Err(error) => io::Error::other(format!("{error:#}")),
+                })
             });
             let transport = match spawn_gate(payload_command, spawn_action) {
                 Ok(transport) => transport,
@@ -440,6 +445,14 @@ mod windows_impl {
                     return Err(super::ElevatedSandboxCaptureError::Denied);
                 }
                 Err(super::ElevatedSandboxSpawnGateError::Spawn(error)) => {
+                    if error.get_ref().is_some_and(|cause| {
+                        cause.is::<crate::runner_client::RunnerLaunchUncertain>()
+                    }) {
+                        return Err(super::ElevatedSandboxCaptureError::OutcomeUnknown {
+                            message: error.to_string(),
+                            cleanup_confirmed: false,
+                        });
+                    }
                     return Err(super::ElevatedSandboxCaptureError::Failed(error.into()));
                 }
             };
