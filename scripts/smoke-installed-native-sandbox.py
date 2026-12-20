@@ -247,7 +247,9 @@ def verify_network_policy(
             return [executable, "--connect-timeout", "1", "--max-time", "2", url]
         probe = workspace / "rejentt-udp-probe"
         shutil.copy2(udp_probe, probe)
-        return [str(probe), address, str(port)]
+        # Sandboxes expose the captured workspace at their own root path, so launch
+        # this workspace-local helper relative to the command's workspace cwd.
+        return ["./rejentt-udp-probe", address, str(port)]
 
     expected_messages = [(NETWORK_GOAL,)]
 
