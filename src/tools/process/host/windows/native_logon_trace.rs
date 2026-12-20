@@ -1,22 +1,18 @@
 //! Read-only diagnostics for the disposable native Windows CI fixture.
 
 use std::ffi::c_void;
-use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED,
-    ERROR_NO_SUCH_LOGON_SESSION, ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, LUID,
-    STATUS_SUCCESS,
+    CloseHandle, GetLastError, ERROR_NO_SUCH_LOGON_SESSION, ERROR_NO_TOKEN, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData, LsaNtStatusToWinError,
     SECURITY_LOGON_SESSION_DATA,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetLengthSid, GetTokenInformation, LookupPrivilegeValueW,
-    TokenPrivileges, TokenStatistics, TokenUser, LUID_AND_ATTRIBUTES, SE_DEBUG_NAME,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_STATISTICS,
+    GetLengthSid, GetTokenInformation, TokenStatistics, TokenUser, TOKEN_QUERY, TOKEN_STATISTICS,
     TOKEN_USER,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -27,8 +23,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, OpenThread, OpenThreadToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_QUERY_INFORMATION,
+    OpenProcess, OpenProcessToken, OpenThread, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_QUERY_INFORMATION,
 };
 
 struct LsaBuffer<T>(*mut T);
@@ -351,9 +347,6 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
         found = unsafe { Process32NextW(process_snapshot.0, &mut process) };
     }
 
-    let system_token_inaccessible = inaccessible_processes
-        .iter()
-        .any(|entry| entry.starts_with("pid=4 image=System OpenProcessToken error=5"));
     let thread_snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) });
     let mut inaccessible_threads = std::collections::HashMap::<u32, usize>::new();
     if thread_snapshot.0 != INVALID_HANDLE_VALUE {
@@ -429,262 +422,6 @@ fn trace_token_owners(stage: &str, logon_ids: &[(String, LUID)]) {
     eprintln!(
         "Windows sandbox token-owner trace ({stage}): matching={owners:?} inaccessible_processes={inaccessible_processes:?} inaccessible_thread_owners={inaccessible_thread_owners:?}"
     );
-    // Only attempt the privileged PID 4 query after the ordinary scan has also
-    // checked every readable thread impersonation token.
-    if owners.is_empty() && system_token_inaccessible && !logon_ids.is_empty() {
-        trace_system_token_owners(stage, &expected);
-    }
-}
-
-/// Temporarily enable only an already-assigned SeDebugPrivilege in this disposable test process,
-/// then query the otherwise inaccessible System process token and restore the exact prior state.
-/// This reads only whether its authentication ID matches the sandbox session; it does not change
-/// machine policy or enumerate other protected process tokens.
-fn trace_system_token_owners(stage: &str, expected: &std::collections::HashMap<(u32, i32), &str>) {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-
-    let privilege = match ScopedDebugPrivilege::enable() {
-        Ok(privilege) => privilege,
-        Err(error) => {
-            eprintln!(
-                "Windows sandbox System-token trace ({stage}): temporary privilege unavailable ({error})"
-            );
-            return;
-        }
-    };
-
-    let mut owners = Vec::new();
-    // PID 4 is the sole process whose token query was denied by the ordinary read-only trace.
-    let system_process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, 4) };
-    if system_process.is_null() {
-        eprintln!(
-            "Windows sandbox System-token trace ({stage}): OpenProcess error={}",
-            unsafe { GetLastError() }
-        );
-    } else {
-        // SAFETY: OpenProcess returned this owned query-only process handle.
-        let system_process = unsafe { OwnedHandle::from_raw_handle(system_process as _) };
-        let mut token = null_mut();
-        if unsafe {
-            OpenProcessToken(
-                system_process.as_raw_handle() as HANDLE,
-                TOKEN_QUERY,
-                &mut token,
-            )
-        } == 0
-        {
-            eprintln!(
-                "Windows sandbox System-token trace ({stage}): OpenProcessToken error={}",
-                unsafe { GetLastError() }
-            );
-        } else {
-            // SAFETY: OpenProcessToken returned this owned System token handle.
-            let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
-            if let Some(id) = token_authentication_id(token.as_raw_handle() as HANDLE) {
-                if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
-                    owners.push(format!("System-primary-token account={account}"));
-                }
-            }
-        }
-
-        let snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) });
-        if snapshot.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: THREADENTRY32 is a plain C output struct and Thread32First initializes it.
-            let mut thread: THREADENTRY32 = unsafe { std::mem::zeroed() };
-            thread.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-            let mut found = unsafe { Thread32First(snapshot.0, &mut thread) };
-            while found != 0 {
-                if thread.th32OwnerProcessID == 4 {
-                    // SAFETY: OpenThread creates a query-only handle for this enumerated TID.
-                    let thread_handle =
-                        unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, thread.th32ThreadID) };
-                    if !thread_handle.is_null() {
-                        // SAFETY: OpenThread returned this owned System thread handle.
-                        let thread_handle =
-                            unsafe { OwnedHandle::from_raw_handle(thread_handle as _) };
-                        let mut token = null_mut();
-                        if unsafe {
-                            OpenThreadToken(
-                                thread_handle.as_raw_handle() as HANDLE,
-                                TOKEN_QUERY,
-                                1,
-                                &mut token,
-                            )
-                        } != 0
-                        {
-                            // SAFETY: OpenThreadToken returned this owned impersonation token.
-                            let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
-                            if let Some(id) =
-                                token_authentication_id(token.as_raw_handle() as HANDLE)
-                            {
-                                if let Some(account) = expected.get(&(id.LowPart, id.HighPart)) {
-                                    owners.push(format!(
-                                        "System-thread-token account={account} tid={}",
-                                        thread.th32ThreadID
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                found = unsafe { Thread32Next(snapshot.0, &mut thread) };
-            }
-        }
-    }
-
-    owners.sort_unstable();
-    let restore = privilege.restore();
-    eprintln!(
-        "Windows sandbox System-token trace ({stage}): matching={owners:?} privilege_restored={restore:?}"
-    );
-    if let Err(error) = restore {
-        panic!("temporary Windows diagnostic privilege was not restored ({error})");
-    }
-}
-
-struct ScopedDebugPrivilege {
-    token: std::os::windows::io::OwnedHandle,
-    previous: TOKEN_PRIVILEGES,
-    debug_luid: LUID,
-    restored: bool,
-}
-
-impl ScopedDebugPrivilege {
-    fn enable() -> Result<Self, u32> {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
-
-        let mut token = null_mut();
-        if unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
-                &mut token,
-            )
-        } == 0
-        {
-            return Err(unsafe { GetLastError() });
-        }
-        // SAFETY: OpenProcessToken returned this owned current-process token handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(token as _) };
-        let mut debug_luid = LUID::default();
-        if unsafe { LookupPrivilegeValueW(null_mut(), SE_DEBUG_NAME, &mut debug_luid) } == 0 {
-            return Err(unsafe { GetLastError() });
-        }
-
-        let requested = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: debug_luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        let mut previous = TOKEN_PRIVILEGES::default();
-        let mut returned = 0;
-        unsafe { SetLastError(0) };
-        if unsafe {
-            AdjustTokenPrivileges(
-                token.as_raw_handle() as HANDLE,
-                0,
-                &requested,
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                &mut previous,
-                &mut returned,
-            )
-        } == 0
-        {
-            return Err(unsafe { GetLastError() });
-        }
-        let error = unsafe { GetLastError() };
-        if error == ERROR_NOT_ALL_ASSIGNED {
-            return Err(error);
-        }
-        Ok(Self {
-            token,
-            previous,
-            debug_luid,
-            restored: false,
-        })
-    }
-
-    fn restore(mut self) -> Result<(), u32> {
-        let handle = self.token.as_raw_handle() as HANDLE;
-        unsafe { SetLastError(0) };
-        if unsafe {
-            AdjustTokenPrivileges(
-                handle,
-                0,
-                &self.previous,
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                null_mut(),
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(unsafe { GetLastError() });
-        }
-        if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
-            return Err(ERROR_NOT_ALL_ASSIGNED);
-        }
-
-        let mut required = 0;
-        unsafe {
-            SetLastError(0);
-        }
-        let query =
-            unsafe { GetTokenInformation(handle, TokenPrivileges, null_mut(), 0, &mut required) };
-        if query != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || required == 0 {
-            return Err(unsafe { GetLastError() });
-        }
-        let mut buffer = vec![0u64; (required as usize).div_ceil(std::mem::size_of::<u64>())];
-        let mut returned = 0;
-        if unsafe {
-            GetTokenInformation(
-                handle,
-                TokenPrivileges,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * std::mem::size_of::<u64>()) as u32,
-                &mut returned,
-            )
-        } == 0
-        {
-            return Err(unsafe { GetLastError() });
-        }
-        // SAFETY: GetTokenInformation initialized the flexible TOKEN_PRIVILEGES array above.
-        let actual = unsafe { &*buffer.as_ptr().cast::<TOKEN_PRIVILEGES>() };
-        let actual_privileges = unsafe {
-            std::slice::from_raw_parts(actual.Privileges.as_ptr(), actual.PrivilegeCount as usize)
-        };
-        let Some(actual_debug) = actual_privileges.iter().find(|privilege| {
-            privilege.Luid.LowPart == self.debug_luid.LowPart
-                && privilege.Luid.HighPart == self.debug_luid.HighPart
-        }) else {
-            return Err(ERROR_NOT_ALL_ASSIGNED);
-        };
-        if actual_debug.Attributes != self.previous.Privileges[0].Attributes {
-            return Err(ERROR_NOT_ALL_ASSIGNED);
-        }
-        self.restored = true;
-        Ok(())
-    }
-}
-
-impl Drop for ScopedDebugPrivilege {
-    fn drop(&mut self) {
-        if self.restored {
-            return;
-        }
-        // SAFETY: Restore the exact privilege state returned by AdjustTokenPrivileges.
-        unsafe {
-            AdjustTokenPrivileges(
-                self.token.as_raw_handle() as HANDLE,
-                0,
-                &self.previous,
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                null_mut(),
-                null_mut(),
-            );
-        }
-    }
 }
 
 fn token_authentication_id(token: HANDLE) -> Option<LUID> {
