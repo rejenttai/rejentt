@@ -1320,7 +1320,6 @@ mod tests {
                 .map_err(|error| format!("capture workspace: {error:?}"))?;
             let cwd = workspace_path.display().to_string();
             let output_path = workspace_path.join("effect.txt");
-            let output_path_text = output_path.display().to_string();
             let mut observer =
                 |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
             let read = HostProcessRequest::new(
@@ -1354,11 +1353,7 @@ mod tests {
 
             let denied_write = HostProcessRequest::new(
                 "cmd.exe".into(),
-                vec![
-                    "/d".into(),
-                    "/c".into(),
-                    format!("echo denied > \"{output_path_text}\""),
-                ],
+                vec!["/d".into(), "/c".into(), "echo denied > effect.txt".into()],
                 cwd.clone(),
             )
             .map_err(str::to_owned)?;
