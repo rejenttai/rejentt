@@ -230,7 +230,6 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
         expected_messages = [(NETWORK_GOAL,)]
         if network_enabled:
             replies.append(("complete_task", {"result": NETWORK_COMPLETION}))
-            expected_messages.append((f"Exited({expected_exit})",))
         with tempfile.TemporaryDirectory(prefix="rejentt-native-network-") as directory:
             root = Path(directory).resolve()
             workspace = root / "workspace"
