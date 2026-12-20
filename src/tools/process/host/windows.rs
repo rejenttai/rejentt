@@ -1684,7 +1684,6 @@ mod tests {
                 &mut cancel_after_start,
             );
             trace_sandbox_logons("after cancellation");
-            assert_no_sandbox_logons("after cancellation")?;
             if cancelled_result.outcome != ProcessOutcome::Cancelled
                 || !cancelled_result.cleanup_confirmed
             {
@@ -1692,6 +1691,7 @@ mod tests {
                     "cancelled Windows sandbox command did not terminate and confirm cleanup: {cancelled_result:?}"
                 ));
             }
+            assert_no_sandbox_logons("after cancellation")?;
 
             super::native_crash_probe::verify_controller_crash(&test_root)?;
             trace_sandbox_logons("after controller crash");
