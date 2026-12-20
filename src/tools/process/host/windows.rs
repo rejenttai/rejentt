@@ -1249,7 +1249,7 @@ mod tests {
             NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
             TaskExecutionPolicy,
         };
-        use std::net::TcpListener;
+        use std::net::{TcpListener, TcpStream};
         use std::ops::ControlFlow;
 
         if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
@@ -1453,6 +1453,19 @@ mod tests {
                 ));
             }
 
+            let host_listener =
+                TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+            let host_address = host_listener
+                .local_addr()
+                .map_err(|error| error.to_string())?;
+            let host_connection = TcpStream::connect_timeout(&host_address, Duration::from_secs(3))
+                .map_err(|error| format!("host loopback network control failed: {error}"))?;
+            let (host_accepted, _) = host_listener
+                .accept()
+                .map_err(|error| format!("host loopback listener failed: {error}"))?;
+            drop(host_connection);
+            drop(host_accepted);
+
             let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
             listener
                 .set_nonblocking(true)
@@ -1478,7 +1491,7 @@ mod tests {
                 false
             });
             let probe_script = format!(
-                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{exit 1}} finally {{$client.Dispose()}}"
+                "$identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name; Write-Output ('identity:'+$identity); $client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
             );
             let enabled_probe = HostProcessRequest::new(
                 "powershell.exe".into(),
