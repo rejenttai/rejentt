@@ -50,36 +50,36 @@ license and must ship with the corresponding source and notices.
 
 | Platform | Adaptation and remaining gap |
 | --- | --- |
-| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head system and bundled helper probes passed in run 50628971393. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
-| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Exact-head native Seatbelt filesystem/network probes passed in run 50628971393. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
-| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable. The exact-head full-platform run passed native cleanup, while the required PR run failed with a residual LSA logon after cancellation; teardown evidence remains inconsistent despite the 30-second drain. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. No developer machine or Host Security Policy has been changed. |
+| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head system/bundled helper, native boundary and package checks passed in run 50631981661. The installed package matched pinned Codex `:read-only` and `:workspace` filesystem effects on the same host. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
+| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Exact-head native Seatbelt and package checks passed in run 50631981661; the installed package matched pinned Codex `:read-only` and `:workspace` filesystem effects on the same host. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
+| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable. Native filesystem/network/cancellation/cleanup, post-cleanup host-state and ZIP package checks passed in exact-head full-platform run 50631981661. An earlier required PR run failed with a residual LSA logon after cancellation; the differing outcomes remain unexplained. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. No developer machine or Host Security Policy has been changed. |
 
 ## Verification evidence and open acceptance
 
-The latest implementation verification below ran on source head
-`cf5219a3437227a2cda7bade856e25de7ead606e`.
+The latest verification below ran on exact PR head
+`9c6bb8a8b103895e1966bc876ee8b18312e603e3`.
 
 - Required PR Verify
-  [50628784278](https://github.com/rejenttai/rejentt/actions/runs/50628784278)
-  passed audit, coverage, MSRV, analysis, CodeQL, install rehearsal and Linux
-  native verification, but Windows failed closed after the real filesystem,
-  network, timeout, cancellation and recovery probes. No sandbox-account
-  process remained, but an interactive `RejenttSandboxOff` LSA logon (`type 2`,
-  session 0) remained after cancellation and through the bounded cleanup drain
-  and emergency retry. Cleanup stopped before removing accounts, ACLs, firewall
-  rules or WFP filters.
-- Exact-head full-platform Verify
-  [50628971393](https://github.com/rejenttai/rejentt/actions/runs/50628971393)
-  passed on Linux, macOS and Windows at the implementation head above. Linux
-  passed native filesystem/network probes, system and bundled Bubblewrap
-  selection, release-profile probes, the caller-owned external-boundary fixture
-  and package smoke. macOS passed native Seatbelt filesystem/network probes and
-  package smoke. Windows passed filesystem/network/cancellation/cleanup,
-  post-cleanup host-state checks and ZIP package smoke. This pass does not erase
-  the failed required Windows check.
-- Matched-host comparison with the pinned Codex CLI is running as
-  [50630259582](https://github.com/rejenttai/rejentt/actions/runs/50630259582).
-  No result is claimed until that run completes.
+  [50631936492](https://github.com/rejenttai/rejentt/actions/runs/50631936492)
+  passed audit, analysis, coverage, MSRV, install rehearsal, and exact-head
+  native Linux and Windows checks. Linux native system/bundled Bubblewrap and
+  external-boundary checks passed. Windows filesystem/network, cancellation,
+  cleanup, post-cleanup host-state, TUI and package checks passed. An earlier
+  required run [50628784278](https://github.com/rejenttai/rejentt/actions/runs/50628784278)
+  still records a failed-closed Windows cleanup case with an LSA logon
+  remaining after cancellation and the bounded retry; the passing run does not
+  explain the different result.
+- Exact-head full-platform Verify and comparison
+  [50631981661](https://github.com/rejenttai/rejentt/actions/runs/50631981661)
+  passed native checks and package smoke on all three platforms. Linux system
+  and bundled Bubblewrap, filesystem/network, caller-owned external-boundary,
+  release-profile and extracted-package checks passed. macOS Seatbelt
+  filesystem/network and extracted-package checks passed. Windows
+  filesystem/network/cancellation/cleanup, post-cleanup host-state and ZIP
+  checks passed. The built pinned Codex CLI and extracted Rejentt package
+  matched `:read-only` and `:workspace` filesystem effects on the same Linux
+  and macOS hosts. No network, session, resource or Windows MXC parity is
+  established by that comparison.
 - `cargo fmt --all -- --check`, `git diff --check`, and
   `cargo test --all-targets --features tui --locked` passed locally on the
   implementation head. They do not compile or exercise the native Windows
@@ -93,6 +93,7 @@ so the native failure is not evidence that the handle-order change fixed it.
 Persistent command sessions, stdin and yield/resume; selectable Windows MXC
 behavior; strict external-boundary coverage on supported hosts; broader
 matched-host Codex network/resource/process comparison; packaging and license
-review; and independent review remain open. The PR remains Draft. A skipped
-fixture, unavailable backend, stale-head result, or one passing runner does not
-close an acceptance item.
+review; independent review; and explanation of the differing Windows cleanup
+outcomes remain open. The PR remains Draft. A skipped fixture, unavailable
+backend, stale-head result, or one passing runner does not close an acceptance
+item.
