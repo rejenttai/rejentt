@@ -30,7 +30,16 @@ fn main() {
         .parse().expect("invalid port");
     let target = SocketAddr::new(address.parse::<IpAddr>().expect("invalid address"), port);
     let bind = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let socket = UdpSocket::bind(bind).expect("bind probe socket");
+    let socket = match UdpSocket::bind(bind) {
+        Ok(socket) => socket,
+        // Seatbelt denies network-inbound in restricted mode, which also prevents the
+        // probe from binding its ephemeral UDP reply socket. Treat that OS denial as the
+        // same blocked-network result as a denied send or timed-out receive.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::process::exit(7)
+        }
+        Err(_) => std::process::exit(1),
+    };
     socket.set_read_timeout(Some(Duration::from_secs(2)))
         .expect("set timeout");
     if socket.send_to(b"probe", target).is_err() {
