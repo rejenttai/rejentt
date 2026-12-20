@@ -118,7 +118,10 @@ proc-macro2 = "1.0"
 syn = { version = "3.0.9", features = ["full", "visit"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Security_Authentication_Identity"] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_RemoteDesktop",
+] }
 
 [patch.crates-io]
 # Remove after the registry release passes the native Windows input regression.

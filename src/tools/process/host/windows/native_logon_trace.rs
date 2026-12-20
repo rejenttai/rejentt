@@ -8,6 +8,9 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData,
     SECURITY_LOGON_SESSION_DATA,
 };
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+};
 
 struct LsaBuffer<T>(*mut T);
 
@@ -17,6 +20,31 @@ impl<T> Drop for LsaBuffer<T> {
             // SAFETY: The pointer was allocated by an LSA query.
             unsafe { LsaFreeReturnBuffer(self.0.cast::<c_void>()) };
         }
+    }
+}
+
+struct WtsBuffer<T>(*mut T);
+
+impl<T> Drop for WtsBuffer<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: The pointer was allocated by WTSEnumerateProcessesW.
+            unsafe { WTSFreeMemory(self.0.cast()) };
+        }
+    }
+}
+
+fn wide_string(pointer: *mut u16) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    // SAFETY: WTS strings are NUL-terminated within the allocation returned by WTS.
+    unsafe {
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length))
     }
 }
 
@@ -68,5 +96,45 @@ pub(super) fn trace_sandbox_logons(stage: &str) {
         }
     }
     sessions.sort_unstable();
+    let mut process_count = 0;
+    let mut process_info = null_mut();
+    // SAFETY: Both out parameters are valid and the returned allocation is owned below.
+    let process_status = unsafe {
+        WTSEnumerateProcessesW(
+            WTS_CURRENT_SERVER_HANDLE,
+            0,
+            1,
+            &mut process_info,
+            &mut process_count,
+        )
+    };
+    if process_status == 0 {
+        eprintln!("Windows sandbox process trace ({stage}): enumeration failed");
+        eprintln!("Windows sandbox logon trace ({stage}): {sessions:?}");
+        return;
+    }
+    let process_info = WtsBuffer::<WTS_PROCESS_INFOW>(process_info);
+    let mut processes = Vec::new();
+    if process_count > 0 && !process_info.0.is_null() {
+        // SAFETY: On success, WTS returns an array of process_count records.
+        for process in unsafe { std::slice::from_raw_parts(process_info.0, process_count as usize) }
+        {
+            let account = wide_string(process.pUserName);
+            if ["RejenttSandboxOff", "RejenttSandboxOnline"]
+                .iter()
+                .any(|expected| account.eq_ignore_ascii_case(expected))
+            {
+                processes.push(format!(
+                    "{} pid={} session={} image={}",
+                    account,
+                    process.ProcessId,
+                    process.SessionId,
+                    wide_string(process.pProcessName)
+                ));
+            }
+        }
+    }
+    processes.sort_unstable();
+    eprintln!("Windows sandbox process trace ({stage}): {processes:?}");
     eprintln!("Windows sandbox logon trace ({stage}): {sessions:?}");
 }
