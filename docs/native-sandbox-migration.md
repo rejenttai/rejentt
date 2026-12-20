@@ -30,9 +30,9 @@ rewrite is out of scope.
 | --- | --- |
 | Reference and provenance | Pin Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`; record adapted source paths, helper/dependency versions, host prerequisites, license duties, and deliberate differences. |
 | Integrated authorization and execution | Trace the actual Brain/Harness/Core/Tools path through the shared Runtime and applicable CLI/TUI/App Server entry points. Prove approval remains separate from sandbox, network, and resource policy; scoped authorization, escalation/retry, interactive PTY and persistent process/session lifecycle, output, timeout, cancellation and cleanup reach one selected backend. No frontend-owned authorization, duplicate dispatcher, or unrestricted fallback. |
-| Linux | Native exact-head allowed/denied filesystem, protected-path, network, process/syscall and descendant behavior; cancellation/timeout cleanup; system and bundled Bubblewrap selection; extracted standalone package without Codex. |
-| macOS | Native exact-head allowed/denied filesystem and network behavior, protected paths, child inheritance, cancellation/timeout cleanup and standalone package. |
-| Windows | Native exact-head filesystem/network sandbox boundary against every supported selectable backend, including provisioning/identity/ACL/firewall lifecycle, cancellation/timeout and cleanup. Job Object process-lifecycle tests alone are insufficient. No Host Security Policy change. |
+| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt integration with its existing process supervisor. Exact-head system/bundled helper, native boundary and package checks passed in full-platform run 50636666524. The installed package matched pinned Codex `:read-only` and `:workspace` filesystem effects on the same Linux host. Network boundary tests passed for Rejentt but were not compared with Codex. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
+| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Exact-head native Seatbelt and package checks passed in full-platform run 50636666524; the installed package matched pinned Codex `:read-only` and `:workspace` filesystem effects on the same macOS host. Network boundary tests passed for Rejentt but were not compared with Codex. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
+| Windows | Rejentt adapts and integrates the native Windows sandbox runner with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable. Native filesystem/network/cancellation/cleanup, post-cleanup host-state and ZIP package checks passed on implementation head `bbb5823` in full-platform run 50636666524, and the same-head Windows probe passed in PR Verify run 50635818576 and its Windows rerun. An older head still has an unexplained cleanup failure. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. No developer machine or Host Security Policy has been changed. |
 | Comparative parity | Run pinned Codex and Rejentt with equivalent host, modes, defaults and inputs; verify actual payload effects and report all mismatches and unsupported cases. Source comparison alone is insufficient. |
 | Regression, dependency and license | Existing authorization, execution outcome, cleanup/recovery and selected stricter Rejentt policies remain covered. Locked dependencies and MSRV pass. Apache-2.0, Bubblewrap LGPL source/license obligations, notices and package contents are verified. |
 | Final review | Required exact-head CI is green and independent review is complete. `SandboxUnavailable`, setup failure, skipped fixtures, or results from an older head are not passes. Keep the Product PR Draft until then. |
@@ -56,44 +56,41 @@ license and must ship with the corresponding source and notices.
 
 ## Verification evidence and open acceptance
 
-The latest verification below ran on exact PR head
-`9c6bb8a8b103895e1966bc876ee8b18312e603e3`.
+The latest completed full-platform verification ran against implementation head
+`bbb5823f990a727dd9fa94fcaf1ea5e30e940309`:
 
-- Required PR Verify
-  [50631936492](https://github.com/rejenttai/rejentt/actions/runs/50631936492)
-  passed audit, analysis, coverage, MSRV, install rehearsal, and exact-head
-  native Linux and Windows checks. Linux native system/bundled Bubblewrap and
-  external-boundary checks passed. Windows filesystem/network, cancellation,
-  cleanup, post-cleanup host-state, TUI and package checks passed. An earlier
-  required run [50628784278](https://github.com/rejenttai/rejentt/actions/runs/50628784278)
-  still records a failed-closed Windows cleanup case with an LSA logon
-  remaining after cancellation and the bounded retry; the passing run does not
-  explain the different result.
-- Exact-head full-platform Verify and comparison
-  [50631981661](https://github.com/rejenttai/rejentt/actions/runs/50631981661)
-  passed native checks and package smoke on all three platforms. Linux system
-  and bundled Bubblewrap, filesystem/network, caller-owned external-boundary,
-  release-profile and extracted-package checks passed. macOS Seatbelt
-  filesystem/network and extracted-package checks passed. Windows
-  filesystem/network/cancellation/cleanup, post-cleanup host-state and ZIP
-  checks passed. The built pinned Codex CLI and extracted Rejentt package
+- Full-platform Verify and Codex comparison
+  [50636666524](https://github.com/rejenttai/rejentt/actions/runs/50636666524)
+  completed successfully on Linux, macOS and Windows. Native boundary and
+  package checks ran on all three platforms. The built Codex CLI at commit
+  `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` and the extracted Rejentt package
   matched `:read-only` and `:workspace` filesystem effects on the same Linux
-  and macOS hosts. No network, session, resource or Windows MXC parity is
-  established by that comparison.
-- `cargo fmt --all -- --check`, `git diff --check`, and
-  `cargo test --all-targets --features tui --locked` passed locally on the
-  implementation head. They do not compile or exercise the native Windows
-  backend. Full local Windows-target checking is unavailable because
-  `x86_64-w64-mingw32-gcc` is missing.
+  and macOS hosts. This comparison does not establish parity for network,
+  resources, process sessions or Windows MXC.
+- Required PR Verify
+  [50635818576](https://github.com/rejenttai/rejentt/actions/runs/50635818576)
+  passed Linux checks and native Windows sandbox, cancellation, cleanup,
+  post-cleanup host-state and package checks. The Windows native probe passed
+  again when the Windows job was rerun at the same head. The full-platform
+  Windows job also passed. These current-head runs improve repeatability but
+  do not explain the earlier cleanup failure.
+- The current-head dependency and license audit
+  [50635818676](https://github.com/rejenttai/rejentt/actions/runs/50635818676)
+  passed for the configured locked Cargo graph. That check does not provide
+  legal clearance for each possible distribution artifact.
+- A prior full-platform run
+  [50634615101](https://github.com/rejenttai/rejentt/actions/runs/50634615101)
+  at older head `6d3d9420eae97860043a444676b74d3b8a4c0dba` failed closed because a
+  `RejenttSandboxOff` LSA logon remained beyond the 30-second cleanup drain.
+  Required PR Verify
+  [50634573571](https://github.com/rejenttai/rejentt/actions/runs/50634573571)
+  passed on that older head. No runtime Windows code changed between that
+  older failure and `bbb5823`; the later head adds test-only diagnostics. The
+  different cleanup result remains unexplained.
 
-The process-handle ordering change in this head affects the unified Windows
-session backend. The failing native fixture uses the elevated capture runner,
-so the native failure is not evidence that the handle-order change fixed it.
-
-Persistent command sessions, stdin and yield/resume; selectable Windows MXC
-behavior; strict external-boundary coverage on supported hosts; broader
-matched-host Codex network/resource/process comparison; packaging and license
-review; independent review; and explanation of the differing Windows cleanup
-outcomes remain open. The PR remains Draft. A skipped fixture, unavailable
-backend, stale-head result, or one passing runner does not close an acceptance
-item.
+The native source integration is not yet complete. Persistent command sessions,
+stdin and yield/resume; selectable Windows MXC behavior; strict external-boundary
+coverage on supported hosts; broader matched-host Codex network/resource/process
+comparison; final package and notice review; and independent review remain open.
+The product PR remains Draft. A skipped fixture, unavailable backend, setup
+failure, or stale-head result does not pass its acceptance criterion.
