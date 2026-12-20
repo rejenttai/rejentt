@@ -449,7 +449,11 @@ mod windows_impl {
             let mut truncated = false;
             let mut observer_stopped = false;
             let mut observer_panicked = false;
-            let mut sandbox_started = false;
+            // `spawn_runner_transport` returns only after it has consumed the runner's
+            // `SpawnReady` acknowledgement. The transport therefore proves the sandbox
+            // payload has started; waiting for a second acknowledgement would misreport a
+            // successful launch as a setup failure after receiving payload output.
+            let sandbox_started = true;
             let result = loop {
                 let msg = match read_frame(&mut pipe_read) {
                     Ok(Some(msg)) => msg,
@@ -457,7 +461,7 @@ mod windows_impl {
                     Err(err) => break Err(err),
                 };
                 match msg.message {
-                    Message::SpawnReady { .. } => sandbox_started = true,
+                    Message::SpawnReady { .. } => {}
                     Message::Output { payload } => match decode_bytes(&payload.data_b64) {
                         Ok(bytes) => {
                             let available =

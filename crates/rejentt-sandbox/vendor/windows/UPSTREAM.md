@@ -36,6 +36,10 @@ object.
 Workspace paths resolved from native handles remove the extended-length prefix
 for drive and UNC paths after identity validation, because `cmd.exe` rejects
 that form as a working directory.
+The elevated capture adapter records sandbox startup from the returned runner
+transport because `spawn_runner_transport` already consumes the runner's
+`SpawnReady` handshake; awaiting a duplicate acknowledgement would incorrectly
+classify a launched and confined payload as a setup failure.
 
 Local package dependencies are version-pinned. Tokio is advanced to 1.53.3 to
 include the upstream `AsyncFd` I/O-safety fix; Windows sandbox timestamp
