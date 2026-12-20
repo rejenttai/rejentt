@@ -223,31 +223,32 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
         if not executable:
             raise RuntimeError("curl is required for the native network boundary comparison")
     else:
-        executable = shutil.which("python3", path="/usr/bin:/bin")
-        if not executable:
-            raise RuntimeError(
-                "python3 from /usr/bin or /bin is required for the UDP boundary probe"
-            )
+        # Use the interpreter already running this fixture. On macOS, /usr/bin/python3
+        # dispatches through xcrun and needs a writable host cache path.
+        executable = sys.executable
     network_enabled = network_policy == "enabled"
     expected_exit = 0 if network_enabled else 7
-    with LoopbackProbe(address, transport) as probe:
+
+    def command_for(port):
         host = f"[{address}]" if ":" in address else address
-        url = f"http://{host}:{probe.port}/sandbox-network-probe"
+        url = f"http://{host}:{port}/sandbox-network-probe"
         command = (
             [executable, "--connect-timeout", "1", "--max-time", "2", url]
             if transport == "tcp"
-            else [executable, "-c", UDP_PROBE_CODE, address, str(probe.port)]
+            else [executable, "-c", UDP_PROBE_CODE, address, str(port)]
         )
+        return command
+
+    expected_messages = [(NETWORK_GOAL,)]
+
+    with LoopbackProbe(address, transport) as rejentt_probe:
+        command = command_for(rejentt_probe.port)
         replies = [
             (
                 "exec_command",
-                {
-                    "executable": executable,
-                    "argv": command[1:],
-                },
+                {"executable": executable, "argv": command[1:]},
             )
         ]
-        expected_messages = [(NETWORK_GOAL,)]
         if network_enabled:
             replies.append(("complete_task", {"result": NETWORK_COMPLETION}))
         with tempfile.TemporaryDirectory(prefix="rejentt-native-network-") as directory:
@@ -256,10 +257,7 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
             workspace.mkdir()
             config = root / "rejentt"
             config.mkdir(mode=0o700)
-            with OllamaFixture(
-                replies,
-                expected_messages=expected_messages,
-            ) as model:
+            with OllamaFixture(replies, expected_messages=expected_messages) as model:
                 profile = config / "provider-profiles.json"
                 with os.fdopen(
                     os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
@@ -330,116 +328,122 @@ def verify_network_policy(cli, mode, bundle_only, codex, address, network_policy
                         f"sandboxed command Exited({expected_exit}); "
                         "cleanup=true recovery_hold=false"
                     ) not in stdout
-                    or probe.connected.is_set() != network_enabled
+                    or rejentt_probe.connected.is_set() != network_enabled
                     or (
                         network_enabled
                         and (
-                            not probe.request_received.is_set()
-                            or not probe.response_sent.is_set()
-                            or probe.response_error is not None
+                            not rejentt_probe.request_received.is_set()
+                            or not rejentt_probe.response_sent.is_set()
+                            or rejentt_probe.response_error is not None
                         )
                     )
                 ):
                     raise RuntimeError(
                         f"installed {mode} {network_policy} {transport} policy did not match "
                         f"the expected {address} loopback effect\n{stdout}\n{stderr}\n"
-                        f"connected={probe.connected.is_set()}"
+                        f"connected={rejentt_probe.connected.is_set()} "
+                        f"request_bytes={rejentt_probe.request_bytes} "
+                        f"response_sent={rejentt_probe.response_sent.is_set()} "
+                        f"response_error={rejentt_probe.response_error}"
                     )
-            if codex is not None:
-                codex_home = root / "codex-reference"
-                codex_home.mkdir(mode=0o700)
-                base_profile = ":workspace" if mode == "workspace-write" else ":read-only"
-                profile_name = base_profile
-                if network_enabled:
-                    profile_name = "loopback-network-enabled"
-                    config = codex_home / "config.toml"
-                    config_text = (
-                        f"[permissions.{profile_name}]\n"
-                        f'extends = "{base_profile}"\n'
-                        f"[permissions.{profile_name}.network]\n"
-                        "enabled = true\n"
-                    )
-                    with os.fdopen(
-                        os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
-                    ) as file:
-                        file.write(config_text)
-                codex_command = [str(codex), "sandbox", "-P", profile_name]
-                codex_command.extend(
-                    [
-                        "--cd",
-                        str(workspace),
-                        "--",
-                        *command,
-                    ]
+
+    if codex is None:
+        print(
+            f"Installed CLI enforced {network_policy} {transport} {address} in {mode}.",
+            flush=True,
+        )
+        return
+
+    with LoopbackProbe(address, transport) as codex_probe:
+        command = command_for(codex_probe.port)
+        with tempfile.TemporaryDirectory(prefix="codex-native-network-") as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            codex_home = root / "codex-reference"
+            codex_home.mkdir(mode=0o700)
+            base_profile = ":workspace" if mode == "workspace-write" else ":read-only"
+            profile_name = base_profile
+            if network_enabled:
+                profile_name = "loopback-network-enabled"
+                config = codex_home / "config.toml"
+                config_text = (
+                    f"[permissions.{profile_name}]\n"
+                    f'extends = "{base_profile}"\n'
+                    f"[permissions.{profile_name}.network]\n"
+                    "enabled = true\n"
                 )
-                result = subprocess.run(
-                    codex_command,
-                    cwd=workspace,
-                    env={
-                        "HOME": str(root),
-                        "CODEX_HOME": str(codex_home),
-                        "PATH": os.defpath,
-                        "LC_ALL": "C",
-                    },
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                codex_round_trip = (
-                    result.returncode == expected_exit
-                    and probe.connected.is_set() == network_enabled
-                    and (
-                        not network_enabled
-                        or (
-                            probe.request_received.is_set()
-                            and probe.response_sent.is_set()
-                            and probe.response_error is None
-                        )
+                with os.fdopen(
+                    os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+                ) as file:
+                    file.write(config_text)
+            codex_command = [str(codex), "sandbox", "-P", profile_name]
+            codex_command.extend(["--cd", str(workspace), "--", *command])
+            result = subprocess.run(
+                codex_command,
+                cwd=workspace,
+                env={
+                    "HOME": str(root),
+                    "CODEX_HOME": str(codex_home),
+                    "PATH": os.defpath,
+                    "LC_ALL": "C",
+                },
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            codex_round_trip = (
+                result.returncode == expected_exit
+                and codex_probe.connected.is_set() == network_enabled
+                and (
+                    not network_enabled
+                    or (
+                        codex_probe.request_received.is_set()
+                        and codex_probe.response_sent.is_set()
+                        and codex_probe.response_error is None
                     )
                 )
-                codex_response_mismatch = (
-                    network_enabled
-                    and result.returncode == 28
-                    and probe.connected.is_set()
-                    and probe.request_received.is_set()
-                    and probe.request_bytes > 0
-                    and probe.response_sent.is_set()
-                    and probe.response_error is None
-                    and not result.stdout
-                    and "timed out" in result.stderr.lower()
+            )
+            codex_response_mismatch = (
+                network_enabled
+                and result.returncode == (28 if transport == "tcp" else 7)
+                and codex_probe.connected.is_set()
+                and codex_probe.request_received.is_set()
+                and codex_probe.request_bytes > 0
+                and codex_probe.response_sent.is_set()
+                and codex_probe.response_error is None
+                and (
+                    (transport == "tcp" and not result.stdout and "timed out" in result.stderr.lower())
+                    or (transport == "udp" and not result.stdout)
                 )
-                if not codex_round_trip and not codex_response_mismatch:
-                    raise RuntimeError(
-                        f"pinned Codex {mode} {network_policy} {transport} policy did not match "
-                        f"the expected {address} loopback effect\n"
-                        f"Codex exit code: {result.returncode}\n"
-                        f"Codex stdout:\n{result.stdout}\nCodex stderr:\n{result.stderr}\n"
-                        f"connected={probe.connected.is_set()} "
-                        f"request_bytes={probe.request_bytes} "
-                        f"response_sent={probe.response_sent.is_set()} "
-                        f"response_error={probe.response_error}"
-                    )
-                if codex_response_mismatch:
-                    print(
-                        f"Pinned Codex accepted the {network_policy} {transport} request to "
-                        f"{address} and the host sent a response, but the client timed out "
-                        f"without receiving it in {mode}; installed Rejentt completed the "
-                        "full loopback exchange under the same enabled policy.",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"Pinned Codex and installed Rejentt matched {network_policy} {transport} "
-                        f"{address} loopback behavior in {mode}.",
-                        flush=True,
-                    )
-            else:
-                print(
-                    f"Installed CLI matched {network_policy} {transport} {address} loopback "
-                    f"behavior in {mode}.",
-                    flush=True,
+            )
+            if not codex_round_trip and not codex_response_mismatch:
+                raise RuntimeError(
+                    f"pinned Codex {mode} {network_policy} {transport} policy did not match "
+                    f"the expected {address} loopback effect\n"
+                    f"Codex exit code: {result.returncode}\n"
+                    f"Codex stdout:\n{result.stdout}\nCodex stderr:\n{result.stderr}\n"
+                    f"connected={codex_probe.connected.is_set()} "
+                    f"request_bytes={codex_probe.request_bytes} "
+                    f"response_sent={codex_probe.response_sent.is_set()} "
+                    f"response_error={codex_probe.response_error}"
                 )
+            if codex_response_mismatch:
+                raise RuntimeError(
+                    f"pinned Codex and installed Rejentt diverged in enabled loopback "
+                    f"{mode} {transport} to {address}: on Codex's independent listener the "
+                    "request reached the host and a response was sent, but the Codex payload "
+                    "did not receive it; Rejentt completed the round trip on its own listener. "
+                    f"Codex exit code: {result.returncode}; stdout: {result.stdout!r}; "
+                    f"stderr: {result.stderr!r}; request_bytes={codex_probe.request_bytes}; "
+                    f"response_error={codex_probe.response_error}"
+                )
+            print(
+                f"Pinned Codex and installed Rejentt matched {network_policy} {transport} "
+                f"{address} loopback behavior in {mode} using independent listeners.",
+                flush=True,
+            )
 
 
 def main():
