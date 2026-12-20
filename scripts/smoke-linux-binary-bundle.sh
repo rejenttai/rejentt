@@ -226,4 +226,8 @@ env -i HOME="$work/terminal-home" PATH="$work/runtime-path" \
   "$extracted/bin/rejentt" "$extracted/bin/rejentt-tui" \
   "$extracted/VERSION" --sandbox-runner "$extracted/bin/rejentt-sandbox-runner" \
   --bubblewrap "$extracted/bin/rejentt-bwrap"
+if [[ "${REJENTT_REAL_SANDBOX:-0}" == 1 ]]; then
+  "$python3_path" -B "$checkout/scripts/smoke-installed-native-sandbox.py" \
+    "$extracted/bin/rejentt" --bundled-bwrap
+fi
 printf 'Linux tar checksum, notices, source checkout and extracted CLI/TUI verified: %s\n' "$revision"

@@ -234,9 +234,13 @@ def main():
     parser.add_argument("--check-workspace-unavailable", action="store_true",
                         help="verify the extracted CLI rejects writes on an unsupported backend")
     parser.add_argument("--native-pty", action="store_true", help="run the existing Unix PTY smoke after extraction")
+    parser.add_argument("--native-sandbox", action="store_true",
+                        help="verify the installed macOS CLI enforces native filesystem policy")
     args = parser.parse_args()
     if args.native_pty and sys.platform not in ("linux", "darwin"):
         parser.error("--native-pty requires Linux or macOS")
+    if args.native_sandbox and sys.platform != "darwin":
+        parser.error("--native-sandbox requires macOS")
     suffix = ".exe" if os.name == "nt" else ""
     cli_name = f"bin/rejentt{suffix}"
     tui_name = f"bin/rejentt-tui{suffix}"
@@ -349,6 +353,11 @@ def main():
             check_workspace_unavailable(cli, work)
         if args.native_pty:
             native_pty_smoke(cli, tui, work)
+        if args.native_sandbox:
+            subprocess.run(
+                [sys.executable, "-B", str(ROOT / "scripts/smoke-installed-native-sandbox.py"), str(cli)],
+                check=True, timeout=60,
+            )
 
 
 if __name__ == "__main__":

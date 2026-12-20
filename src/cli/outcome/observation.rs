@@ -103,6 +103,16 @@ fn write_process_observation(
             "Observation {number}: managed CONNECT read-only exec (one approved TCP destination) {:?}; cleanup={} truncated={}",
             result.outcome, result.cleanup_confirmed, result.truncated
         )?;
+    } else if result.profile == crate::ProcessExecutionProfile::SandboxedExecCommandV1 {
+        writeln!(
+            output,
+            "Observation {number}: sandboxed command {:?}; cleanup={} recovery_hold={} truncated={}; diagnostic={:?}",
+            result.outcome,
+            result.cleanup_confirmed,
+            result.recovery_hold,
+            result.truncated,
+            result.diagnostic
+        )?;
     } else {
         writeln!(
             output,
@@ -310,7 +320,7 @@ mod tests {
     fn process_observations_keep_profile_labels_and_escape_output() {
         use crate::ProcessExecutionProfile::{
             DangerFullAccessExecCommandV1, IsolatedLoopbackReadOnlyExecV1, OfflineReadOnlyExecV1,
-            RestrictedEgressReadOnlyExecV1,
+            RestrictedEgressReadOnlyExecV1, SandboxedExecCommandV1,
         };
 
         for (profile, expected) in [
@@ -318,6 +328,7 @@ mod tests {
             (IsolatedLoopbackReadOnlyExecV1, "isolated-loopback read-only exec (no external network) Denied; cleanup=true truncated=false"),
             (RestrictedEgressReadOnlyExecV1, "managed CONNECT read-only exec (one approved TCP destination) Denied; cleanup=true truncated=false"),
             (DangerFullAccessExecCommandV1, "danger-full-access command Denied; process_group_cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
+            (SandboxedExecCommandV1, "sandboxed command Denied; cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
         ] {
             let mut result = ProcessResult::denied(None);
             result.profile = profile;

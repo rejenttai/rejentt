@@ -410,6 +410,8 @@ jobs:
           -- --ignored --exact --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
+        env:
+          REJENTT_REAL_SANDBOX: '1'
         run: bash scripts/smoke-linux-binary-bundle.sh target/release
       - name: Exercise the opt-in TUI in a native Windows pseudoconsole
         if: runner.os == 'Windows'
@@ -439,7 +441,9 @@ jobs:
           --check-workspace-unavailable
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
-        run: python3 scripts/smoke-portable-bundle.py target/release/rejentt target/release/rejentt-tui --native-pty
+        run: >-
+          python3 scripts/smoke-portable-bundle.py target/release/rejentt
+          target/release/rejentt-tui --native-pty --native-sandbox
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked

@@ -39,6 +39,13 @@ records the disposable sandbox accounts' logon IDs after each scenario to
 identify when a retained logon first appears. Cleanup still returns before
 removing protections if the drain fails. No host security policy was changed.
 
+On `95408c84fe0434d6daf505c5031ea6c1b72f993d`, the Windows native fixture
+and post-cleanup host-state check passed on two runners in
+[PR Verify](https://github.com/rejenttai/rejentt/actions/runs/50580086444) and
+[full-platform Verify](https://github.com/rejenttai/rejentt/actions/runs/50580126710).
+That change added diagnostics without changing teardown behavior. These passes
+do not establish the cause of the earlier failures.
+
 Matched-host execution comparison against pinned Codex, external-sandbox mode,
 Windows MXC selection, interactive PTY and persistent command sessions, complete
 standalone package/license verification, and independent review remain open.

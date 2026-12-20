@@ -507,6 +507,8 @@ impl GoalTurnResult {
 pub enum GoalTurnError {
     /// The fixed process profile did not produce verified success.
     Process(crate::contracts::process_execution::ProcessOutcome),
+    /// The general command did not produce verified success.
+    ExecCommand(crate::contracts::process_execution::ProcessOutcome),
     /// The bounded offline/read-only direct-argv profile did not produce verified success.
     ReadOnlyProcess(crate::contracts::process_execution::ProcessOutcome),
     /// The disposable workspace action did not produce verified success.
@@ -553,6 +555,7 @@ impl fmt::Display for GoalTurnError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Process(outcome) => write!(formatter, "offline Cargo profile: {outcome:?}"),
+            Self::ExecCommand(outcome) => write!(formatter, "exec_command: {outcome:?}"),
             Self::ReadOnlyProcess(outcome) => {
                 write!(formatter, "offline read-only process: {outcome:?}")
             }
@@ -609,6 +612,7 @@ impl std::error::Error for GoalTurnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Process(_)
+            | Self::ExecCommand(_)
             | Self::ReadOnlyProcess(_)
             | Self::BoundedWorkspaceProcess(_)
             | Self::PermissionDenied { .. }
@@ -849,6 +853,10 @@ mod offline_read_only_exec_activity_tests {
         assert_eq!(
             GoalTurnError::ReadOnlyProcess(ProcessOutcome::Exited(1)).to_string(),
             "offline read-only process: Exited(1)"
+        );
+        assert_eq!(
+            GoalTurnError::ExecCommand(ProcessOutcome::SandboxSetupFailed).to_string(),
+            "exec_command: SandboxSetupFailed"
         );
     }
 }

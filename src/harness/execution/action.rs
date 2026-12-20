@@ -67,7 +67,7 @@ pub(super) fn execute_action_with_revision(
             let result = session
                 .run_exec_command(task_id, turn_id, request)
                 .map_err(GoalTurnError::WorkspaceRead)?;
-            let error = GoalTurnError::Process(result.outcome);
+            let error = GoalTurnError::ExecCommand(result.outcome);
             let succeeded = result.succeeded();
             let observation = WorkspaceObservation::ProcessFinished { result };
             let cancelled = matches!(
