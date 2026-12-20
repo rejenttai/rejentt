@@ -54,6 +54,12 @@ that each payload ran and that the observed filesystem effect matches the
 policy. This comparison covers those Unix filesystem cases. Windows and
 network, resource, and process lifetime comparisons still need evidence.
 
+The full-platform Linux run exercises system helper selection using a
+root-owned installation of the pinned Bubblewrap build on the disposable
+runner. It runs both native fixtures from a directory without a bundled
+helper. Separate fixtures force the verified bundled helper. The system test
+covers selection and policy enforcement with this helper version.
+
 Matched-host execution comparison against pinned Codex, external-sandbox mode,
 Windows MXC selection, interactive PTY and persistent command sessions, complete
 standalone package/license verification, and independent review remain open.

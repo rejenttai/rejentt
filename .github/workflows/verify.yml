@@ -181,6 +181,43 @@ jobs:
           "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
+      - name: Exercise trusted system Bubblewrap selection without a bundled fallback
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 5
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: |
+          set -euo pipefail
+          # Present the pinned Bubblewrap build as a root-owned system helper on
+          # this disposable runner. The copied test executable has no adjacent
+          # bundled helper, so the two native probes require system selection.
+          system_helper=
+          fixture_dir=
+          cleanup() {
+            if [[ -n "$system_helper" ]]; then
+              sudo rm -f -- "$system_helper/bwrap"
+              sudo rmdir -- "$system_helper"
+            fi
+            if [[ -n "$fixture_dir" ]]; then
+              rm -f -- "$fixture_dir/fixture" "$fixture_dir/result"
+              rmdir -- "$fixture_dir"
+            fi
+          }
+          trap cleanup EXIT
+          system_helper=$(sudo mktemp -d /tmp/rejentt-system-bwrap-XXXXXX)
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/rejentt-system-fixture-XXXXXX")
+          sudo chmod 0755 "$system_helper"
+          sudo install -m 0755 -o root -g root target/debug/rejentt-bwrap "$system_helper/bwrap"
+          install -m 0755 "$REJENTT_NATIVE_TEST_BINARY" "$fixture_dir/fixture"
+          export PATH="$system_helper:$PATH"
+          unset REJENTT_FORCE_BUNDLED_BWRAP
+          for fixture in real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata \
+                         real_sandboxed_exec_enforces_restricted_network; do
+            "$fixture_dir/fixture" "tools::process::host::tests::$fixture" --ignored --exact --show-output \
+              | tee "$fixture_dir/result"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$fixture_dir/result"
+          done
       - name: Test connected provider profile settings on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 5
