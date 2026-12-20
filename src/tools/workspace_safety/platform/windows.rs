@@ -147,7 +147,7 @@ pub(crate) fn final_directory_path(file: &File) -> io::Result<PathBuf> {
         }
         if written < capacity {
             path.truncate(written as usize);
-            return Ok(PathBuf::from(OsString::from_wide(&path)));
+            return Ok(normalize_final_path(OsString::from_wide(&path)));
         }
         capacity = written
             .checked_add(1)
@@ -156,6 +156,35 @@ pub(crate) fn final_directory_path(file: &File) -> io::Result<PathBuf> {
                 io::Error::new(io::ErrorKind::InvalidData, "workspace path is too long")
             })?;
     }
+}
+
+fn normalize_final_path(path: OsString) -> PathBuf {
+    let wide: Vec<u16> = path.encode_wide().collect();
+    let extended_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let Some(rest) = wide.strip_prefix(&extended_prefix) else {
+        return PathBuf::from(path);
+    };
+
+    if rest.len() >= 4
+        && (rest[0] == b'U' as u16 || rest[0] == b'u' as u16)
+        && (rest[1] == b'N' as u16 || rest[1] == b'n' as u16)
+        && (rest[2] == b'C' as u16 || rest[2] == b'c' as u16)
+        && rest[3] == b'\\' as u16
+    {
+        let mut unc = vec![b'\\' as u16, b'\\' as u16];
+        unc.extend_from_slice(&rest[4..]);
+        return PathBuf::from(OsString::from_wide(&unc));
+    }
+
+    if rest.len() >= 3
+        && matches!(rest[0], 0x41..=0x5a | 0x61..=0x7a)
+        && rest[1] == b':' as u16
+        && (rest[2] == b'\\' as u16 || rest[2] == b'/' as u16)
+    {
+        return PathBuf::from(OsString::from_wide(rest));
+    }
+
+    PathBuf::from(path)
 }
 
 fn unavailable() -> io::Error {
@@ -254,8 +283,25 @@ pub(crate) fn path_has_trailing_separator(path: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{final_directory_path, fstat_file, open_directory_path};
+    use super::{final_directory_path, fstat_file, normalize_final_path, open_directory_path};
     use crate::tools::workspace_safety::types::FileKind;
+    use std::ffi::OsString;
+
+    #[test]
+    fn extended_drive_path_is_normalized_for_process_working_directories() {
+        assert_eq!(
+            normalize_final_path(OsString::from(r"\\?\D:\workspace")),
+            std::path::PathBuf::from(r"D:\workspace")
+        );
+    }
+
+    #[test]
+    fn extended_unc_path_is_normalized_for_process_working_directories() {
+        assert_eq!(
+            normalize_final_path(OsString::from(r"\\?\UNC\server\share\workspace")),
+            std::path::PathBuf::from(r"\\server\share\workspace")
+        );
+    }
 
     #[test]
     fn captured_directory_has_a_stable_windows_file_identity() {
@@ -265,6 +311,10 @@ mod tests {
         assert_eq!(captured_status.kind, FileKind::Directory);
 
         let final_path = final_directory_path(captured.file()).expect("resolve handle path");
+        assert!(
+            !final_path.to_string_lossy().starts_with(r"\\?\"),
+            "drive and UNC paths should be returned in process-compatible form"
+        );
         let resolved = open_directory_path(&final_path).expect("reopen resolved path");
         let resolved_status = fstat_file(resolved.file()).expect("inspect resolved handle");
         assert_eq!(captured_status.identity, resolved_status.identity);

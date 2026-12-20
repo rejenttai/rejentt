@@ -170,7 +170,7 @@ impl WorkspaceRoot {
                 "the task workspace path no longer names its captured directory",
             ));
         }
-        Ok(canonical)
+        super::syscalls::final_directory_path(&current)
     }
 
     #[cfg(target_os = "linux")]

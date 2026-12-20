@@ -33,6 +33,9 @@ enforced by Windows local-user provisioning APIs.
 The kernel null-device ACL path is corrected to the Windows device namespace
 syntax so its capability grant and authenticated cleanup can open the same
 object.
+Workspace paths resolved from native handles remove the extended-length prefix
+for drive and UNC paths after identity validation, because `cmd.exe` rejects
+that form as a working directory.
 
 Local package dependencies are version-pinned. Tokio is advanced to 1.53.3 to
 include the upstream `AsyncFd` I/O-safety fix; Windows sandbox timestamp
