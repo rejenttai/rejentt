@@ -20,11 +20,34 @@ pub(super) fn run_with_containment(
     contained: bool,
     observer: &mut dyn ProcessOutputObserver,
 ) -> SandboxRunResult {
+    let run_id = request.run_id;
+    if is_cleanup_uncertain() {
+        let mut result = SandboxRunResult::empty(run_id, SandboxOutcome::SandboxUnavailable, 0);
+        hold_for_recovery(&mut result, "previous process cleanup is unconfirmed");
+        return result;
+    }
+    let guard = match try_active_lock() {
+        Ok(guard) => guard,
+        Err(ActiveLockError::Busy) => {
+            return SandboxRunResult::empty(run_id, SandboxOutcome::Denied, 0);
+        }
+        Err(ActiveLockError::Poisoned) => {
+            let mut result = SandboxRunResult::empty(run_id, SandboxOutcome::SandboxUnavailable, 0);
+            hold_for_recovery(
+                &mut result,
+                "process supervisor lock is poisoned; restart to recheck the persisted cleanup receipt",
+            );
+            return result;
+        }
+    };
+    if request.cancelled.load(Ordering::SeqCst) {
+        return SandboxRunResult::empty(run_id, SandboxOutcome::Cancelled, 0);
+    }
     let prepared = match PreparedRun::prepare(request, contained) {
         Ok(prepared) => prepared,
         Err(result) => return *result,
     };
-    let active = match ActiveRun::start(prepared) {
+    let active = match ActiveRun::start(prepared, guard) {
         Ok(active) => active,
         Err(result) => return *result,
     };
@@ -186,28 +209,10 @@ pub(super) struct ActiveRun {
 }
 
 impl ActiveRun {
-    fn start(mut prepared: PreparedRun) -> Result<Self, Box<SandboxRunResult>> {
-        if is_cleanup_uncertain() {
-            hold_for_recovery(
-                &mut prepared.result,
-                "previous process cleanup is unconfirmed",
-            );
-            return Err(Box::new(prepared.finish_before_launch()));
-        }
-        let guard = match try_active_lock() {
-            Ok(guard) => guard,
-            Err(ActiveLockError::Busy) => {
-                prepared.result.outcome = SandboxOutcome::Denied;
-                return Err(Box::new(prepared.finish_before_launch()));
-            }
-            Err(ActiveLockError::Poisoned) => {
-                hold_for_recovery(
-                    &mut prepared.result,
-                    "process supervisor lock is poisoned; restart to recheck the persisted cleanup receipt",
-                );
-                return Err(Box::new(prepared.finish_before_launch()));
-            }
-        };
+    fn start(
+        mut prepared: PreparedRun,
+        guard: std::sync::MutexGuard<'static, ()>,
+    ) -> Result<Self, Box<SandboxRunResult>> {
         if prepared.cancelled.load(Ordering::SeqCst) {
             prepared.result.outcome = SandboxOutcome::Cancelled;
             return Err(Box::new(prepared.finish_before_launch()));
