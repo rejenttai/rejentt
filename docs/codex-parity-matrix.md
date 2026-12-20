@@ -25,48 +25,46 @@ offline Cargo profile retains its own resource controls.
 
 ## Verification evidence and remaining gaps
 
-Current PR head: `8257e5a0d5ad831297103f44dcce62017cbd987e`.
+The latest implementation verification below ran on source head
+`cf5219a3437227a2cda7bade856e25de7ead606e`.
 
-- PR Verify [50624765588](https://github.com/rejenttai/rejentt/actions/runs/50624765588)
-  has passed audit, coverage, MSRV, analysis, local-install rehearsal and its
-  Linux native job. Its Windows native test ran actual filesystem, network,
-  timeout, cancellation and recovery probes, then failed cleanup. The process
-  trace showed no remaining sandbox-account process but an interactive LSA
-  logon (`logon type 2`, `session 0`) after cancellation. That session remained
-  after the bounded drain and emergency retry. Cleanup correctly stopped before
-  removing accounts, ACL state, firewall rules or WFP filters. The same-head
-  rerun failed with the same residual logon, so the failure is repeatable in
-  both attempts of the required Windows job.
-- Exact-head full-platform Verify
-  [50624772262](https://github.com/rejenttai/rejentt/actions/runs/50624772262)
-  passed on Linux, macOS and Windows. Linux passed native filesystem/network
-  probes, system and bundled Bubblewrap selection, release-profile probes, the
-  caller-owned external-boundary fixture, and installed-package comparison
-  against the pinned Codex filesystem behavior. macOS passed native Seatbelt
-  filesystem/network probes and the installed-package comparison. Windows
-  passed filesystem/network/cancellation/cleanup, post-cleanup host-state
-  checks and the extracted ZIP smoke test. This separate disposable-runner pass
-  does not erase the repeated failure in the required PR job.
-- Local root TUI tests and the OpenTUI runtime-host suite (104 tests), plus
-  OpenTUI Clippy with warnings denied, passed on the immediately preceding
-  implementation. Formatting and `git diff --check` pass on the current head.
-  A minimal Windows API cross-check passed. A full local Windows-target check
-  cannot run here because `x86_64-w64-mingw32-gcc` is unavailable.
+Required PR Verify
+[50628784278](https://github.com/rejenttai/rejentt/actions/runs/50628784278)
+passed audit, coverage, MSRV, analysis, CodeQL, install rehearsal and Linux
+native verification. Its Windows job failed closed after actual filesystem,
+network, timeout, cancellation and recovery probes. No sandbox-account process
+remained, but an interactive `RejenttSandboxOff` LSA logon (`type 2`, session 0)
+remained after cancellation and through the bounded cleanup drain and emergency
+retry. Cleanup stopped before removing accounts, ACLs, firewall rules or WFP
+filters.
 
-Manual Verify with `full_platforms: true` and `compare_codex_unix: true` builds
-the pinned Codex CLI on the same Linux and macOS runners used by the Rejentt
-filesystem probes. The Linux reference also builds upstream bundled Bubblewrap.
-At exact head `8257e5a0d5ad831297103f44dcce62017cbd987e`, the installed-package
-comparison checked read-only and workspace-write filesystem effects on both
-Unix platforms. It did not compare network, resources, process lifetime,
-sessions, or Windows.
+Exact-head full-platform Verify
+[50628971393](https://github.com/rejenttai/rejentt/actions/runs/50628971393)
+passed Linux, macOS and Windows native checks at implementation head
+`cf5219a3437227a2cda7bade856e25de7ead606e`: Linux system/bundled Bubblewrap,
+filesystem/network and caller-owned external-boundary probes; macOS Seatbelt
+filesystem/network probes; and Windows filesystem/network/cancellation/cleanup
+plus post-cleanup host-state checks. Package smoke also passed on all three
+platforms. The separate manual pass does not erase the required Windows failure.
+
+Matched-host comparison with the pinned Codex CLI is running as
+[50630259582](https://github.com/rejenttai/rejentt/actions/runs/50630259582).
+No comparison result is claimed until it completes. `cargo fmt --all -- --check`,
+`git diff --check`, and `cargo test --all-targets --features tui --locked`
+passed locally on the implementation head. These do not exercise native Windows;
+full local Windows-target checking is unavailable because
+`x86_64-w64-mingw32-gcc` is missing.
+
+The process-handle ordering change affects the unified Windows session backend;
+the failing native fixture uses the elevated capture runner. It therefore does
+not establish that the handle-order change fixed the LSA cleanup failure.
 
 Persistent process sessions, stdin and yield/resume; selectable Windows MXC
 behavior; strict external-boundary coverage on supported hosts; broader matched-
-host Codex network/resource/process comparison; and final independent review
-remain open. The matrix above distinguishes actual current-head results from
-older evidence. A skipped fixture, unavailable backend, stale-head result, or
-one passing runner does not close an acceptance item.
+host Codex network/resource/process comparison; packaging and license review;
+and final independent review remain open. A skipped fixture, unavailable
+backend, stale-head result, or one passing runner does not close an acceptance
+item.
 
 ## Fixed completion point
 
@@ -84,9 +82,11 @@ head:
    filesystem/network effects, process and PTY behavior, persistent session
    input/output, cancellation, timeout, and cleanup. A setup failure or
    unavailable result remains a failure.
-4. Matched-host runs compare the pinned Codex implementation and Rejentt for
-   the same selected modes, inputs, defaults, and filesystem/network effects;
-   mismatches are resolved or listed as explicit unsupported cases.
+4. Matched-host runs compare the pinned Codex implementation and Rejentt on
+   equivalent hosts for the same selected modes, inputs, and defaults. The
+   comparison covers filesystem and network effects, process lifetime,
+   interactive sessions, output/yield behavior, cancellation, and resource
+   defaults; mismatches are resolved or listed as explicit unsupported cases.
 5. Standalone package and license checks pass, required exact-head CI is green,
    and independent review is complete.
 

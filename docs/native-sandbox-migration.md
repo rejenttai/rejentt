@@ -50,43 +50,49 @@ license and must ship with the corresponding source and notices.
 
 | Platform | Adaptation and remaining gap |
 | --- | --- |
-| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head forced-bundle native tests must still pass. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
-| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Prior macOS fixtures are older-head evidence and do not close this checkpoint. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
-| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable. Native cleanup remains intermittent even with a 30-second LSA drain wait. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. No developer machine or Host Security Policy has been changed. |
+| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head system and bundled helper probes passed in run 50628971393. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
+| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Exact-head native Seatbelt filesystem/network probes passed in run 50628971393. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. |
+| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable. The exact-head full-platform run passed native cleanup, while the required PR run failed with a residual LSA logon after cancellation; teardown evidence remains inconsistent despite the 30-second drain. One-shot PTY output is supported; persistent command sessions and interactive stdin are not yet integrated. No developer machine or Host Security Policy has been changed. |
 
 ## Verification evidence and open acceptance
 
-Current PR head: `8257e5a0d5ad831297103f44dcce62017cbd987e`.
+The latest implementation verification below ran on source head
+`cf5219a3437227a2cda7bade856e25de7ead606e`.
 
-- PR Verify [50624765588](https://github.com/rejenttai/rejentt/actions/runs/50624765588)
-  has passed audit, coverage, MSRV, analysis, local-install rehearsal and its
-  Linux native job. One Windows sandbox attempt ran actual filesystem, network,
-  timeout, cancellation and recovery probes, then failed cleanup. The process
-  trace showed no remaining sandbox-account process but an interactive LSA
-  logon (`logon type 2`, `session 0`) after cancellation. The same session
-  remained after the bounded drain and emergency retry. The same-head rerun
-  failed with the same residual logon. Cleanup correctly stopped before removing
-  accounts, ACL state, firewall rules or WFP filters. The failure is repeatable
-  in both attempts of the required Windows job.
+- Required PR Verify
+  [50628784278](https://github.com/rejenttai/rejentt/actions/runs/50628784278)
+  passed audit, coverage, MSRV, analysis, CodeQL, install rehearsal and Linux
+  native verification, but Windows failed closed after the real filesystem,
+  network, timeout, cancellation and recovery probes. No sandbox-account
+  process remained, but an interactive `RejenttSandboxOff` LSA logon (`type 2`,
+  session 0) remained after cancellation and through the bounded cleanup drain
+  and emergency retry. Cleanup stopped before removing accounts, ACLs, firewall
+  rules or WFP filters.
 - Exact-head full-platform Verify
-  [50624772262](https://github.com/rejenttai/rejentt/actions/runs/50624772262)
-  passed on Linux, macOS and Windows. Linux passed native filesystem/network
-  probes, system and bundled Bubblewrap selection, release-profile probes, the
-  caller-owned external-boundary fixture, and the installed-package comparison
-  against the pinned Codex filesystem behavior. macOS passed native Seatbelt
-  filesystem/network probes and the installed-package comparison. Windows
-  passed native filesystem/network/cancellation/cleanup, post-cleanup host-state
-  checks and the extracted ZIP smoke test. A separate disposable runner passed,
-  but that does not erase the repeated failure in the required PR job.
-- Local root TUI tests and the OpenTUI runtime-host suite (104 tests), plus
-  OpenTUI Clippy with warnings denied, passed on the immediately preceding
-  implementation. Formatting and `git diff --check` pass on the current head.
-  A minimal Windows API cross-check passed. A full local Windows-target check
-  cannot run here because `x86_64-w64-mingw32-gcc` is unavailable.
+  [50628971393](https://github.com/rejenttai/rejentt/actions/runs/50628971393)
+  passed on Linux, macOS and Windows at the implementation head above. Linux
+  passed native filesystem/network probes, system and bundled Bubblewrap
+  selection, release-profile probes, the caller-owned external-boundary fixture
+  and package smoke. macOS passed native Seatbelt filesystem/network probes and
+  package smoke. Windows passed filesystem/network/cancellation/cleanup,
+  post-cleanup host-state checks and ZIP package smoke. This pass does not erase
+  the failed required Windows check.
+- Matched-host comparison with the pinned Codex CLI is running as
+  [50630259582](https://github.com/rejenttai/rejentt/actions/runs/50630259582).
+  No result is claimed until that run completes.
+- `cargo fmt --all -- --check`, `git diff --check`, and
+  `cargo test --all-targets --features tui --locked` passed locally on the
+  implementation head. They do not compile or exercise the native Windows
+  backend. Full local Windows-target checking is unavailable because
+  `x86_64-w64-mingw32-gcc` is missing.
 
-The current native Windows failure remains unresolved. Persistent command
-sessions, stdin and yield/resume; selectable Windows MXC behavior; strict
-external-boundary coverage on supported hosts; broader matched-host Codex
-network/resource/process comparison; and final independent review remain open.
-The PR remains Draft. A skipped fixture, unavailable backend, stale-head result,
-or one passing runner does not close an acceptance item.
+The process-handle ordering change in this head affects the unified Windows
+session backend. The failing native fixture uses the elevated capture runner,
+so the native failure is not evidence that the handle-order change fixed it.
+
+Persistent command sessions, stdin and yield/resume; selectable Windows MXC
+behavior; strict external-boundary coverage on supported hosts; broader
+matched-host Codex network/resource/process comparison; packaging and license
+review; and independent review remain open. The PR remains Draft. A skipped
+fixture, unavailable backend, stale-head result, or one passing runner does not
+close an acceptance item.
