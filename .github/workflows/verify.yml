@@ -336,6 +336,10 @@ jobs:
           cargo test --locked --test full_access_cli
           exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
           -- --ignored --exact --show-output
+      - name: Verify external sandbox inherits a caller-owned Linux boundary
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 5
+        run: bash scripts/verify-external-sandbox-outer-boundary.sh
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Preserve the default Linux CLI before enabling the TUI

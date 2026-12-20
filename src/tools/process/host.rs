@@ -2593,6 +2593,51 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run only inside the caller-owned Bubblewrap boundary fixture"]
+    fn external_sandbox_payload_inherits_callers_outer_filesystem_boundary() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::discard_process_output;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let outside_path = PathBuf::from(
+            std::env::var_os("REJENTT_EXTERNAL_SANDBOX_OUTSIDE_PATH")
+                .expect("the caller-owned boundary fixture provides a protected path"),
+        );
+        assert!(outside_path.is_absolute());
+        assert!(!outside_path.exists());
+        let workspace = crate::test_support::TempDir::with_prefix("external-boundary-workspace-");
+        let allowed_path = workspace.path().join("allowed-write");
+        let request = HostProcessRequest::new(
+            "/usr/bin/touch".into(),
+            vec![
+                allowed_path.display().to_string(),
+                outside_path.display().to_string(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+
+        let result = super::run_external_sandbox_exec_command_observed(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+        );
+
+        assert!(
+            matches!(result.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "the outer sandbox must deny the host-path write: {result:?}"
+        );
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(allowed_path.exists(), "{result:?}");
+        assert!(!outside_path.exists(), "{result:?}");
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn assert_native_exec_output_cap(workspace: &crate::tools::WorkspaceRoot) {
         use crate::tools::permission_policy::{

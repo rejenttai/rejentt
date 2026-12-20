@@ -196,6 +196,17 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             PermissionProfile::workspace_write_with(&workspace_roots, network, false, false)
         }
         crate::tools::permission_policy::SandboxMode::DangerFullAccess => unreachable!(),
+        crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(
+                    "external-sandbox was sent to the Windows managed backend instead of the trusted caller-boundary path".into(),
+                ),
+                true,
+            );
+        }
     };
     if let PermissionProfile::Managed {
         network: selected, ..
