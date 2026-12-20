@@ -1256,6 +1256,54 @@ mod tests {
             panic!("real Windows sandbox test requires REJENTT_REAL_SANDBOX=1");
         }
 
+        fn start_loopback_listener() -> Result<
+            (
+                u16,
+                std::sync::mpsc::Sender<()>,
+                std::thread::JoinHandle<bool>,
+            ),
+            String,
+        > {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| error.to_string())?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port();
+            let (stop_sender, stop_receiver) = std::sync::mpsc::channel();
+            let listener_thread = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            drop(stream);
+                            return true;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return false,
+                    }
+                    if stop_receiver.try_recv().is_ok() || std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            Ok((port, stop_sender, listener_thread))
+        }
+
+        fn finish_loopback_listener(
+            stop_sender: std::sync::mpsc::Sender<()>,
+            listener_thread: std::thread::JoinHandle<bool>,
+        ) -> Result<bool, String> {
+            let _ = stop_sender.send(());
+            listener_thread
+                .join()
+                .map_err(|_| "network listener panicked".to_owned())
+        }
+
         let temporary = tempfile::tempdir().expect("native Windows sandbox fixture");
         let test_root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
             .map(std::path::PathBuf::from)
@@ -1394,32 +1442,22 @@ mod tests {
                 ));
             }
 
-            let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-            listener
-                .set_nonblocking(true)
-                .map_err(|error| error.to_string())?;
-            let port = listener
+            let host_listener =
+                TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+            let host_address = host_listener
                 .local_addr()
-                .map_err(|error| error.to_string())?
-                .port();
-            let listener_thread = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            drop(stream);
-                            return true;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => return false,
-                    }
-                }
-                false
-            });
+                .map_err(|error| error.to_string())?;
+            let host_connection = TcpStream::connect_timeout(&host_address, Duration::from_secs(3))
+                .map_err(|error| format!("host loopback network control failed: {error}"))?;
+            let (host_accepted, _) = host_listener
+                .accept()
+                .map_err(|error| format!("host loopback listener failed: {error}"))?;
+            drop(host_connection);
+            drop(host_accepted);
+
+            let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
-                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{exit 1}} finally {{$client.Dispose()}}"
+                "$identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name; Write-Output ('identity:'+$identity); $client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
             );
             let network_probe = HostProcessRequest::new(
                 "powershell.exe".into(),
@@ -1444,52 +1482,18 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            let accepted = listener_thread
-                .join()
-                .map_err(|_| "network listener panicked".to_owned())?;
-            if restricted.outcome != ProcessOutcome::Exited(1) || accepted {
+            let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
+            if restricted.outcome != ProcessOutcome::Exited(1)
+                || accepted
+                || !restricted.stdout.contains("RejenttSandboxOff")
+                || !restricted.stderr.contains("SocketException")
+            {
                 return Err(format!(
                     "restricted Windows network effect was not denied: {restricted:?}, accepted={accepted}"
                 ));
             }
 
-            let host_listener =
-                TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-            let host_address = host_listener
-                .local_addr()
-                .map_err(|error| error.to_string())?;
-            let host_connection = TcpStream::connect_timeout(&host_address, Duration::from_secs(3))
-                .map_err(|error| format!("host loopback network control failed: {error}"))?;
-            let (host_accepted, _) = host_listener
-                .accept()
-                .map_err(|error| format!("host loopback listener failed: {error}"))?;
-            drop(host_connection);
-            drop(host_accepted);
-
-            let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-            listener
-                .set_nonblocking(true)
-                .map_err(|error| error.to_string())?;
-            let port = listener
-                .local_addr()
-                .map_err(|error| error.to_string())?
-                .port();
-            let listener_thread = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            drop(stream);
-                            return true;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => return false,
-                    }
-                }
-                false
-            });
+            let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
                 "$identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name; Write-Output ('identity:'+$identity); $client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
             );
@@ -1516,10 +1520,11 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            let accepted = listener_thread
-                .join()
-                .map_err(|_| "enabled network listener panicked".to_owned())?;
-            if enabled.outcome != ProcessOutcome::Exited(0) || !accepted {
+            let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
+            if enabled.outcome != ProcessOutcome::Exited(0)
+                || !accepted
+                || !enabled.stdout.contains("RejenttSandboxOnline")
+            {
                 return Err(format!(
                     "enabled Windows network effect was not allowed: {enabled:?}, accepted={accepted}"
                 ));

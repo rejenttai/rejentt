@@ -3,16 +3,16 @@
 ## Objective and scope
 
 Adapt the pinned Codex native sandbox mechanisms into Rejentt's existing
-`crates/rejentt-sandbox` and keep the adapted code Rejentt-owned. The bounded
-runtime change is only the existing `exec_command` handoff needed to carry the
-selected sandbox policy through Rejentt authorization and process supervision
-to the native backend.
+`crates/rejentt-sandbox` and keep the adapted code Rejentt-owned. Update the
+affected shared Runtime, Core, Brain, Harness, Tools, process/session and
+frontend paths so the selected sandbox policy reaches the native backend from
+the real execution entry points.
 
-This work does not replace Rejentt's Runtime, Core, Brain, Harness, general
-process/session system, or frontend architecture. It does not import Codex's
-agent runtime, CLI, account, API, or require upstream synchronization. Approval,
-sandbox mode, and any stricter Rejentt resource controls remain separate
-policies.
+This work adapts the components needed for sandbox parity and does not replace
+unrelated Rejentt architecture or import Codex's agent runtime, CLI, account or
+API. It does not require upstream synchronization. Approval, sandbox mode,
+network policy and resource policy remain separate decisions carried through
+the shared execution contract.
 
 The host-owned authorization decision remains authoritative. Missing controls
 or setup failure fail closed before payload execution. Full Access requires
@@ -29,10 +29,11 @@ rewrite is out of scope.
 | Checkpoint | Required result |
 | --- | --- |
 | Reference and provenance | Pin Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`; record adapted source paths, helper/dependency versions, host prerequisites, license duties, and deliberate differences. |
-| Single execution handoff | From the existing authorized `exec_command` entry point, prove the selected sandbox mode, workspace, filesystem policy and network policy reach one native backend. Prove setup errors cannot execute outside confinement and no duplicate dispatcher or authority was added. |
+| Integrated authorization and execution | Trace the actual Brain/Harness/Core/Tools path through the shared Runtime and applicable CLI/TUI/App Server entry points. Prove approval remains separate from sandbox, network, and resource policy; scoped authorization, escalation/retry, process/session lifecycle, output, timeout, cancellation and cleanup reach one backend. No frontend-owned authorization, duplicate dispatcher, or unrestricted fallback. |
 | Linux | Native exact-head allowed/denied filesystem, protected-path, network, process/syscall and descendant behavior; cancellation/timeout cleanup; system and bundled Bubblewrap selection; extracted standalone package without Codex. |
 | macOS | Native exact-head allowed/denied filesystem and network behavior, protected paths, child inheritance, cancellation/timeout cleanup and standalone package. |
-| Windows | Implement and run a native filesystem/network sandbox boundary against the selected modes. Job Object process-lifecycle tests alone are insufficient. Any required host policy change remains prohibited. |
+| Windows | Native exact-head filesystem/network sandbox boundary against the selected modes, including provisioning/identity/ACL/firewall lifecycle, cancellation/timeout and cleanup. Job Object process-lifecycle tests alone are insufficient. No Host Security Policy change. |
+| Comparative parity | Run pinned Codex and Rejentt with equivalent host, modes, defaults and inputs; verify actual payload effects and report all mismatches and unsupported cases. Source comparison alone is insufficient. |
 | Regression, dependency and license | Existing authorization, execution outcome, cleanup/recovery and selected stricter Rejentt policies remain covered. Locked dependencies and MSRV pass. Apache-2.0, Bubblewrap LGPL source/license obligations, notices and package contents are verified. |
 | Final review | Required exact-head CI is green and independent review is complete. `SandboxUnavailable`, setup failure, skipped fixtures, or results from an older head are not passes. Keep the Product PR Draft until then. |
 
@@ -50,40 +51,28 @@ license and must ship with the corresponding source and notices.
 | --- | --- |
 | Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head forced-bundle native tests must still pass. |
 | macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Prior macOS fixtures are older-head evidence and do not close this checkpoint. |
-| Windows | The pinned implementation uses `windows-sandbox-rs` and `mxc-sandbox` with process identity, filesystem ACL, network enforcement and setup/provisioning components. Rejentt currently has Job Object lifecycle supervision but no Windows workspace filesystem/network backend. Codex's setup source includes privileged setup and firewall integration; do not invoke that setup or change host policy without authorization. The Windows sandbox checkpoint remains open until an allowed implementation and native test path are established. |
+| Windows | Rejentt adapts the pinned `windows-sandbox-rs` and `mxc-sandbox` mechanisms with a native runner, temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. Head `5da7ff2` proved read-only and workspace-write effects and passed a host loopback control. It did not prove network policy: the fixture listener closed after 3 seconds while sandbox setup took about 24 seconds, so both restricted and enabled probes lacked a live listener. The next revision keeps the listener alive until each sandbox process returns. No developer machine or Host Security Policy has been changed. |
 
 ## Verification evidence and open acceptance
 
-At exact head `3ac5b212baf218b861cc078ea5c52dedc810348f`, manual full-platform
-Verify run [50517260720](https://github.com/rejenttai/rejentt/actions/runs/50517260720)
-passed the native macOS Seatbelt filesystem/network fixture, including its
-workspace-path replacement and post-start cancellation checks, and passed the
-extracted CLI/TUI archive plus native PTY smoke. The full workflow failed because
-the Linux native filesystem fixture failed; this is not an all-platform pass.
+At exact head `5da7ff219a820ec9b390430970553954004292dc`, manual full-platform
+Verify run [50564357465](https://github.com/rejenttai/rejentt/actions/runs/50564357465)
+passed native macOS Seatbelt filesystem/network checks and failed Linux and
+Windows native fixtures. Linux Bubblewrap failed before payload execution with
+`bwrap: setting up uid map: Permission denied`; no host policy was changed.
+Windows proved read-only and workspace-write effects and a host loopback control,
+but failed its enabled loopback probe. The report showed the sandbox process
+identity and `ConnectionRefused`; however, the test server had closed after
+3 seconds while sandbox setup took about 24 seconds. The restricted probe used
+the same short listener lifetime. Neither network result is boundary evidence.
+The emergency cleanup retry and host-state removal passed.
 
-The same exact-head Linux fixture staged and selected the forced bundled
-Bubblewrap helper, then failed before payload execution with
-`bwrap: setting up uid map: Permission denied`. The result was `OutcomeUnknown`
-with no stdout, not `SandboxUnavailable` and not a pass. No host security setting
-was changed. Earlier read-only inspection found the available development host
-has system Bubblewrap older than the documented 0.10.0 baseline, required
-offline toolchain/registry roots are not provisioned, and no authorized Linux
-host endpoint was available.
+The next Windows test revision keeps the loopback server alive throughout each
+native probe and stops it after the sandbox process returns. A new exact-head
+full-platform run is required to verify the corrected allowed and denied
+network checks.
 
-The exact-head Windows Verify job passed its process lifecycle, terminal,
-packaging, and UI smoke checks. It did not run Windows sandbox filesystem or
-network boundary tests. Rejentt returns a typed unavailable result for sandboxed
-general command execution on Windows and does not fall back to Full Access.
-The pinned Windows reference uses privileged setup/provisioning, sandbox
-identities and host firewall rules in addition to its process backend; adapting
-that path would need an explicitly authorized host-policy setup and a native
-Windows boundary run. No such setup has been performed.
-
-The normal PR Verify gate remains failed on the Linux fixture; macOS is omitted
-there by the repository's existing CI pause. Audit, Coverage, MSRV and the
-Ubuntu package rehearsal passed at this head; CodeQL status is recorded by its
-linked run. A packaged macOS sandbox command has not yet been exercised. No
-matched-host execution comparison against pinned Codex, Windows boundary pass,
-complete standalone package/license verification, or independent review has
-been recorded. Keep these acceptance items open; older-head evidence and skipped
-fixtures do not close them.
+Matched-host execution comparison against pinned Codex, external-sandbox mode,
+final standalone package/license verification and independent review remain
+open. The PR remains Draft. Do not close a criterion using older-head evidence,
+source inspection, a skipped fixture or an unavailable backend.
