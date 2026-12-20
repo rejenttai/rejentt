@@ -1178,6 +1178,10 @@ pub(super) fn run_with_limits_and_observer(
 }
 
 #[cfg(test)]
+#[path = "windows/native_logon_trace.rs"]
+mod native_logon_trace;
+
+#[cfg(test)]
 mod tests {
     use super::super::{run, run_with_limits, HostProcessRequest};
     use super::{
@@ -1244,6 +1248,7 @@ mod tests {
     #[test]
     #[ignore = "requires native Windows sandbox provisioning and explicit runner authorization"]
     fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
+        use super::native_logon_trace::trace_sandbox_logons;
         use crate::tools::capture_workspace_root_at;
         use crate::tools::permission_policy::{
             NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
@@ -1315,6 +1320,7 @@ mod tests {
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
 
         if std::env::var("REJENTT_WINDOWS_SANDBOX_CLEANUP_ONLY").as_deref() == Ok("1") {
+            trace_sandbox_logons("before emergency cleanup");
             let first_report = std::sync::Mutex::new(Vec::new());
             let first_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
                 Some(&sandbox_home),
@@ -1387,6 +1393,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
+            trace_sandbox_logons("after read-only read");
             if read_result.outcome != ProcessOutcome::Exited(0)
                 || !read_result.stdout.contains("readable")
                 || !read_result
@@ -1416,6 +1423,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
+            trace_sandbox_logons("after read-only denied write");
             if denied_result.outcome != ProcessOutcome::Exited(1) || output_path.exists() {
                 return Err(format!(
                     "read-only denied effect was not enforced: {denied_result:?}"
@@ -1433,6 +1441,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
+            trace_sandbox_logons("after workspace write");
             let written_effect = std::fs::read(&output_path).ok();
             if allowed_write.outcome != ProcessOutcome::Exited(0)
                 || written_effect.as_deref() != Some(b"denied\r\n")
@@ -1483,6 +1492,7 @@ mod tests {
                 &mut observer,
             );
             let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
+            trace_sandbox_logons("after restricted network");
             if restricted.outcome != ProcessOutcome::Exited(1)
                 || accepted
                 || !restricted.stdout.contains("RejenttSandboxOff")
@@ -1521,6 +1531,7 @@ mod tests {
                 &mut observer,
             );
             let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
+            trace_sandbox_logons("after enabled network");
             if enabled.outcome != ProcessOutcome::Exited(0)
                 || !accepted
                 || !enabled.stdout.contains("RejenttSandboxOnline")
@@ -1545,6 +1556,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
+            trace_sandbox_logons("after timeout");
             if timeout.outcome != ProcessOutcome::TimedOut || !timeout.cleanup_confirmed {
                 return Err(format!(
                     "timed Windows sandbox command did not terminate and confirm cleanup: {timeout:?}"
@@ -1578,6 +1590,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut cancel_after_start,
             );
+            trace_sandbox_logons("after cancellation");
             if cancelled_result.outcome != ProcessOutcome::Cancelled
                 || !cancelled_result.cleanup_confirmed
             {
@@ -1610,6 +1623,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
+            trace_sandbox_logons("after bounded output");
             if output_limited.outcome != ProcessOutcome::Exited(0)
                 || !output_limited.truncated
                 || output_limited.output_bytes > 4096
@@ -1623,6 +1637,7 @@ mod tests {
             Ok(())
         })();
 
+        trace_sandbox_logons("before cleanup");
         let cleanup_report = std::sync::Mutex::new(Vec::new());
         let cleanup = rejentt_sandbox::clean_up_windows_sandbox(
             Some(&sandbox_home),
@@ -1634,6 +1649,9 @@ mod tests {
             },
             || Ok(()),
         );
+        if cleanup.is_err() {
+            trace_sandbox_logons("after failed cleanup");
+        }
         if let Some(value) = previous_xdg {
             std::env::set_var("XDG_CONFIG_HOME", value);
         } else {

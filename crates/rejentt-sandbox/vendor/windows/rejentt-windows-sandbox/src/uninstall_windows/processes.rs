@@ -67,7 +67,7 @@ pub(super) fn stop(users: &DisabledSandboxUsers, retained: &RetainedLogons) -> R
         }
         for process in &processes {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            // The five-second deadline keeps milliseconds within a DWORD.
+            // The bounded deadline keeps milliseconds within a DWORD.
             match unsafe {
                 WaitForSingleObject(
                     process.as_raw_handle() as HANDLE,

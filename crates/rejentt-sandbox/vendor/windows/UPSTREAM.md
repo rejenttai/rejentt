@@ -33,9 +33,11 @@ enforced by Windows local-user provisioning APIs.
 Sandbox teardown retains the upstream process and logon checks but extends the
 LSA logon drain deadline from five to thirty seconds. Recent disposable-runner
 evidence found interactive sandbox logon sessions remaining after five seconds;
-cleanup keeps accounts disabled and protections installed until the session is
-gone, and still fails closed at the extended deadline. The change requires a
-new exact-head Windows native cleanup result.
+cleanup keeps accounts disabled and protections installed during that wait. If
+the deadline expires, preparation fails before protection removal and attempts
+to restore the original account flags. The 30-second deadline did not eliminate
+the teardown failures on disposable runners. See the parity matrix for run
+results.
 The kernel null-device ACL path is corrected to the Windows device namespace
 syntax so its capability grant and authenticated cleanup can open the same
 object.

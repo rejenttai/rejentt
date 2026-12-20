@@ -51,23 +51,32 @@ license and must ship with the corresponding source and notices.
 | --- | --- |
 | Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head forced-bundle native tests must still pass. Interactive PTY and persistent command sessions are not yet integrated. |
 | macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Existing path-based workspace and captured-path checks still need exact-host race review. Prior macOS fixtures are older-head evidence and do not close this checkpoint. Interactive PTY and persistent command sessions are not yet integrated. |
-| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable, so MXC parity remains open. Exact-head tests have proved filesystem and network effects on one runner, but the latest head failed cleanup because an interactive logon session remained after Codex's five-second drain deadline. Cleanup now waits up to 30 seconds for LSA to release the session while accounts remain disabled and network/filesystem protections stay installed. Interactive PTY and persistent command sessions are not yet integrated. No developer machine or Host Security Policy has been changed. |
+| Windows | Rejentt's adapted `windows-sandbox-rs` native runner is integrated with temporary sandbox identities, workspace ACLs and network identity/firewall enforcement. The pinned `mxc-sandbox` source snapshot is present but is not built or selectable. Native cleanup remains intermittent even with a 30-second LSA drain wait. Interactive PTY and persistent command sessions are not yet integrated. No developer machine or Host Security Policy has been changed. |
 
 ## Verification evidence and open acceptance
 
 At exact head `aef0971545ea732681a549609ab8ebffe15b0eb8`, full-platform run
 [50575896901](https://github.com/rejenttai/rejentt/actions/runs/50575896901)
-passed the native Linux and macOS jobs. The Windows native boundary probes
-completed, including filesystem and network checks, but cleanup failed on two
-runner attempts because LSA still reported an interactive logon session
-(`logon type 2`, `session 0`) after Codex's five-second cleanup deadline. The
-emergency cleanup retry reported the same session, and the runner's post-test
-check found installation state remained. This is a failure, not cleanup evidence.
-An earlier exact head passed Windows, so the remaining behavior is intermittent.
-The current change raises only the drain wait to 30 seconds; it keeps the
-accounts disabled and leaves ACL/WFP/firewall protections installed until the
-session disappears. A new exact-head Windows run must verify cleanup after this
-change. No host security policy was changed.
+passed native Linux and macOS. Its Windows filesystem/network probes completed,
+but cleanup failed on two runner attempts because LSA still reported an
+interactive logon session (`logon type 2`, `session 0`) after Codex's five-second
+cleanup deadline. The emergency cleanup retry reported the same session, and
+the runner's post-test check found installation state remained. An earlier head
+had passed Windows with the same code, so teardown was intermittent.
+
+At exact head `3fe9c9cea75236a8ca26b2acfc7a8c8b27cc5106`, Linux and macOS
+passed native verification in full-platform run
+[50577669528](https://github.com/rejenttai/rejentt/actions/runs/50577669528).
+The Windows native fixture and post-cleanup state check passed once. The Windows
+retry and PR Verify
+[50577653475](https://github.com/rejenttai/rejentt/actions/runs/50577653475)
+failed cleanup with an interactive sandbox logon remaining after the 30-second
+deadline and emergency retry. The fixture traces only the two disposable
+sandbox accounts' logon IDs so a retained session can be matched to the probe
+that first left it behind. During the cleanup wait, accounts remain disabled
+and protections stay installed. If the deadline expires, cleanup preparation
+returns an error before protection removal and attempts to restore original
+account flags.
 
 Matched-host execution comparison against pinned Codex, external-sandbox mode,
 Windows MXC selection, interactive PTY and persistent command sessions, final
