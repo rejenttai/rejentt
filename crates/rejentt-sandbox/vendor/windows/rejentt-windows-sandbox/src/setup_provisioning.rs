@@ -1336,7 +1336,7 @@ mod tests {
     pub(super) fn payload_json() -> serde_json::Value {
         json!({
             "version": SETUP_VERSION,
-            "offline_username": "RejenttSandboxOffline",
+            "offline_username": "RejenttSandboxOff",
             "online_username": "RejenttSandboxOnline",
             "rejentt_home": "C:\\rejentt-home",
             "command_cwd": "C:\\workspace",

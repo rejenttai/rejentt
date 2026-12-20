@@ -28,6 +28,8 @@ locations. ACL parsing, provisioning metadata comparison, and the token test
 helper use a checked ACL/ACE view that validates the returned ACE extent and
 embedded SID before typed reads or SID comparisons; malformed entries fail
 closed instead of being dereferenced unchecked.
+The offline local account name is shortened to fit the 20-character limit
+enforced by Windows local-user provisioning APIs.
 
 Local package dependencies are version-pinned. Tokio is advanced to 1.53.3 to
 include the upstream `AsyncFd` I/O-safety fix; Windows sandbox timestamp

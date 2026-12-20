@@ -53,7 +53,7 @@ use windows_sys::Win32::Security::FreeSid;
 use windows_sys::Win32::Security::SECURITY_NT_AUTHORITY;
 
 pub const SETUP_VERSION: u32 = 5;
-pub const OFFLINE_USERNAME: &str = "RejenttSandboxOffline";
+pub const OFFLINE_USERNAME: &str = "RejenttSandboxOff";
 pub const ONLINE_USERNAME: &str = "RejenttSandboxOnline";
 const ERROR_CANCELLED: u32 = 1223;
 const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
@@ -1470,6 +1470,8 @@ fn filter_sensitive_write_roots(mut roots: Vec<PathBuf>, rejentt_home: &Path) ->
 
 #[cfg(test)]
 mod tests {
+    use super::OFFLINE_USERNAME;
+    use super::ONLINE_USERNAME;
     use super::WINDOWS_PLATFORM_DEFAULT_READ_ROOTS;
     use super::WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY;
     use super::build_payload_roots;
@@ -1514,6 +1516,18 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
     use tempfile::TempDir;
+
+    #[test]
+    fn sandbox_user_names_fit_the_windows_local_account_limit() {
+        assert!(
+            OFFLINE_USERNAME.len() <= 20,
+            "offline account name is too long"
+        );
+        assert!(
+            ONLINE_USERNAME.len() <= 20,
+            "online account name is too long"
+        );
+    }
 
     fn canonical_windows_platform_default_roots() -> Vec<PathBuf> {
         WINDOWS_PLATFORM_DEFAULT_READ_ROOTS

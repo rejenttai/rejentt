@@ -212,7 +212,7 @@ jobs:
           Copy-Item target\debug\rejentt-windows-sandbox-setup.exe $testDir
           $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-sandbox'
           if (Test-Path $testRoot) { throw 'Refusing to reuse an existing native sandbox fixture directory' }
-          $sandboxNames = @('RejenttSandboxOffline', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
+          $sandboxNames = @('RejenttSandboxOff', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
           $existingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
           $existingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
           if ($existingAccounts.Count -or $existingGroups.Count) { throw 'Refusing native sandbox test because Rejentt sandbox principals already exist' }
@@ -250,7 +250,7 @@ jobs:
           $cleanupExit = $LASTEXITCODE
           $failures = [System.Collections.Generic.List[string]]::new()
           if ($cleanupExit -ne 0) { $failures.Add("Native cleanup retry test exited with code $cleanupExit") }
-          $sandboxNames = @('RejenttSandboxOffline', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
+          $sandboxNames = @('RejenttSandboxOff', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
           $remainingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
           $remainingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
           if ($remainingAccounts.Count -or $remainingGroups.Count) { $failures.Add('Rejentt sandbox principals remain after cleanup') }
