@@ -154,7 +154,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             if path_within_windows_root(&path, &workspace_path)
                 && std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) =>
         {
-            path
+            normalize_windows_process_path(&path)
         }
         Ok(_) => {
             return windows_sandbox_empty_result(
@@ -448,22 +448,31 @@ fn sandbox_windows_result(
 
 fn path_within_windows_root(candidate: &std::path::Path, root: &std::path::Path) -> bool {
     let key = |path: &std::path::Path| {
-        let path = path
+        normalize_windows_process_path(path)
             .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let path = if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
-            format!(r"\\{unc}")
-        } else if let Some(plain) = path.strip_prefix(r"\\?\") {
-            plain.to_owned()
-        } else {
-            path
-        };
-        path.replace('\\', "/").trim_end_matches('/').to_owned()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
     };
     let candidate = key(candidate);
     let root = key(root);
     candidate == root || candidate.starts_with(&(root + "/"))
+}
+
+fn normalize_windows_process_path(path: &std::path::Path) -> std::path::PathBuf {
+    let path = path.to_string_lossy().replace('/', "\\");
+    let strip_prefix = |prefix: &str| {
+        path.get(..prefix.len())
+            .filter(|value| value.eq_ignore_ascii_case(prefix))
+            .map(|_| &path[prefix.len()..])
+    };
+    if let Some(unc) = strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(plain) = strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(plain)
+    } else {
+        std::path::PathBuf::from(path)
+    }
 }
 
 fn resolve_rejentt_sandbox_home() -> Result<std::path::PathBuf, String> {
@@ -1211,10 +1220,18 @@ mod tests {
         let root = std::path::Path::new(r"D:\a\runner\workspace");
         let extended_child = std::path::Path::new(r"\\?\D:\a\runner\workspace\src");
         assert!(path_within_windows_root(extended_child, root));
+        assert_eq!(
+            normalize_windows_process_path(extended_child),
+            std::path::PathBuf::from(r"D:\a\runner\workspace\src")
+        );
 
         let unc_root = std::path::Path::new(r"\\server\share\workspace");
         let extended_unc_child = std::path::Path::new(r"\\?\UNC\server\share\workspace\src");
         assert!(path_within_windows_root(extended_unc_child, unc_root));
+        assert_eq!(
+            normalize_windows_process_path(extended_unc_child),
+            std::path::PathBuf::from(r"\\server\share\workspace\src")
+        );
         assert!(!path_within_windows_root(
             std::path::Path::new(r"\\?\D:\a\runner\workspace-escape"),
             root
