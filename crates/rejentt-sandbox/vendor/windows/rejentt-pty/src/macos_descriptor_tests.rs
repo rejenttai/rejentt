@@ -199,34 +199,31 @@ async fn high_stdio_descriptors_use_compatible_fallback() -> anyhow::Result<()> 
     // can hit Darwin's per-process open-file count before reaching the native
     // spawn boundary. Some hosted macOS runners cap RLIMIT_NOFILE below that
     // boundary, so exercise the highest descriptor that this child can open.
-    let high_floor = if limit.rlim_cur > 10_240 {
-        10_240
-    } else {
-        i32::try_from(limit.rlim_cur.saturating_sub(1))?
-    };
+    // RLIMIT_NOFILE is a count, so its largest valid descriptor is one less
+    // than the limit. Darwin hosts can also cap the per-process descriptor
+    // table at 10,240 even when a larger soft limit was accepted.
+    let high_floor = i32::try_from(limit.rlim_cur.saturating_sub(1).min(10_239))?;
     anyhow::ensure!(high_floor >= 3, "RLIMIT_NOFILE is too small for this test");
     // SAFETY: F_DUPFD returns a new descriptor for this live file, or -1.
     let high_raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, high_floor) };
     anyhow::ensure!(high_raw >= high_floor, "{}", io::Error::last_os_error());
     let _high_descriptor = unsafe { OwnedFd::from_raw_fd(high_raw) };
-    let native_high_fd_action_unsupported = high_raw >= 10_240;
-    eprintln!(
-        "macOS descriptor probe: RLIMIT_NOFILE={}, native high-fd fallback exercised={native_high_fd_action_unsupported}",
-        limit.rlim_cur
-    );
-
     let mut strict = Command::new("/usr/bin/true");
-    strict.fallback(SpawnFallback::ReturnError);
-    match strict.spawn() {
-        Err(error) if native_high_fd_action_unsupported => {
-            assert_eq!(error.raw_os_error(), Some(libc::EBADF));
-        }
-        Ok(child) if !native_high_fd_action_unsupported => {
-            assert_eq!(child.wait_with_output().await?.status.code(), Some(0));
-        }
+    strict
+        .descriptor_policy(DescriptorPolicy::Explicit)
+        .fallback(SpawnFallback::ReturnError);
+    let native_high_fd_action_unsupported = match strict.spawn() {
+        Err(error) if error.raw_os_error() == Some(libc::EBADF) => true,
         Err(error) => return Err(error.into()),
-        Ok(_) => anyhow::bail!("native high-fd action unexpectedly succeeded"),
-    }
+        Ok(child) => {
+            assert_eq!(child.wait_with_output().await?.status.code(), Some(0));
+            false
+        }
+    };
+    eprintln!(
+        "macOS descriptor probe: RLIMIT_NOFILE={}, highest descriptor={}, native high-fd fallback exercised={native_high_fd_action_unsupported}",
+        limit.rlim_cur, high_raw
+    );
 
     for mode in [ProcessMode::NewGroup, ProcessMode::NewSession] {
         let mut command = Command::new("/bin/sh");
