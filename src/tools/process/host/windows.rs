@@ -1178,6 +1178,10 @@ pub(super) fn run_with_limits_and_observer(
 }
 
 #[cfg(test)]
+#[path = "windows/native_crash_probe.rs"]
+mod native_crash_probe;
+
+#[cfg(test)]
 #[path = "windows/native_logon_trace.rs"]
 mod native_logon_trace;
 
@@ -1259,6 +1263,10 @@ mod tests {
 
         if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
             panic!("real Windows sandbox test requires REJENTT_REAL_SANDBOX=1");
+        }
+        if super::native_crash_probe::is_controller() {
+            super::native_crash_probe::run_controller();
+            return;
         }
 
         fn start_loopback_listener() -> Result<
@@ -1598,6 +1606,9 @@ mod tests {
                     "cancelled Windows sandbox command did not terminate and confirm cleanup: {cancelled_result:?}"
                 ));
             }
+
+            super::native_crash_probe::verify_controller_crash(&test_root)?;
+            trace_sandbox_logons("after controller crash");
 
             let output_request = HostProcessRequest::new(
                 "cmd.exe".into(),
