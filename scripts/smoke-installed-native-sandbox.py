@@ -16,7 +16,34 @@ GOAL = "Run the installed sandbox filesystem fixture."
 COMPLETION = "Installed sandbox fixture completed."
 
 
-def verify_mode(cli, mode, bundle_only):
+def verify_reference(codex, workspace, root, writable):
+    profile = ":workspace" if writable else ":read-only"
+    codex_home = root / "codex-reference"
+    codex_home.mkdir(mode=0o700)
+    effect = workspace / OUTPUT_NAME
+    result = subprocess.run(
+        [str(codex), "sandbox", "-P", profile, "--cd", str(workspace),
+         "--", "/usr/bin/touch", OUTPUT_NAME],
+        cwd=workspace, env={
+            "HOME": str(root), "CODEX_HOME": str(codex_home),
+            "PATH": os.defpath, "LC_ALL": "C",
+        }, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+    if writable:
+        passed = result.returncode == 0 and effect.is_file()
+    else:
+        # A nonzero launcher result alone does not establish a native denial.
+        passed = (
+            result.returncode == 1 and not effect.exists()
+            and any(line.startswith("touch:") and OUTPUT_NAME in line
+                    for line in result.stderr.splitlines())
+        )
+    if not passed:
+        raise RuntimeError(f"pinned Codex {profile} boundary failed\n{result.stdout}\n{result.stderr}")
+    print(f"Pinned Codex {profile} and installed Rejentt matched on the same host.", flush=True)
+
+
+def verify_mode(cli, mode, bundle_only, codex):
     writable = mode == "workspace-write"
     replies = [("exec_command", {"executable": "/usr/bin/touch", "argv": [OUTPUT_NAME]})]
     if writable:
@@ -75,6 +102,10 @@ def verify_mode(cli, mode, bundle_only):
             if not passed:
                 raise RuntimeError(f"installed {mode} boundary failed\n{stdout}\n{stderr}")
             print(f"Installed CLI enforced the native {mode} filesystem boundary.", flush=True)
+            if codex is not None:
+                if writable:
+                    effect.unlink()
+                verify_reference(codex, workspace, root, writable)
 
 
 def main():
@@ -85,8 +116,10 @@ def main():
     if sys.platform not in ("linux", "darwin") or (args.bundled_bwrap and sys.platform != "linux"):
         parser.error("this fixture requires a native Unix sandbox")
     cli = args.cli.resolve(strict=True)
+    reference = os.environ.get("REJENTT_CODEX_REFERENCE_BINARY")
+    codex = Path(reference).resolve(strict=True) if reference else None
     for mode in ("read-only", "workspace-write"):
-        verify_mode(cli, mode, args.bundled_bwrap)
+        verify_mode(cli, mode, args.bundled_bwrap, codex)
 
 
 if __name__ == "__main__":

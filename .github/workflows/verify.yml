@@ -10,6 +10,10 @@ on:
         description: 'Run all three platforms (required for release qualification)'
         type: boolean
         default: false
+      compare_codex_unix:
+        description: 'Build pinned Codex and compare Unix filesystem probes on the same runners'
+        type: boolean
+        default: false
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
 concurrency:
@@ -63,7 +67,7 @@ jobs:
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_codex_unix && matrix.os != 'windows-latest' && 120 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -408,6 +412,25 @@ jobs:
           "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           -- --ignored --exact --show-output
+      - name: Build the pinned Codex reference for the Unix comparison
+        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.compare_codex_unix
+        timeout-minutes: 70
+        shell: bash
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+        run: |
+          set -euo pipefail
+          reference="$RUNNER_TEMP/codex-native-reference"
+          git init "$reference"
+          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
+          git -C "$reference" checkout --detach FETCH_HEAD
+          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
+          cd "$reference/codex-rs"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target" CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo build --locked -p codex-cli --bin codex
+          test -x "$RUNNER_TEMP/codex-native-target/debug/codex"
+          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$RUNNER_TEMP/codex-native-target/debug/codex" >> "$GITHUB_ENV"
+          printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
         env:

@@ -356,7 +356,7 @@ def main():
         if args.native_sandbox:
             subprocess.run(
                 [sys.executable, "-B", str(ROOT / "scripts/smoke-installed-native-sandbox.py"), str(cli)],
-                check=True, timeout=60,
+                check=True, timeout=120 if os.environ.get("REJENTT_CODEX_REFERENCE_BINARY") else 60,
             )
 
 

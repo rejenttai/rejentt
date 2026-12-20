@@ -46,6 +46,14 @@ and post-cleanup host-state check passed on two runners in
 That change added diagnostics without changing teardown behavior. These passes
 do not establish the cause of the earlier failures.
 
+Manual Verify with `full_platforms: true` and `compare_codex_unix: true`
+builds the pinned Codex CLI from source on the same Linux and macOS runners
+used by the installed Rejentt CLI probes. It compares a write attempt in
+read-only and workspace-write modes in the same fixture workspace. It checks
+that each payload ran and that the observed filesystem effect matches the
+policy. This comparison covers those Unix filesystem cases. Windows and
+network, resource, and process lifetime comparisons still need evidence.
+
 Matched-host execution comparison against pinned Codex, external-sandbox mode,
 Windows MXC selection, interactive PTY and persistent command sessions, complete
 standalone package/license verification, and independent review remain open.
