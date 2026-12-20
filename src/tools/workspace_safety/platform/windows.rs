@@ -78,7 +78,7 @@ pub(crate) fn fstat_file(file: &File) -> io::Result<FileStatus> {
     // SAFETY: the handle is owned by `file` and the output is valid writable storage.
     if unsafe {
         GetFileInformationByHandle(
-            file.as_raw_handle().cast::<core::ffi::c_void>(),
+            file.as_raw_handle().cast::<std::ffi::c_void>(),
             &mut information,
         )
     } == 0
@@ -129,7 +129,7 @@ fn filetime_unix(filetime: &windows_sys::Win32::Foundation::FILETIME) -> (i64, i
 }
 
 pub(crate) fn final_directory_path(file: &File) -> io::Result<PathBuf> {
-    let handle = file.as_raw_handle().cast::<core::ffi::c_void>();
+    let handle = file.as_raw_handle().cast::<std::ffi::c_void>();
     let mut capacity = 512u32;
     loop {
         let mut path = vec![0u16; capacity as usize];
