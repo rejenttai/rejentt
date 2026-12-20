@@ -156,7 +156,6 @@ mod windows_impl {
     use rejentt_absolute_path::AbsolutePathBuf;
     use std::fs::File;
     use std::io;
-    use std::os::windows::io::OwnedHandle;
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
@@ -232,14 +231,14 @@ mod windows_impl {
     fn stop_failed_capture(
         mut pipe_write: File,
         mut pipe_read: File,
-        runner_process: OwnedHandle,
+        mut runner_process: crate::runner_client::RunnerProcess,
         error: anyhow::Error,
     ) -> super::ElevatedSandboxCaptureError {
         let process_tree_stopped =
             terminate_and_confirm_capture_tree(&mut pipe_write, &mut pipe_read);
         drop(pipe_write);
         drop(pipe_read);
-        let runner_stopped = crate::runner_client::stop_runner_process(&runner_process);
+        let runner_stopped = crate::runner_client::stop_runner_process(&mut runner_process);
         let runner_stopped_gracefully = runner_stopped.as_ref().is_ok_and(|stopped| *stopped);
         super::ElevatedSandboxCaptureError::OutcomeUnknown {
             message: format!(
@@ -469,7 +468,7 @@ mod windows_impl {
                     return Err(super::ElevatedSandboxCaptureError::Failed(error.into()));
                 }
             };
-            let (pipe_write, mut pipe_read, runner_process) = transport.into_files();
+            let (pipe_write, mut pipe_read, mut runner_process) = transport.into_files();
             let stop_requested = Arc::new(AtomicBool::new(false));
             let stop_for_cancel = Arc::clone(&stop_requested);
             let user_cancellation = cancellation.clone();
@@ -587,7 +586,7 @@ mod windows_impl {
             };
             drop(pipe_write);
             drop(pipe_read);
-            let runner_stopped = crate::runner_client::stop_runner_process(&runner_process);
+            let runner_stopped = crate::runner_client::stop_runner_process(&mut runner_process);
             drop(runner_process);
             let runner_stopped_gracefully = matches!(runner_stopped, Ok(true));
 

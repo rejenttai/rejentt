@@ -82,7 +82,7 @@ pub(crate) fn start_runner_stdout_reader(
     stdout_tx: broadcast::Sender<Vec<u8>>,
     stderr_tx: Option<broadcast::Sender<Vec<u8>>>,
     exit_tx: oneshot::Sender<i32>,
-    runner_process: Option<std::os::windows::io::OwnedHandle>,
+    runner_process: Option<crate::runner_client::RunnerProcess>,
 ) {
     std::thread::spawn(move || {
         let exit = loop {
@@ -142,8 +142,9 @@ pub(crate) fn start_runner_stdout_reader(
                 | Message::Terminate { .. } => {}
             }
         };
-        let runner_stopped = runner_process
-            .is_none_or(|process| crate::runner_client::stop_runner_process(&process).is_ok());
+        let runner_stopped = runner_process.is_none_or(|mut process| {
+            crate::runner_client::stop_runner_process(&mut process).is_ok()
+        });
         let exit_code = exit.map_or(-1, |(code, _timed_out, process_tree_stopped)| {
             if runner_stopped && process_tree_stopped {
                 code
