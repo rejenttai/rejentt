@@ -359,6 +359,34 @@ jobs:
           else
             cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
           fi
+      - name: Prepare release-profile native test with bundled Bubblewrap helper
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/rejentt-release-native-test-artifacts.jsonl"
+          cargo test --release --locked --lib --no-run --message-format=json > "$artifacts"
+          test_binary=$(python3 - "$artifacts" <<'PYTHON'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as artifacts:
+              paths = {
+                  artifact["executable"]
+                  for artifact in map(json.loads, artifacts)
+                  if artifact.get("reason") == "compiler-artifact"
+                  and artifact.get("target", {}).get("name") == "rejentt"
+                  and "lib" in artifact.get("target", {}).get("kind", [])
+                  and artifact.get("profile", {}).get("test") is True
+                  and artifact.get("executable")
+              }
+          if len(paths) != 1:
+              raise SystemExit("expected one Cargo release library test executable")
+          print(paths.pop())
+          PYTHON
+          )
+          install -m 0755 target/release/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
+          printf 'REJENTT_RELEASE_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify release-profile bundled Bubblewrap filesystem boundaries
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -367,7 +395,7 @@ jobs:
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
           REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
         run: >-
-          cargo test --release --locked --lib
+          "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
           -- --ignored --exact --show-output
       - name: Verify release-profile bundled Bubblewrap network boundaries
@@ -377,7 +405,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          cargo test --release --locked --lib
+          "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           -- --ignored --exact --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
