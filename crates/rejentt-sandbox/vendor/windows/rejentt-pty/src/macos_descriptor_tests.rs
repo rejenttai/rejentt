@@ -155,8 +155,40 @@ async fn high_stdio_descriptors_use_compatible_fallback() -> anyhow::Result<()> 
         0
     );
     let mut limit = unsafe { limit.assume_init() };
-    limit.rlim_cur = limit.rlim_cur.max(16_384).min(limit.rlim_max);
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let original_soft_limit = limit.rlim_cur;
+    let mut accepted_limit = original_soft_limit;
+    let mut rejected_limit = original_soft_limit.max(16_384).min(limit.rlim_max);
+    if rejected_limit > accepted_limit {
+        limit.rlim_cur = rejected_limit;
+        let result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        if result == 0 {
+            accepted_limit = rejected_limit;
+        } else {
+            let error = io::Error::last_os_error();
+            anyhow::ensure!(
+                error.raw_os_error() == Some(libc::EINVAL),
+                "setrlimit(RLIMIT_NOFILE) failed: {error}"
+            );
+            // Darwin can report a larger rlim_max than kern.maxfilesperproc permits.
+            // Find the highest soft limit this child can actually set without changing
+            // the runner or host limits.
+            while rejected_limit.saturating_sub(accepted_limit) > 1 {
+                let candidate = accepted_limit + (rejected_limit - accepted_limit) / 2;
+                limit.rlim_cur = candidate;
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+                    accepted_limit = candidate;
+                } else {
+                    let error = io::Error::last_os_error();
+                    anyhow::ensure!(
+                        error.raw_os_error() == Some(libc::EINVAL),
+                        "setrlimit(RLIMIT_NOFILE) failed: {error}"
+                    );
+                    rejected_limit = candidate;
+                }
+            }
+        }
+    }
+    limit.rlim_cur = accepted_limit;
 
     let file = fs::File::open("/dev/null")?;
     // SAFETY: Create a new inheritable descriptor to check fallback isolation.
