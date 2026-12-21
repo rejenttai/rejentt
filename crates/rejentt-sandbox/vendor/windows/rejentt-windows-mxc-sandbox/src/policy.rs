@@ -8,16 +8,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_protocol::permissions::FileSystemPolicyProjection;
-use codex_protocol::protocol::FileSystemAccessMode;
-use codex_protocol::protocol::FileSystemPath;
-use codex_protocol::protocol::FileSystemSandboxPolicy;
-use codex_protocol::protocol::FileSystemSpecialPath;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::PathUri;
-use codex_windows_sandbox::cmd_script_command_line;
-use codex_windows_sandbox::expand_windows_deny_read_paths;
-use codex_windows_sandbox::resolve_windows_deny_read_paths;
 use mxc_sdk::mxc_common::cmdline::CommandLineContext;
 use mxc_sdk::mxc_common::cmdline::CommandLineError;
 use mxc_sdk::mxc_common::cmdline::cmdline_from_argv_for_context;
@@ -29,13 +19,22 @@ use mxc_sdk::v1::FilesystemPolicy;
 use mxc_sdk::v1::NetworkAction;
 use mxc_sdk::v1::NetworkEgressPolicy;
 use mxc_sdk::v1::NetworkIngressPolicy;
-use mxc_sdk::v1::NetworkPeerPolicy;
 use mxc_sdk::v1::NetworkPolicy;
-use mxc_sdk::v1::NetworkRulePolicy;
 use mxc_sdk::v1::UiPolicy;
 use mxc_sdk::v1::configs::ProcessContainerConfig;
 use mxc_sdk::v1::configs::ProcessContainerUi;
 use mxc_sdk::v1::configs::ProcessContainerUiIsolation;
+use rejentt_absolute_path::AbsolutePathBuf;
+use rejentt_path_uri::PathUri;
+use rejentt_sandbox_permissions::models::PermissionProfile;
+use rejentt_sandbox_permissions::permissions::FileSystemAccessMode;
+use rejentt_sandbox_permissions::permissions::FileSystemPath;
+use rejentt_sandbox_permissions::permissions::FileSystemPolicyProjection;
+use rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy;
+use rejentt_sandbox_permissions::permissions::FileSystemSpecialPath;
+use rejentt_windows_sandbox::cmd_script_command_line;
+use rejentt_windows_sandbox::expand_windows_deny_read_paths;
+use rejentt_windows_sandbox::resolve_windows_deny_read_paths;
 use thiserror::Error;
 
 use crate::MxcCommand;
@@ -55,6 +54,8 @@ pub enum PolicyError {
     RelativeCommandCwd,
     #[error("MXC policy contains an unresolved symbolic filesystem path")]
     UnsupportedSymbolicPath,
+    #[error("MXC requires a managed filesystem sandbox profile")]
+    UnsupportedProfile,
     #[error("MXC requires a Unicode command working directory")]
     NonUnicodeCommandCwd,
     #[error("MXC requires Unicode filesystem policy paths")]
@@ -138,8 +139,11 @@ pub(super) fn build_request(
         return Err(PolicyError::EmptyCommand);
     }
     let permissions = &command.permissions;
-    if permissions.has_inherited_metadata() {
-        return Err(PolicyError::UnsupportedSymbolicPath);
+    if matches!(
+        permissions,
+        PermissionProfile::Disabled | PermissionProfile::External { .. }
+    ) {
+        return Err(PolicyError::UnsupportedProfile);
     }
 
     let cwd = &command.sandbox_policy_cwd;
@@ -149,7 +153,18 @@ pub(super) fn build_request(
     if !command_cwd.is_absolute() {
         return Err(PolicyError::RelativeCommandCwd);
     }
-    let policy = materialize_temporary_paths(permissions.file_system_sandbox_policy(), &env)?;
+    let (policy, network_policy) = permissions.to_runtime_permissions();
+    if policy.entries.iter().any(|entry| {
+        matches!(
+            &entry.path,
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::InheritedMetadata { .. }
+            }
+        )
+    }) {
+        return Err(PolicyError::UnsupportedSymbolicPath);
+    }
+    let policy = materialize_temporary_paths(policy, &env)?;
     #[cfg(windows)]
     crate::windows::log_launch("phase=prepare_deny_parents");
     #[cfg(windows)]
@@ -269,6 +284,7 @@ pub(super) fn build_request(
             .into_iter()
             .map(AbsolutePathBuf::into_path_buf),
     )?;
+    deny.extend(collect_paths(command.deny_read_paths.iter().cloned())?);
     // The shared resolver omits the cwd drive root for a default root denial.
     // An absolute drive-root denial also constrains aliases of that drive.
     for entry in &policy.entries {
@@ -321,38 +337,21 @@ pub(super) fn build_request(
     // Resolve equal-path write overrides before reaching MXC so the native
     // API receives one effective access mode for each path identity.
     read.retain(|key, _| !write.contains_key(key) && !deny.contains_key(key));
-    let network_enabled = permissions.network_sandbox_policy().is_enabled();
-    let proxied = command.managed_network.is_some();
-    if let Some(network) = &command.managed_network {
-        crate::validate_managed_network(network)
-            .map_err(|error| PolicyError::PolicyResolution(error.to_string()))?;
-    }
-    let egress_default = if network_enabled && !proxied {
+    let network_enabled = network_policy.is_enabled();
+    let egress_default = if network_enabled {
         NetworkAction::Allow
     } else {
         NetworkAction::Deny
     };
-    let ingress_default = if network_enabled && !proxied {
+    let ingress_default = if network_enabled {
         NetworkAction::Allow
     } else {
         NetworkAction::Deny
     };
-    let mut egress = NetworkEgressPolicy {
+    let egress = NetworkEgressPolicy {
         default: Some(egress_default),
         ..Default::default()
     };
-    if proxied {
-        // PSEC host loopback can be bidirectional. This shape is supported only
-        // when the caller already allows local clients and servers. Keep
-        // private-network ingress denied and allow no direct DNS bypass.
-        egress.allow = Some(vec![NetworkRulePolicy {
-            to: Some(vec![
-                NetworkPeerPolicy::new("127.0.0.0/8"),
-                NetworkPeerPolicy::new("::1/128"),
-            ]),
-            ..Default::default()
-        }]);
-    }
     let mut process_container = ProcessContainerConfig::default();
     process_container.capabilities = vec!["registryRead".to_owned()];
     let mut ui = ProcessContainerUi::default();
@@ -395,7 +394,7 @@ pub(super) fn build_request(
             egress: Some(egress),
             ingress: Some(NetworkIngressPolicy {
                 default: Some(ingress_default),
-                host_loopback: Some(if network_enabled || proxied {
+                host_loopback: Some(if network_enabled {
                     NetworkAction::Allow
                 } else {
                     NetworkAction::Deny

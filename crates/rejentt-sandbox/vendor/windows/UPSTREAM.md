@@ -4,7 +4,7 @@ This source snapshot comes from OpenAI Codex commit
 [`68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962):
 
 - `rejentt-windows-sandbox/` adapted from `codex-rs/windows-sandbox-rs/`
-- `codex-mxc-sandbox/` from `codex-rs/mxc-sandbox/`
+- `rejentt-windows-mxc-sandbox/` adapted from `codex-rs/mxc-sandbox/`
 - `rejentt-absolute-path/`, `rejentt-model-facing-id/`, `rejentt-path-uri/`,
   `rejentt-pty/`, and `rejentt-sandbox-permissions/` adapted from the
   corresponding Codex utility crates
@@ -12,6 +12,10 @@ This source snapshot comes from OpenAI Codex commit
 
 The upstream code is Apache-2.0. The source and notices are retained as the
 basis for the independently maintained Rejentt adaptation in this repository.
+The MXC SDK dependency is pinned separately in the MXC adapter manifest to
+Microsoft/MXC revision `d666552e8d88074f337ac522973341221f5f15cb` and is
+licensed under MIT; its license is retained at
+`rejentt-windows-mxc-sandbox/LICENSE-MIT` and included with Windows bundles.
 This subtree does not include the Codex CLI or provider runtime. Rejentt packages
 the required sandbox helpers with its own distribution and requests Windows
 setup elevation explicitly.
@@ -71,18 +75,24 @@ The adapted PTY package also attaches output streams to a private terminal
 for Rejentt's existing Unix process supervisor. The Windows capture path
 passes the requested terminal flag to the source runner's ConPTY branch.
 
-The adapted Windows package is wired into `rejentt-sandbox` and Rejentt's shared
-`exec_command` process boundary. Product authorization gates the elevated runner
-launch; the backend returns bounded output, cancellation, timeout, and process
-tree cleanup evidence. The Windows portable ZIP smoke test is configured to
-include the command runner and setup helper beside Rejentt binaries, with this
-provenance and license notice retained in the archive.
+The adapted Windows MXC package is wired into Rejentt's shared `exec_command`
+process boundary. The product authorization gate encloses the in-process SDK
+launch; the package maps native pipe and PTY lifecycle into the shared process
+session manager. The Windows package and its pinned MIT SDK dependency are
+linked into Rejentt's own binaries, not exposed as a permission-bearing helper.
+Native MXC enforcement still requires exact-head disposable Windows CI evidence.
+The Windows portable ZIP smoke test includes Rejentt's command runner and
+provenance and license notices.
 
-Windows native boundary verification is configured to run only on a disposable
-Windows CI runner. The workflow launches real filesystem and restricted-network
-probes, then retries cleanup and checks for remaining installation-owned
-capability grants on the null device, workspace test files, sandbox accounts,
-firewall rules, and WFP filters, including after a failed or cancelled probe.
-Compilation and package smoke checks do not establish native confinement;
-check the exact-head CI result for completed evidence and any remaining platform
-or Codex-parity gaps.
+The native MXC boundary fixture is configured to run only on a disposable
+Windows CI runner. It exercises filesystem and network effects, pipe and PTY
+sessions, output limits, timeout, cancellation, descendant termination, and
+controller crash recovery. The test requires exactly one executed pass and
+confirms cleanup through the ProcessContainer process result and removal of its
+isolated fixture directory. The workflow compares local account identities and
+flags, the runner temporary-directory ACL, Windows Firewall profiles and rules,
+and a WFP state snapshot before and after the probe; drift fails the job. The
+adapter does not provision Rejentt accounts or install persistent firewall/WFP
+rules. Compilation and package smoke checks do not establish native
+confinement; the exact-head CI result must still supply the native evidence and
+any remaining parity gaps.

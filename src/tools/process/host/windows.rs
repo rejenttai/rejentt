@@ -1,10 +1,10 @@
 //! Windows implementation of the shared host-backed command supervisor.
 //!
-//! Process-tree containment and cleanup adapt `codex-rs/utils/pty/src/win/job.rs` at pinned
-//! Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). Rejentt starts the
-//! payload suspended, assigns it to a non-breakaway Job Object before resuming it, and fails
-//! closed if that lifecycle cannot be established. This provides process cleanup, not filesystem,
-//! network, or syscall confinement; External Sandbox relies on the caller's outer boundary.
+//! The explicitly authorized Full Access host path adapts `codex-rs/utils/pty/src/win/job.rs` at
+//! pinned Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). Rejentt starts
+//! that payload suspended, assigns it to a non-breakaway Job Object before resuming it, and fails
+//! closed if process cleanup cannot be established. Sandboxed commands use the adapted native
+//! ProcessContainer backend; External Sandbox relies on the caller's outer boundary.
 
 use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
 use super::{host_result_for_profile, HostProcessRequest, HostResultDetails, ProcessSessionLaunch};
@@ -40,370 +40,20 @@ const WATCHDOG_EXIT_CODE: u32 = 1;
 const WATCHDOG_CANCELLED: u8 = 1;
 const WATCHDOG_TIMED_OUT: u8 = 2;
 
-/// Execute general command arguments through the pinned Windows native sandbox backend. The
-/// product grant is checked by the existing SpawnAuthorizationGate at the final runner launch;
+/// Execute general command arguments through the adapted native Windows ProcessContainer. The
+/// product grant is checked by the existing SpawnAuthorizationGate at the final native spawn;
 /// setup failures never route to the Full Access host executor.
 pub(crate) fn run_sandboxed_exec_command_observed(
     request: &HostProcessRequest,
     workspace: &crate::tools::WorkspaceRoot,
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     cancelled: Arc<AtomicBool>,
-    spawn_gate: SpawnAuthorizationGate<rejentt_sandbox::ElevatedSandboxRunnerTransport>,
+    spawn_gate: SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
-    use rejentt_sandbox::{
-        ElevatedSandboxCaptureError, ElevatedSandboxProfileCaptureRequest,
-        ElevatedSandboxSpawnGate, ProcessOutputDelivery, ProcessOutputStream,
-        MAX_ELEVATED_CAPTURE_OUTPUT_BYTES, MAX_PROCESS_OUTPUT_CHUNK_BYTES,
-    };
-    use rejentt_sandbox::{
-        WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
-        WindowsSandboxCaptureOutputStream as CaptureOutputStream,
-        WindowsSandboxNetworkPolicy as NetworkSandboxPolicy,
-        WindowsSandboxPermissionProfile as PermissionProfile,
-    };
-    use std::ops::ControlFlow;
-
-    let started = Instant::now();
-    let run_id = uuid::Uuid::new_v4();
-    let output_ceiling = HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES);
-    let (wall_limit, output_limit) =
-        match command_resource_limits(request, policy.resources, output_ceiling) {
-            Ok(limits) => limits,
-            Err(error) => {
-                return windows_sandbox_empty_result(
-                    ProcessOutcome::SandboxSetupFailed,
-                    output_ceiling,
-                    started,
-                    Some(error.into()),
-                    true,
-                );
-            }
-        };
-    if cancelled.load(Ordering::SeqCst) {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::Cancelled,
-            output_limit,
-            started,
-            None,
-            true,
-        );
-    }
-    if policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::Denied,
-            output_limit,
-            started,
-            Some("Full Access does not select a native sandbox profile".into()),
-            true,
-        );
-    }
-    if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::SandboxSetupFailed,
-            output_limit,
-            started,
-            Some(
-                "external-sandbox was sent to the Windows managed backend instead of the trusted caller-boundary path".into(),
-            ),
-            true,
-        );
-    }
-
-    let workspace_path = match workspace.canonical_verified_path() {
-        Ok(path) => path,
-        Err(error) => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
-                output_limit,
-                started,
-                Some(format!("verify captured task workspace: {error}")),
-                true,
-            );
-        }
-    };
-    let Some(working_directory) = request.working_directory.as_deref() else {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::SandboxSetupFailed,
-            output_limit,
-            started,
-            Some("task workspace is unavailable for sandboxed execution".into()),
-            true,
-        );
-    };
-    let requested_cwd = if working_directory.is_absolute() {
-        working_directory.to_path_buf()
-    } else {
-        workspace_path.join(working_directory)
-    };
-    let cwd = match std::fs::canonicalize(&requested_cwd) {
-        Ok(path)
-            if path_within_windows_root(&path, &workspace_path)
-                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) =>
-        {
-            normalize_windows_process_path(&path)
-        }
-        Ok(_) => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::Denied,
-                output_limit,
-                started,
-                Some("sandboxed cwd is outside the captured task workspace".into()),
-                true,
-            );
-        }
-        Err(error) => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::Denied,
-                output_limit,
-                started,
-                Some(error.to_string()),
-                true,
-            );
-        }
-    };
-    if cancelled.load(Ordering::SeqCst) {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::Cancelled,
-            output_limit,
-            started,
-            None,
-            true,
-        );
-    }
-
-    let workspace_root = match AbsolutePathBuf::from_absolute_path_checked(&workspace_path) {
-        Ok(path) => path,
-        Err(error) => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
-                output_limit,
-                started,
-                Some(format!("resolve sandbox workspace root: {error}")),
-                true,
-            );
-        }
-    };
-    let workspace_roots = [workspace_root.clone()];
-    let network = match policy.network {
-        crate::tools::permission_policy::NetworkPolicy::Restricted => {
-            NetworkSandboxPolicy::Restricted
-        }
-        crate::tools::permission_policy::NetworkPolicy::Enabled => NetworkSandboxPolicy::Enabled,
-    };
-    let mut permission_profile = match policy.sandbox {
-        crate::tools::permission_policy::SandboxMode::ReadOnly => PermissionProfile::read_only(),
-        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
-            PermissionProfile::workspace_write_with(&workspace_roots, network, false, false)
-        }
-        crate::tools::permission_policy::SandboxMode::DangerFullAccess => unreachable!(),
-        crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
-                output_limit,
-                started,
-                Some(
-                    "external-sandbox was sent to the Windows managed backend instead of the trusted caller-boundary path".into(),
-                ),
-                true,
-            );
-        }
-    };
-    if let PermissionProfile::Managed {
-        network: selected, ..
-    } = &mut permission_profile
-    {
-        *selected = network;
-    }
-
-    let command = match request.command() {
-        Ok(command) => command,
-        Err(error) => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
-                output_limit,
-                started,
-                Some(error.to_string()),
-                true,
-            );
-        }
-    };
-    let mut argv = Vec::new();
-    for argument in std::iter::once(command.get_program()).chain(command.get_args()) {
-        let Some(argument) = argument.to_str() else {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
-                output_limit,
-                started,
-                Some("Windows sandbox command contains a non-Unicode argument".into()),
-                true,
-            );
-        };
-        argv.push(argument.to_owned());
-    }
-    if argv.is_empty() {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::SandboxSetupFailed,
-            output_limit,
-            started,
-            Some("Windows sandbox command is empty".into()),
-            true,
-        );
-    }
-    let Some(cwd_text) = cwd.to_str() else {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::SandboxSetupFailed,
-            output_limit,
-            started,
-            Some("Windows sandbox cwd is not valid Unicode".into()),
-            true,
-        );
-    };
-    let rejentt_home = match resolve_rejentt_sandbox_home() {
-        Ok(home) => home,
-        Err(error) => {
-            return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
-                output_limit,
-                started,
-                Some(error),
-                true,
-            );
-        }
-    };
-    let env_map = restricted_windows_environment();
-    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
-    let cancellation = Arc::clone(&cancelled);
-    let timeout_ms =
-        wall_limit.map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
-    let gate: ElevatedSandboxSpawnGate = Box::new(move |command, spawn_action| {
-        spawn_gate(command, spawn_action).map_err(|error| match error {
-            SpawnGateError::Denied => rejentt_sandbox::ElevatedSandboxSpawnGateError::Denied,
-            SpawnGateError::Spawn(error) => {
-                rejentt_sandbox::ElevatedSandboxSpawnGateError::Spawn(error)
-            }
-        })
-    });
-    let mut output_delivery = ProcessOutputDelivery::new(run_id, Some(observer));
-    let mut output_observer = |stream: CaptureOutputStream, bytes: &[u8]| {
-        let stream = match stream {
-            CaptureOutputStream::Stdout => ProcessOutputStream::Stdout,
-            CaptureOutputStream::Stderr => ProcessOutputStream::Stderr,
-        };
-        for chunk in bytes.chunks(MAX_PROCESS_OUTPUT_CHUNK_BYTES) {
-            match output_delivery.deliver(stream, chunk) {
-                Ok(ControlFlow::Continue(())) => {}
-                Ok(ControlFlow::Break(())) | Err(_) => return ControlFlow::Break(()),
-            }
-        }
-        ControlFlow::Continue(())
-    };
-    let capture = rejentt_sandbox::run_windows_sandbox_capture_for_permission_profile_elevated(
-        ElevatedSandboxProfileCaptureRequest {
-            permission_profile: &permission_profile,
-            workspace_roots: &workspace_roots,
-            rejentt_home: &rejentt_home,
-            command: argv,
-            cwd: std::path::Path::new(cwd_text),
-            env_map,
-            timeout_ms,
-            tty: request.tty,
-            cancellation: Some(rejentt_sandbox::WindowsSandboxCancellationToken::new(
-                move || cancellation.load(Ordering::SeqCst),
-            )),
-            spawn_gate: gate,
-            output_limit_bytes: output_limit,
-            output_observer: Some(&mut output_observer),
-            proxy_enforced: false,
-            network_proxy_restricting_sid: None,
-            read_roots_override: None,
-            read_roots_include_platform_defaults: true,
-            write_roots_override: None,
-            deny_read_paths_override: &deny_read_paths,
-            deny_write_paths_override: &[],
-        },
-    );
-    let observer_panicked = output_delivery.observer_panicked();
-
-    let mut result = match capture {
-        Ok(capture) => {
-            let outcome = if !capture.sandbox_started {
-                ProcessOutcome::SandboxSetupFailed
-            } else if capture.timed_out {
-                ProcessOutcome::TimedOut
-            } else if capture.cancelled || observer_panicked {
-                ProcessOutcome::Cancelled
-            } else {
-                ProcessOutcome::Exited(capture.exit_code)
-            };
-            let mut result = sandbox_windows_result(
-                outcome,
-                output_limit,
-                started,
-                String::from_utf8_lossy(&capture.stdout).into_owned(),
-                String::from_utf8_lossy(&capture.stderr).into_owned(),
-                capture.output_bytes,
-                capture.truncated,
-                capture.cleanup_confirmed,
-                (!capture.cleanup_confirmed).then(|| {
-                    if capture.runner_stopped_gracefully {
-                        "Windows sandbox runner did not confirm payload process-tree cleanup"
-                            .to_owned()
-                    } else {
-                        "Windows sandbox runner required forced termination after its exit frame; runner logon cleanup is unconfirmed"
-                            .to_owned()
-                    }
-                }),
-            );
-            let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
-                policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
-                policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
-            );
-            if capture.sandbox_started {
-                evidence.mark_windows_exec_applied();
-            }
-            result.sandbox_evidence = Some(evidence);
-            result
-        }
-        Err(ElevatedSandboxCaptureError::Denied) => windows_sandbox_empty_result(
-            if cancelled.load(Ordering::SeqCst) {
-                ProcessOutcome::Cancelled
-            } else {
-                ProcessOutcome::Denied
-            },
-            output_limit,
-            started,
-            None,
-            true,
-        ),
-        Err(ElevatedSandboxCaptureError::Failed(error)) => windows_sandbox_empty_result(
-            if cancelled.load(Ordering::SeqCst) {
-                ProcessOutcome::Cancelled
-            } else {
-                ProcessOutcome::SandboxSetupFailed
-            },
-            output_limit,
-            started,
-            Some(format!("{error:#}")),
-            true,
-        ),
-        Err(ElevatedSandboxCaptureError::OutcomeUnknown {
-            message,
-            cleanup_confirmed,
-        }) => {
-            let mut result = windows_sandbox_empty_result(
-                ProcessOutcome::OutcomeUnknown,
-                output_limit,
-                started,
-                Some(message),
-                cleanup_confirmed,
-            );
-            result.recovery_hold = !cleanup_confirmed;
-            result
-        }
-    };
-    result.run_id = run_id;
-    result
+    run_sandboxed_exec_command_with_session(
+        request, workspace, policy, cancelled, spawn_gate, observer, None,
+    )
 }
 
 /// Spawn a native Windows sandbox process session through the same product-owned final gate.
@@ -438,18 +88,21 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                 )
             }
         };
-    let Some(mut session) = session else {
-        return windows_sandbox_empty_result(
-            ProcessOutcome::HostExecutionUnavailable,
-            output_limit,
-            started,
-            Some(
-                "Windows native process sessions require the shared Runtime session registry"
-                    .into(),
-            ),
-            true,
-        );
-    };
+    let local_registry = crate::tools::process::ProcessSessionRegistry::default();
+    let caller_session = session.is_some();
+    let mut session = session.unwrap_or(ProcessSessionLaunch {
+        registry: &local_registry,
+        owner: crate::tools::process::ProcessSessionOwner {
+            task_id: run_id,
+            turn_id: run_id,
+            generation: 0,
+        },
+        yield_time: Duration::from_secs(30),
+        cleanup_barrier: None,
+        finalizer: None,
+        sandbox_evidence: None,
+        guard: None,
+    });
     if cancelled.load(Ordering::SeqCst) {
         return windows_sandbox_empty_result(
             ProcessOutcome::Cancelled,
@@ -605,45 +258,28 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let env_map = restricted_windows_environment();
-    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
-    let permission_profile_for_spawn = permission_profile.clone();
-    let workspace_roots_for_spawn = workspace_roots.clone();
-    let rejentt_home_for_spawn = rejentt_home.clone();
-    let command_for_spawn = argv.clone();
-    let cwd_for_spawn = cwd.clone();
-    let env_for_spawn = env_map.clone();
-    let deny_read_paths_for_spawn = deny_read_paths.clone();
+    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home)
+        .into_iter()
+        .map(|path| path.into_path_buf())
+        .collect();
     let tty = request.tty;
-    let timeout_ms =
-        wall_limit.map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+    let mxc_spec = rejentt_windows_mxc_sandbox::MxcSandboxSpec {
+        permission_profile,
+        sandbox_policy_cwd: workspace_path,
+        command: argv,
+        command_cwd: cwd,
+        environment: env_map,
+        deny_read_paths,
+        tty,
+    };
     let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |_command| {
-        let future = async move {
-            rejentt_sandbox::spawn_windows_sandbox_session_elevated_for_permission_profile(
-                &permission_profile_for_spawn,
-                &workspace_roots_for_spawn,
-                &rejentt_home_for_spawn,
-                command_for_spawn,
-                &cwd_for_spawn,
-                env_for_spawn,
-                false,
-                None,
-                timeout_ms,
-                None,
-                true,
-                None,
-                &deny_read_paths_for_spawn,
-                &[],
-                tty,
-                true,
-            )
-            .await
-        };
+        let future = async move { rejentt_windows_mxc_sandbox::spawn(mxc_spec) };
         run_windows_spawn_future(future).map_err(|error| {
-            io::Error::other(format!("start native Windows sandbox session: {error:#}"))
+            io::Error::other(format!("start native MXC sandbox session: {error:#}"))
         })
     });
     let spawned = match spawn_gate(
-        std::process::Command::new("rejentt-windows-native-sandbox-session"),
+        std::process::Command::new("rejentt-windows-mxc-native-sandbox-session"),
         spawn,
     ) {
         Ok(spawned) => spawned,
@@ -671,16 +307,20 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let cleanup = spawned.session.cleanup_confirmation();
-    let mut sandbox_evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
-        policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
-        policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
-    );
-    sandbox_evidence.mark_windows_exec_applied();
+    let mut sandbox_evidence =
+        rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
+            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+            policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
+            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+        );
+    sandbox_evidence.mark_windows_mxc_exec_applied();
     session.sandbox_evidence = Some(sandbox_evidence);
+    let caller_cleanup = session.cleanup_barrier.take();
     let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         cleanup
             .as_ref()
             .is_some_and(|state| state.load(Ordering::Acquire))
+            && caller_cleanup.as_ref().is_none_or(|confirm| confirm())
     });
     let process_id = match session.registry.insert(
         spawned,
@@ -734,17 +374,76 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             return result;
         }
     };
+    if !caller_session && result.outcome == ProcessOutcome::Running {
+        let Some(process_id) = result.session_id else {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::OutcomeUnknown,
+                output_limit,
+                started,
+                Some("native MXC session lost its process identifier".into()),
+                false,
+            );
+        };
+        let mut stdout = std::mem::take(&mut result.stdout);
+        let mut stderr = std::mem::take(&mut result.stderr);
+        let mut output_bytes = result.output_bytes;
+        let mut truncated = result.truncated;
+        loop {
+            let next = match session.registry.poll(
+                crate::tools::process::ProcessSessionPoll {
+                    process_id,
+                    owner: session.owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(30)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: true,
+                },
+                observer,
+            ) {
+                Ok(next) => next,
+                Err(outcome) => {
+                    session
+                        .registry
+                        .terminate(process_id, session.owner, outcome);
+                    let mut failed = windows_sandbox_empty_result(
+                        ProcessOutcome::OutcomeUnknown,
+                        output_limit,
+                        started,
+                        Some("native MXC process state was lost while waiting".into()),
+                        false,
+                    );
+                    failed.run_id = run_id;
+                    return failed;
+                }
+            };
+            output_bytes = output_bytes.saturating_add(next.output_bytes);
+            truncated |= next.truncated;
+            stdout.push_str(&next.stdout);
+            stderr.push_str(&next.stderr);
+            result = next;
+            if result.outcome != ProcessOutcome::Running {
+                break;
+            }
+        }
+        result.stdout = stdout;
+        result.stderr = stderr;
+        result.output_bytes = output_bytes;
+        result.truncated = truncated;
+    }
     result.sandbox_evidence = Some(
-        rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
+        rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
             policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
             policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
+            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
         ),
     );
     result
         .sandbox_evidence
         .as_mut()
         .expect("Windows evidence was just attached")
-        .mark_windows_exec_applied();
+        .mark_windows_mxc_exec_applied();
     result.run_id = run_id;
     result
 }
@@ -865,6 +564,8 @@ fn restricted_windows_environment() -> std::collections::HashMap<String, String>
     [
         "PATH",
         "PATHEXT",
+        "SYSTEMDRIVE",
+        "LOCALAPPDATA",
         "SYSTEMROOT",
         "WINDIR",
         "COMSPEC",
@@ -1676,10 +1377,6 @@ pub(super) fn run_with_profile_and_observer(
 mod native_crash_probe;
 
 #[cfg(test)]
-#[path = "windows/native_logon_trace.rs"]
-mod native_logon_trace;
-
-#[cfg(test)]
 mod tests {
     use super::super::{run, run_with_limits, HostProcessRequest};
     use super::{
@@ -1727,8 +1424,7 @@ mod tests {
         assert!(result.sandbox_evidence.is_none());
     }
 
-    fn allow_sandbox_spawn(
-    ) -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_sandbox::ElevatedSandboxRunnerTransport>
+    fn allow_sandbox_spawn() -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>
     {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
     }
@@ -1773,9 +1469,46 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires native Windows sandbox provisioning and explicit runner authorization"]
+    fn windows_sandbox_spawn_gate_denial_does_not_start_mxc() {
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+        use std::ops::ControlFlow;
+
+        let temporary = tempfile::tempdir().expect("Windows sandbox authorization fixture");
+        let workspace = capture_workspace_root_at(temporary.path())
+            .expect("capture Windows sandbox authorization workspace");
+        let request = HostProcessRequest::new(
+            "cmd.exe".into(),
+            vec!["/d".into(), "/c".into(), "echo must-not-run".into()],
+            temporary.path().display().to_string(),
+        )
+        .expect("valid Windows sandbox authorization request");
+        let mut observer = |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
+        let gate: rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess> =
+            Box::new(|_command, _spawn| Err(SpawnGateError::Denied));
+
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                sandbox: SandboxMode::ReadOnly,
+                ..TaskExecutionPolicy::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            gate,
+            &mut observer,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Denied, "{result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(result.sandbox_evidence.is_none(), "{result:?}");
+    }
+
+    #[test]
+    #[ignore = "requires native Windows ProcessContainer support and explicit CI authorization"]
     fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
-        use super::native_logon_trace::{trace_sandbox_logons, wait_for_sandbox_logons_to_clear};
         use crate::tools::capture_workspace_root_at;
         use crate::tools::permission_policy::{
             NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
@@ -1841,70 +1574,22 @@ mod tests {
                 .map_err(|_| "network listener panicked".to_owned())
         }
 
-        fn assert_no_sandbox_logons(stage: &str) -> Result<(), String> {
-            wait_for_sandbox_logons_to_clear(stage, Duration::from_secs(2))
-        }
-
         let temporary = tempfile::tempdir().expect("native Windows sandbox fixture");
-        let test_root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| temporary.path().to_path_buf());
+        let configured_test_root =
+            std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT").map(std::path::PathBuf::from);
+        if configured_test_root
+            .as_ref()
+            .is_some_and(|path| path.exists())
+        {
+            panic!("refusing to reuse native Windows sandbox fixture directory");
+        }
+        let test_root = configured_test_root.unwrap_or_else(|| temporary.path().to_path_buf());
         let config_home = test_root.join("config");
-        let sandbox_home = config_home.join("rejentt");
         std::fs::create_dir_all(&config_home).expect("create isolated Rejentt config root");
         let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
 
-        if std::env::var("REJENTT_WINDOWS_SANDBOX_CLEANUP_ONLY").as_deref() == Ok("1") {
-            trace_sandbox_logons("before emergency cleanup");
-            let first_report = std::sync::Mutex::new(Vec::new());
-            let first_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
-                Some(&sandbox_home),
-                |message| {
-                    first_report
-                        .lock()
-                        .expect("cleanup report lock")
-                        .push(message.to_owned())
-                },
-                || Ok(()),
-            );
-            let first_report = first_report.into_inner().expect("cleanup report lock");
-            let retry_report = std::sync::Mutex::new(Vec::new());
-            let retry_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
-                Some(&sandbox_home),
-                |message| {
-                    retry_report
-                        .lock()
-                        .expect("cleanup retry report lock")
-                        .push(message.to_owned())
-                },
-                || Ok(()),
-            );
-            let retry_report = retry_report
-                .into_inner()
-                .expect("cleanup retry report lock");
-            assert!(
-                first_cleanup.is_ok(),
-                "emergency cleanup failed: {first_cleanup:?}; report={first_report:?}"
-            );
-            assert!(
-                retry_cleanup.is_ok(),
-                "emergency cleanup retry failed: {retry_cleanup:?}; report={retry_report:?}"
-            );
-            assert!(
-                !retry_report
-                    .iter()
-                    .any(|message| message == "removed null-device capability ACL"),
-                "first emergency cleanup left a null-device capability ACL behind: {retry_report:?}"
-            );
-            wait_for_sandbox_logons_to_clear("after emergency cleanup", Duration::from_secs(2))
-                .expect("emergency cleanup must release all sandbox LSA logon sessions");
-            std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
-            return;
-        }
-
         let cases = (|| -> Result<(), String> {
-            assert_no_sandbox_logons("before native sandbox launch")?;
             let workspace_path = test_root.join("workspace");
             std::fs::create_dir_all(&workspace_path).map_err(|error| error.to_string())?;
             std::fs::write(workspace_path.join("readable.txt"), b"readable")
@@ -1932,15 +1617,13 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            trace_sandbox_logons("after read-only read");
-            assert_no_sandbox_logons("after read-only read")?;
             if read_result.outcome != ProcessOutcome::Exited(0)
                 || !read_result.stdout.contains("readable")
                 || !read_result
                     .sandbox_evidence
                     .as_ref()
                     .is_some_and(|evidence| {
-                        evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsElevated)
+                        evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
                     })
             {
                 return Err(format!("read-only allowed effect failed: {read_result:?}"));
@@ -1987,7 +1670,7 @@ mod tests {
             );
             if yielded.outcome != ProcessOutcome::Running
                 || !yielded.sandbox_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsElevated)
+                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
                 })
             {
                 return Err(format!(
@@ -2012,13 +1695,11 @@ mod tests {
                     &mut observer,
                 )
                 .map_err(|outcome| format!("resume native Windows session: {outcome:?}"))?;
-            trace_sandbox_logons("after native session completion");
-            assert_no_sandbox_logons("after native session completion")?;
             if completed.outcome != ProcessOutcome::Exited(0)
                 || !completed.stdout.contains("received:native-resume")
                 || !completed.cleanup_confirmed
                 || !completed.sandbox_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsElevated)
+                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
                 })
             {
                 return Err(format!(
@@ -2043,8 +1724,6 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            trace_sandbox_logons("after read-only denied write");
-            assert_no_sandbox_logons("after read-only denied write")?;
             if denied_result.outcome != ProcessOutcome::Exited(1) || output_path.exists() {
                 return Err(format!(
                     "read-only denied effect was not enforced: {denied_result:?}"
@@ -2062,8 +1741,6 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            trace_sandbox_logons("after workspace write");
-            assert_no_sandbox_logons("after workspace write")?;
             let written_effect = std::fs::read(&output_path).ok();
             if allowed_write.outcome != ProcessOutcome::Exited(0)
                 || written_effect.as_deref() != Some(b"denied\r\n")
@@ -2089,8 +1766,6 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            trace_sandbox_logons("after ConPTY output");
-            assert_no_sandbox_logons("after ConPTY output")?;
             if !terminal.succeeded() || !terminal.stdout.contains("native-windows-pty") {
                 return Err(format!(
                     "native Windows sandbox ConPTY probe failed: {terminal:?}"
@@ -2112,7 +1787,7 @@ mod tests {
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
-                "$identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name; Write-Output ('identity:'+$identity); $client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
+                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
             );
             let network_probe = HostProcessRequest::new(
                 "powershell.exe".into(),
@@ -2138,11 +1813,8 @@ mod tests {
                 &mut observer,
             );
             let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
-            trace_sandbox_logons("after restricted network");
-            assert_no_sandbox_logons("after restricted network")?;
             if restricted.outcome != ProcessOutcome::Exited(1)
                 || accepted
-                || !restricted.stdout.contains("RejenttSandboxOff")
                 || !restricted.stderr.contains("SocketException")
             {
                 return Err(format!(
@@ -2152,7 +1824,7 @@ mod tests {
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
-                "$identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name; Write-Output ('identity:'+$identity); $client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
+                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
             );
             let enabled_probe = HostProcessRequest::new(
                 "powershell.exe".into(),
@@ -2178,12 +1850,7 @@ mod tests {
                 &mut observer,
             );
             let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
-            trace_sandbox_logons("after enabled network");
-            assert_no_sandbox_logons("after enabled network")?;
-            if enabled.outcome != ProcessOutcome::Exited(0)
-                || !accepted
-                || !enabled.stdout.contains("RejenttSandboxOnline")
-            {
+            if enabled.outcome != ProcessOutcome::Exited(0) || !accepted {
                 return Err(format!(
                     "enabled Windows network effect was not allowed: {enabled:?}, accepted={accepted}"
                 ));
@@ -2204,8 +1871,6 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            trace_sandbox_logons("after timeout");
-            assert_no_sandbox_logons("after timeout")?;
             if timeout.outcome != ProcessOutcome::TimedOut || !timeout.cleanup_confirmed {
                 return Err(format!(
                     "timed Windows sandbox command did not terminate and confirm cleanup: {timeout:?}"
@@ -2280,7 +1945,6 @@ mod tests {
             );
             cancellation_monitor_done.store(true, Ordering::SeqCst);
             let _ = cancellation_monitor.join();
-            trace_sandbox_logons("after cancellation");
             if cancelled_result.outcome != ProcessOutcome::Cancelled
                 || !cancelled_result.cleanup_confirmed
             {
@@ -2295,11 +1959,7 @@ mod tests {
                         .to_owned(),
                 );
             }
-            assert_no_sandbox_logons("after cancellation")?;
-
             super::native_crash_probe::verify_controller_crash(&test_root)?;
-            trace_sandbox_logons("after controller crash");
-            assert_no_sandbox_logons("after controller crash recovery")?;
 
             let output_request = HostProcessRequest::new(
                 "cmd.exe".into(),
@@ -2325,8 +1985,6 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            trace_sandbox_logons("after bounded output");
-            assert_no_sandbox_logons("after bounded output")?;
             if output_limited.outcome != ProcessOutcome::Exited(0)
                 || !output_limited.truncated
                 || output_limited.output_bytes > 4096
@@ -2340,66 +1998,14 @@ mod tests {
             Ok(())
         })();
 
-        trace_sandbox_logons("before cleanup");
-        let cleanup_report = std::sync::Mutex::new(Vec::new());
-        let cleanup = rejentt_sandbox::clean_up_windows_sandbox(
-            Some(&sandbox_home),
-            |message| {
-                cleanup_report
-                    .lock()
-                    .expect("cleanup report lock")
-                    .push(message.to_owned())
-            },
-            || Ok(()),
-        );
-        if cleanup.is_err() {
-            trace_sandbox_logons("after failed cleanup");
-        }
         if let Some(value) = previous_xdg {
             std::env::set_var("XDG_CONFIG_HOME", value);
         } else {
             std::env::remove_var("XDG_CONFIG_HOME");
         }
         if let Err(error) = &cases {
-            eprintln!("Windows native sandbox probe failed before cleanup: {error}");
+            eprintln!("Windows native MXC sandbox probe failed: {error}");
         }
-        cleanup.unwrap_or_else(|error| {
-            panic!(
-                "remove temporary Windows sandbox accounts, filters, and ACL state: {error:#}; boundary probes={cases:?}"
-            )
-        });
-        let cleanup_report = cleanup_report.into_inner().expect("cleanup report lock");
-        let removed_null_device_aces = cleanup_report
-            .iter()
-            .filter(|message| message.as_str() == "removed null-device capability ACL")
-            .count();
-        if cases.is_ok() {
-            assert!(
-                removed_null_device_aces >= 2,
-                "expected cleanup to revoke both read-only and workspace capability grants from the null device: {cleanup_report:?}"
-            );
-        }
-        let retry_report = std::sync::Mutex::new(Vec::new());
-        let retry_cleanup = rejentt_sandbox::clean_up_windows_sandbox(
-            Some(&sandbox_home),
-            |message| {
-                retry_report
-                    .lock()
-                    .expect("cleanup retry report lock")
-                    .push(message.to_owned())
-            },
-            || Ok(()),
-        );
-        let retry_report = retry_report
-            .into_inner()
-            .expect("cleanup retry report lock");
-        retry_cleanup.expect("repeat Windows sandbox cleanup to verify ACL removal");
-        assert!(
-            !retry_report
-                .iter()
-                .any(|message| message == "removed null-device capability ACL"),
-            "first cleanup left a null-device capability ACL behind: {retry_report:?}"
-        );
         std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
         cases.expect("native Windows sandbox boundaries");
     }

@@ -1,57 +1,27 @@
-//! Portable policy and launcher regressions, with Windows identity coverage.
+//! Portable policy and runtime adapter regressions, with Windows identity coverage.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use codex_network_proxy::ManagedNetworkSandboxContext;
-use codex_protocol::models::PermissionProfile;
-use codex_protocol::permissions::FileSystemSandboxPolicyContext;
-use codex_protocol::protocol::FileSystemAccessMode;
-use codex_protocol::protocol::FileSystemPath;
-use codex_protocol::protocol::FileSystemSandboxEntry;
-use codex_protocol::protocol::FileSystemSandboxPolicy;
-use codex_protocol::protocol::FileSystemSpecialPath;
-use codex_protocol::protocol::NetworkSandboxPolicy;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::PathUri;
-use mxc_sdk::v1::NetworkAction;
-use mxc_sdk::v1::NetworkEgressPolicy;
-use mxc_sdk::v1::NetworkIngressPolicy;
-use mxc_sdk::v1::NetworkPeerPolicy;
-use mxc_sdk::v1::NetworkRulePolicy;
 use pretty_assertions::assert_eq;
+use rejentt_absolute_path::AbsolutePathBuf;
+use rejentt_path_uri::PathUri;
+use rejentt_sandbox_permissions::models::PermissionProfile;
+use rejentt_sandbox_permissions::permissions::FileSystemAccessMode;
+use rejentt_sandbox_permissions::permissions::FileSystemPath;
+use rejentt_sandbox_permissions::permissions::FileSystemSandboxEntry;
+use rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy;
+use rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicyContext;
+use rejentt_sandbox_permissions::permissions::FileSystemSpecialPath;
+use rejentt_sandbox_permissions::permissions::NetworkSandboxPolicy;
 
-use crate::CreateMxcCommandArgsParams;
 use crate::MxcCommand;
-use crate::create_command_args;
 use crate::policy::PolicyError;
 use crate::policy::argv0_deny_prefix;
 use crate::policy::build_request;
 use crate::policy::materialize_volume_roots;
-
-#[test]
-fn launch_failures_preserve_only_known_sdk_diagnostics() {
-    use mxc_sdk::v1::Error;
-    use mxc_sdk::v1::ErrorCode;
-
-    let mut error = Error::new(ErrorCode::BackendError, "untrusted path 0x80070005");
-    assert_eq!(crate::spawn_exit_code(&error), 1_000_005);
-    error.operation = Some("CreateProcessSecurityEnvironment".into());
-    for (native, expected) in [
-        ("0x80070005", 1_100_005),
-        ("0x800704EC", 1_101_260),
-        ("0x80004005", 1_000_006),
-        ("0x80070005 extra", 1_000_006),
-    ] {
-        error.native_code = Some(native.into());
-        assert_eq!(crate::spawn_exit_code(&error), expected);
-    }
-    error.code = ErrorCode::PolicyValidation;
-    error.operation = None;
-    assert_eq!(crate::spawn_exit_code(&error), 1_000_003);
-}
 
 #[test]
 fn reports_only_lexical_matches_for_absolute_programs() -> Result<()> {
@@ -201,16 +171,16 @@ fn command(permissions: &PermissionProfile, cwd: &Path) -> MxcCommand {
     MxcCommand {
         permissions: permissions.clone(),
         sandbox_policy_cwd: cwd.to_owned(),
-        managed_network: None,
         command: vec!["program.exe".to_owned(), "--arg".to_owned()],
-        default_child_env: false,
+        deny_read_paths: Vec::new(),
     }
 }
 
 #[test]
-fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
+fn request_preserves_exact_argv_cwd_environment_and_host_secret_denies() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("command-cwd");
+    std::fs::create_dir(&cwd)?;
     let profile = PermissionProfile::from_runtime_permissions(
         &FileSystemSandboxPolicy::restricted(Vec::new()),
         NetworkSandboxPolicy::Restricted,
@@ -221,28 +191,13 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
         String::new(),
         "quotes\" and slash\\".to_owned(),
     ];
-    let mut env = HashMap::new();
-    codex_windows_sandbox::environment_transport::encode("stale", &mut env)?;
-    let wrapped = create_command_args(CreateMxcCommandArgsParams {
-        command: argv.clone(),
-        permission_profile: &profile,
-        sandbox_policy_cwd: root.path(),
-        managed_network: None,
-        env: &mut env,
-    })?;
-    assert_eq!(wrapped[0], crate::CODEX_WINDOWS_MXC_ARG1);
-    assert!(wrapped.len() == 1 || (cfg!(windows) && wrapped.len() == 2));
-    let parsed = crate::transport::decode(&mut env)?;
-    assert!(parsed.default_child_env);
-    assert!(env.is_empty());
-    assert_eq!(
-        (
-            &parsed.permissions,
-            parsed.sandbox_policy_cwd.as_path(),
-            &parsed.command
-        ),
-        (&profile, root.path(), &argv)
-    );
+    let secret = root.path().join("credentials.json");
+    let parsed = MxcCommand {
+        permissions: profile,
+        sandbox_policy_cwd: root.path().to_owned(),
+        command: argv,
+        deny_read_paths: vec![secret.clone()],
+    };
     let request = build_request(&parsed, &cwd, vec!["CUSTOM=x=y".to_owned()], &[], &[])?;
     assert_eq!(
         (
@@ -256,9 +211,14 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
             Some(vec![("CUSTOM".to_owned(), "x=y".to_owned())]),
         )
     );
-    assert_eq!(
-        build_request(&parsed, &cwd, Vec::new(), &[], &[])?.environment,
-        None
+    assert!(
+        request
+            .filesystem
+            .as_ref()
+            .expect("filesystem policy is constructed")
+            .denied_paths
+            .iter()
+            .any(|path| path == secret.to_str().unwrap())
     );
     Ok(())
 }
@@ -301,11 +261,13 @@ fn native_grants_preserve_denies_and_read_only_carveouts() -> Result<()> {
         root.join(".aws"),
         root.join(".codex"),
         root.join(".git"),
+        root.join(".rejentt"),
         readonly,
         writable_child.join(".agents"),
         writable_child.join(".aws"),
         writable_child.join(".codex"),
         writable_child.join(".git"),
+        writable_child.join(".rejentt"),
     ];
     expected_read.sort();
     assert_eq!(
@@ -376,6 +338,7 @@ fn volume_expansion_does_not_turn_read_only_child_writable() -> Result<()> {
             root.join(".aws").to_str().unwrap(),
             root.join(".codex").to_str().unwrap(),
             root.join(".git").to_str().unwrap(),
+            root.join(".rejentt").to_str().unwrap(),
             readonly.to_str().unwrap()
         ]
     );
@@ -578,84 +541,6 @@ fn only_write_access_expands_volume_children() -> Result<()> {
 }
 
 #[test]
-fn managed_network_allows_authorized_loopback_without_lan_or_dns_access() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let profile = PermissionProfile::from_runtime_permissions(
-        &FileSystemSandboxPolicy::restricted(Vec::new()),
-        NetworkSandboxPolicy::Enabled,
-    );
-    let proxy = ManagedNetworkSandboxContext {
-        loopback_ports: vec![43123, 43124],
-        allow_local_binding: true,
-        ..Default::default()
-    };
-    let mut env = HashMap::new();
-    create_command_args(CreateMxcCommandArgsParams {
-        command: vec!["program.exe".to_owned()],
-        permission_profile: &profile,
-        sandbox_policy_cwd: root.path(),
-        managed_network: Some(&proxy),
-        env: &mut env,
-    })?;
-    let parsed = crate::transport::decode(&mut env)?;
-    let request = build_request(&parsed, root.path(), Vec::new(), &[], &[])?;
-    let network = request.network.unwrap();
-    assert_eq!(
-        network.egress,
-        Some(NetworkEgressPolicy {
-            default: Some(NetworkAction::Deny),
-            allow: Some(vec![NetworkRulePolicy {
-                to: Some(vec![
-                    NetworkPeerPolicy::new("127.0.0.0/8"),
-                    NetworkPeerPolicy::new("::1/128"),
-                ]),
-                ports: None,
-            }]),
-            deny: None,
-        })
-    );
-    assert_eq!(
-        network.ingress,
-        Some(NetworkIngressPolicy {
-            default: Some(NetworkAction::Deny),
-            host_loopback: Some(NetworkAction::Allow),
-        })
-    );
-    Ok(())
-}
-
-#[test]
-fn invalid_managed_network_is_rejected_at_both_boundaries() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let cwd = root.path();
-    let profile = PermissionProfile::read_only();
-    for (loopback_ports, allow_local_binding) in
-        [(Vec::new(), true), (vec![0], true), (vec![43123], false)]
-    {
-        let proxy = ManagedNetworkSandboxContext {
-            loopback_ports,
-            allow_local_binding,
-            ..Default::default()
-        };
-        let mut env = HashMap::new();
-        assert!(
-            create_command_args(CreateMxcCommandArgsParams {
-                command: Vec::new(),
-                permission_profile: &profile,
-                sandbox_policy_cwd: cwd,
-                managed_network: Some(&proxy),
-                env: &mut env,
-            })
-            .is_err()
-        );
-        let mut parsed = command(&profile, cwd);
-        parsed.managed_network = Some(proxy);
-        assert!(build_request(&parsed, cwd, Vec::new(), &[], &[]).is_err());
-    }
-    Ok(())
-}
-
-#[test]
 fn deny_globs_expand_files_and_directories_before_launch() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = canonical_root(&temp)?;
@@ -806,7 +691,7 @@ fn root_deny_keeps_only_narrow_explicit_grants() -> Result<()> {
             FileSystemAccessMode::Read => (Vec::new(), allowed),
             FileSystemAccessMode::Write => (
                 allowed,
-                [".agents", ".aws", ".codex", ".git"]
+                [".agents", ".aws", ".codex", ".git", ".rejentt"]
                     .map(|name| child.join(name).to_str().unwrap().to_owned())
                     .to_vec(),
             ),
@@ -993,7 +878,7 @@ fn symbolic_root_preserves_equal_path_precedence_and_denies() -> Result<()> {
         volumes[..2]
             .iter()
             .flat_map(
-                |volume| [".agents", ".aws", ".codex", ".git"].map(|name| volume
+                |volume| [".agents", ".aws", ".codex", ".git", ".rejentt"].map(|name| volume
                     .join(name)
                     .to_str()
                     .unwrap()

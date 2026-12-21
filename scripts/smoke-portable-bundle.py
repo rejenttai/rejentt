@@ -263,6 +263,10 @@ def main():
         inputs["notices/windows-sandbox/LICENSE"] = (
             ROOT / "crates/rejentt-sandbox/vendor/windows/LICENSE"
         )
+        inputs["notices/windows-sandbox/MXC-LICENSE-MIT"] = (
+            ROOT
+            / "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox/LICENSE-MIT"
+        )
         inputs["notices/windows-sandbox/UPSTREAM.md"] = (
             ROOT / "crates/rejentt-sandbox/vendor/windows/UPSTREAM.md"
         )

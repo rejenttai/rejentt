@@ -1,6 +1,5 @@
 //! Resolve executor-local state and launch the decoded MXC helper request.
 
-use std::collections::HashMap;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,7 +10,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::ensure;
-use codex_utils_path_uri::PathUri;
+use rejentt_path_uri::PathUri;
 use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows_sys::Win32::Globalization::CSTR_EQUAL;
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
@@ -41,60 +40,51 @@ impl Drop for ComUninitializeGuard {
 
 pub(super) fn log_launch(event: impl std::fmt::Display) {
     let pid = std::process::id();
-    codex_windows_sandbox::log_runtime_note(&format!("MXC pid={pid} {event}"));
+    rejentt_windows_sandbox::log_runtime_note(&format!("MXC pid={pid} {event}"));
 }
 
-pub(super) fn prepare() -> Result<mxc_sdk::v1::ContainerRequest> {
-    if let Some(codex_home) = std::env::args_os().nth(2) {
-        codex_windows_sandbox::init_runtime_log(Path::new(&codex_home));
-    }
+/// Build the SDK request from host-owned, already authorized launch state.
+pub(super) fn prepare_request(
+    spec: crate::MxcSandboxSpec,
+) -> Result<mxc_sdk::v1::ContainerRequest> {
     log_launch("phase=prepare_request");
     let preparing = Instant::now();
     ensure!(
         crate::is_available(),
         "native MXC is unavailable on this Windows build"
     );
-    // Read the already-filtered wrapper environment, rejecting lossy values
-    // instead of inheriting a different environment inside the sandbox.
-    let mut env = std::env::vars_os()
-        .map(|(key, value)| {
-            let key = key
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("MXC requires Unicode environment variable names"))?;
-            let value = value
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("MXC requires Unicode environment variable values"))?;
-            Ok((key, value))
-        })
-        .collect::<Result<HashMap<_, _>>>()?;
-    // Serde errors can quote arbitrary payload values; do not print them to stderr.
-    let command = crate::transport::decode(&mut env)
-        .map_err(|_| anyhow::anyhow!("invalid MXC launcher request"))?;
-    let kind = match command.command.as_slice() {
-        [_, arg] if arg == "--codex-run-as-fs-helper" => "fs_helper",
-        _ => "command",
+    for required in ["SYSTEMDRIVE", "LOCALAPPDATA", "SYSTEMROOT"] {
+        ensure!(
+            spec.environment
+                .iter()
+                .any(|(key, value)| key.eq_ignore_ascii_case(required) && !value.is_empty()),
+            "native MXC requires a nonempty host {required} environment value"
+        );
+    }
+    let env = spec
+        .environment
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>();
+    let command = crate::MxcCommand {
+        permissions: spec.permission_profile,
+        sandbox_policy_cwd: spec.sandbox_policy_cwd,
+        command: spec.command,
+        deny_read_paths: spec.deny_read_paths,
     };
-    log_launch(format_args!("phase=prepare_volumes kind={kind}"));
-    let command_cwd = std::env::current_dir()?;
-    let volumes = volume_roots(&command.sandbox_policy_cwd, &command_cwd)?;
-    let volume_count = volumes.len();
-    log_launch(format_args!(
-        "phase=prepare_known_folders volumes={volume_count}"
-    ));
+    let volume_roots = volume_roots(&command.sandbox_policy_cwd, &spec.command_cwd)?;
     let platform_roots = platform_read_roots()?;
-    // The transport itself proves this is an explicit child environment; it
-    // may intentionally contain no variables once launcher state is removed.
     let request = crate::policy::build_request(
         &command,
-        &command_cwd,
-        env.into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect(),
-        &volumes,
+        &spec.command_cwd,
+        env,
+        &volume_roots,
         &platform_roots,
     )?;
-    let prep_ms = preparing.elapsed().as_millis();
-    log_launch(format_args!("phase=spawn prep_ms={prep_ms}"));
+    log_launch(format_args!(
+        "phase=request_ready prep_ms={}",
+        preparing.elapsed().as_millis()
+    ));
     Ok(request)
 }
 

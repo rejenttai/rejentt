@@ -38,6 +38,7 @@ class PortableZipVerificationTest(unittest.TestCase):
             members["bin/rejentt-command-runner.exe"] = b"not a program"
             members["bin/rejentt-windows-sandbox-setup.exe"] = b"not a program"
             members["notices/windows-sandbox/LICENSE"] = b"license"
+            members["notices/windows-sandbox/MXC-LICENSE-MIT"] = b"MXC license"
             members["notices/windows-sandbox/UPSTREAM.md"] = b"source notice"
         return members
 

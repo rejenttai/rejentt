@@ -1316,6 +1316,7 @@ pub enum SandboxBackend {
     Bubblewrap,
     Seatbelt,
     WindowsElevated,
+    WindowsMxc,
 }
 
 /// Typed controls used for backend negotiation and per-run sandbox evidence.
@@ -1327,6 +1328,7 @@ pub enum SandboxControl {
     SandboxRuntime,
     SeatbeltProfile,
     WindowsSandboxIdentity,
+    WindowsProcessContainer,
     WindowsRestrictedToken,
     WindowsAclPermissions,
     WindowsFilteringPlatform,
@@ -1580,11 +1582,55 @@ impl SandboxIsolationEvidence {
         evidence
     }
 
+    /// Record the Windows ProcessContainer controls requested for a shared
+    /// `exec_command` launch through the adapted MXC backend.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn requested_windows_mxc_exec(
+        workspace_write: bool,
+        network_restricted: bool,
+        protects_workspace_metadata: bool,
+    ) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::WindowsMxc));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::WindowsSandboxIdentity,
+            SandboxControl::WindowsProcessContainer,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::ClearedEnvironment,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if protects_workspace_metadata {
+            evidence.request(SandboxControl::ProtectedWorkspaceMetadata);
+        }
+        if network_restricted {
+            evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        evidence
+    }
+
     /// Mark Windows controls as applied after the elevated runner reports that it started the
     /// payload under the selected native token and ACL policy.
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
     pub fn mark_windows_exec_applied(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Applied;
+            }
+        }
+    }
+
+    /// Mark MXC controls applied after native ProcessContainer process creation succeeds.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn mark_windows_mxc_exec_applied(&mut self) {
         for record in &mut self.controls {
             if record.status == SandboxEvidenceStatus::Requested {
                 record.status = SandboxEvidenceStatus::Applied;

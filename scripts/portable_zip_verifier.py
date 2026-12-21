@@ -44,6 +44,7 @@ def verified_snapshot(archive, expected_digest, target):
             "bin/rejentt-command-runner.exe": 192 * MIB,
             "bin/rejentt-windows-sandbox-setup.exe": 192 * MIB,
             "notices/windows-sandbox/LICENSE": MIB,
+            "notices/windows-sandbox/MXC-LICENSE-MIT": MIB,
             "notices/windows-sandbox/UPSTREAM.md": 16 * 1024,
         })
 

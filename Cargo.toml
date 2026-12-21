@@ -13,7 +13,11 @@ license = "Apache-2.0"
 publish = false
 
 [workspace]
-members = ["crates/rejentt-sandbox", "crates/rejentt-bwrap"]
+members = [
+    "crates/rejentt-sandbox",
+    "crates/rejentt-bwrap",
+    "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox",
+]
 resolver = "2"
 
 [workspace.package]
@@ -102,6 +106,7 @@ zbus-secret-service-keyring-store = { version = "1.0.1", default-features = fals
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rejentt-windows-mxc-sandbox = { version = "=0.0.0-dev.1", path = "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox" }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",

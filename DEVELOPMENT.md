@@ -42,16 +42,16 @@ runner results and remaining coverage.
 The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native
 tests remain intact. At exact PR head
-`708984f7ac31cc41aff391221aaf055da5d99667`, PR Verify
-[`50715619048`](https://github.com/rejenttai/rejentt/actions/runs/50715619048)
-passed after a same-head Windows rerun, and full-platform run
-[`50715646822`](https://github.com/rejenttai/rejentt/actions/runs/50715646822)
-passed Linux, macOS and Windows native jobs. The full-platform macOS job
-included the pinned-Codex filesystem/network effects comparison. Linux's direct
-comparison is from an earlier head and remains open for exact-head evidence.
-The first Windows Verify attempt on this head observed an LSA session after
-controller crash; later same-head attempts passed, but deterministic cleanup
-remains unverified.
+`bea75104ea69a89504c91810554ad4cdad0ddd33`, full-platform run
+[`50746850868`](https://github.com/rejenttai/rejentt/actions/runs/50746850868)
+passed Linux, macOS and Windows native jobs after its first Windows attempt
+failed and the failed job was rerun on the same head. The Linux and macOS jobs
+both built the pinned Codex source and passed the installed native
+filesystem/network effects comparison. Windows native filesystem, network,
+session, cancellation, controller-crash, cleanup-retry and host-state checks
+passed on the rerun. The earlier failure still leaves Windows crash-cleanup
+repeatability open. The MSRV all-target run also passed after its failed test
+job was rerun at the same head.
 Restore the full three-platform matrix for PRs and main pushes through the
 reviewed workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
 Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,

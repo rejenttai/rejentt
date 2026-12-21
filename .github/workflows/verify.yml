@@ -142,6 +142,8 @@ jobs:
       - name: Test the adapted Unix PTY substrate
         if: runner.os != 'Windows'
         run: cargo test -p rejentt-pty --lib --locked
+      - name: Test the native Windows MXC policy adapter
+        run: cargo test -p rejentt-windows-mxc-sandbox --lib --locked
       - name: Prepare native exec fixture with the bundled Bubblewrap helper
         if: runner.os == 'Linux'
         shell: bash
@@ -249,45 +251,39 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 5
         run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
-      - name: Prepare native Windows sandbox test helpers
+      - name: Prepare isolated native MXC test fixture
         if: runner.os == 'Windows'
-        id: native-windows-sandbox-build
-        timeout-minutes: 15
+        id: native-mxc-fixture
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --locked -p rejentt-windows-sandbox --bin rejentt-command-runner --bin rejentt-windows-sandbox-setup
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $artifacts = Join-Path $env:RUNNER_TEMP 'rejentt-native-test-artifacts.jsonl'
-          cargo test --locked --lib --no-run --message-format=json > $artifacts
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testArtifacts = @(Get-Content $artifacts | ForEach-Object { $_ | ConvertFrom-Json })
-          $testBinaries = @($testArtifacts | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'rejentt' -and
-            $_.target.kind -contains 'lib' -and $_.profile.test -eq $true -and $_.executable
-          } | ForEach-Object { $_.executable })
-          if ($testBinaries.Count -ne 1) { throw "Expected one library test binary; found $($testBinaries.Count)" }
-          $testDir = Split-Path -Parent $testBinaries[0]
-          Copy-Item target\debug\rejentt-command-runner.exe $testDir
-          Copy-Item target\debug\rejentt-windows-sandbox-setup.exe $testDir
-          $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-sandbox'
-          if (Test-Path $testRoot) { throw 'Refusing to reuse an existing native sandbox fixture directory' }
-          $sandboxNames = @('RejenttSandboxOff', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
-          $existingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
-          $existingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
-          if ($existingAccounts.Count -or $existingGroups.Count) { throw 'Refusing native sandbox test because Rejentt sandbox principals already exist' }
-          $ruleNames = @('rejentt_sandbox_offline_block_outbound', 'rejentt_sandbox_offline_block_inbound', 'rejentt_sandbox_offline_block_loopback_tcp', 'rejentt_sandbox_offline_block_loopback_udp', 'rejentt_sandbox_offline_allow_loopback_proxy')
-          $existingRules = @(Get-NetFirewallRule -Name $ruleNames -ErrorAction SilentlyContinue)
-          if ($existingRules.Count) { throw 'Refusing native sandbox test because Rejentt sandbox firewall rules already exist' }
-          $wfpState = Join-Path $env:RUNNER_TEMP 'rejentt-native-wfp-before.xml'
-          netsh wfp show state "file=$wfpState" | Out-Null
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpState)) { throw 'Could not record pre-test WFP state' }
-          if (Select-String -Path $wfpState -Pattern '38b3db00-6113-58e2-b9a3-8e8fdab10290|d038eaa4-02e0-5712-9919-e065604f99e2' -Quiet) {
-            throw 'Refusing native sandbox test because Rejentt sandbox WFP state already exists'
-          }
-          Remove-Item $wfpState -Force
-          'Pre-test Rejentt sandbox accounts, firewall rules and WFP state were absent.' >> $env:GITHUB_STEP_SUMMARY
+          $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
+          $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
+          if (Test-Path $testRoot) { throw 'Refusing to reuse an existing native MXC fixture directory' }
+          if (Test-Path $stateDir) { throw 'Refusing to reuse an existing native MXC host-state snapshot directory' }
+          New-Item -ItemType Directory -Path $stateDir | Out-Null
+          Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' |
+            Select-Object Name, SID, AccountType, Disabled, Lockout |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'accounts-before.json') -Encoding utf8
+          Get-Acl -LiteralPath $env:RUNNER_TEMP |
+            Select-Object Owner, Group, Sddl |
+            ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'temp-acl-before.json') -Encoding utf8
+          Get-NetFirewallProfile |
+            Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, AllowInboundRules, AllowLocalFirewallRules, AllowLocalIPsecRules, NotifyOnListen, LogFileName, LogMaxSizeKilobytes, LogAllowed, LogBlocked |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'firewall-profiles-before.json') -Encoding utf8
+          Get-NetFirewallRule -PolicyStore ActiveStore |
+            Select-Object Name, Enabled, Direction, Action, Profile, PolicyStoreSourceType, PolicyStoreSource |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'firewall-rules-before.json') -Encoding utf8
+          netsh wfp show state "file=$(Join-Path $stateDir 'wfp-before.xml')" | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $stateDir 'wfp-before.xml'))) { throw 'Could not record pre-test WFP state' }
+          'Pre-test native MXC fixture directory was absent; local accounts, firewall configuration and WFP state were captured.' >> $env:GITHUB_STEP_SUMMARY
           "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
+          "REJENTT_WINDOWS_SANDBOX_STATE_DIR=$stateDir" >> $env:GITHUB_ENV
       - name: Verify Windows startup uncertainty cannot retry the payload
         if: runner.os == 'Windows'
         timeout-minutes: 5
@@ -300,47 +296,75 @@ jobs:
           if (!($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Windows startup uncertainty regression test did not run'
           }
-      - name: Verify native Windows sandbox filesystem, network and cleanup
-        if: runner.os == 'Windows' && steps.native-windows-sandbox-build.outcome == 'success'
+      - name: Verify native Windows MXC filesystem, network, sessions and cleanup
+        if: runner.os == 'Windows' && steps.native-mxc-fixture.outcome == 'success'
         timeout-minutes: 20
         env:
           REJENTT_REAL_SANDBOX: '1'
-        run: >-
-          cargo test --locked --lib
-          tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup
-          -- --ignored --exact --show-output
-      - name: Retry native Windows sandbox cleanup and verify host state removal
-        if: always() && runner.os == 'Windows' && steps.native-windows-sandbox-build.outcome == 'success'
-        timeout-minutes: 10
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_WINDOWS_SANDBOX_CLEANUP_ONLY: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Native Windows MXC fixture did not run exactly once and pass.'
+          }
+      - name: Verify native MXC fixture cleanup
+        if: always() && runner.os == 'Windows' && steps.native-mxc-fixture.outcome == 'success'
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test --locked --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
-          $cleanupExit = $LASTEXITCODE
           $failures = [System.Collections.Generic.List[string]]::new()
-          if ($cleanupExit -ne 0) { $failures.Add("Native cleanup retry test exited with code $cleanupExit") }
-          $sandboxNames = @('RejenttSandboxOff', 'RejenttSandboxOnline', 'RejenttSandboxUsers')
-          $remainingAccounts = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
-          $remainingGroups = @(Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Where-Object { $sandboxNames -contains $_.Name })
-          if ($remainingAccounts.Count -or $remainingGroups.Count) { $failures.Add('Rejentt sandbox principals remain after cleanup') }
-          $ruleNames = @('rejentt_sandbox_offline_block_outbound', 'rejentt_sandbox_offline_block_inbound', 'rejentt_sandbox_offline_block_loopback_tcp', 'rejentt_sandbox_offline_block_loopback_udp', 'rejentt_sandbox_offline_allow_loopback_proxy')
-          if (@(Get-NetFirewallRule -Name $ruleNames -ErrorAction SilentlyContinue).Count) { $failures.Add('Rejentt sandbox firewall rules remain after cleanup') }
-          $wfpState = Join-Path $env:RUNNER_TEMP 'rejentt-native-wfp-after.xml'
-          try {
-            netsh wfp show state "file=$wfpState" | Out-Null
-            if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpState)) { throw 'Could not record post-test WFP state' }
-            if (Select-String -Path $wfpState -Pattern '38b3db00-6113-58e2-b9a3-8e8fdab10290|d038eaa4-02e0-5712-9919-e065604f99e2' -Quiet) {
-              $failures.Add('Rejentt sandbox WFP state remains after cleanup')
-            }
-          } finally {
-            Remove-Item $wfpState -Force -ErrorAction SilentlyContinue
+          $testRoot = $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT
+          if (Test-Path $testRoot) {
+            Remove-Item -LiteralPath $testRoot -Recurse -Force
+            $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
           }
-          if (Test-Path $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT) { $failures.Add('Native sandbox fixture directory remains after cleanup') }
+          $stateDir = $env:REJENTT_WINDOWS_SANDBOX_STATE_DIR
+          $accountsAfter = Join-Path $stateDir 'accounts-after.json'
+          Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' |
+            Select-Object Name, SID, AccountType, Disabled, Lockout |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $accountsAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'accounts-before.json') -Raw) -ne (Get-Content $accountsAfter -Raw)) {
+            $failures.Add('Local account identities or flags changed during native MXC verification')
+          }
+          $aclAfter = Join-Path $stateDir 'temp-acl-after.json'
+          Get-Acl -LiteralPath $env:RUNNER_TEMP |
+            Select-Object Owner, Group, Sddl |
+            ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $aclAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'temp-acl-before.json') -Raw) -ne (Get-Content $aclAfter -Raw)) {
+            $failures.Add('Runner temporary-directory ACL changed during native MXC verification')
+          }
+          $profilesAfter = Join-Path $stateDir 'firewall-profiles-after.json'
+          Get-NetFirewallProfile |
+            Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, AllowInboundRules, AllowLocalFirewallRules, AllowLocalIPsecRules, NotifyOnListen, LogFileName, LogMaxSizeKilobytes, LogAllowed, LogBlocked |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $profilesAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'firewall-profiles-before.json') -Raw) -ne (Get-Content $profilesAfter -Raw)) {
+            $failures.Add('Windows Firewall profile settings changed during native MXC verification')
+          }
+          $rulesAfter = Join-Path $stateDir 'firewall-rules-after.json'
+          Get-NetFirewallRule -PolicyStore ActiveStore |
+            Select-Object Name, Enabled, Direction, Action, Profile, PolicyStoreSourceType, PolicyStoreSource |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $rulesAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'firewall-rules-before.json') -Raw) -ne (Get-Content $rulesAfter -Raw)) {
+            $failures.Add('Windows Firewall rules changed during native MXC verification')
+          }
+          $wfpAfter = Join-Path $stateDir 'wfp-after.xml'
+          netsh wfp show state "file=$wfpAfter" | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpAfter)) {
+            $failures.Add('Could not record post-test WFP state')
+          } elseif (((Get-FileHash (Join-Path $stateDir 'wfp-before.xml') -Algorithm SHA256).Hash) -ne ((Get-FileHash $wfpAfter -Algorithm SHA256).Hash)) {
+            $failures.Add('WFP state changed during native MXC verification')
+          }
+          Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
           if ($failures.Count) { throw ($failures -join '; ') }
-          'Post-test Rejentt sandbox principals, firewall rules, WFP filters and fixture files were absent.' >> $env:GITHUB_STEP_SUMMARY
+          'Native MXC process and fixture cleanup completed; local accounts, runner temp ACL, Firewall profiles and rules, and WFP snapshot matched their pre-test state.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify explicit Full Access selection without a second console prompt
         if: runner.os == 'Windows'
         timeout-minutes: 2

@@ -107,7 +107,7 @@ impl fmt::Debug for PtyHandles {
 
 /// Callback used by driver-backed sessions to resize a PTY-like backend when
 /// there is no local `PtyHandles` instance to resize directly.
-type ResizeFn = Box<dyn FnMut(TerminalSize) -> anyhow::Result<()> + Send>;
+pub type ResizeFn = Box<dyn FnMut(TerminalSize) -> anyhow::Result<()> + Send>;
 
 /// Handle for driving an interactive process (PTY or pipe).
 pub struct ProcessHandle {
