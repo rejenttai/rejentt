@@ -42,11 +42,21 @@ runner results and remaining coverage.
 
 The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native
-tests remain intact; a manual Verify run explicitly requesting
-`full_platforms: true` passed the native Seatbelt fixture on implementation
-head `1aca2f3198fd156e0ad4c363c6147aedebbf36d6`. Restore the
-full three-platform matrix for PRs and main pushes through the reviewed
-workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
+tests remain intact. Manual full-platform run
+[`50707901107`](https://github.com/rejenttai/rejentt/actions/runs/50707901107)
+passed its Linux, macOS and Windows platform jobs at head
+`3df30c1d693a3741c3ea67c5058dcdc22f0c931d`, including the native Seatbelt
+fixture and pinned-Codex effect comparison. Current PR head
+`7d512837ff0e54eeb3b1230a4b08a24054670f66` adds a Seatbelt protected-ancestor
+rename denial. Manual full-platform run
+[`50711325479`](https://github.com/rejenttai/rejentt/actions/runs/50711325479)
+passed its exact-head Linux/macOS native fixtures, direct pinned-Codex
+filesystem and network comparisons, and Windows native cleanup checks. PR Verify's latest
+attempt passed after a same-head Windows rerun. The earlier exact-head Windows
+attempt that observed an LSA session after controller crash remains an
+unresolved lifecycle variance.
+Restore the full three-platform matrix for PRs and main pushes through the
+reviewed workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
 Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,
 and exercises the TUI in a native pseudoconsole plus an extracted CLI/TUI
 bundle. It does not run the full all-target test suite, Clippy, or documentation
