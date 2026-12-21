@@ -538,8 +538,15 @@ try {
         Remove-Item -LiteralPath $testRoot -Recurse -Force
         $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
     }
-    Save-WindowsHostState -Suffix observed
     try {
+        Save-WindowsHostState -Suffix observed
+    } catch {
+        $failures.Add("Could not capture Windows host state after native MXC verification: $($_.Exception.Message)")
+    }
+    try {
+        if (!(Test-Path -LiteralPath (Join-Path $stateDir 'firewall-rules-observed.json'))) {
+            throw 'The post-test firewall-rule inventory is unavailable; refusing unverified cleanup.'
+        }
         $removedFirewallRules = Restore-NewTestFirewallRules -BeforePath (Join-Path $stateDir 'firewall-rules-before.json') -ObservedPath (Join-Path $stateDir 'firewall-rules-observed.json')
         if ($removedFirewallRules) {
             "Removed $removedFirewallRules newly-added, exact-name native sandbox firewall rules from the temporary runner." >> $env:GITHUB_STEP_SUMMARY
