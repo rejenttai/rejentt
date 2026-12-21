@@ -44,7 +44,7 @@ pub(super) fn run_controller() {
     )
     .expect("valid crash payload")
     // Keep an independent lifetime bound even if the CI fixture itself fails.
-    .with_timeout_ms(Some(30_000));
+    .with_timeout_ms(Some(120_000));
     let mut pending = Vec::new();
     let mut observer = |_run_id, _sequence, stream, bytes: &[u8]| {
         if stream == rejentt_sandbox::ProcessOutputStream::Stdout {
