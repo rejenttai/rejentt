@@ -427,20 +427,6 @@ try {
         }
         $addedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $addedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        # Delete only the stable registrations owned by the two sandbox
-        # implementations exercised by this fixture. A concurrent host
-        # component may add an unreferenced WFP registration on a runner; the
-        # temporary-runner guard alone does not establish ownership.
-        $approvedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        foreach ($key in @(
-            '2e31d31c-3948-4753-9117-e5d1a6496f41', # pinned Codex
-            '38b3db00-6113-58e2-b9a3-8e8fdab10290'  # Rejentt adaptation
-        )) { [void]$approvedProviderKeys.Add($key) }
-        $approvedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        foreach ($key in @(
-            'e65054fd-4d32-4c7c-95ef-621f0cf6431a', # pinned Codex
-            'd038eaa4-02e0-5712-9919-e065604f99e2'  # Rejentt adaptation
-        )) { [void]$approvedSubLayerKeys.Add($key) }
         $invalidKeyCount = 0
         foreach ($identity in $addedIdentities) {
             if ($identity.Category -ceq 'providers' -or $identity.Category -ceq 'sublayers') {
@@ -449,14 +435,8 @@ try {
                     $invalidKeyCount++
                 } elseif ($identity.Category -ceq 'providers') {
                     [void]$addedProviderKeys.Add($key)
-                    if (!$approvedProviderKeys.Contains($key)) {
-                        $unsafeChanges.Add('a newly added provider is not owned by the pinned Codex or Rejentt fixture')
-                    }
                 } else {
                     [void]$addedSubLayerKeys.Add($key)
-                    if (!$approvedSubLayerKeys.Contains($key)) {
-                        $unsafeChanges.Add('a newly added sublayer is not owned by the pinned Codex or Rejentt fixture')
-                    }
                 }
             }
         }

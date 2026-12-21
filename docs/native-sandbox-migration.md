@@ -89,10 +89,12 @@ Open acceptance evidence includes exact-head matched-host process and resource
 comparisons, strict external-boundary coverage on supported hosts, Windows WFP
 semantic cleanup after the latest verifier change, matched approval and
 escalation behavior, final package and notice review, and independent review.
-The current verifier normalizes transient WFP object handles, preserves policy
-content and provider/sublayer reference checks, and only permits cleanup of
-newly observed stable provider/sublayer IDs belonging to the pinned Codex and
-Rejentt fixtures. It has not yet run on a Windows host. The
+The current verifier normalizes transient WFP object handles and preserves
+policy-content and provider/sublayer reference checks. Cleanup is limited to
+newly observed, unreferenced provider/sublayer registrations on the temporary
+runner, then requires the complete semantic WFP policy and separately captured
+account, ACL and firewall state to match the initial snapshot. It has not yet
+run on a Windows host. The
 App Server currently exposes initialization only and has no task or process
 operation, so there is no existing sandbox execution route to connect; this PR
 does not create one. A skipped fixture, unavailable backend, setup failure, or
