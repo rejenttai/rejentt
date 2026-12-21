@@ -1983,7 +1983,7 @@ mod tests {
     #[test]
     fn windows_sandbox_spawn_gate_denial_does_not_start_mxc() {
         use crate::tools::capture_workspace_root_at;
-        use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
         use std::ops::ControlFlow;
 
         let temporary = tempfile::tempdir().expect("Windows sandbox authorization fixture");
@@ -2004,6 +2004,7 @@ mod tests {
             &workspace,
             TaskExecutionPolicy {
                 sandbox: SandboxMode::ReadOnly,
+                network: NetworkPolicy::Enabled,
                 ..TaskExecutionPolicy::default()
             },
             Arc::new(AtomicBool::new(false)),

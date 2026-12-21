@@ -8,38 +8,21 @@ $ErrorActionPreference = 'Stop'
 $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
 $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
 
-function Convert-WfpPolicyNode {
-    param([Parameter(Mandatory)][System.Xml.XmlNode]$Node)
-
-    $parts = [System.Collections.Generic.List[string]]::new()
-    foreach ($child in $Node.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element }) {
-        # filterId is a runtime identifier. The rest of each WFP object, including
-        # provider/filter keys, policy fields, conditions, and action, is retained.
-        if ($child.LocalName -ieq 'filterId' -or $child.LocalName -ieq 'runtimeId') { continue }
-        $nested = @($child.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element })
-        $value = if ($nested.Count) { Convert-WfpPolicyNode $child } else { $child.InnerText.Trim() }
-        $parts.Add("$($child.LocalName)=$value")
-    }
-    return "$($Node.LocalName){$(($parts | Sort-Object) -join ';')}"
-}
-
 function Get-WfpPolicyFingerprint {
     param([Parameter(Mandatory)][string]$Path)
 
-    [xml]$document = Get-Content -LiteralPath $Path -Raw
-    $records = [System.Collections.Generic.List[string]]::new()
-    foreach ($category in @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')) {
-        foreach ($group in $document.SelectNodes('//*') | Where-Object { $_.LocalName -ieq $category }) {
-            foreach ($item in $group.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element }) {
-                $records.Add((Convert-WfpPolicyNode $item))
-            }
-        }
+    $raw = Get-Content -LiteralPath $Path -Raw
+    if ($raw -notmatch '<\s*(providers|filters)\b') {
+        throw 'WFP policy inventory did not contain provider or filter objects'
     }
-    if ($records.Count -eq 0) {
-        throw 'WFP policy inventory contained no provider, layer, callout, context, or filter objects'
-    }
-
-    $canonical = ($records | Sort-Object) -join "`n"
+    # netsh assigns fresh filter IDs whenever it renders the same host state.
+    # Keep every other byte in the WFP inventory so changed providers, rules,
+    # callouts, contexts, layers, conditions, and actions still change the hash.
+    $canonical = [System.Text.RegularExpressions.Regex]::Replace(
+        $raw,
+        '(?is)<(filterId|runtimeId)\b[^>]*>.*?</\1\s*>',
+        ''
+    ) -replace "`r`n?", "`n"
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
         return [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)))

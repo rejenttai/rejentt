@@ -549,6 +549,9 @@ jobs:
           CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
+          $cargoHome = Join-Path $env:RUNNER_TEMP 'c'
+          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
+          $env:CARGO_HOME = $cargoHome
           $reference = Join-Path $env:RUNNER_TEMP 'codex-native-reference'
           $target = Join-Path $env:RUNNER_TEMP 'codex-native-target'
           git init $reference
