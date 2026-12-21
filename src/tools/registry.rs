@@ -8,6 +8,7 @@ enum WorkspaceOperation {
     IsolatedLoopbackReadOnlyExec,
     ManagedConnectReadOnlyExec,
     ExecCommand,
+    WriteStdin,
     ReadFile,
     ReadRange,
     ListDirectory,
@@ -27,6 +28,7 @@ impl WorkspaceOperation {
             Self::IsolatedLoopbackReadOnlyExec => "isolated_loopback_read_only_exec",
             Self::ManagedConnectReadOnlyExec => "managed_connect_read_only_exec",
             Self::ExecCommand => "exec_command",
+            Self::WriteStdin => "write_stdin",
             Self::ReadFile => "read_file",
             Self::ReadRange => "read_range",
             Self::ListDirectory => "list_directory",
@@ -316,6 +318,14 @@ const fn optional_nonnegative_integer(name: &'static str) -> ArgumentDefinition 
     }
 }
 
+const fn optional_positive_integer(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::PositiveInteger,
+        required: false,
+    }
+}
+
 const fn bounded_positive_integer(name: &'static str, maximum: usize) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -332,7 +342,7 @@ const fn optional_boolean(name: &'static str) -> ArgumentDefinition {
     }
 }
 
-const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
+const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
     OperationDefinition {
         operation: WorkspaceOperation::ReadFile,
         description: "Read one safe UTF-8 workspace file.",
@@ -470,7 +480,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
     },
     OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
-        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Set tty to use a private terminal for output. The command still runs to completion in one call. Runtime applies the task's host-selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
+        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. yield_time_ms controls how long this call waits before returning a resumable process session; use write_stdin with its session_id to send input or collect more output. Set tty to request a terminal. Runtime applies the task's host-selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
         effect_class: EffectClass::ExecCommand,
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
@@ -481,7 +491,20 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
             optional_boolean("login"),
             optional_string("workdir"),
             optional_nonnegative_integer("timeout_ms"),
+            optional_nonnegative_integer("yield_time_ms"),
             optional_boolean("tty"),
+        ],
+    },
+    OperationDefinition {
+        operation: WorkspaceOperation::WriteStdin,
+        description: "Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, sandbox, permission generation and resource policy that launched it. Use an empty chars string to poll without writing.",
+        effect_class: EffectClass::ExecCommand,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
+        arguments: &[
+            bounded_positive_integer("session_id", i32::MAX as usize),
+            string("chars"),
+            optional_nonnegative_integer("yield_time_ms"),
+            optional_positive_integer("max_output_tokens"),
         ],
     },
 ];
@@ -584,6 +607,11 @@ mod tests {
                 ),
                 (
                     "exec_command",
+                    EffectClass::ExecCommand,
+                    AuthorizationPrerequisite::TaskScoped,
+                ),
+                (
+                    "write_stdin",
                     EffectClass::ExecCommand,
                     AuthorizationPrerequisite::TaskScoped,
                 ),
@@ -716,6 +744,7 @@ mod tests {
                     "login":{"type":"boolean"},
                     "workdir":{"type":"string"},
                     "timeout_ms":{"type":"integer","minimum":0},
+                    "yield_time_ms":{"type":"integer","minimum":0},
                     "tty":{"type":"boolean"}
                 },
                 "required":[],
@@ -726,6 +755,28 @@ mod tests {
         assert_eq!(
             operation.authorization_prerequisite,
             AuthorizationPrerequisite::TaskScoped
+        );
+    }
+
+    #[test]
+    fn write_stdin_schema_is_task_scoped_and_reuses_exec_authority() {
+        let operation = workspace_operations()
+            .iter()
+            .find(|operation| operation.name() == "write_stdin")
+            .expect("write_stdin is registered");
+        assert_eq!(operation.effect_class(), EffectClass::ExecCommand);
+        assert_eq!(
+            operation.authorization_prerequisite,
+            AuthorizationPrerequisite::TaskScoped
+        );
+        assert_eq!(
+            operation.parameters()["properties"],
+            serde_json::json!({
+                "session_id":{"type":"integer","minimum":1,"maximum":i32::MAX},
+                "chars":{"type":"string"},
+                "yield_time_ms":{"type":"integer","minimum":0},
+                "max_output_tokens":{"type":"integer","minimum":1}
+            })
         );
     }
 }

@@ -41,6 +41,8 @@ pub struct TaskSession {
     /// Ephemeral host-selected mode snapshots. They are never checkpointed or restored.
     pub(super) permission_modes:
         Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
+    /// Persistent subprocesses remain owned by the shared runtime until exit and cleanup.
+    pub(super) process_sessions: crate::tools::process::ProcessSessionRegistry,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
         std::collections::HashMap<Uuid, std::collections::VecDeque<crate::ProcessResult>>,
@@ -91,6 +93,7 @@ impl TaskSession {
             restored_activity_positions: Default::default(),
             process_grants: Default::default(),
             permission_modes: Arc::new(Mutex::default()),
+            process_sessions: Default::default(),
             #[cfg(test)]
             test_process_results: Default::default(),
             #[cfg(test)]
@@ -213,6 +216,7 @@ impl TaskSession {
         drop(snapshots);
         if changed {
             self.revoke_offline_cargo_tests(task_id)?;
+            self.process_sessions.cancel_task(task_id);
         }
         Ok(())
     }
@@ -276,6 +280,34 @@ impl TaskSession {
             .ok()?
             .get(&task_id)
             .map(|snapshot| snapshot.policy)
+    }
+
+    pub(crate) fn process_session_is_authorized(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+    ) -> bool {
+        let Ok(snapshots) = self.permission_modes.lock() else {
+            return false;
+        };
+        let Some(snapshot) = snapshots.get(&task_id) else {
+            return false;
+        };
+        let Some(cancellation) = snapshot.active_host_cancellation.as_ref() else {
+            return false;
+        };
+        if cancellation.load(Ordering::SeqCst) || snapshot.host_process_recovery_hold {
+            return false;
+        }
+        self.process_sessions.contains(
+            process_id,
+            crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation: snapshot.generation,
+            },
+        )
     }
 
     /// Bind one shell request to the current task, turn, workspace identity and revision.
@@ -1118,18 +1150,17 @@ impl TaskSession {
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        let request = {
-            let task = self.running_workspace_task(task_id, turn_id)?;
-            let workspace =
-                task.workspace_root
-                    .as_ref()
-                    .map_err(|error| WorkspaceReadError::File {
-                        message: format!(
-                            "task workspace could not be resolved: {}",
-                            error.message()
-                        ),
-                    })?;
-            request.resolve_working_directory(workspace.path())
+        let task = self.running_workspace_task(task_id, turn_id)?;
+        let workspace = task
+            .workspace_root
+            .as_ref()
+            .map_err(|error| WorkspaceReadError::File {
+                message: format!("task workspace could not be resolved: {}", error.message()),
+            })?;
+        let request = request.resolve_working_directory(workspace.path());
+        let lease = match task.workspace_revision.begin_process_session() {
+            Ok(lease) => lease,
+            Err(()) => return Ok(crate::ProcessResult::denied_host_process()),
         };
         let (generation, cancellation, resources) = {
             let Ok(mut snapshots) = self.permission_modes.lock() else {
@@ -1156,24 +1187,56 @@ impl TaskSession {
             Arc::clone(&cancellation),
         );
 
-        let result = crate::tools::process::run_host_process_observed(
+        let session = crate::tools::process::ProcessSessionLaunch {
+            registry: &self.process_sessions,
+            owner: crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation,
+            },
+            yield_time: Duration::from_millis(request.yield_time_ms()),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: Some(Box::new(lease)),
+        };
+
+        let mut result = crate::tools::process::run_host_process_with_session(
             &request,
             resources,
             Arc::clone(&cancellation),
             spawn_gate,
             observer,
+            Some(session),
         );
+        if result.outcome != crate::ProcessOutcome::Running
+            && process_may_have_changed_workspace(&result.outcome)
+            && task.workspace_revision.begin_mutation().is_err()
+        {
+            result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+            result.cleanup_confirmed = false;
+            result.recovery_hold = true;
+            result.diagnostic = Some(
+                "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
+            );
+        }
         if let Ok(mut snapshots) = self.permission_modes.lock() {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                if snapshot
-                    .active_host_cancellation
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
-                {
-                    snapshot.active_host_cancellation = None;
-                }
-                if result.recovery_hold {
-                    snapshot.host_process_recovery_hold = true;
+                snapshot.sandboxed_exec_command = None;
+                if result.outcome != crate::ProcessOutcome::Running {
+                    if snapshot
+                        .active_host_cancellation
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                    {
+                        snapshot.active_host_cancellation = None;
+                    }
+                    if result.recovery_hold
+                        || (process_may_have_changed_workspace(&result.outcome)
+                            && !result.cleanup_confirmed)
+                    {
+                        snapshot.host_process_recovery_hold = true;
+                    }
                 }
             }
         }
@@ -1262,30 +1325,64 @@ impl TaskSession {
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
         };
+        let lease = match task.workspace_revision.begin_process_session() {
+            Ok(lease) => lease,
+            Err(()) => {
+                if let Ok(mut snapshots) = self.permission_modes.lock() {
+                    if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                        snapshot.sandboxed_exec_command = None;
+                        if snapshot
+                            .active_host_cancellation
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                        {
+                            snapshot.active_host_cancellation = None;
+                        }
+                    }
+                }
+                return Ok(denied());
+            }
+        };
+        let process_session = Some(crate::tools::process::ProcessSessionLaunch {
+            registry: &self.process_sessions,
+            owner: crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation,
+            },
+            yield_time: Duration::from_millis(request.yield_time_ms()),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: Some(Box::new(lease)),
+        });
         let mut result =
             if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
                 let spawn_gate = sandboxed_exec_command_spawn_gate(spawn_gate_context);
-                crate::tools::process::run_external_sandbox_exec_command_observed(
+                crate::tools::process::run_external_sandbox_exec_command_with_session(
                     &resolved_request,
                     policy.resources,
                     Arc::clone(&cancellation),
                     spawn_gate,
                     observer,
+                    process_session,
                 )
             } else {
                 let spawn_gate = sandboxed_exec_command_spawn_gate(spawn_gate_context);
-                crate::tools::process::run_sandboxed_exec_command_observed(
+                crate::tools::process::run_sandboxed_exec_command_with_session(
                     &resolved_request,
                     root,
                     policy,
                     Arc::clone(&cancellation),
                     spawn_gate,
                     observer,
+                    process_session,
                 )
             };
         drop(revision_lease);
 
-        if process_may_have_changed_workspace(&result.outcome)
+        if result.outcome != crate::ProcessOutcome::Running
+            && process_may_have_changed_workspace(&result.outcome)
             && task.workspace_revision.begin_mutation().is_err()
         {
             result.outcome = crate::ProcessOutcome::OutcomeUnknown;
@@ -1297,16 +1394,140 @@ impl TaskSession {
         }
         if let Ok(mut snapshots) = self.permission_modes.lock() {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                if snapshot
-                    .active_host_cancellation
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
-                {
-                    snapshot.active_host_cancellation = None;
-                }
                 snapshot.sandboxed_exec_command = None;
-                if result.recovery_hold {
-                    snapshot.host_process_recovery_hold = true;
+                if result.outcome != crate::ProcessOutcome::Running {
+                    if snapshot
+                        .active_host_cancellation
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                    {
+                        snapshot.active_host_cancellation = None;
+                    }
+                    if result.recovery_hold
+                        || (process_may_have_changed_workspace(&result.outcome)
+                            && !result.cleanup_confirmed)
+                    {
+                        snapshot.host_process_recovery_hold = true;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Continue one exact task and turn bound native sandbox process session.
+    pub(crate) fn write_stdin(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+        chars: &str,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        let task = self.running_workspace_task(task_id, turn_id)?;
+        let owner = {
+            let Ok(snapshots) = self.permission_modes.lock() else {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            };
+            let Some(snapshot) = snapshots.get(&task_id) else {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            };
+            let Some(cancellation) = snapshot.active_host_cancellation.as_ref() else {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            };
+            if cancellation.load(Ordering::SeqCst) || snapshot.host_process_recovery_hold {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            }
+            crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation: snapshot.generation,
+            }
+        };
+        if !self.process_sessions.contains(process_id, owner) {
+            let profile = self.task_execution_policy(task_id).map_or(
+                crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                |policy| match policy.sandbox {
+                    crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+                        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                    }
+                    crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+                        crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                    }
+                    _ => crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                },
+            );
+            let mut denied =
+                crate::ProcessResult::empty_for_profile(crate::ProcessOutcome::Denied, profile);
+            denied.diagnostic = Some("process session is not active for this task and turn".into());
+            return Ok(denied);
+        }
+        let mut result = match self.process_sessions.poll(
+            crate::tools::process::ProcessSessionPoll {
+                process_id,
+                owner,
+                input: Some(chars.as_bytes()),
+                close_stdin: false,
+                yield_time: Some(Duration::from_millis(yield_time_ms)),
+                max_output_tokens,
+                initial_exec: false,
+                empty_poll: chars.is_empty(),
+            },
+            &mut crate::tools::process::discard_process_output,
+        ) {
+            Ok(result) => result,
+            Err(outcome) => {
+                let profile = self.task_execution_policy(task_id).map_or(
+                    crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                    |policy| match policy.sandbox {
+                        crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+                            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                        }
+                        crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+                            crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                        }
+                        _ => crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                    },
+                );
+                self.process_sessions.terminate(
+                    process_id,
+                    owner,
+                    crate::ProcessOutcome::OutcomeUnknown,
+                );
+                let mut failed = crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::OutcomeUnknown,
+                    profile,
+                );
+                failed.recovery_hold = true;
+                failed.diagnostic = Some(format!(
+                    "active process session could not be polled ({outcome:?}); termination was requested"
+                ));
+                failed
+            }
+        };
+
+        if result.outcome != crate::ProcessOutcome::Running
+            && process_may_have_changed_workspace(&result.outcome)
+            && task.workspace_revision.begin_mutation().is_err()
+        {
+            result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+            result.cleanup_confirmed = false;
+            result.recovery_hold = true;
+            result.diagnostic = Some(
+                "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
+            );
+        }
+        if result.outcome != crate::ProcessOutcome::Running {
+            if let Ok(mut snapshots) = self.permission_modes.lock() {
+                if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                    snapshot.active_host_cancellation = None;
+                    if result.recovery_hold
+                        || (process_may_have_changed_workspace(&result.outcome)
+                            && !result.cleanup_confirmed)
+                    {
+                        snapshot.host_process_recovery_hold = true;
+                    }
                 }
             }
         }

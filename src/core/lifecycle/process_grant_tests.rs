@@ -1505,3 +1505,84 @@ fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
     assert!(result.cleanup_confirmed, "{result:?}");
     assert!(!result.recovery_hold);
 }
+
+#[test]
+fn yielded_process_session_blocks_revision_changes_until_cleanup_releases_lease() {
+    let fence = Arc::new(WorkspaceRevisionFence::default());
+    let lease = fence
+        .begin_process_session()
+        .expect("begin yielded process lease");
+    assert!(fence.begin_mutation().is_err());
+    assert_eq!(fence.current_revision(), 0);
+
+    drop(lease);
+    let _mutation = fence.begin_mutation().expect("release process lease");
+    assert_eq!(fence.current_revision(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_command_session_rejects_unknown_session_without_revoking_the_active_process() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
+    let workspace = TempDir::with_prefix("process-session-ownership-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("resume an authorized process").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy {
+                approval: ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::DangerFullAccess,
+                network: NetworkPolicy::Enabled,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+        )
+        .unwrap();
+
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "IFS= read -r line; printf 'received:%s\\n' \"$line\"".into(),
+        Some(workspace.path().display().to_string()),
+        None,
+        None,
+    )
+    .unwrap()
+    .with_yield_time_ms(250);
+    let started = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("authorized command starts through the shared Runtime");
+    assert_eq!(
+        started.outcome,
+        crate::ProcessOutcome::Running,
+        "{started:?}"
+    );
+    let process_id = started
+        .session_id
+        .expect("running process has a session ID");
+
+    let unknown = session
+        .write_stdin(
+            task_id,
+            turn_id,
+            process_id.saturating_add(1_000_000),
+            "wrong\n",
+            250,
+            None,
+        )
+        .expect("unknown process IDs return a typed result");
+    assert_eq!(unknown.outcome, crate::ProcessOutcome::Denied);
+
+    let completed = session
+        .write_stdin(task_id, turn_id, process_id, "right\n", 2_000, None)
+        .expect("the original process session remains authorized");
+    assert_eq!(
+        completed.outcome,
+        crate::ProcessOutcome::Exited(0),
+        "{completed:?}"
+    );
+    assert!(completed.stdout.contains("received:right"), "{completed:?}");
+    assert!(completed.cleanup_confirmed, "{completed:?}");
+}

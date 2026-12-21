@@ -468,6 +468,7 @@ fn verified_process_failure_correction_is_impact_reviewed_and_reruns_tests() {
 fn process_result(outcome: ProcessOutcome, succeeded: bool) -> ProcessResult {
     ProcessResult {
         run_id: Uuid::new_v4(),
+        session_id: None,
         outcome,
         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
         stdout: if succeeded {

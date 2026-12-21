@@ -201,6 +201,12 @@ fn confirm_task_action_with_terminal(
             }
             writeln!(terminal, "{}", request.approval_summary().escape_debug())?;
         }
+        WorkspaceAction::WriteStdin {
+            session_id, chars, ..
+        } => {
+            writeln!(terminal, "Approve input to process session {session_id}?")?;
+            writeln!(terminal, "Input: {}", escape_terminal_argument(chars))?;
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

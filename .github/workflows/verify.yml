@@ -126,6 +126,16 @@ jobs:
           cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes
           -- --ignored --exact --show-output
+      - name: Verify native macOS Seatbelt process session
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+        run: >-
+          cargo test --locked --lib
+          tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
+          -- --ignored --exact --show-output
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
@@ -179,6 +189,16 @@ jobs:
         run: >-
           "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
+          --ignored --exact --show-output
+      - name: Verify native Bubblewrap process session
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        run: >-
+          "$REJENTT_NATIVE_TEST_BINARY"
+          tools::process::host::tests::real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           --ignored --exact --show-output
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms

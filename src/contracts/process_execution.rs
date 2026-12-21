@@ -8,10 +8,12 @@ use rejentt_sandbox::{CgroupMemoryEventEvidence, SandboxIsolationEvidence};
 use serde::Serialize;
 use uuid::Uuid;
 
-/// Terminal state of one fixed-profile attempt.
+/// Lifecycle state of one fixed-profile process attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessOutcome {
+    /// The process remains active and can be polled or written to by session ID.
+    Running,
     Denied,
     InvalidTestFilter,
     NoTestsMatched,
@@ -77,6 +79,9 @@ impl ProcessExecutionProfile {
 pub struct ProcessResult {
     #[serde(serialize_with = "serialize_run_id")]
     pub run_id: Uuid,
+    /// Codex-compatible session identifier, present while a process is resumable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i32>,
     pub outcome: ProcessOutcome,
     /// Host-selected profile that produced the result. The fixed Cargo value is omitted from
     /// serialized legacy results to preserve their existing public representation.
@@ -132,6 +137,7 @@ impl ProcessResult {
     pub(crate) fn empty_with_filter(outcome: ProcessOutcome, test_filter: Option<&str>) -> Self {
         Self {
             run_id: Uuid::new_v4(),
+            session_id: None,
             outcome,
             profile: ProcessExecutionProfile::OfflineCargoTest,
             stdout: String::new(),
@@ -166,6 +172,28 @@ impl ProcessResult {
     ) -> Self {
         let mut result = Self::empty(outcome);
         result.profile = profile;
+        result
+    }
+
+    /// Build a bounded snapshot while the underlying process remains resumable.
+    pub(crate) fn running(
+        session_id: i32,
+        profile: ProcessExecutionProfile,
+        stdout: String,
+        stderr: String,
+        output_limit: usize,
+        elapsed_ms: u64,
+        truncated: bool,
+    ) -> Self {
+        let mut result = Self::empty_for_profile(ProcessOutcome::Running, profile);
+        result.session_id = Some(session_id);
+        result.stdout = stdout;
+        result.stderr = stderr;
+        result.output_bytes = result.stdout.len().saturating_add(result.stderr.len());
+        result.output_limit = output_limit;
+        result.elapsed_ms = elapsed_ms;
+        result.truncated = truncated;
+        result.cleanup_confirmed = false;
         result
     }
 
@@ -288,5 +316,27 @@ mod tests {
             !offline_process.succeeded(),
             "offline test evidence remains incomplete when its output is truncated"
         );
+    }
+
+    #[test]
+    fn running_exec_serializes_a_resumable_session_id() {
+        let result = ProcessResult::running(
+            1_234,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+            "partial output".into(),
+            String::new(),
+            1024,
+            10_000,
+            false,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Running);
+        assert_eq!(result.session_id, Some(1_234));
+        assert!(!result.cleanup_confirmed);
+        assert!(!result.succeeded());
+
+        let serialized = serde_json::to_value(&result).expect("serialize running process");
+        assert_eq!(serialized["session_id"], 1_234);
+        assert_eq!(serialized["outcome"], "running");
     }
 }

@@ -9,6 +9,7 @@
 pub use rejentt_windows_sandbox::{
     clean_up_packaged_windows_sandbox as clean_up_windows_sandbox,
     run_windows_sandbox_capture_for_permission_profile_elevated,
+    spawn_windows_sandbox_session_elevated_for_permission_profile,
     AbsolutePathBuf as WindowsSandboxAbsolutePathBuf,
     CaptureOutputStream as WindowsSandboxCaptureOutputStream, ElevatedSandboxCaptureError,
     ElevatedSandboxCaptureResult, ElevatedSandboxProfileCaptureRequest,

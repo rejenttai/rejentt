@@ -143,13 +143,28 @@ pub(crate) fn action_from_call(
             let arguments = if command_form {
                 checked_arguments(
                     arguments,
-                    &["cmd", "shell", "login", "workdir", "timeout_ms", "tty"],
+                    &[
+                        "cmd",
+                        "shell",
+                        "login",
+                        "workdir",
+                        "timeout_ms",
+                        "yield_time_ms",
+                        "tty",
+                    ],
                     &["cmd"],
                 )?
             } else {
                 checked_arguments(
                     arguments,
-                    &["executable", "argv", "workdir", "timeout_ms", "tty"],
+                    &[
+                        "executable",
+                        "argv",
+                        "workdir",
+                        "timeout_ms",
+                        "yield_time_ms",
+                        "tty",
+                    ],
                     &["executable", "argv"],
                 )?
             };
@@ -181,6 +196,22 @@ pub(crate) fn action_from_call(
                         ))
                 })
                 .transpose()?;
+            let yield_time_ms = arguments
+                .get("yield_time_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|yield_time_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*yield_time_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "yield_time_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?
+                .unwrap_or(1_000);
             let request = if command_form {
                 let shell = arguments
                     .get("shell")
@@ -220,8 +251,64 @@ pub(crate) fn action_from_call(
             }
             .map_err(ModelError::InvalidArguments)?
             .with_timeout_ms(timeout_ms)
+            .with_yield_time_ms(yield_time_ms)
             .with_tty(tty);
             Ok(WorkspaceAction::ExecCommand { request })
+        }
+        "write_stdin" => {
+            let arguments = checked_arguments(
+                arguments,
+                &["session_id", "chars", "yield_time_ms", "max_output_tokens"],
+                &["session_id", "chars"],
+            )?;
+            let session_id = arguments
+                .get("session_id")
+                .and_then(Value::as_i64)
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 0)
+                .ok_or(ModelError::InvalidArguments(
+                    "session_id must be a positive 32-bit integer",
+                ))?;
+            let chars = string_argument(arguments, "chars")?;
+            if chars.len() > 8_000 {
+                return Err(ModelError::InvalidArguments(
+                    "chars must not exceed 8000 bytes",
+                ));
+            }
+            let yield_time_ms = arguments
+                .get("yield_time_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|yield_time_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*yield_time_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "yield_time_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?
+                .unwrap_or(1_000);
+            let max_output_tokens = arguments
+                .get("max_output_tokens")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .filter(|value| *value > 0)
+                        .ok_or(ModelError::InvalidArguments(
+                            "max_output_tokens must be a positive integer",
+                        ))
+                })
+                .transpose()?;
+            Ok(WorkspaceAction::WriteStdin {
+                session_id,
+                chars: chars.to_owned(),
+                yield_time_ms,
+                max_output_tokens,
+            })
         }
         "read_file" => {
             let arguments = checked_arguments(arguments, &["path"], &["path"])?;

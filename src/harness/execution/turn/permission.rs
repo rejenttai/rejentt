@@ -253,6 +253,15 @@ impl<'a> ActionPermissionGate<'a> {
                 .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
             return self.register_interrupt_for_sandboxed_exec_command(session, task_id, operation);
         }
+        if let WorkspaceAction::WriteStdin { session_id, .. } = action {
+            if !session.process_session_is_authorized(task_id, turn_id, *session_id) {
+                return Err(GoalTurnError::PermissionUnavailable {
+                    action: workspace_action_name(action),
+                });
+            }
+            self.authorize(task_id, turn_id, action, extensions)?;
+            return Ok(None);
+        }
         match action {
             WorkspaceAction::OfflineReadOnlyExec { request } => {
                 let operation = workspace_action_name(action);
@@ -539,6 +548,9 @@ impl<'a> ActionPermissionGate<'a> {
                 self.policy,
                 request.has_dangerous_or_unclassified_command(),
             );
+        }
+        if matches!(action, WorkspaceAction::WriteStdin { .. }) {
+            return decide_exec_command_with_execution_policy(self.policy, true);
         }
         self.decide(effect)
     }

@@ -125,6 +125,7 @@ pub struct ProcessHandle {
     // Optional resize hook for driver-backed sessions that proxy PTY control to
     // another backend instead of owning local PTY handles.
     resizer: StdMutex<Option<ResizeFn>>,
+    cleanup_confirmation: StdMutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl fmt::Debug for ProcessHandle {
@@ -157,7 +158,23 @@ impl ProcessHandle {
             exit_code,
             _pty_handles: StdMutex::new(pty_handles),
             resizer: StdMutex::new(resizer),
+            cleanup_confirmation: StdMutex::new(None),
         }
+    }
+
+    /// Attach explicit native backend cleanup evidence to this process handle.
+    pub fn set_cleanup_confirmation(&self, cleanup_confirmed: Arc<std::sync::atomic::AtomicBool>) {
+        if let Ok(mut slot) = self.cleanup_confirmation.lock() {
+            *slot = Some(cleanup_confirmed);
+        }
+    }
+
+    /// Shared cleanup evidence, when the backend exposes it.
+    pub fn cleanup_confirmation(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cleanup_confirmation
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone))
     }
 
     pub fn stdout_reader(&self) -> Option<AbortHandle> {
@@ -592,6 +609,112 @@ pub fn spawn_from_std_child_blocking(
             .expect("Codex process session runtime must be available")
     });
     runtime.block_on(async { spawn_from_std_child(child, terminator, tty) })
+}
+
+/// Attach the Codex process-session transport to a child connected to a private Unix PTY.
+#[cfg(unix)]
+pub fn spawn_from_std_child_with_pty(
+    mut child: std::process::Child,
+    master: std::fs::File,
+    terminator: Box<dyn FnMut() + Send + Sync>,
+) -> io::Result<SpawnedProcess> {
+    if child.stdin.is_some() || child.stdout.is_some() || child.stderr.is_some() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other(
+            "PTY session child must attach all standard streams to its terminal",
+        ));
+    }
+    let output_master = master.try_clone()?;
+    let input_master = master.try_clone()?;
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(128);
+    let writer_handle = tokio::task::spawn_blocking(move || {
+        let mut writer = input_master;
+        while let Some(bytes) = writer_rx.blocking_recv() {
+            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
+    let stdout_reader = tokio::task::spawn_blocking(move || {
+        let mut reader = output_master;
+        let mut buffer = vec![0_u8; 8_192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(length) => {
+                    if stdout_tx.blocking_send(buffer[..length].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                #[cfg(target_os = "linux")]
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (child_exit_tx, child_exit_rx) = oneshot::channel::<i32>();
+    tokio::task::spawn_blocking(move || {
+        let code = child.wait().map(exit_code_from_status).unwrap_or(-1);
+        let _ = child_exit_tx.send(code);
+    });
+    let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+    let exit_code = Arc::new(OnceLock::new());
+    let wait_exit_code = Arc::clone(&exit_code);
+    let wait_handle = tokio::spawn(async move {
+        let code = child_exit_rx.await.unwrap_or(-1);
+        let _ = wait_exit_code.set(code);
+        let _ = exit_tx.send(code);
+    });
+    let handle = ProcessHandle::new(
+        writer_tx,
+        Box::new(ClosureTerminator {
+            inner: Some(terminator),
+            #[cfg(windows)]
+            interrupt_terminates: false,
+        }),
+        Some(stdout_reader),
+        None,
+        writer_handle,
+        wait_handle,
+        exit_code,
+        Some(PtyHandles { master }),
+        None,
+    );
+    Ok(SpawnedProcess {
+        session: handle,
+        stdout_rx,
+        stderr_rx: {
+            let (_tx, rx) = mpsc::channel::<Vec<u8>>(1);
+            rx
+        },
+        exit_rx,
+    })
+}
+
+/// Synchronous adapter for PTY sessions from a synchronous process supervisor.
+#[cfg(unix)]
+pub fn spawn_from_std_child_with_pty_blocking(
+    child: std::process::Child,
+    master: std::fs::File,
+    terminator: Box<dyn FnMut() + Send + Sync>,
+) -> io::Result<SpawnedProcess> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return spawn_from_std_child_with_pty(child, master, terminator);
+    }
+
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Codex PTY process-session runtime must be available")
+    });
+    runtime.block_on(async { spawn_from_std_child_with_pty(child, master, terminator) })
 }
 
 fn forward_blocking_output(mut reader: impl Read, output_tx: broadcast::Sender<Vec<u8>>) {

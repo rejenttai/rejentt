@@ -355,6 +355,7 @@ mod tests {
                 WorkspaceObservation::ProcessFinished {
                     result: ProcessResult {
                         run_id: uuid::Uuid::new_v4(),
+                        session_id: None,
                         outcome: ProcessOutcome::NoTestsMatched,
                         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                         stdout: String::new(),

@@ -3,7 +3,7 @@ use super::windows_common::finish_driver_spawn;
 use super::windows_common::make_runner_resizer;
 use super::windows_common::start_runner_pipe_writer;
 use super::windows_common::start_runner_stdin_writer;
-use super::windows_common::start_runner_stdout_reader;
+use super::windows_common::start_runner_stdout_reader_with_cleanup;
 use crate::desktop::DesktopPolicy;
 use crate::identity::SandboxCreds;
 use crate::identity::refresh_logon_sandbox_creds;
@@ -253,15 +253,17 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
         }) as Box<dyn FnMut() + Send + Sync>)
     };
 
-    start_runner_stdout_reader(
+    let cleanup_confirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    start_runner_stdout_reader_with_cleanup(
         pipe_read,
         stdout_tx,
         stderr_rx.as_ref().map(|(tx, _rx)| tx.clone()),
         exit_tx,
         Some(runner_process),
+        std::sync::Arc::clone(&cleanup_confirmed),
     );
 
-    Ok(finish_driver_spawn(
+    let spawned = finish_driver_spawn(
         ProcessDriver {
             writer_tx,
             stdout_rx,
@@ -277,7 +279,9 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
             tty,
         },
         stdin_open,
-    ))
+    );
+    spawned.session.set_cleanup_confirmation(cleanup_confirmed);
+    Ok(spawned)
 }
 
 #[cfg(test)]

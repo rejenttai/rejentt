@@ -742,6 +742,7 @@ pub struct Task {
 pub(super) struct WorkspaceRevisionFence {
     lock: RwLock<()>,
     revision: AtomicU64,
+    active_process_sessions: AtomicU64,
     #[cfg(test)]
     pending_mutations: AtomicU64,
     #[cfg(test)]
@@ -824,6 +825,16 @@ impl WorkspaceRevisionFence {
         Ok((guard, revision))
     }
 
+    /// Keep Rejentt-managed workspace mutations fenced for the lifetime of a
+    /// yielded process without storing a self-referential `RwLockReadGuard`.
+    pub(super) fn begin_process_session(self: &Arc<Self>) -> Result<WorkspaceProcessLease, ()> {
+        let _read_guard = self.lock.read().map_err(|_| ())?;
+        self.active_process_sessions.fetch_add(1, Ordering::AcqRel);
+        Ok(WorkspaceProcessLease {
+            fence: Arc::clone(self),
+        })
+    }
+
     pub(super) fn begin_mutation(&self) -> Result<RwLockWriteGuard<'_, ()>, ()> {
         #[cfg(test)]
         self.pending_mutations.fetch_add(1, Ordering::SeqCst);
@@ -831,6 +842,9 @@ impl WorkspaceRevisionFence {
         #[cfg(test)]
         self.pending_mutations.fetch_sub(1, Ordering::SeqCst);
         let guard = result.map_err(|_| ())?;
+        if self.active_process_sessions.load(Ordering::Acquire) != 0 {
+            return Err(());
+        }
         let revision = self.revision.load(Ordering::Relaxed);
         let next = revision.checked_add(1).ok_or(())?;
         self.revision.store(next, Ordering::Release);
@@ -858,6 +872,21 @@ impl WorkspaceRevisionFence {
 
     pub(super) fn current_revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct WorkspaceProcessLease {
+    fence: Arc<WorkspaceRevisionFence>,
+}
+
+impl Drop for WorkspaceProcessLease {
+    fn drop(&mut self) {
+        let _ = self.fence.active_process_sessions.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |active| active.checked_sub(1),
+        );
     }
 }
 

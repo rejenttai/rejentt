@@ -7,7 +7,7 @@
 //! network, or syscall confinement; External Sandbox relies on the caller's outer boundary.
 
 use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
-use super::{host_result_for_profile, HostProcessRequest, HostResultDetails};
+use super::{host_result_for_profile, HostProcessRequest, HostResultDetails, ProcessSessionLaunch};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 use rejentt_sandbox::{
     ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream, SpawnAction,
@@ -19,6 +19,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
@@ -403,6 +404,371 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     };
     result.run_id = run_id;
     result
+}
+
+/// Spawn a native Windows sandbox process session through the same product-owned final gate.
+pub(crate) fn run_sandboxed_exec_command_with_session(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
+) -> ProcessResult {
+    use rejentt_sandbox::{
+        WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
+        WindowsSandboxNetworkPolicy as NetworkSandboxPolicy,
+        WindowsSandboxPermissionProfile as PermissionProfile, MAX_ELEVATED_CAPTURE_OUTPUT_BYTES,
+    };
+
+    let started = Instant::now();
+    let run_id = uuid::Uuid::new_v4();
+    let output_limit_ceiling = HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES);
+    let (wall_limit, output_limit) =
+        match command_resource_limits(request, policy.resources, output_limit_ceiling) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return windows_sandbox_empty_result(
+                    ProcessOutcome::SandboxSetupFailed,
+                    output_limit_ceiling,
+                    started,
+                    Some(error.into()),
+                    true,
+                )
+            }
+        };
+    let Some(mut session) = session else {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::HostExecutionUnavailable,
+            output_limit,
+            started,
+            Some(
+                "Windows native process sessions require the shared Runtime session registry"
+                    .into(),
+            ),
+            true,
+        );
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::Cancelled,
+            output_limit,
+            started,
+            None,
+            true,
+        );
+    }
+    if matches!(
+        policy.sandbox,
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess
+            | crate::tools::permission_policy::SandboxMode::ExternalSandbox
+    ) {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::Denied,
+            output_limit,
+            started,
+            Some("the selected Windows sandbox session mode is not managed native access".into()),
+            true,
+        );
+    }
+
+    let workspace_path = match workspace.canonical_verified_path() {
+        Ok(path) => path,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(format!("verify captured task workspace: {error}")),
+                true,
+            )
+        }
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::SandboxSetupFailed,
+            output_limit,
+            started,
+            Some("task workspace is unavailable for sandboxed execution".into()),
+            true,
+        );
+    };
+    let requested_cwd = if working_directory.is_absolute() {
+        working_directory.to_path_buf()
+    } else {
+        workspace_path.join(working_directory)
+    };
+    let cwd = match std::fs::canonicalize(&requested_cwd) {
+        Ok(path)
+            if path_within_windows_root(&path, &workspace_path)
+                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) =>
+        {
+            normalize_windows_process_path(&path)
+        }
+        Ok(_) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::Denied,
+                output_limit,
+                started,
+                Some("sandboxed cwd is outside the captured task workspace".into()),
+                true,
+            )
+        }
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::Denied,
+                output_limit,
+                started,
+                Some(error.to_string()),
+                true,
+            )
+        }
+    };
+    let workspace_root = match AbsolutePathBuf::from_absolute_path_checked(&workspace_path) {
+        Ok(path) => path,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(format!("resolve sandbox workspace root: {error}")),
+                true,
+            )
+        }
+    };
+    let workspace_roots = vec![workspace_root.clone()];
+    let network = match policy.network {
+        crate::tools::permission_policy::NetworkPolicy::Restricted => {
+            NetworkSandboxPolicy::Restricted
+        }
+        crate::tools::permission_policy::NetworkPolicy::Enabled => NetworkSandboxPolicy::Enabled,
+    };
+    let mut permission_profile = match policy.sandbox {
+        crate::tools::permission_policy::SandboxMode::ReadOnly => PermissionProfile::read_only(),
+        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
+            PermissionProfile::workspace_write_with(&workspace_roots, network, false, false)
+        }
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess
+        | crate::tools::permission_policy::SandboxMode::ExternalSandbox => unreachable!(),
+    };
+    if let PermissionProfile::Managed {
+        network: selected, ..
+    } = &mut permission_profile
+    {
+        *selected = network;
+    }
+    let command = match request.command() {
+        Ok(command) => command,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(error.to_string()),
+                true,
+            )
+        }
+    };
+    let mut argv = Vec::new();
+    for argument in std::iter::once(command.get_program()).chain(command.get_args()) {
+        let Some(argument) = argument.to_str() else {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some("Windows sandbox command contains a non-Unicode argument".into()),
+                true,
+            );
+        };
+        argv.push(argument.to_owned());
+    }
+    if argv.is_empty() {
+        return windows_sandbox_empty_result(
+            ProcessOutcome::SandboxSetupFailed,
+            output_limit,
+            started,
+            Some("Windows sandbox command is empty".into()),
+            true,
+        );
+    }
+    let rejentt_home = match resolve_rejentt_sandbox_home() {
+        Ok(home) => home,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(error),
+                true,
+            )
+        }
+    };
+    let env_map = restricted_windows_environment();
+    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
+    let permission_profile_for_spawn = permission_profile.clone();
+    let workspace_roots_for_spawn = workspace_roots.clone();
+    let rejentt_home_for_spawn = rejentt_home.clone();
+    let command_for_spawn = argv.clone();
+    let cwd_for_spawn = cwd.clone();
+    let env_for_spawn = env_map.clone();
+    let deny_read_paths_for_spawn = deny_read_paths.clone();
+    let tty = request.tty;
+    let timeout_ms =
+        wall_limit.map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+    let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |_command| {
+        let future = async move {
+            rejentt_sandbox::spawn_windows_sandbox_session_elevated_for_permission_profile(
+                &permission_profile_for_spawn,
+                &workspace_roots_for_spawn,
+                &rejentt_home_for_spawn,
+                command_for_spawn,
+                &cwd_for_spawn,
+                env_for_spawn,
+                false,
+                None,
+                timeout_ms,
+                None,
+                true,
+                None,
+                &deny_read_paths_for_spawn,
+                &[],
+                tty,
+                true,
+            )
+            .await
+        };
+        run_windows_spawn_future(future).map_err(|error| {
+            io::Error::other(format!("start native Windows sandbox session: {error:#}"))
+        })
+    });
+    let spawned = match spawn_gate(
+        std::process::Command::new("rejentt-windows-native-sandbox-session"),
+        spawn,
+    ) {
+        Ok(spawned) => spawned,
+        Err(SpawnGateError::Denied) => {
+            return windows_sandbox_empty_result(
+                if cancelled.load(Ordering::SeqCst) {
+                    ProcessOutcome::Cancelled
+                } else {
+                    ProcessOutcome::Denied
+                },
+                output_limit,
+                started,
+                None,
+                true,
+            )
+        }
+        Err(SpawnGateError::Spawn(error)) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(error.to_string()),
+                true,
+            )
+        }
+    };
+    let cleanup = spawned.session.cleanup_confirmation();
+    let mut sandbox_evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
+        policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+        policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
+    );
+    sandbox_evidence.mark_windows_exec_applied();
+    session.sandbox_evidence = Some(sandbox_evidence);
+    let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        cleanup
+            .as_ref()
+            .is_some_and(|state| state.load(Ordering::Acquire))
+    });
+    let process_id = match session.registry.insert(
+        spawned,
+        crate::tools::process::ProcessSessionInsert {
+            owner: session.owner,
+            profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+            run_id,
+            output_limit,
+            timeout: wall_limit,
+            cancelled: Arc::clone(&cancelled),
+            cleanup_probe,
+            finalizer: session.finalizer,
+            sandbox_evidence: session.sandbox_evidence,
+            guard: session.guard,
+        },
+    ) {
+        Ok(process_id) => process_id,
+        Err(error) => {
+            let mut result = windows_sandbox_empty_result(
+                error.outcome,
+                output_limit,
+                started,
+                Some("the native Windows process session could not be registered".into()),
+                error.cleanup_confirmed,
+            );
+            result.recovery_hold = !error.cleanup_confirmed;
+            result.run_id = run_id;
+            return result;
+        }
+    };
+    let mut result = match session.registry.poll(
+        crate::tools::process::ProcessSessionPoll {
+            process_id,
+            owner: session.owner,
+            input: None,
+            close_stdin: false,
+            yield_time: Some(session.yield_time),
+            max_output_tokens: None,
+            initial_exec: true,
+            empty_poll: false,
+        },
+        observer,
+    ) {
+        Ok(result) => result,
+        Err(outcome) => {
+            session
+                .registry
+                .terminate(process_id, session.owner, outcome);
+            let mut result = windows_sandbox_empty_result(outcome, output_limit, started, Some("native Windows process session state was unavailable; termination was requested".into()), false);
+            result.run_id = run_id;
+            return result;
+        }
+    };
+    result.sandbox_evidence = Some(
+        rejentt_sandbox::SandboxIsolationEvidence::requested_windows_exec(
+            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+            policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
+        ),
+    );
+    result
+        .sandbox_evidence
+        .as_mut()
+        .expect("Windows evidence was just attached")
+        .mark_windows_exec_applied();
+    result.run_id = run_id;
+    result
+}
+
+fn run_windows_spawn_future<F, T>(future: F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("Windows sandbox process-session runtime must be available")
+    });
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || runtime.block_on(future))
+            .join()
+            .map_err(|_| anyhow::Error::msg("Windows sandbox process-session worker panicked"))?
+    } else {
+        runtime.block_on(future)
+    }
 }
 
 fn windows_sandbox_empty_result(
@@ -848,6 +1214,7 @@ pub(super) fn run_with_limits_and_observer(
         output_limit,
         observer,
         crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        None,
     )
 }
 
@@ -859,6 +1226,7 @@ pub(super) fn run_with_profile_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
     profile: crate::ProcessExecutionProfile,
+    session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
     let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
@@ -895,7 +1263,11 @@ pub(super) fn run_with_profile_and_observer(
     };
     command
         .current_dir(working_directory)
-        .stdin(Stdio::null())
+        .stdin(if session.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -954,6 +1326,102 @@ pub(super) fn run_with_profile_and_observer(
         result.recovery_hold = !cleanup_confirmed;
         result.run_id = run_id;
         return result;
+    }
+    if let Some(session) = session {
+        let job = Arc::new(job);
+        let job_for_termination = Arc::clone(&job);
+        let terminator = Box::new(move || {
+            let _ = job_for_termination.terminate_all();
+        });
+        let spawned = match rejentt_pty::spawn_from_std_child_blocking(child, terminator, false) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                let cleanup_confirmed = job.terminate_and_wait();
+                let mut result = host_result(
+                    HostResultDetails::empty(
+                        ProcessOutcome::OutcomeUnknown,
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic(format!(
+                        "authorized Windows child could not be attached to a process session: {error}"
+                    )),
+                );
+                result.cleanup_confirmed = cleanup_confirmed;
+                result.recovery_hold = !cleanup_confirmed;
+                result.run_id = run_id;
+                return result;
+            }
+        };
+        let job_for_probe = Arc::clone(&job);
+        let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || job_for_probe.terminate_and_wait());
+        let process_id = match session.registry.insert(
+            spawned,
+            crate::tools::process::ProcessSessionInsert {
+                owner: session.owner,
+                profile,
+                run_id,
+                output_limit,
+                timeout: wall_limit,
+                cancelled: Arc::clone(&cancelled),
+                cleanup_probe,
+                finalizer: session.finalizer,
+                sandbox_evidence: session.sandbox_evidence,
+                guard: session.guard,
+            },
+        ) {
+            Ok(process_id) => process_id,
+            Err(error) => {
+                let cleanup_confirmed = error.cleanup_confirmed && job.terminate_and_wait();
+                let mut result = host_result(
+                    HostResultDetails::empty(
+                        error.outcome,
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic("native Windows process session could not be registered"),
+                );
+                result.cleanup_confirmed = cleanup_confirmed;
+                result.recovery_hold = !cleanup_confirmed;
+                result.run_id = run_id;
+                return result;
+            }
+        };
+        return match session.registry.poll(
+            crate::tools::process::ProcessSessionPoll {
+                process_id,
+                owner: session.owner,
+                input: None,
+                close_stdin: false,
+                yield_time: Some(session.yield_time),
+                max_output_tokens: None,
+                initial_exec: true,
+                empty_poll: false,
+            },
+            observer,
+        ) {
+            Ok(result) => result,
+            Err(outcome) => {
+                session
+                    .registry
+                    .terminate(process_id, session.owner, outcome);
+                let mut result = host_result(
+                    HostResultDetails::empty(
+                        outcome,
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic(
+                        "Windows process session state was unavailable; termination was requested",
+                    ),
+                );
+                result.cleanup_confirmed = false;
+                result.recovery_hold = true;
+                result.run_id = run_id;
+                result
+            }
+        };
     }
     let Some(mut stdout) = child.stdout.take() else {
         let job_cleaned = job.terminate_and_wait();
@@ -1469,6 +1937,86 @@ mod tests {
                     })
             {
                 return Err(format!("read-only allowed effect failed: {read_result:?}"));
+            }
+
+            let session_request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/v:on".into(),
+                    "/c".into(),
+                    "set /p line= & echo received:!line!".into(),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?
+            .with_yield_time_ms(250);
+            let process_registry = crate::tools::process::ProcessSessionRegistry::default();
+            let session_owner = crate::tools::process::ProcessSessionOwner {
+                task_id: uuid::Uuid::new_v4(),
+                turn_id: uuid::Uuid::new_v4(),
+                generation: 1,
+            };
+            let session_launch = super::super::ProcessSessionLaunch {
+                registry: &process_registry,
+                owner: session_owner,
+                yield_time: Duration::from_millis(250),
+                cleanup_barrier: None,
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            };
+            let yielded = super::run_sandboxed_exec_command_with_session(
+                &session_request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::ReadOnly,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+                Some(session_launch),
+            );
+            if yielded.outcome != ProcessOutcome::Running
+                || !yielded.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsElevated)
+                })
+            {
+                return Err(format!(
+                    "native Windows session did not yield under its sandbox: {yielded:?}"
+                ));
+            }
+            let process_id = yielded
+                .session_id
+                .ok_or_else(|| format!("native Windows session omitted its ID: {yielded:?}"))?;
+            let completed = process_registry
+                .poll(
+                    crate::tools::process::ProcessSessionPoll {
+                        process_id,
+                        owner: session_owner,
+                        input: Some(b"native-resume\r\n"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_secs(2)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut observer,
+                )
+                .map_err(|outcome| format!("resume native Windows session: {outcome:?}"))?;
+            trace_sandbox_logons("after native session completion");
+            assert_no_sandbox_logons("after native session completion")?;
+            if completed.outcome != ProcessOutcome::Exited(0)
+                || !completed.stdout.contains("received:native-resume")
+                || !completed.cleanup_confirmed
+                || !completed.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsElevated)
+                })
+            {
+                return Err(format!(
+                    "native Windows session failed to resume or clean up: {completed:?}"
+                ));
             }
 
             let denied_write = HostProcessRequest::new(

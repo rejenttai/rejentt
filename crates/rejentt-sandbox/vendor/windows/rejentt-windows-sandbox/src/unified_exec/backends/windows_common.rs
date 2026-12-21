@@ -85,6 +85,24 @@ pub(crate) fn start_runner_stdout_reader(
     exit_tx: oneshot::Sender<i32>,
     runner_process: Option<std::os::windows::io::OwnedHandle>,
 ) {
+    start_runner_stdout_reader_with_cleanup(
+        pipe_read,
+        stdout_tx,
+        stderr_tx,
+        exit_tx,
+        runner_process,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+}
+
+pub(crate) fn start_runner_stdout_reader_with_cleanup(
+    mut pipe_read: File,
+    stdout_tx: broadcast::Sender<Vec<u8>>,
+    stderr_tx: Option<broadcast::Sender<Vec<u8>>>,
+    exit_tx: oneshot::Sender<i32>,
+    runner_process: Option<std::os::windows::io::OwnedHandle>,
+    cleanup_confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     std::thread::spawn(move || {
         let exit = loop {
             let msg = match crate::ipc_framed::read_frame(&mut pipe_read) {
@@ -145,13 +163,16 @@ pub(crate) fn start_runner_stdout_reader(
         };
         let runner_stopped = runner_process
             .is_none_or(|process| crate::runner_client::stop_runner_process(&process).is_ok());
-        let exit_code = exit.map_or(-1, |(code, _timed_out, process_tree_stopped)| {
-            if runner_stopped && process_tree_stopped {
-                code
-            } else {
-                -1
-            }
-        });
+        let process_tree_stopped =
+            exit.is_some_and(|(_, _, process_tree_stopped)| process_tree_stopped);
+        let confirmed = runner_stopped && process_tree_stopped;
+        cleanup_confirmed.store(confirmed, std::sync::atomic::Ordering::Release);
+        let exit_code = exit.map_or(
+            -1,
+            |(code, _timed_out, _process_tree_stopped)| {
+                if confirmed { code } else { -1 }
+            },
+        );
         let _ = exit_tx.send(exit_code);
     });
 }

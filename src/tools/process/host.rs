@@ -9,7 +9,9 @@ mod shell;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::run_sandboxed_exec_command_observed;
+pub(crate) use windows::{
+    run_sandboxed_exec_command_observed, run_sandboxed_exec_command_with_session,
+};
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 use crate::tools::permission_policy::ProcessResourcePolicy;
@@ -43,6 +45,23 @@ use std::time::Duration;
 use std::time::Instant;
 
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// Product-owned authorization and workspace revision state transferred to a
+/// yielded process session at its final spawn boundary.
+pub(crate) struct ProcessSessionLaunch<'a> {
+    pub registry: &'a super::ProcessSessionRegistry,
+    pub owner: super::ProcessSessionOwner,
+    pub yield_time: Duration,
+    pub cleanup_barrier: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub finalizer: Option<super::ProcessSessionFinalizer>,
+    pub sandbox_evidence: Option<rejentt_sandbox::SandboxIsolationEvidence>,
+    pub guard: Option<Box<dyn Send>>,
+}
+
+struct ProcessExecutionLaunch<'a> {
+    profile: crate::ProcessExecutionProfile,
+    session: Option<ProcessSessionLaunch<'a>>,
+}
 
 fn command_resource_limits(
     request: &HostProcessRequest,
@@ -83,6 +102,7 @@ pub struct HostProcessRequest {
     invocation: HostProcessInvocation,
     working_directory: Option<PathBuf>,
     timeout_ms: Option<u64>,
+    yield_time_ms: u64,
     tty: bool,
 }
 
@@ -127,6 +147,7 @@ impl HostProcessRequest {
             },
             working_directory: Some(PathBuf::from(working_directory)),
             timeout_ms: None,
+            yield_time_ms: 1_000,
             tty: false,
         })
     }
@@ -161,6 +182,7 @@ impl HostProcessRequest {
             },
             working_directory: working_directory.map(PathBuf::from),
             timeout_ms: None,
+            yield_time_ms: 1_000,
             tty: false,
         })
     }
@@ -192,6 +214,7 @@ impl HostProcessRequest {
             },
             working_directory: working_directory.map(PathBuf::from),
             timeout_ms: None,
+            yield_time_ms: 1_000,
             tty: false,
         })
     }
@@ -208,9 +231,18 @@ impl HostProcessRequest {
         self
     }
 
+    pub(crate) fn with_yield_time_ms(mut self, yield_time_ms: u64) -> Self {
+        self.yield_time_ms = yield_time_ms;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) const fn timeout_ms(&self) -> Option<u64> {
         self.timeout_ms
+    }
+
+    pub(crate) const fn yield_time_ms(&self) -> u64 {
+        self.yield_time_ms
     }
 
     fn wall_limit(&self) -> Option<Duration> {
@@ -690,6 +722,17 @@ pub(crate) fn run_observed(
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
+    run_observed_with_session(request, resources, cancelled, spawn_gate, observer, None)
+}
+
+pub(crate) fn run_observed_with_session(
+    request: &HostProcessRequest,
+    resources: ProcessResourcePolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
+) -> ProcessResult {
     let (wall_limit, output_limit) =
         match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
             Ok(limits) => limits,
@@ -704,24 +747,72 @@ pub(crate) fn run_observed(
                 );
             }
         };
-    run_with_limits_and_observer(
-        request,
-        cancelled,
-        spawn_gate,
-        wall_limit,
-        output_limit,
-        observer,
-    )
+    #[cfg(unix)]
+    {
+        run_with_profile_and_observer(
+            request,
+            cancelled,
+            spawn_gate,
+            wall_limit,
+            output_limit,
+            observer,
+            ProcessExecutionLaunch {
+                profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+                session,
+            },
+        )
+    }
+    #[cfg(windows)]
+    {
+        run_with_profile_and_observer(
+            request,
+            cancelled,
+            spawn_gate,
+            wall_limit,
+            output_limit,
+            observer,
+            ProcessExecutionLaunch {
+                profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+                session,
+            },
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = session;
+        run_with_limits_and_observer(
+            request,
+            cancelled,
+            spawn_gate,
+            wall_limit,
+            output_limit,
+            observer,
+        )
+    }
 }
 
 /// Execute under an explicitly selected caller-owned outer sandbox. This mode does not start a
 /// Rejentt filesystem or network sandbox and is never selected as a native-backend fallback.
+#[cfg(test)]
 pub(crate) fn run_external_sandbox_exec_command_observed(
     request: &HostProcessRequest,
     resources: ProcessResourcePolicy,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    run_external_sandbox_exec_command_with_session(
+        request, resources, cancelled, spawn_gate, observer, None,
+    )
+}
+
+pub(crate) fn run_external_sandbox_exec_command_with_session(
+    request: &HostProcessRequest,
+    resources: ProcessResourcePolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
     use crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1;
 
@@ -750,13 +841,16 @@ pub(crate) fn run_external_sandbox_exec_command_observed(
         wall_limit,
         output_limit,
         observer,
-        ExternalSandboxExecCommandV1,
+        ProcessExecutionLaunch {
+            profile: ExternalSandboxExecCommandV1,
+            session,
+        },
     )
 }
 
 /// Execute through the task's selected native sandbox profile. This path never routes to the
 /// Full Access host executor when setup fails.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn run_sandboxed_exec_command_observed(
     request: &HostProcessRequest,
     workspace: &crate::tools::WorkspaceRoot,
@@ -764,6 +858,21 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    run_sandboxed_exec_command_with_session(
+        request, workspace, policy, cancelled, spawn_gate, observer, None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_sandboxed_exec_command_with_session(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
@@ -902,17 +1011,58 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         Err(error) => return setup_failed(error.to_string()),
     };
     let nested_process_group = status_monitor.nested_process_group();
+    let status_handle = status_monitor.status_handle();
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     let mut command = command;
     command
         .current_dir("/")
-        .stdin(Stdio::null())
+        .stdin(if session.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let terminal = match prepare_native_output(&mut command, request.tty) {
+    let terminal = match prepare_native_output(&mut command, request.tty, session.is_some()) {
         Ok(terminal) => terminal,
         Err(error) => return setup_failed(error.to_string()),
+    };
+    let mut regular_status_monitor = Some(status_monitor);
+    let session = match session {
+        Some(mut launch) => {
+            let status_monitor = regular_status_monitor
+                .take()
+                .expect("Bubblewrap status monitor is available before process launch");
+            launch.sandbox_evidence = Some(
+                rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
+                    filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
+                    network == LinuxExecNetworkAccess::Restricted,
+                    protects_workspace_metadata,
+                ),
+            );
+            let status_for_barrier = Arc::clone(&status_handle);
+            let existing_barrier = launch.cleanup_barrier.take();
+            launch.cleanup_barrier = Some(Arc::new(move || {
+                existing_barrier.as_ref().is_none_or(|barrier| barrier())
+                    && status_for_barrier
+                        .lock()
+                        .is_ok_and(|status| status.is_some())
+            }));
+            let status_for_finalizer = Arc::clone(&status_handle);
+            let existing_finalizer = launch.finalizer.take();
+            launch.finalizer = Some(Arc::new(move |result| {
+                if let Some(finalizer) = &existing_finalizer {
+                    finalizer(result);
+                }
+                if let Some(status) = status_for_finalizer.lock().ok().and_then(|status| *status) {
+                    apply_bubblewrap_startup_diagnostic(result, status);
+                }
+            }));
+            launch.guard = Some(Box::new((launch.guard.take(), status_monitor)));
+            Some(launch)
+        }
+        None => None,
     };
     let mut result = run_prepared_command(PreparedHostProcess {
         command,
@@ -926,8 +1076,9 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: Some(nested_process_group),
+        session,
     });
-    let bubblewrap_status = status_monitor.finish();
+    let bubblewrap_status = regular_status_monitor.map(BubblewrapStatusMonitor::finish);
     result.sandbox_evidence = Some(
         rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
             filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
@@ -935,7 +1086,9 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             protects_workspace_metadata,
         ),
     );
-    apply_bubblewrap_startup_diagnostic(&mut result, bubblewrap_status);
+    if let Some(status) = bubblewrap_status {
+        apply_bubblewrap_startup_diagnostic(&mut result, status);
+    }
     result
 }
 
@@ -956,7 +1109,7 @@ fn linux_exec_status_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct BubblewrapStatus {
     child_started: bool,
     exit_reported: bool,
@@ -966,7 +1119,8 @@ struct BubblewrapStatus {
 #[cfg(target_os = "linux")]
 struct BubblewrapStatusMonitor {
     nested_process_group: NestedProcessGroup,
-    worker: Option<std::thread::JoinHandle<BubblewrapStatus>>,
+    status: Arc<std::sync::Mutex<Option<BubblewrapStatus>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -974,11 +1128,19 @@ impl BubblewrapStatusMonitor {
     fn start(reader: std::fs::File) -> io::Result<Self> {
         let nested_process_group = NestedProcessGroup::new();
         let process_group_for_reader = nested_process_group.clone();
+        let status = Arc::new(std::sync::Mutex::new(None));
+        let status_for_reader = Arc::clone(&status);
         let worker = std::thread::Builder::new()
             .name("rejentt-bubblewrap-status".into())
-            .spawn(move || read_bubblewrap_status(reader, &process_group_for_reader))?;
+            .spawn(move || {
+                let result = read_bubblewrap_status(reader, &process_group_for_reader);
+                if let Ok(mut slot) = status_for_reader.lock() {
+                    *slot = Some(result);
+                }
+            })?;
         Ok(Self {
             nested_process_group,
+            status,
             worker: Some(worker),
         })
     }
@@ -987,10 +1149,16 @@ impl BubblewrapStatusMonitor {
         self.nested_process_group.clone()
     }
 
+    fn status_handle(&self) -> Arc<std::sync::Mutex<Option<BubblewrapStatus>>> {
+        Arc::clone(&self.status)
+    }
+
     fn finish(mut self) -> BubblewrapStatus {
-        self.worker
-            .take()
-            .and_then(|worker| worker.join().ok())
+        let _ = self.worker.take().map(|worker| worker.join());
+        self.status
+            .lock()
+            .ok()
+            .and_then(|status| *status)
             .unwrap_or_default()
     }
 }
@@ -1126,7 +1294,7 @@ fn workspace_read_only_paths(
 /// The workspace capability and final spawn authorization stay owned by Rejentt. A private
 /// status pipe proves that the shell trampoline started under Seatbelt before the payload was
 /// allowed to replace it; a missing marker never falls through to host execution.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn run_sandboxed_exec_command_observed(
     request: &HostProcessRequest,
     workspace: &crate::tools::WorkspaceRoot,
@@ -1134,6 +1302,21 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    run_sandboxed_exec_command_with_session(
+        request, workspace, policy, cancelled, spawn_gate, observer, None,
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_sandboxed_exec_command_with_session(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
     use rejentt_sandbox::{ExecFilesystemAccess, ExecNetworkAccess};
     use std::os::fd::AsRawFd;
@@ -1297,7 +1480,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let terminal = match prepare_native_output(&mut command, request.tty) {
+    let terminal = match prepare_native_output(&mut command, request.tty, session.is_some()) {
         Ok(terminal) => terminal,
         Err(error) => return setup_failed(error.to_string()),
     };
@@ -1314,6 +1497,18 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             Ok(())
         });
     }
+    let session_registry_owner = session
+        .as_ref()
+        .map(|launch| (launch.registry, launch.owner));
+    let mut session = session;
+    if let Some(launch) = session.as_mut() {
+        launch.sandbox_evidence = Some(
+            rejentt_sandbox::SandboxIsolationEvidence::requested_macos_exec(
+                filesystem == ExecFilesystemAccess::WorkspaceWrite,
+                network == ExecNetworkAccess::Restricted,
+            ),
+        );
+    }
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     let mut result = run_prepared_command(PreparedHostProcess {
@@ -1328,6 +1523,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: None,
+        session,
     });
     drop(status_writer);
     let payload_started = match read_macos_exec_status(status_reader) {
@@ -1369,6 +1565,24 @@ pub(crate) fn run_sandboxed_exec_command_observed(
                     format!(": {}", result.stderr.trim())
                 }
             ));
+        }
+    }
+    if !payload_started && result.outcome == ProcessOutcome::Running {
+        if let (Some(process_id), Some((registry, owner))) =
+            (result.session_id, session_registry_owner)
+        {
+            registry.terminate(process_id, owner, ProcessOutcome::OutcomeUnknown);
+        }
+        result.outcome = ProcessOutcome::OutcomeUnknown;
+        result.session_id = None;
+        result.cleanup_confirmed = false;
+        result.recovery_hold = true;
+    }
+    if payload_started {
+        if let (Some(process_id), Some((registry, owner))) =
+            (result.session_id, session_registry_owner)
+        {
+            let _ = registry.set_sandbox_evidence(process_id, owner, evidence.clone());
         }
     }
     result.sandbox_evidence = Some(evidence);
@@ -1572,7 +1786,10 @@ fn capture_macos_workspace_protections(
 }
 
 /// Unsupported platforms return a typed unavailable result and never invoke the host runner.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    test,
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+))]
 pub(crate) fn run_sandboxed_exec_command_observed(
     _request: &HostProcessRequest,
     _workspace: &crate::tools::WorkspaceRoot,
@@ -1580,6 +1797,27 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     _cancelled: Arc<AtomicBool>,
     _spawn_gate: SpawnAuthorizationGate,
     _observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    run_sandboxed_exec_command_with_session(
+        _request,
+        _workspace,
+        _policy,
+        _cancelled,
+        _spawn_gate,
+        _observer,
+        None,
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn run_sandboxed_exec_command_with_session(
+    _request: &HostProcessRequest,
+    _workspace: &crate::tools::WorkspaceRoot,
+    _policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    _cancelled: Arc<AtomicBool>,
+    _spawn_gate: SpawnAuthorizationGate,
+    _observer: &mut dyn ProcessOutputObserver,
+    _session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
     ProcessResult::sandbox_exec_unavailable(
         "no native sandbox backend is available for general exec_command on this host",
@@ -1604,7 +1842,7 @@ fn run_with_limits(
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn run_with_limits_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
@@ -1620,7 +1858,10 @@ fn run_with_limits_and_observer(
         wall_limit,
         output_limit,
         observer,
-        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        ProcessExecutionLaunch {
+            profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            session: None,
+        },
     )
 }
 
@@ -1632,8 +1873,9 @@ fn run_with_profile_and_observer(
     wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
-    profile: crate::ProcessExecutionProfile,
+    launch: ProcessExecutionLaunch<'_>,
 ) -> ProcessResult {
+    let ProcessExecutionLaunch { profile, session } = launch;
     let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
@@ -1670,12 +1912,16 @@ fn run_with_profile_and_observer(
     };
     command
         .current_dir(working_directory)
-        .stdin(Stdio::null())
+        .stdin(if session.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // A private process group enables cleanup of ordinary descendants. Full Access still permits
     // a child to deliberately escape the group; incomplete cleanup must never report success.
-    let terminal = match prepare_native_output(&mut command, request.tty) {
+    let terminal = match prepare_native_output(&mut command, request.tty, session.is_some()) {
         Ok(terminal) => terminal,
         Err(error) => {
             return host_result(
@@ -1696,6 +1942,7 @@ fn run_with_profile_and_observer(
         run_id,
         profile,
         nested_process_group: None,
+        session,
     })
 }
 
@@ -1712,6 +1959,7 @@ struct PreparedHostProcess<'a> {
     run_id: uuid::Uuid,
     profile: crate::ProcessExecutionProfile,
     nested_process_group: Option<NestedProcessGroup>,
+    session: Option<ProcessSessionLaunch<'a>>,
 }
 
 #[cfg(unix)]
@@ -1731,7 +1979,11 @@ impl Read for TerminalOutput {
 }
 
 #[cfg(unix)]
-fn prepare_native_output(command: &mut Command, tty: bool) -> io::Result<Option<TerminalOutput>> {
+fn prepare_native_output(
+    command: &mut Command,
+    tty: bool,
+    interactive_session: bool,
+) -> io::Result<Option<TerminalOutput>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
@@ -1739,9 +1991,16 @@ fn prepare_native_output(command: &mut Command, tty: bool) -> io::Result<Option<
         command.process_group(0);
         return Ok(None);
     }
-    let terminal = rejentt_pty::pty::attach_output_terminal(command, Default::default())
-        .map_err(io::Error::other)?;
-    set_nonblocking(terminal.as_raw_fd())?;
+    let terminal = if interactive_session {
+        rejentt_pty::pty::attach_interactive_terminal(command, Default::default())
+            .map_err(io::Error::other)?
+    } else {
+        rejentt_pty::pty::attach_output_terminal(command, Default::default())
+            .map_err(io::Error::other)?
+    };
+    if !interactive_session {
+        set_nonblocking(terminal.as_raw_fd())?;
+    }
     Ok(Some(TerminalOutput(terminal)))
 }
 
@@ -1782,6 +2041,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         run_id,
         profile,
         nested_process_group,
+        session,
     } = prepared;
 
     let spawn: SpawnAction = Box::new(|mut command| command.spawn());
@@ -1818,6 +2078,131 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     #[cfg(target_os = "linux")]
     if let Some(nested_process_group) = &nested_process_group {
         nested_process_group.set_supervisor_pid(process_group);
+    }
+    if let Some(session) = session {
+        let nested_for_termination = nested_process_group.clone();
+        let terminator = Box::new(move || {
+            let _ = signal_process_group(process_group, libc::SIGKILL);
+            if let Some(nested_process_group) = &nested_for_termination {
+                nested_process_group.terminate();
+            }
+        });
+        let spawn_result = if let Some(TerminalOutput(master)) = terminal {
+            rejentt_pty::spawn_from_std_child_with_pty_blocking(child, master, terminator)
+        } else {
+            rejentt_pty::spawn_from_std_child_blocking(child, terminator, false)
+        };
+        let spawned = match spawn_result {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                return host_result_for_profile(
+                    HostResultDetails {
+                        outcome: ProcessOutcome::OutcomeUnknown,
+                        diagnostic: Some(format!(
+                            "authorized child could not be attached to a process session: {error}"
+                        )),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        cleanup_confirmed: false,
+                        recovery_hold: true,
+                        output_limit,
+                        output_bytes: 0,
+                        truncated: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    },
+                    profile,
+                );
+            }
+        };
+        let nested_for_probe = nested_process_group.clone();
+        let cleanup_barrier = session.cleanup_barrier.clone();
+        let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            let deadline = Instant::now() + CLEANUP_WAIT;
+            loop {
+                let host_group_cleaned =
+                    matches!(signal_process_group(process_group, 0), Ok(false));
+                let nested_cleaned = nested_for_probe
+                    .as_ref()
+                    .is_none_or(NestedProcessGroup::cleaned);
+                let barrier_complete = cleanup_barrier.as_ref().is_none_or(|barrier| barrier());
+                if host_group_cleaned && nested_cleaned && barrier_complete {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        });
+        let process_id = match session.registry.insert(
+            spawned,
+            super::ProcessSessionInsert {
+                owner: session.owner,
+                profile,
+                run_id,
+                output_limit,
+                timeout: wall_limit,
+                cancelled: Arc::clone(&cancelled),
+                cleanup_probe,
+                finalizer: session.finalizer,
+                sandbox_evidence: session.sandbox_evidence,
+                guard: session.guard,
+            },
+        ) {
+            Ok(process_id) => process_id,
+            Err(error) => {
+                let mut result = host_result_for_profile(
+                    HostResultDetails::empty(
+                        error.outcome,
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic(
+                        "process session could not be registered; termination was requested",
+                    ),
+                    profile,
+                );
+                result.cleanup_confirmed = error.cleanup_confirmed;
+                result.recovery_hold = !error.cleanup_confirmed;
+                result.run_id = run_id;
+                return result;
+            }
+        };
+        return match session.registry.poll(
+            super::ProcessSessionPoll {
+                process_id,
+                owner: session.owner,
+                input: None,
+                close_stdin: false,
+                yield_time: Some(session.yield_time),
+                max_output_tokens: None,
+                initial_exec: true,
+                empty_poll: false,
+            },
+            observer,
+        ) {
+            Ok(result) => result,
+            Err(outcome) => {
+                session
+                    .registry
+                    .terminate(process_id, session.owner, outcome);
+                let mut result = host_result_for_profile(
+                    HostResultDetails::empty(
+                        outcome,
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic(
+                        "process session state was unavailable; termination was requested",
+                    ),
+                    profile,
+                );
+                result.cleanup_confirmed = false;
+                result.recovery_hold = true;
+                result.run_id = run_id;
+                result
+            }
+        };
     }
     let (mut stdout, mut stderr) = match take_native_output(&mut child, terminal) {
         Ok(output) => output,
@@ -2085,7 +2470,10 @@ fn run_with_limits_and_observer(
         wall_limit,
         output_limit,
         observer,
-        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        ProcessExecutionLaunch {
+            profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            session: None,
+        },
     )
 }
 
@@ -2097,8 +2485,9 @@ fn run_with_profile_and_observer(
     wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
-    profile: crate::ProcessExecutionProfile,
+    launch: ProcessExecutionLaunch<'_>,
 ) -> ProcessResult {
+    let ProcessExecutionLaunch { profile, session } = launch;
     if request.tty {
         return host_result_for_profile(
             HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
@@ -2113,7 +2502,7 @@ fn run_with_profile_and_observer(
         wall_limit.into(),
         output_limit,
         observer,
-        profile,
+        ProcessExecutionLaunch { profile, session },
     )
 }
 
@@ -2133,7 +2522,10 @@ fn run_with_limits_and_observer(
         wall_limit,
         output_limit,
         observer,
-        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        ProcessExecutionLaunch {
+            profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            session: None,
+        },
     )
 }
 
@@ -2145,8 +2537,12 @@ fn run_with_profile_and_observer(
     _wall_limit: Option<Duration>,
     output_limit: usize,
     _observer: &mut dyn ProcessOutputObserver,
-    profile: crate::ProcessExecutionProfile,
+    launch: ProcessExecutionLaunch<'_>,
 ) -> ProcessResult {
+    let ProcessExecutionLaunch {
+        profile,
+        session: _,
+    } = launch;
     host_result_for_profile(
         HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
             .with_diagnostic("direct host execution is supported only on Unix platforms"),
@@ -2486,6 +2882,142 @@ mod tests {
         assert!(result.succeeded(), "{result:?}");
         assert_eq!(result.stdout, "outerr");
         assert!(result.stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_host_process_can_yield_and_resume_through_shared_session_transport() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let request = HostProcessRequest::new_shell(
+            "IFS= read -r line; printf 'received:%s\\n' \"$line\"".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_yield_time_ms(250);
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(101),
+            turn_id: Uuid::from_u128(202),
+            generation: 1,
+        };
+        let registry = ProcessSessionRegistry::default();
+        let launch = super::ProcessSessionLaunch {
+            registry: &registry,
+            owner,
+            yield_time: Duration::from_millis(250),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: None,
+        };
+        let result = super::run_observed_with_session(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut crate::tools::process::discard_process_output,
+            Some(launch),
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        let process_id = result.session_id.expect("running process has a session ID");
+        let completed = registry
+            .poll(
+                crate::tools::process::ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(b"resume\n"),
+                    close_stdin: true,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("resume host process");
+        assert_eq!(
+            completed.outcome,
+            ProcessOutcome::Exited(0),
+            "{completed:?}"
+        );
+        assert!(completed.stdout.contains("received:resume"));
+        assert!(completed.cleanup_confirmed, "{completed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_host_process_can_resume_through_private_pty() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let request = HostProcessRequest::new_shell(
+            "test -t 0 && test -t 1 || exit 39; IFS= read -r line; printf 'tty:%s\\n' \"$line\""
+                .into(),
+            Some(std::env::temp_dir().display().to_string()),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_yield_time_ms(250)
+        .with_tty(true);
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(303),
+            turn_id: Uuid::from_u128(404),
+            generation: 1,
+        };
+        let registry = ProcessSessionRegistry::default();
+        let launch = super::ProcessSessionLaunch {
+            registry: &registry,
+            owner,
+            yield_time: Duration::from_millis(250),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: None,
+        };
+        let result = super::run_observed_with_session(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut crate::tools::process::discard_process_output,
+            Some(launch),
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        let process_id = result.session_id.expect("running PTY has a session ID");
+        let completed = registry
+            .poll(
+                crate::tools::process::ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(b"resume\n"),
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("resume PTY process");
+        assert_eq!(
+            completed.outcome,
+            ProcessOutcome::Exited(0),
+            "{completed:?}"
+        );
+        assert!(completed.stdout.contains("tty:resume"), "{completed:?}");
+        assert!(completed.cleanup_confirmed, "{completed:?}");
     }
 
     #[test]
@@ -2924,6 +3456,128 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires native macOS Seatbelt enforcement; unavailable hosts must fail when explicitly run"]
+    fn real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence() {
+        use super::run_sandboxed_exec_command_with_session;
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+        };
+        use crate::tools::process::discard_process_output;
+        use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+        assert_eq!(
+            std::env::var("REJENTT_TEST_PARENT_SENTINEL").as_deref(),
+            Ok("must-not-reach-sandbox-payload"),
+            "the fixture requires a parent-only environment sentinel"
+        );
+
+        let temporary = tempfile::Builder::new()
+            .prefix("rejentt-macos-session-")
+            .tempdir_in("/private/tmp")
+            .expect("create native macOS sandbox fixture");
+        let workspace_path = temporary.path().join("workspace");
+        fs::create_dir(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "test -t 0 && test -t 1 && test -z \"${REJENTT_TEST_PARENT_SENTINEL:-}\" && IFS= read -r line && printf 'received:%s\\n' \"$line\"".into(),
+            ],
+            workspace_path.display().to_string(),
+        )
+        .unwrap()
+        .with_yield_time_ms(250)
+        .with_tty(true);
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(601),
+            turn_id: Uuid::from_u128(602),
+            generation: 1,
+        };
+        let registry = ProcessSessionRegistry::default();
+        let launch = super::ProcessSessionLaunch {
+            registry: &registry,
+            owner,
+            yield_time: Duration::from_millis(250),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: None,
+        };
+        let result = run_sandboxed_exec_command_with_session(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                approval: ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ReadOnly,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+            Some(launch),
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        assert_eq!(
+            result
+                .sandbox_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.backend()),
+            Some(rejentt_sandbox::SandboxBackend::Seatbelt),
+            "{result:?}"
+        );
+        let process_id = result
+            .session_id
+            .expect("running native process has a session ID");
+        let completed = registry
+            .poll(
+                crate::tools::process::ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(b"native-resume\n"),
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut discard_process_output,
+            )
+            .expect("resume the native Seatbelt process");
+        assert_eq!(
+            completed.outcome,
+            ProcessOutcome::Exited(0),
+            "{completed:?}"
+        );
+        assert!(
+            completed.stdout.contains("received:native-resume"),
+            "{completed:?}"
+        );
+        assert!(completed.cleanup_confirmed, "{completed:?}");
+        assert_eq!(
+            completed
+                .sandbox_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.backend()),
+            Some(rejentt_sandbox::SandboxBackend::Seatbelt),
+            "session continuation must retain native sandbox evidence: {completed:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -3539,6 +4193,117 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside).unwrap(),
             "outside remains private"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires native rootless Bubblewrap namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence() {
+        use super::run_sandboxed_exec_command_with_session;
+        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
+        use crate::tools::process::discard_process_output;
+        use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
+        use crate::tools::{capture_workspace_root_at, permission_policy::ProcessResourcePolicy};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+
+        let temporary = crate::test_support::TempDir::with_prefix("rejentt-linux-session-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "IFS= read -r line; printf 'received:%s\\n' \"$line\"".into(),
+            ],
+            workspace_path.display().to_string(),
+        )
+        .unwrap()
+        .with_yield_time_ms(250);
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(501),
+            turn_id: Uuid::from_u128(502),
+            generation: 1,
+        };
+        let registry = ProcessSessionRegistry::default();
+        let launch = super::ProcessSessionLaunch {
+            registry: &registry,
+            owner,
+            yield_time: Duration::from_millis(250),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: None,
+        };
+        let result = run_sandboxed_exec_command_with_session(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ReadOnly,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+            Some(launch),
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        assert_eq!(
+            result
+                .sandbox_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.backend()),
+            Some(rejentt_sandbox::SandboxBackend::Bubblewrap),
+            "{result:?}"
+        );
+        let process_id = result
+            .session_id
+            .expect("running native process has a session ID");
+        let completed = registry
+            .poll(
+                crate::tools::process::ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(b"native-resume\n"),
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut discard_process_output,
+            )
+            .expect("resume the native sandbox process");
+        assert_eq!(
+            completed.outcome,
+            ProcessOutcome::Exited(0),
+            "{completed:?}"
+        );
+        assert!(
+            completed.stdout.contains("received:native-resume"),
+            "{completed:?}"
+        );
+        assert!(completed.cleanup_confirmed, "{completed:?}");
+        assert_eq!(
+            completed
+                .sandbox_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.backend()),
+            Some(rejentt_sandbox::SandboxBackend::Bubblewrap),
+            "session continuation must retain native sandbox evidence: {completed:?}"
         );
     }
 

@@ -1,0 +1,937 @@
+//! Codex-shaped process-session state on top of the vendored PTY/pipe handle.
+//!
+//! Product authorization is bound to the task, turn, and permission generation
+//! that started a process. The transport owns stdin and drains both output pipes
+//! continuously, so yielded processes stay resumable without relying on a
+//! frontend-owned process or sandbox.
+
+use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+use crate::tools::process::ProcessSessionInsertError;
+use rejentt_pty::{ProcessHandle, SpawnedProcess};
+use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream};
+use std::collections::{HashMap, VecDeque};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const MAX_SESSIONS: usize = 64;
+const DEFAULT_YIELD_TIME: Duration = Duration::from_secs(1);
+const MIN_YIELD_TIME: Duration = Duration::from_millis(250);
+const MAX_YIELD_TIME: Duration = Duration::from_secs(30);
+const MIN_EMPTY_POLL_TIME: Duration = Duration::from_secs(5);
+const MAX_EMPTY_POLL_TIME: Duration = Duration::from_secs(300);
+const WINDOWS_INITIAL_YIELD_FLOOR: Duration = Duration::from_secs(10);
+const CLEANUP_WAIT: Duration = Duration::from_millis(500);
+const SESSION_SETUP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+static NEXT_PROCESS_ID: AtomicI32 = AtomicI32::new(1_000);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessSessionOwner {
+    pub task_id: Uuid,
+    pub turn_id: Uuid,
+    pub generation: u64,
+}
+
+pub(crate) type ProcessSessionCleanupProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type ProcessSessionFinalizer = Arc<dyn Fn(&mut ProcessResult) + Send + Sync>;
+
+pub(crate) struct ProcessSessionInsert {
+    pub owner: ProcessSessionOwner,
+    pub profile: ProcessExecutionProfile,
+    pub run_id: Uuid,
+    pub output_limit: usize,
+    pub timeout: Option<Duration>,
+    pub cancelled: Arc<std::sync::atomic::AtomicBool>,
+    pub cleanup_probe: ProcessSessionCleanupProbe,
+    pub finalizer: Option<ProcessSessionFinalizer>,
+    pub sandbox_evidence: Option<rejentt_sandbox::SandboxIsolationEvidence>,
+    pub guard: Option<Box<dyn Send>>,
+}
+
+pub(crate) struct ProcessSessionPoll<'a> {
+    pub process_id: i32,
+    pub owner: ProcessSessionOwner,
+    pub input: Option<&'a [u8]>,
+    pub close_stdin: bool,
+    pub yield_time: Option<Duration>,
+    pub max_output_tokens: Option<usize>,
+    pub initial_exec: bool,
+    pub empty_poll: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessSessionRegistry {
+    sessions: Mutex<HashMap<i32, Arc<ManagedProcess>>>,
+}
+
+impl std::fmt::Debug for ProcessSessionRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessSessionRegistry")
+            .field("active_sessions", &self.len())
+            .finish()
+    }
+}
+
+impl ProcessSessionRegistry {
+    pub(crate) fn len(&self) -> usize {
+        self.sessions
+            .lock()
+            .map(|sessions| sessions.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn contains(&self, process_id: i32, owner: ProcessSessionOwner) -> bool {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&process_id).cloned())
+            .is_some_and(|process| process.owner == owner)
+    }
+
+    pub(crate) fn insert(
+        &self,
+        spawned: SpawnedProcess,
+        request: ProcessSessionInsert,
+    ) -> Result<i32, ProcessSessionInsertError> {
+        let ProcessSessionInsert {
+            owner,
+            profile,
+            run_id,
+            output_limit,
+            timeout,
+            cancelled,
+            cleanup_probe,
+            finalizer,
+            sandbox_evidence,
+            guard,
+        } = request;
+        let handle = Arc::new(spawned.session);
+        let mut sessions = match self.sessions.lock() {
+            Ok(sessions) => sessions,
+            Err(_) => {
+                return Err(terminate_unregistered_process(
+                    Arc::clone(&handle),
+                    cleanup_probe,
+                    guard,
+                    ProcessOutcome::OutcomeUnknown,
+                ));
+            }
+        };
+        sessions.retain(|_, process| !process.cleanup_confirmed.load(Ordering::Acquire));
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(terminate_unregistered_process(
+                Arc::clone(&handle),
+                cleanup_probe,
+                guard,
+                ProcessOutcome::HostExecutionUnavailable,
+            ));
+        }
+        let process_id = loop {
+            let candidate = NEXT_PROCESS_ID.fetch_add(1, Ordering::Relaxed);
+            if candidate > 0 && !sessions.contains_key(&candidate) {
+                break candidate;
+            }
+            if candidate <= 0 {
+                NEXT_PROCESS_ID.store(1_000, Ordering::Relaxed);
+            }
+        };
+
+        let process = Arc::new(ManagedProcess {
+            process_id,
+            owner,
+            profile,
+            run_id,
+            output_limit,
+            started: Instant::now(),
+            deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
+            cancellation: cancelled,
+            cleanup_probe,
+            cleanup_confirmed: AtomicBool::new(false),
+            finalizer,
+            sandbox_evidence: Mutex::new(sandbox_evidence),
+            handle,
+            state: Mutex::new(SessionOutput::default()),
+            poll_lock: Mutex::new(()),
+            _guard: Mutex::new(guard),
+            changed: Condvar::new(),
+        });
+        let output = Arc::clone(&process);
+        if thread::Builder::new()
+            .name(format!("rejentt-exec-{process_id}-stdout"))
+            .spawn(move || collect_output(spawned.stdout_rx, ProcessOutputStream::Stdout, output))
+            .is_err()
+        {
+            return Err(terminate_managed_process(
+                &process,
+                ProcessOutcome::HostExecutionUnavailable,
+            ));
+        }
+        let output = Arc::clone(&process);
+        if thread::Builder::new()
+            .name(format!("rejentt-exec-{process_id}-stderr"))
+            .spawn(move || collect_output(spawned.stderr_rx, ProcessOutputStream::Stderr, output))
+            .is_err()
+        {
+            return Err(terminate_managed_process(
+                &process,
+                ProcessOutcome::HostExecutionUnavailable,
+            ));
+        }
+
+        let watched = Arc::clone(&process);
+        if thread::Builder::new()
+            .name(format!("rejentt-exec-{process_id}-watch"))
+            .spawn(move || watch_process(watched))
+            .is_err()
+        {
+            return Err(terminate_managed_process(
+                &process,
+                ProcessOutcome::HostExecutionUnavailable,
+            ));
+        }
+        sessions.insert(process_id, process);
+        Ok(process_id)
+    }
+
+    pub(crate) fn poll(
+        &self,
+        request: ProcessSessionPoll<'_>,
+        observer: &mut dyn ProcessOutputObserver,
+    ) -> Result<ProcessResult, ProcessOutcome> {
+        let ProcessSessionPoll {
+            process_id,
+            owner,
+            input,
+            close_stdin,
+            yield_time,
+            max_output_tokens,
+            initial_exec,
+            empty_poll,
+        } = request;
+        let process = self
+            .sessions
+            .lock()
+            .map_err(|_| ProcessOutcome::OutcomeUnknown)?
+            .get(&process_id)
+            .cloned()
+            .ok_or(ProcessOutcome::OutcomeUnknown)?;
+        if process.owner != owner {
+            return Err(ProcessOutcome::Denied);
+        }
+        let _poll = process
+            .poll_lock
+            .lock()
+            .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
+
+        if let Some(input) = input.filter(|input| !input.is_empty()) {
+            process
+                .handle
+                .writer_sender()
+                .blocking_send(input.to_vec())
+                .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
+        }
+        if close_stdin {
+            process.handle.close_stdin();
+        }
+
+        let min_wait = if empty_poll {
+            MIN_EMPTY_POLL_TIME
+        } else {
+            MIN_YIELD_TIME
+        };
+        let max_wait = if empty_poll {
+            MAX_EMPTY_POLL_TIME
+        } else {
+            MAX_YIELD_TIME
+        };
+        let mut requested_wait = yield_time.unwrap_or(DEFAULT_YIELD_TIME);
+        if cfg!(windows) && initial_exec {
+            requested_wait = requested_wait.max(WINDOWS_INITIAL_YIELD_FLOOR);
+        }
+        let wait = requested_wait.clamp(min_wait, max_wait);
+        let deadline = Instant::now() + wait;
+        let mut output_delivery = ProcessOutputDelivery::new(process.run_id, Some(observer));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        loop {
+            let mut state = process
+                .state
+                .lock()
+                .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
+            while let Some((stream, bytes)) = state.pending.pop_front() {
+                match stream {
+                    ProcessOutputStream::Stdout => stdout.extend_from_slice(&bytes),
+                    ProcessOutputStream::Stderr => stderr.extend_from_slice(&bytes),
+                }
+                if !matches!(
+                    output_delivery.deliver(stream, &bytes),
+                    Ok(ControlFlow::Continue(()))
+                ) {
+                    state.forced_outcome = Some(ProcessOutcome::Cancelled);
+                    process.handle.request_terminate();
+                }
+            }
+
+            let completed = state.streams_closed == 2 && process.handle.has_exited();
+            if completed || Instant::now() >= deadline {
+                let mut result =
+                    process.snapshot(&state, stdout, stderr, output_delivery.observer_panicked());
+                drop(state);
+                if let Some(max_output_tokens) = max_output_tokens {
+                    apply_output_token_budget(&mut result, max_output_tokens);
+                }
+                if completed {
+                    if let Ok(mut sessions) = self.sessions.lock() {
+                        if sessions
+                            .get(&process_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &process))
+                        {
+                            sessions.remove(&process_id);
+                        }
+                    }
+                    if result.cleanup_confirmed {
+                        process.release_guard();
+                    }
+                }
+                return Ok(result);
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = remaining.min(POLL_INTERVAL);
+            let waited = process.changed.wait_timeout(state, timeout);
+            if waited.is_err() {
+                return Err(ProcessOutcome::OutcomeUnknown);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_task(&self, task_id: Uuid) {
+        let sessions = self.sessions.lock().map(|mut sessions| {
+            let ids = sessions
+                .iter()
+                .filter_map(|(id, process)| (process.owner.task_id == task_id).then_some(*id))
+                .collect::<Vec<_>>();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id))
+                .collect::<Vec<_>>()
+        });
+        for process in sessions.unwrap_or_default() {
+            process.request_termination(ProcessOutcome::Cancelled);
+        }
+    }
+
+    pub(crate) fn terminate(
+        &self,
+        process_id: i32,
+        owner: ProcessSessionOwner,
+        outcome: ProcessOutcome,
+    ) -> bool {
+        let process = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&process_id).cloned());
+        let Some(process) = process.filter(|process| process.owner == owner) else {
+            return false;
+        };
+        process.request_termination(outcome);
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_sandbox_evidence(
+        &self,
+        process_id: i32,
+        owner: ProcessSessionOwner,
+        evidence: rejentt_sandbox::SandboxIsolationEvidence,
+    ) -> bool {
+        let process = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&process_id).cloned());
+        let Some(process) = process.filter(|process| process.owner == owner) else {
+            return false;
+        };
+        let updated = process
+            .sandbox_evidence
+            .lock()
+            .map(|mut stored| *stored = Some(evidence))
+            .is_ok();
+        updated
+    }
+}
+
+impl Drop for ProcessSessionRegistry {
+    fn drop(&mut self) {
+        let sessions = self
+            .sessions
+            .get_mut()
+            .map(|sessions| std::mem::take(sessions).into_values().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for process in sessions {
+            process.request_termination(ProcessOutcome::Cancelled);
+        }
+    }
+}
+
+fn terminate_managed_process(
+    process: &Arc<ManagedProcess>,
+    outcome: ProcessOutcome,
+) -> ProcessSessionInsertError {
+    process.request_termination(outcome);
+    let guard = process.take_guard();
+    terminate_unregistered_process(
+        Arc::clone(&process.handle),
+        Arc::clone(&process.cleanup_probe),
+        guard,
+        outcome,
+    )
+}
+
+fn terminate_unregistered_process(
+    handle: Arc<ProcessHandle>,
+    cleanup_probe: ProcessSessionCleanupProbe,
+    guard: Option<Box<dyn Send>>,
+    outcome: ProcessOutcome,
+) -> ProcessSessionInsertError {
+    handle.request_terminate();
+    let deadline = Instant::now() + SESSION_SETUP_CLEANUP_TIMEOUT;
+    let cleanup_confirmed = loop {
+        if handle.has_exited()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cleanup_probe()))
+                .unwrap_or(false)
+        {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    if !cleanup_confirmed {
+        if let Some(guard) = guard {
+            // Keep the workspace lease fail-closed if a child could not be proven gone.
+            std::mem::forget(guard);
+        }
+    }
+    ProcessSessionInsertError {
+        outcome,
+        cleanup_confirmed,
+    }
+}
+
+struct ManagedProcess {
+    process_id: i32,
+    owner: ProcessSessionOwner,
+    profile: ProcessExecutionProfile,
+    run_id: Uuid,
+    output_limit: usize,
+    started: Instant,
+    deadline: Option<Instant>,
+    cancellation: Arc<std::sync::atomic::AtomicBool>,
+    cleanup_probe: ProcessSessionCleanupProbe,
+    cleanup_confirmed: AtomicBool,
+    finalizer: Option<ProcessSessionFinalizer>,
+    sandbox_evidence: Mutex<Option<rejentt_sandbox::SandboxIsolationEvidence>>,
+    handle: Arc<ProcessHandle>,
+    state: Mutex<SessionOutput>,
+    poll_lock: Mutex<()>,
+    _guard: Mutex<Option<Box<dyn Send>>>,
+    changed: Condvar,
+}
+
+impl std::fmt::Debug for ManagedProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagedProcess")
+            .field("process_id", &self.process_id)
+            .field("owner", &self.owner)
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct SessionOutput {
+    pending: VecDeque<(ProcessOutputStream, Vec<u8>)>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    output_bytes: usize,
+    total_bytes: usize,
+    truncated: bool,
+    streams_closed: usize,
+    forced_outcome: Option<ProcessOutcome>,
+    diagnostic: Option<String>,
+}
+
+fn collect_output(
+    mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    stream: ProcessOutputStream,
+    process: Arc<ManagedProcess>,
+) {
+    while let Some(bytes) = receiver.blocking_recv() {
+        let mut state = match process.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                process.handle.request_terminate();
+                return;
+            }
+        };
+        state.total_bytes = state.total_bytes.saturating_add(bytes.len());
+        let retained = process.output_limit.saturating_sub(state.output_bytes);
+        if retained < bytes.len() {
+            state.truncated = true;
+            state
+                .forced_outcome
+                .get_or_insert(ProcessOutcome::OutputLimitExceeded);
+            process.handle.request_terminate();
+        }
+        let retained_bytes = bytes[..retained.min(bytes.len())].to_vec();
+        if !retained_bytes.is_empty() {
+            state.output_bytes += retained_bytes.len();
+            match stream {
+                ProcessOutputStream::Stdout => state.stdout.extend_from_slice(&retained_bytes),
+                ProcessOutputStream::Stderr => state.stderr.extend_from_slice(&retained_bytes),
+            }
+            state.pending.push_back((stream, retained_bytes));
+        }
+        process.changed.notify_all();
+    }
+    if let Ok(mut state) = process.state.lock() {
+        state.streams_closed += 1;
+        process.changed.notify_all();
+    }
+}
+
+fn apply_output_token_budget(result: &mut ProcessResult, max_tokens: usize) {
+    let max_bytes = max_tokens.saturating_mul(4);
+    let (stdout, stdout_truncated) = truncate_output_middle(&result.stdout, max_bytes);
+    let (stderr, stderr_truncated) = truncate_output_middle(&result.stderr, max_bytes);
+    result.stdout = stdout;
+    result.stderr = stderr;
+    result.truncated |= stdout_truncated || stderr_truncated;
+}
+
+fn truncate_output_middle(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let left_budget = max_bytes / 2;
+    let right_budget = max_bytes - left_budget;
+    let mut prefix_end = left_budget.min(text.len());
+    while !text.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let mut suffix_start = text.len().saturating_sub(right_budget);
+    while !text.is_char_boundary(suffix_start) {
+        suffix_start += 1;
+    }
+    suffix_start = suffix_start.max(prefix_end);
+    let removed_tokens = text.len().saturating_sub(max_bytes).saturating_add(3) / 4;
+    (
+        format!(
+            "{}…{removed_tokens} tokens truncated…{}",
+            &text[..prefix_end],
+            &text[suffix_start..]
+        ),
+        true,
+    )
+}
+
+fn watch_process(process: Arc<ManagedProcess>) {
+    let mut exited_at = None;
+    loop {
+        let now = Instant::now();
+        if process.cancellation.load(Ordering::SeqCst) {
+            process.request_termination(ProcessOutcome::Cancelled);
+        }
+        if process.deadline.is_some_and(|deadline| now >= deadline) {
+            process.request_termination(ProcessOutcome::TimedOut);
+        }
+        if process.handle.has_exited() {
+            let exited_at = exited_at.get_or_insert(now);
+            let streams_closed = process
+                .state
+                .lock()
+                .is_ok_and(|state| state.streams_closed == 2);
+            if streams_closed {
+                if !process.confirm_cleanup() {
+                    process.request_termination(ProcessOutcome::OutcomeUnknown);
+                    process.changed.notify_all();
+                    thread::sleep(POLL_INTERVAL);
+                    continue;
+                }
+                process.changed.notify_all();
+                return;
+            }
+            if now.saturating_duration_since(*exited_at) >= CLEANUP_WAIT {
+                process.request_termination(ProcessOutcome::OutcomeUnknown);
+                process.changed.notify_all();
+                return;
+            }
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+impl ManagedProcess {
+    fn confirm_cleanup(&self) -> bool {
+        if self.cleanup_confirmed.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.handle.has_exited()
+            || !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.cleanup_probe)()))
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        self.cleanup_confirmed.store(true, Ordering::Release);
+        self.release_guard();
+        true
+    }
+
+    fn take_guard(&self) -> Option<Box<dyn Send>> {
+        self._guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn release_guard(&self) {
+        if let Ok(mut guard) = self._guard.lock() {
+            guard.take();
+        }
+    }
+
+    fn request_termination(&self, outcome: ProcessOutcome) {
+        if let Ok(mut state) = self.state.lock() {
+            state.forced_outcome.get_or_insert(outcome);
+            self.changed.notify_all();
+        }
+        self.handle.request_terminate();
+    }
+
+    fn snapshot(
+        &self,
+        state: &SessionOutput,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        observer_panicked: bool,
+    ) -> ProcessResult {
+        let completed = state.streams_closed == 2 && self.handle.has_exited();
+        let outcome = if observer_panicked {
+            ProcessOutcome::OutcomeUnknown
+        } else if let Some(outcome) = state.forced_outcome {
+            outcome
+        } else if completed {
+            ProcessOutcome::Exited(self.handle.exit_code().unwrap_or(-1))
+        } else {
+            ProcessOutcome::Running
+        };
+        let mut result = if outcome == ProcessOutcome::Running {
+            ProcessResult::running(
+                self.process_id,
+                self.profile,
+                String::from_utf8_lossy(&stdout).into_owned(),
+                String::from_utf8_lossy(&stderr).into_owned(),
+                self.output_limit,
+                self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                state.truncated,
+            )
+        } else {
+            let mut result = ProcessResult::empty_for_profile(outcome, self.profile);
+            result.stdout = String::from_utf8_lossy(&stdout).into_owned();
+            result.stderr = String::from_utf8_lossy(&stderr).into_owned();
+            result.output_bytes = stdout.len().saturating_add(stderr.len());
+            result.output_limit = self.output_limit;
+            result.elapsed_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            result.truncated = state.truncated;
+            result
+        };
+        result.run_id = self.run_id;
+        result.session_id = (outcome == ProcessOutcome::Running).then_some(self.process_id);
+        result.cleanup_confirmed = completed && self.confirm_cleanup();
+        result.sandbox_evidence = self
+            .sandbox_evidence
+            .lock()
+            .ok()
+            .and_then(|evidence| evidence.clone());
+        result.diagnostic = state.diagnostic.clone();
+        if completed {
+            if let Some(finalizer) = &self.finalizer {
+                finalizer(&mut result);
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_output_token_budget, truncate_output_middle, ManagedProcess, ProcessSessionInsert,
+        ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry, MAX_SESSIONS,
+    };
+    use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
+    use rejentt_pty::spawn_from_std_child_blocking;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    #[test]
+    fn output_token_budget_matches_codex_head_tail_policy_per_stream() {
+        let mut result = crate::ProcessResult::empty(ProcessOutcome::Exited(0));
+        result.stdout = "0123456789".into();
+        result.stderr = "abcdefghij".into();
+
+        apply_output_token_budget(&mut result, 2);
+
+        assert_eq!(result.stdout, "0123…1 tokens truncated…6789");
+        assert_eq!(result.stderr, "abcd…1 tokens truncated…ghij");
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn output_token_budget_preserves_utf8_boundaries() {
+        let (output, truncated) = truncate_output_middle("a😀bc😀d", 8);
+
+        assert!(truncated);
+        assert_eq!(output, "a…1 tokens truncated…d");
+    }
+
+    #[test]
+    fn yielded_process_accepts_stdin_and_returns_completion() {
+        let (program, args) = if cfg!(windows) {
+            (
+                std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+                vec![
+                    "/Q".to_string(),
+                    "/D".to_string(),
+                    "/C".to_string(),
+                    "set /p line= & echo(!line!".to_string(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "IFS= read -r line; printf '%s\\n' \"$line\"".to_string(),
+                ],
+            )
+        };
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn test process");
+        let spawned = spawn_from_std_child_blocking(child, Box::new(|| {}), /*tty*/ false)
+            .expect("adapt child to session transport");
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(1),
+            turn_id: Uuid::from_u128(2),
+            generation: 3,
+        };
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(4),
+                    output_limit: 1_024,
+                    timeout: Some(Duration::from_secs(5)),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register session");
+
+        let first = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_millis(250)),
+                    max_output_tokens: None,
+                    initial_exec: true,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("poll process");
+        assert_eq!(first.outcome, ProcessOutcome::Running);
+        assert_eq!(first.session_id, Some(process_id));
+
+        let unrelated_owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(9),
+            turn_id: Uuid::from_u128(10),
+            generation: 11,
+        };
+        assert_eq!(
+            registry
+                .poll(
+                    ProcessSessionPoll {
+                        process_id,
+                        owner: unrelated_owner,
+                        input: Some(b"must-not-be-written\\n"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_millis(250)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut crate::tools::process::discard_process_output,
+                )
+                .expect_err("another task cannot interact with this session"),
+            ProcessOutcome::Denied
+        );
+
+        let second = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(b"resumed\n"),
+                    close_stdin: true,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("write stdin and wait");
+        assert_eq!(second.outcome, ProcessOutcome::Exited(0));
+        assert!(second.cleanup_confirmed);
+        assert!(second.stdout.contains("resumed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_registry_terminates_a_new_child_instead_of_leaking_it() {
+        fn spawn_sleeping_process() -> rejentt_pty::SpawnedProcess {
+            use std::os::unix::process::CommandExt;
+
+            let mut command = std::process::Command::new("/bin/sleep");
+            command
+                .arg("30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            let child = command.spawn().expect("spawn test child");
+            let process_group = -(child.id() as i32);
+            spawn_from_std_child_blocking(
+                child,
+                // SAFETY: this test signals only the process group created for its child.
+                Box::new(move || unsafe {
+                    libc::kill(process_group, libc::SIGKILL);
+                }),
+                false,
+            )
+            .expect("adapt test child")
+        }
+
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(101),
+            turn_id: Uuid::from_u128(102),
+            generation: 103,
+        };
+        let resident = spawn_sleeping_process();
+        let resident_handle = Arc::new(resident.session);
+        let resident_process = Arc::new(ManagedProcess {
+            process_id: 1,
+            owner,
+            profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+            run_id: Uuid::from_u128(104),
+            output_limit: 1_024,
+            started: std::time::Instant::now(),
+            deadline: None,
+            cancellation: Arc::new(AtomicBool::new(false)),
+            cleanup_probe: Arc::new(|| true),
+            cleanup_confirmed: AtomicBool::new(false),
+            finalizer: None,
+            sandbox_evidence: Mutex::new(None),
+            handle: Arc::clone(&resident_handle),
+            state: Mutex::new(super::SessionOutput::default()),
+            poll_lock: Mutex::new(()),
+            _guard: Mutex::new(None),
+            changed: Condvar::new(),
+        });
+        {
+            let mut sessions = registry.sessions.lock().expect("lock session registry");
+            for process_id in 1..=MAX_SESSIONS as i32 {
+                sessions.insert(process_id, Arc::clone(&resident_process));
+            }
+        }
+
+        let rejected = spawn_sleeping_process();
+        let cleanup_checked = Arc::new(AtomicBool::new(false));
+        let cleanup_probe = {
+            let cleanup_checked = Arc::clone(&cleanup_checked);
+            Arc::new(move || {
+                cleanup_checked.store(true, Ordering::SeqCst);
+                true
+            })
+        };
+        let result = registry.insert(
+            rejected,
+            ProcessSessionInsert {
+                owner,
+                profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                run_id: Uuid::from_u128(105),
+                output_limit: 1_024,
+                timeout: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cleanup_probe,
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            },
+        );
+
+        resident_handle.request_terminate();
+        registry.cancel_task(owner.task_id);
+        let resident_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !resident_handle.has_exited() && std::time::Instant::now() < resident_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            matches!(
+                result,
+                Err(error)
+                    if error.outcome == ProcessOutcome::HostExecutionUnavailable
+                        && error.cleanup_confirmed
+            ),
+            "{result:?}"
+        );
+        assert!(
+            cleanup_checked.load(Ordering::SeqCst),
+            "a session-cap rejection must confirm the new child exited before dropping its workspace lease"
+        );
+        assert!(
+            resident_handle.has_exited(),
+            "resident test child was terminated"
+        );
+    }
+}

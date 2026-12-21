@@ -14,8 +14,7 @@ environment, filesystem and network, without a Rejentt sandbox, workspace
 boundary or egress restriction. Direct argv remains literal; shell parsing is
 explicitly selected through the shell-command action. The optional `tty`
 argument captures output through a private PTY on Unix or through ConPTY
-under the native Windows sandbox. Commands still run synchronously, and
-there is no follow-up terminal input or resume operation.
+under the native Windows sandbox. `exec_command` can yield a task-bound process session and `write_stdin` continues it through the shared Runtime. Native session, terminal, cancellation, and cleanup parity remain under exact-head platform verification.
 Sandboxed general `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
 and the native Windows sandbox when its required setup is available. See the
 [process-execution safety record](docs/process-execution-safety.md) and

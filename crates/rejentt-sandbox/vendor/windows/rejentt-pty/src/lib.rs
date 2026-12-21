@@ -63,6 +63,10 @@ pub use process::spawn_from_driver;
 pub use process::spawn_from_std_child;
 /// Synchronous adapter for an externally authorized child process.
 pub use process::spawn_from_std_child_blocking;
+#[cfg(unix)]
+pub use process::spawn_from_std_child_with_pty;
+#[cfg(unix)]
+pub use process::spawn_from_std_child_with_pty_blocking;
 /// Backwards-compatible alias for ProcessHandle.
 pub type ExecCommandSession = ProcessHandle;
 /// Backwards-compatible alias for SpawnedProcess.

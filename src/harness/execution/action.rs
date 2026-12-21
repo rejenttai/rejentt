@@ -69,13 +69,39 @@ pub(super) fn execute_action_with_revision(
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);
             let succeeded = result.succeeded();
+            let accepted = succeeded || result.outcome == crate::ProcessOutcome::Running;
             let observation = WorkspaceObservation::ProcessFinished { result };
             let cancelled = matches!(
                 &observation,
                 WorkspaceObservation::ProcessFinished { result }
                     if result.outcome == crate::ProcessOutcome::Cancelled
             ) && session.task_cancellation_requested(task_id);
-            Ok(if cancelled || succeeded {
+            Ok(if cancelled || accepted {
+                ActionExecution::Observation(observation)
+            } else {
+                ActionExecution::Failed { observation, error }
+            })
+        }
+        WorkspaceAction::WriteStdin {
+            session_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+        } => {
+            let result = session
+                .write_stdin(
+                    task_id,
+                    turn_id,
+                    *session_id,
+                    chars,
+                    *yield_time_ms,
+                    *max_output_tokens,
+                )
+                .map_err(GoalTurnError::WorkspaceRead)?;
+            let error = GoalTurnError::ExecCommand(result.outcome);
+            let accepted = result.succeeded() || result.outcome == crate::ProcessOutcome::Running;
+            let observation = WorkspaceObservation::ProcessFinished { result };
+            Ok(if accepted {
                 ActionExecution::Observation(observation)
             } else {
                 ActionExecution::Failed { observation, error }

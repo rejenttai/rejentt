@@ -554,6 +554,25 @@ pub fn attach_output_terminal(
     Ok(master)
 }
 
+/// Attach one private PTY to all child streams for an interactive process session.
+#[cfg(unix)]
+pub fn attach_interactive_terminal(
+    command: &mut std::process::Command,
+    size: TerminalSize,
+) -> Result<File> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let (master, slave) = open_unix_pty(size)?;
+    command
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    // SAFETY: this child-local callback installs the private PTY as its controlling terminal.
+    unsafe { command.pre_exec(|| configure_child_terminal_on(1)) };
+    Ok(master)
+}
+
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };

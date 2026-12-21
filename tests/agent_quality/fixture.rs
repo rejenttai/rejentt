@@ -970,6 +970,7 @@ fn action_name(action: &WorkspaceAction) -> &'static str {
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
         WorkspaceAction::ExecCommand { .. } => "exec_command",
+        WorkspaceAction::WriteStdin { .. } => "write_stdin",
         WorkspaceAction::ReadFile { .. } => "read_file",
         WorkspaceAction::ReadRange { .. } => "read_range",
         WorkspaceAction::ListDirectory { .. } => "list_directory",

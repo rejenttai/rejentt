@@ -87,8 +87,13 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
             },
             {
                 "name":"exec_command",
-                "description":"Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Set tty to use a private terminal for output. The command still runs to completion in one call. Runtime applies the task's host-selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
-                "parameters":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cmd":{"type":"string"},"executable":{"type":"string","minLength":1},"login":{"type":"boolean"},"shell":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0},"tty":{"type":"boolean"},"workdir":{"type":"string"}},"required":[],"additionalProperties":false}
+                "description":"Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. yield_time_ms controls how long this call waits before returning a resumable process session; use write_stdin with its session_id to send input or collect more output. Set tty to request a terminal. Runtime applies the task's host-selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
+                "parameters":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cmd":{"type":"string"},"executable":{"type":"string","minLength":1},"login":{"type":"boolean"},"shell":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0},"yield_time_ms":{"type":"integer","minimum":0},"tty":{"type":"boolean"},"workdir":{"type":"string"}},"required":[],"additionalProperties":false}
+            },
+            {
+                "name":"write_stdin",
+                "description":"Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, sandbox, permission generation and resource policy that launched it. Use an empty chars string to poll without writing.",
+                "parameters":{"type":"object","properties":{"session_id":{"type":"integer","minimum":1,"maximum":2147483647},"chars":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0},"max_output_tokens":{"type":"integer","minimum":1}},"required":["chars","session_id"],"additionalProperties":false}
             }
         ])
     );
@@ -161,6 +166,7 @@ fn provider_request_builders_keep_their_formats_with_registry_tools() {
             "isolated_loopback_read_only_exec",
             "managed_connect_read_only_exec",
             "exec_command",
+            "write_stdin",
             "complete_task"
         ]
     );

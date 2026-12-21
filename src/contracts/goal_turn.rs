@@ -150,6 +150,13 @@ pub enum WorkspaceAction {
     ExecCommand {
         request: crate::tools::process::HostProcessRequest,
     },
+    /// Continue a task-authorized resumable `exec_command` process session.
+    WriteStdin {
+        session_id: i32,
+        chars: String,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
+    },
     /// Read one UTF-8 file under the task's workspace safety policy.
     ReadFile { path: PathBuf },
     /// Read at most 200 one-based lines from a UTF-8 file under the task's workspace safety policy.
@@ -217,6 +224,7 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
         WorkspaceAction::ExecCommand { .. } => "exec_command",
+        WorkspaceAction::WriteStdin { .. } => "write_stdin",
         WorkspaceAction::ReadFile { .. } => "read_file",
         WorkspaceAction::ReadRange { .. } => "read_range",
         WorkspaceAction::ListDirectory { .. } => "list_directory",
@@ -733,6 +741,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                     TurnActivityAction::OfflineBoundedWorkspaceExec
                 }
                 WorkspaceAction::ExecCommand { .. } => TurnActivityAction::ExecCommand,
+                WorkspaceAction::WriteStdin { .. } => TurnActivityAction::ExecCommand,
                 WorkspaceAction::ReadFile { .. } => TurnActivityAction::ReadFile,
                 WorkspaceAction::ReadRange { .. } => TurnActivityAction::ReadRange,
                 WorkspaceAction::ListDirectory { .. } => TurnActivityAction::ListDirectory,

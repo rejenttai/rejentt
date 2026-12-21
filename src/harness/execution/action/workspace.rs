@@ -242,6 +242,7 @@ pub(super) fn execute_workspace_action_with_revision(
         | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
         | WorkspaceAction::OfflineReadOnlyExec { .. }
         | WorkspaceAction::ExecCommand { .. }
+        | WorkspaceAction::WriteStdin { .. }
         | WorkspaceAction::Complete { .. }
         | WorkspaceAction::Continue
         | WorkspaceAction::Cancel
