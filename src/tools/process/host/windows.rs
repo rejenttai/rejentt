@@ -749,10 +749,11 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     result
 }
 
-fn run_windows_spawn_future<F, T>(future: F) -> anyhow::Result<T>
+fn run_windows_spawn_future<F, T, E>(future: F) -> io::Result<T>
 where
-    F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    F: std::future::Future<Output = Result<T, E>> + Send + 'static,
     T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
 {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     let runtime = RUNTIME.get_or_init(|| {
@@ -762,13 +763,14 @@ where
             .build()
             .expect("Windows sandbox process-session runtime must be available")
     });
-    if tokio::runtime::Handle::try_current().is_ok() {
+    let result = if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::spawn(move || runtime.block_on(future))
             .join()
-            .map_err(|_| anyhow::Error::msg("Windows sandbox process-session worker panicked"))?
+            .map_err(|_| io::Error::other("Windows sandbox process-session worker panicked"))?
     } else {
         runtime.block_on(future)
-    }
+    };
+    result.map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn windows_sandbox_empty_result(
@@ -1731,6 +1733,11 @@ mod tests {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
     }
 
+    fn allow_session_spawn() -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>
+    {
+        Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
     #[test]
     fn windows_sandbox_cwd_check_respects_directory_boundaries() {
         let root = std::env::temp_dir().join("rejentt-workspace");
@@ -1974,7 +1981,7 @@ mod tests {
                     ..TaskExecutionPolicy::default()
                 },
                 Arc::new(AtomicBool::new(false)),
-                allow_sandbox_spawn(),
+                allow_session_spawn(),
                 &mut observer,
                 Some(session_launch),
             );

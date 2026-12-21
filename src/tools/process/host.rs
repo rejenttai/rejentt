@@ -2502,7 +2502,8 @@ fn run_with_profile_and_observer(
         wall_limit.into(),
         output_limit,
         observer,
-        ProcessExecutionLaunch { profile, session },
+        profile,
+        session,
     )
 }
 

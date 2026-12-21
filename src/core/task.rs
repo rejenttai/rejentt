@@ -882,11 +882,19 @@ pub(super) struct WorkspaceProcessLease {
 
 impl Drop for WorkspaceProcessLease {
     fn drop(&mut self) {
-        let _ = self.fence.active_process_sessions.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |active| active.checked_sub(1),
-        );
+        let counter = &self.fence.active_process_sessions;
+        let mut active = counter.load(Ordering::Acquire);
+        while active != 0 {
+            match counter.compare_exchange_weak(
+                active,
+                active - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
     }
 }
 
