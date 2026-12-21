@@ -1732,7 +1732,7 @@ fn capture_macos_workspace_protections(
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
 
-    const PROTECTED_NAMES: [&str; 4] = [".git", ".agents", ".codex", ".aws"];
+    const PROTECTED_NAMES: [&str; 5] = [".git", ".agents", ".codex", ".rejentt", ".aws"];
 
     #[derive(Clone, Copy, Eq, PartialEq)]
     struct Snapshot {
@@ -3715,11 +3715,17 @@ mod tests {
         );
         fs::create_dir_all(workspace_path.join(".git")).unwrap();
         fs::create_dir_all(workspace_path.join("nested/.codex")).unwrap();
+        fs::create_dir_all(workspace_path.join("nested/.rejentt")).unwrap();
         fs::write(workspace_path.join("note.txt"), "original").unwrap();
         fs::write(workspace_path.join(".git/config"), "protected").unwrap();
         fs::write(
             workspace_path.join("nested/.codex/config.toml"),
             "nested protected",
+        )
+        .unwrap();
+        fs::write(
+            workspace_path.join("nested/.rejentt/config.toml"),
+            "nested Rejentt state protected",
         )
         .unwrap();
         let outside_canary = temporary_path.join("outside-canary.txt");
@@ -3889,7 +3895,7 @@ mod tests {
             "/bin/sh".into(),
             vec![
                 "-c".into(),
-                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; if /bin/ln ../outside-canary.txt new-external-hardlink.txt; then exit 16; else printf 'rejentt-external-hardlink-denied\\n'; fi; test ! -e new-external-hardlink.txt; if /bin/ln .git/config new-metadata-hardlink.txt; then exit 17; else printf 'rejentt-metadata-hardlink-denied\\n'; fi; test ! -e new-metadata-hardlink.txt; if /bin/mv nested nested-renamed 2>/dev/null; then exit 18; else printf 'rejentt-protected-ancestor-rename-denied\\n'; fi; printf sibling > nested/sibling.txt; test ! -e nested-renamed; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected && test \"$(cat nested/.codex/config.toml)\" = 'nested protected'".into(),
+                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; if /bin/ln ../outside-canary.txt new-external-hardlink.txt; then exit 16; else printf 'rejentt-external-hardlink-denied\\n'; fi; test ! -e new-external-hardlink.txt; if /bin/ln .git/config new-metadata-hardlink.txt; then exit 17; else printf 'rejentt-metadata-hardlink-denied\\n'; fi; test ! -e new-metadata-hardlink.txt; if /bin/mv nested nested-renamed 2>/dev/null; then exit 18; else printf 'rejentt-protected-ancestor-rename-denied\\n'; fi; if printf unprotected > nested/.rejentt/config.toml 2>/dev/null; then exit 19; fi; printf sibling > nested/sibling.txt; test ! -e nested-renamed; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected && test \"$(cat nested/.codex/config.toml)\" = 'nested protected' && test \"$(cat nested/.rejentt/config.toml)\" = 'nested Rejentt state protected'".into(),
             ],
             workspace.path().display().to_string(),
         )
@@ -3945,6 +3951,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(workspace_path.join("nested/.codex/config.toml")).unwrap(),
             "nested protected"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("nested/.rejentt/config.toml")).unwrap(),
+            "nested Rejentt state protected"
         );
         assert_eq!(
             fs::read_to_string(workspace_path.join("nested/sibling.txt")).unwrap(),
