@@ -242,21 +242,23 @@ fn workspace_write_profile_materializes_project_roots_before_mxc_request() -> Re
         &[],
     )?;
     let filesystem = request.filesystem.expect("MXC filesystem policy");
-    let workspace_text = workspace.to_string_lossy();
-    let protected_git = workspace.join(".git").to_string_lossy().to_string();
+    let workspace = std::fs::canonicalize(workspace)?;
+    let protected_git = std::fs::canonicalize(workspace.join(".git"))?;
     assert!(
         filesystem
             .readwrite_paths
             .iter()
-            .any(|path| path == workspace_text.as_ref()),
-        "workspace-write must retain the host-authorized workspace grant: {filesystem:?}"
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .any(|path| path == workspace),
+        "workspace-write must retain the host-authorized workspace grant through native path aliases: {filesystem:?}"
     );
     assert!(
         filesystem
             .readonly_paths
             .iter()
-            .any(|path| path == &protected_git),
-        "workspace-write must retain the protected Git metadata carveout: {filesystem:?}"
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .any(|path| path == protected_git),
+        "workspace-write must retain the protected Git metadata carveout through native path aliases: {filesystem:?}"
     );
     Ok(())
 }

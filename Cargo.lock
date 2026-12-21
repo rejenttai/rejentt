@@ -2176,6 +2176,7 @@ version = "0.0.0-dev.1"
 dependencies = [
  "httparse",
  "libc",
+ "rejentt-sandbox-permissions",
  "rejentt-windows-sandbox",
  "rustix",
  "seccompiler",
