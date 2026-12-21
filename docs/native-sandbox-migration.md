@@ -30,7 +30,7 @@ remain outside this migration.
 | Checkpoint | Required result |
 | --- | --- |
 | Reference and provenance | Pin Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`; record adapted source paths, helper/dependency versions, host prerequisites, license duties, and deliberate differences. |
-| Integrated authorization and execution | Trace the actual Brain/Harness/Core/Tools path through the shared Runtime and applicable CLI/TUI/App Server entry points. Prove approval remains separate from sandbox, network, and resource policy; scoped authorization, escalation/retry, interactive PTY and persistent process/session lifecycle, output, timeout, cancellation and cleanup reach one selected backend. No frontend-owned authorization, duplicate dispatcher, or unrestricted fallback. |
+| Integrated authorization and execution | Trace the actual Brain/Harness/Core/Tools path through the shared Runtime and existing execution entry points. Prove approval remains separate from sandbox, network, and resource policy; scoped authorization, escalation/retry, interactive PTY and persistent process/session lifecycle, output, timeout, cancellation and cleanup reach one selected backend. No frontend-owned authorization, duplicate dispatcher, or unrestricted fallback. The optional App Server currently exposes initialization only and has no task or process operation, so sandbox execution is not applicable there; this migration does not introduce a new App Server API. |
 | Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt integration with its existing process supervisor. Parent-head system/bundled helper, native filesystem/network boundary, release-profile, package and pinned-Codex comparisons passed in full-platform run 50746850868. The current head's full-platform result is pending. |
 | macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Parent-head native Seatbelt, installed-package and pinned-Codex filesystem/network comparisons passed in full-platform run 50746850868. The current head also pins workspace/cwd identity through directory descriptors and checks it in the child immediately before `sandbox-exec`; exact-head native race and process/resource verification is pending. |
 | Windows | The shared Windows `exec_command` path selects among MXC, the elevated sandbox, and the restricted-token backend before payload launch. Automatic selection considers native availability and whether the resolved filesystem and network policy are enforceable; it never retries through a weaker backend after setup or launch failure. Explicit backend selection is strict and applies only to managed read-only or workspace-write mode. The shared process-session manager carries pipes, PTY, stdin, yield/resume, timeout, cancellation and cleanup. A portable policy regression materializes `:project_roots` only beneath host-captured workspace roots; an invalid subpath fails before launch. Parent-head evidence from run 50746850868 does not establish this revision. The current head extends the crash-probe deadline beyond readiness; native Windows and pinned-Codex results are pending. No developer machine or Host Security Policy has been changed. |
@@ -72,12 +72,20 @@ lifecycle variance, not a closed crash-recovery case. Changes after that head
 integrate the MXC SDK into the shared command and session path; portable policy
 tests pass, but no exact-head native MXC CI evidence exists yet.
 
-The native source integration is not yet complete. The current PR head is
-`b6a7cbd46674e96d9d364c231b92ec51327a79b6`; full-platform Verify
-[50866706134](https://github.com/rejenttai/rejentt/actions/runs/50866706134)
-is queued. Exact-head native Linux, macOS and Windows evidence; Windows host
-state restoration; strict external-boundary coverage on supported hosts;
-broader process/resource comparison; final package and notice review; and
-independent review remain open. The product PR remains Draft. A skipped
-fixture, unavailable backend, setup failure, or stale-head result does not
-pass its acceptance criterion.
+The current PR head is
+`b95a1059f0774289304a313df8f9edf13a94c3bc`. Exact-head PR checks are in
+progress: Audit, Coverage, MSRV, and Ubuntu install rehearsal passed; CodeQL
+and PR Verify are still running. Full-platform Linux, macOS and Windows
+verification with pinned Codex references is running in
+[50867272511](https://github.com/rejenttai/rejentt/actions/runs/50867272511),
+including native Windows 11 MXC execution and host-state checks. No full
+platform or final parity pass is claimed yet.
+
+Open acceptance evidence includes exact-head matched-host process and resource
+comparisons, strict external-boundary coverage on supported hosts, complete
+macOS path-mutation verification, Windows crash-cleanup and WFP host-state
+restoration, final package and notice review, and independent review. The
+App Server currently exposes initialization only and has no task or process
+operation, so there is no existing sandbox execution route to connect; this PR
+does not create one. A skipped fixture, unavailable backend, setup failure, or
+stale-head result does not pass its acceptance criterion.

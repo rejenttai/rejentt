@@ -8,7 +8,7 @@ Source inspection is not native execution evidence.
 
 | Area | Pinned Codex behavior | Rejentt state | Acceptance evidence |
 | --- | --- | --- | --- |
-| Runtime connection | The shared Codex execution path carries approval, sandbox, network, resource, and process-lifecycle decisions to one OS backend. Approval policy is independent from sandbox selection. | Rejentt's existing Core/Harness/Tools authorization and process supervisor dispatch `exec_command` to `rejentt-sandbox`. Approval, sandbox, network, and resource policies are separate. Full Access requires trusted explicit selection; missing or failed sandbox setup cannot run the payload outside confinement. CLI and TUI use the shared policy. The App Server has a handshake smoke test, but its sandboxed command/session path has no exact-head end-to-end evidence yet. | Exercise each entry point through the same command path. Prove the selected approval and sandbox policy reaches the OS backend unchanged, including authorized escalation, and that failures are typed and no fallback runs. |
+| Runtime connection | The shared Codex execution path carries approval, sandbox, network, resource, and process-lifecycle decisions to one OS backend. Approval policy is independent from sandbox selection. | Rejentt's existing Core/Harness/Tools authorization and process supervisor dispatch `exec_command` to `rejentt-sandbox`. Approval, sandbox, network, and resource policies are separate. Full Access requires trusted explicit selection; missing or failed sandbox setup cannot run the payload outside confinement. CLI and TUI use the shared policy. The optional App Server currently exposes only initialization and has no task or process operation to route through the sandbox. | Exercise each existing execution entry point through the same command path. The App Server's initialization-only contract grants no task capability, so sandbox execution is not applicable there; adding a new process API is outside this migration. |
 | Command and session contract | The pinned `exec_command` accepts shell, working directory, PTY selection, yield time, output-token budget, shell, and login options. Long-running commands return session identifiers and `write_stdin` streams output, accepts input, and polls or resumes sessions. | The shared Runtime returns task/turn/generation-bound session IDs and routes `write_stdin` to the process transport started by `exec_command`. Native Linux and macOS sandboxed session tests passed on exact head `bea75104ea69a89504c91810554ad4cdad0ddd33`. The Windows native suite passed session, PTY, cancellation and controller-crash probes on the same-head rerun; the first attempt failed while draining an LSA session. | Exercise ordinary pipes and PTY commands through each shared sandbox path. Verify session IDs are task-bound, stdin and output streaming work, yield/resume preserves process state, and cancellation or session teardown confirms process-tree cleanup on all supported backends. A Full Access-only test is not native-sandbox evidence. |
 | Linux | The pinned launcher selects compatible system Bubblewrap or its bundled helper, builds namespace/filesystem/network policy, drops capabilities and applies syscall restrictions. The default sandbox does not require systemd or cgroup resource control. | Adapted `exec_command` and existing contained-run entry points share system-first, bundled-second selection. Rejentt builds pinned Bubblewrap source as `rejentt-bwrap`; packaged images are SHA-256 checked, copied to sealed memfd and retained through launch. Workspace/cwd mounts are descriptor-pinned; protected metadata and external hardlink aliases are read-only; new hardlinks are denied. At exact head `bea75104ea69a89504c91810554ad4cdad0ddd33`, full-platform run [50746850868](https://github.com/rejenttai/rejentt/actions/runs/50746850868) passed native filesystem/network, process-session, helper-selection, release-profile and package checks. The job built pinned Codex and passed the installed same-host filesystem/network comparison. | Extend matched-host checks to process lifetime, output/yield, resource defaults, timeout, cancellation and recovery. A setup failure or unavailable result fails the check. |
 | macOS | The pinned launcher applies the native Seatbelt filesystem and network profile for the selected mode. | Adapted `exec_command` uses `/usr/bin/sandbox-exec`, Codex-derived policy fragments, an empty child environment and a private per-run temporary root. At exact head `bea75104ea69a89504c91810554ad4cdad0ddd33`, native Seatbelt filesystem/network and process-session checks, package smoke, and the same-host pinned-Codex filesystem/network effects comparison passed in full-platform run [50746850868](https://github.com/rejenttai/rejentt/actions/runs/50746850868). Exact-host captured-path replacement and broader process/resource semantics remain open. | Complete captured-path mutation review, then extend matched-host checks to process sessions, resource defaults, timeout, cancellation and recovery. |
@@ -38,21 +38,24 @@ including the workflow's post-cleanup host-state assertions. The first Windows
 attempt left an LSA session after controller crash, so the intermittent cleanup
 failure is still unresolved rather than counted as a pass.
 
-Exact-head native Windows MXC enforcement and lifecycle, strict external-boundary
-evidence on supported hosts, a Windows matched-host Codex comparison, broader resource/process
-comparison, complete macOS path-mutation review, final package/notice review,
-independent review, and repeated Windows controller-crash cleanup evidence
-remain open. The App Server's sandboxed command/session integration also needs
-exact-head verification. A skipped fixture, unavailable backend, source-only
-comparison, or older-head result does not close an acceptance item.
+Exact-head matched-host process and resource comparisons, strict
+external-boundary coverage on supported hosts, complete macOS path-mutation
+verification, final package/notice review, independent review, and Windows
+controller-crash cleanup plus WFP-state restoration remain open. A skipped
+fixture, unavailable backend, source-only comparison, or older-head result does
+not close an acceptance item. The App Server currently exposes no task or
+process operation, so there is no existing sandbox execution path to integrate
+there; this PR does not add a new App Server API.
 
-Current PR head `b6a7cbd46674e96d9d364c231b92ec51327a79b6` has full-platform
-verification queued in [run 50866706134](https://github.com/rejenttai/rejentt/actions/runs/50866706134).
-The PR Verify run is [50866674674](https://github.com/rejenttai/rejentt/actions/runs/50866674674).
-No native result is claimed for this head yet. The prior head's Windows 11 run
-failed because the crash controller's payload deadline was shorter than the
-readiness deadline and the runner's WFP inventory changed; the deadline is now
-longer, and the post-run host-state assertion remains enabled.
+Current PR head `b95a1059f0774289304a313df8f9edf13a94c3bc` has exact-head PR
+checks in progress. Audit, Coverage, MSRV, and Ubuntu install rehearsal passed;
+CodeQL and PR Verify are still running. Full-platform Linux, macOS, and Windows
+qualification with pinned Codex references is in progress in
+[run 50867272511](https://github.com/rejenttai/rejentt/actions/runs/50867272511),
+including the temporary Windows 11 native MXC check. No full-platform pass or
+final parity claim is made yet. The previous Windows 11 attempt observed a WFP
+inventory change after cleanup; the deadline mismatch is fixed, and the WFP
+host-state comparison remains enabled.
 
 ## Fixed completion point
 
