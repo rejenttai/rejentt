@@ -1715,7 +1715,10 @@ mod tests {
             let cancelled_result = run_sandboxed_exec_command_observed(
                 &cancellation_request,
                 &workspace,
-                TaskExecutionPolicy::default(),
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    ..TaskExecutionPolicy::default()
+                },
                 Arc::clone(&cancelled),
                 allow_sandbox_spawn(),
                 &mut no_output_observer,
