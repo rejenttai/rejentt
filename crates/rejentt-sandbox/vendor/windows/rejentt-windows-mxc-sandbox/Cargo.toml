@@ -13,7 +13,7 @@ doctest = false
 
 [dependencies]
 anyhow = "=1.0.103"
-mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "d666552e8d88074f337ac522973341221f5f15cb", default-features = false }
+mxc-sdk = { version = "=1.2.0", git = "https://github.com/microsoft/mxc", rev = "d666552e8d88074f337ac522973341221f5f15cb", default-features = false }
 rejentt-absolute-path = { version = "=0.0.0-dev.1", path = "../rejentt-absolute-path" }
 rejentt-path-uri = { version = "=0.0.0-dev.1", path = "../rejentt-path-uri" }
 rejentt-sandbox-permissions = { version = "=0.0.0-dev.1", path = "../rejentt-sandbox-permissions" }
