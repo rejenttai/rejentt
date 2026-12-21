@@ -1,5 +1,6 @@
 use core::fmt;
 use std::io;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -494,5 +495,115 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
         stdout_rx,
         stderr_rx,
         exit_rx: exit_rx_out,
+    }
+}
+
+/// Attach the Codex process-session transport to a child that was started by an
+/// external, already-authorized launcher.
+///
+/// The caller configures and starts the command at its own final authorization
+/// boundary, then supplies only the resulting child and its process-tree
+/// terminator here. The adapter owns piped stdin/stdout/stderr, drains output
+/// continuously, and exposes the same resumable handle as the native pipe and
+/// PTY launchers.
+pub fn spawn_from_std_child(
+    mut child: std::process::Child,
+    terminator: Box<dyn FnMut() + Send + Sync>,
+    tty: bool,
+) -> io::Result<SpawnedProcess> {
+    #[cfg(not(windows))]
+    let _ = tty;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other(
+            "session child must provide piped stdout and stderr",
+        ));
+    };
+
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(128);
+    let writer_handle = match stdin {
+        Some(mut stdin) => tokio::task::spawn_blocking(move || {
+            while let Some(bytes) = writer_rx.blocking_recv() {
+                if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        }),
+        None => {
+            drop(writer_rx);
+            tokio::task::spawn(async {})
+        }
+    };
+
+    let (stdout_tx, stdout_rx) = broadcast::channel::<Vec<u8>>(256);
+    let (stderr_tx, stderr_rx) = broadcast::channel::<Vec<u8>>(256);
+    let _stdout_handle = tokio::task::spawn_blocking(move || {
+        forward_blocking_output(stdout, stdout_tx);
+    });
+    let _stderr_handle = tokio::task::spawn_blocking(move || {
+        forward_blocking_output(stderr, stderr_tx);
+    });
+
+    let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+    let exit_code = Arc::new(OnceLock::new());
+    let wait_exit_code = Arc::clone(&exit_code);
+    let _wait_handle = tokio::task::spawn_blocking(move || {
+        let code = child.wait().map(exit_code_from_status).unwrap_or(-1);
+        let _ = wait_exit_code.set(code);
+        let _ = exit_tx.send(code);
+    });
+
+    Ok(spawn_from_driver(ProcessDriver {
+        writer_tx,
+        stdout_rx,
+        stderr_rx: Some(stderr_rx),
+        exit_rx,
+        terminator: Some(terminator),
+        writer_handle: Some(writer_handle),
+        resizer: None,
+        #[cfg(windows)]
+        tty,
+    }))
+}
+
+/// Synchronous adapter for applications whose process supervisor is synchronous.
+///
+/// The internal Tokio runtime is process-wide and remains alive for the lifetime
+/// of the returned handle. If the caller already runs inside Tokio, the current
+/// runtime is used instead.
+pub fn spawn_from_std_child_blocking(
+    child: std::process::Child,
+    terminator: Box<dyn FnMut() + Send + Sync>,
+    tty: bool,
+) -> io::Result<SpawnedProcess> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return spawn_from_std_child(child, terminator, tty);
+    }
+
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Codex process session runtime must be available")
+    });
+    runtime.block_on(async { spawn_from_std_child(child, terminator, tty) })
+}
+
+fn forward_blocking_output(mut reader: impl Read, output_tx: broadcast::Sender<Vec<u8>>) {
+    let mut buffer = vec![0_u8; 8_192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(length) => {
+                let _ = output_tx.send(buffer[..length].to_vec());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }

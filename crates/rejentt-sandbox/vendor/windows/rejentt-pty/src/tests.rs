@@ -10,6 +10,7 @@ use crate::SpawnedProcess;
 use crate::TerminalSize;
 use crate::combine_output_receivers;
 use crate::spawn_from_driver;
+use crate::spawn_from_std_child;
 use crate::spawn_pipe_process;
 use crate::spawn_pipe_process_no_stdin;
 use crate::spawn_pty_process;
@@ -53,6 +54,55 @@ fn shell_command(program: &str) -> (String, Vec<String>) {
             vec!["-c".to_string(), program.to_string()],
         )
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn externally_spawned_child_keeps_the_codex_session_transport() -> anyhow::Result<()> {
+    let (program, args) = if cfg!(windows) {
+        (
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            vec![
+                "/Q".to_string(),
+                "/V:ON".to_string(),
+                "/D".to_string(),
+                "/C".to_string(),
+                "set /p line= & echo(!line!".to_string(),
+            ],
+        )
+    } else {
+        (
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "IFS= read -r line; printf '%s\\n' \"$line\"".to_string(),
+            ],
+        )
+    };
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn()?;
+    let spawned = spawn_from_std_child(child, Box::new(|| {}), /*tty*/ false)?;
+    let (session, output_rx, exit_rx) = combine_spawned_output(spawned);
+    let writer = session.writer_sender();
+    let newline = if cfg!(windows) { "\\r\\n" } else { "\\n" };
+    writer
+        .send(format!("external-session{newline}").into_bytes())
+        .await?;
+    drop(writer);
+    session.close_stdin();
+
+    let (output, code) = collect_output_until_exit(output_rx, exit_rx, /*timeout_ms*/ 5_000).await;
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("external-session"),
+        "unexpected output: {text:?}"
+    );
+    assert_eq!(code, 0);
+    Ok(())
 }
 
 fn echo_sleep_command(marker: &str) -> String {

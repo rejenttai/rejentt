@@ -59,6 +59,10 @@ pub use process::TerminalSize;
 pub use process::combine_output_receivers;
 /// Adapt an externally-driven process into the standard spawned-process handle.
 pub use process::spawn_from_driver;
+/// Adapt a child spawned at an external authorization boundary to a resumable process session.
+pub use process::spawn_from_std_child;
+/// Synchronous adapter for an externally authorized child process.
+pub use process::spawn_from_std_child_blocking;
 /// Backwards-compatible alias for ProcessHandle.
 pub type ExecCommandSession = ProcessHandle;
 /// Backwards-compatible alias for SpawnedProcess.
