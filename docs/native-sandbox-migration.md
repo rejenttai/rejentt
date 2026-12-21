@@ -38,6 +38,27 @@ remain outside this migration.
 | Regression, dependency and license | Existing authorization, execution outcome, cleanup/recovery and selected stricter Rejentt policies remain regression anchors. The adapter pins the MXC source and records its MIT license; the Windows bundle now includes that license notice. Exact-head dependency, MSRV, bundle and license checks remain open. |
 | Final review | Required exact-head CI is green and independent review is complete. `SandboxUnavailable`, setup failure, skipped fixtures, or results from an older head are not passes. Keep the Product PR Draft until then. |
 
+## Capability comparison matrix
+
+This matrix separates source-level alignment from matched-host evidence. A row is
+not accepted by source inspection or a green generic build alone.
+
+| Capability | Pinned Codex baseline | Rejentt adaptation | Evidence status at head `f6f4bae` |
+| --- | --- | --- | --- |
+| Host detection and backend selection | Linux selects system or bundled Bubblewrap from host capability; macOS uses Seatbelt; Windows resolves configured `mxc`, `elevated`, or `unelevated` backends and probes availability. | Rejentt selects before spawn, honors per-task choices over user config, and fails closed on explicit backend/setup failure. It does not require MXC on every Windows host. | Windows configuration tests passed. Full-platform run `50885961243` built the pinned Codex source on Linux, macOS, and Windows and ran the selected native backends; repeat on the final head is pending. |
+| Filesystem policy | The pinned implementation applies each platform's read-only/workspace-write rules and protected-path handling at the OS boundary. | Adapted Bubblewrap, Seatbelt, and MXC policy runs through the shared execution contract; captured workspace identity and protected paths are checked in the launch path. | Native filesystem allow/deny effects and matched Codex comparisons passed on all three platforms in run `50885961243`; exact final-head rerun is pending. |
+| Network policy | Codex's platform backend enforces the resolved network mode, including native process-container filtering on Windows. | Rejentt carries network policy separately from approval and sandbox selection; backend selection fails if the chosen backend cannot enforce it. | TCP/UDP loopback effects matched Codex for read-only and workspace-write on Linux, macOS, and Windows in run `50885961243`. The PR-triggered Windows host-state check also exposed intermittent WFP inventory churn, so final cleanup verification remains open. |
+| Process, PTY, and sessions | The reference command path supports direct argv, interactive I/O and persistent process control under its selected sandbox. | One shared process-session path carries stdin, PTY, yield/resume, timeout, cancellation, process-tree cleanup, bounded output and sandbox evidence. | Native Linux/macOS/Windows process-session and PTY checks passed in run `50885961243`. Matched Codex lifecycle parity beyond the tested filesystem/network command cases remains open. |
+| Approval and authorization | Codex separates approval modes/rules from sandbox selection and resolves scoped requests before execution. | Host-owned authorization remains the sole execution authority; approval, sandbox, network and resource decisions are separate. Frontends relay the shared contract. | Existing regression tests passed in the full-platform run. Matched-host approval and escalation/retry behavior has not yet been established end to end. |
+| Resource and cancellation behavior | The pinned process contract defines timeout, output, yield/resume and termination semantics without requiring unrelated host services. | Rejentt retains selected host resource policy and process cleanup while avoiding mandatory systemd/cgroup prerequisites on the parity path. | Native session, timeout and cancellation regressions passed. Matched Codex output-limit, timeout and resource-exhaustion scenarios remain open. |
+| Failure and cleanup | Backend availability and launch failures remain typed outcomes; an unavailable backend is not successful execution. | Explicit failures do not fall back to a weaker backend; Windows test cleanup is restricted to newly observed, unreferenced WFP registrations on the temporary runner and verifies the post-cleanup policy. | The full Codex comparison run passed Windows host-state verification, while the PR-only run failed on 300 WFP identity changes plus three registrations. The checker now compares policy semantics while preserving registration/reference checks; this change still needs exact-head native validation. |
+| Package and license | Codex source is Apache-2.0; Bubblewrap and other dependencies retain their own required notices/source duties. | Adapted source and helper notices are included in standalone platform bundles; Codex runtime installation is not required. | Linux/macOS/Windows package smoke tests and locked dependency checks passed in run `50885961243`; final independent license and dependency review is open. |
+
+OpenCode is not used as a native sandbox parity reference. Its [security document at commit
+`13761bd53ec34aa971ced34d2ca9cbfefc1de9bb`](https://github.com/anomalyco/opencode/blob/13761bd53ec34aa971ced34d2ca9cbfefc1de9bb/SECURITY.md)
+says the agent is not sandboxed and that its permission prompts are a UX
+feature rather than security isolation.
+
 ## Pinned source and adaptation
 
 The source baseline is OpenAI Codex commit
@@ -51,28 +72,27 @@ license and must ship with the corresponding source and notices.
 
 | Platform | Adaptation and remaining gap |
 | --- | --- |
-| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Exact-head system/bundled helper, native filesystem/network boundary, release-profile and package checks passed in full-platform run 50746850868. Direct pinned-Codex comparison is not exact-head evidence.  |
-| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Exact-head native Seatbelt and package checks passed in full-platform run 50746850868. The installed package matched pinned Codex allowed and denied filesystem/network effects in that run. Existing captured-path replacement and broader process/resource checks remain open.  |
-| Windows | The shared `exec_command` path can choose MXC, elevated, or restricted-token execution before spawn when that backend can enforce the selected filesystem and network policy. Explicit choices do not retry through another backend, and a backend setting combined with Full Access or external sandbox mode is rejected. MXC translates workspace-root symbols through the shared scoped-path resolver, so an absolute, traversal or cross-drive subpath cannot grant access beyond a captured root. New exact-head native Windows and matched-host Codex evidence is pending; parent-head evidence from run 50746850868 does not establish this revision. No developer machine or Host Security Policy has been changed. |
+| Linux | Rejentt adapts Bubblewrap selection and launch policy, filesystem and network policy, helper compatibility, seccomp rules, and bundled Bubblewrap build. The general `exec_command` path and existing contained-run entry point share one resolver. The bundled helper is opened without following symlinks, checked against a build-time SHA-256 pin, copied to sealed memfd and retained across process creation. Descriptor-pinned workspace/cwd mounts and protected metadata/hardlink handling are Rejentt's integration with its existing process supervisor. Full-platform run `50885961243` passed native system/bundled helper, filesystem/network boundary, release-profile/package checks, and same-host pinned-Codex effect comparisons. Final-head rerun remains pending. |
+| macOS | Rejentt adapts the pinned Seatbelt base, filesystem, platform-default and network policy fragments for `/usr/bin/sandbox-exec`. The child environment is cleared and each run receives a private temporary root. Full-platform run `50885961243` passed native Seatbelt, package, and same-host pinned-Codex filesystem/network effect comparisons. Final-head rerun and broader process/resource checks remain open. |
+| Windows | The shared `exec_command` path can choose MXC, elevated, or restricted-token execution before spawn when that backend can enforce the selected filesystem and network policy. Explicit choices do not retry through another backend, and a backend setting combined with Full Access or external sandbox mode is rejected. MXC translates workspace-root symbols through the shared scoped-path resolver, so an absolute, traversal or cross-drive subpath cannot grant access beyond a captured root. Full-platform run `50885961243` passed native MXC, matched-host Codex effects, and post-run host-state verification. The separate PR run on the same head found intermittent WFP identity churn; the final-head semantic cleanup check is pending. No developer machine or Host Security Policy has been changed. |
 
 ## Verification evidence and open acceptance
 
-Parent-head results from `bea75104ea69a89504c91810554ad4cdad0ddd33` and
-`b95a1059f0774289304a313df8f9edf13a94c3bc` do not establish this revision.
 Full-platform run
-[50867272511](https://github.com/rejenttai/rejentt/actions/runs/50867272511)
-passed Linux and macOS native checks, package smoke tests and matched-host
-filesystem/network comparisons. Its Windows native fixture also completed, but
-the post-run WFP inventory comparison failed. PR Verify at
-`cb1dcd7c19f7a92e9850028df622c73f04c4461c` reproduced that failure after the
-fixture passed. The current patch adds category-only drift diagnostics, and
-requires another exact-head run before any Windows cleanup claim.
+[50885961243](https://github.com/rejenttai/rejentt/actions/runs/50885961243)
+passed actual native Linux, macOS and Windows checks and same-host Codex
+filesystem/network comparisons on `f6f4bae`. A PR-triggered Windows run on that
+same head exposed intermittent WFP identity churn and failed host-state
+verification; it is not counted as a pass.
 
 Open acceptance evidence includes exact-head matched-host process and resource
-comparisons, strict external-boundary coverage on supported hosts, complete
-macOS path-mutation verification, exact-head Windows configuration and backend
-selection verification, Windows crash-cleanup and WFP host-state restoration,
-final package and notice review, and independent review. The
+comparisons, strict external-boundary coverage on supported hosts, Windows WFP
+semantic cleanup after the latest verifier change, matched approval and
+escalation behavior, final package and notice review, and independent review.
+The current verifier normalizes transient WFP object handles, preserves policy
+content and provider/sublayer reference checks, and only permits cleanup of
+newly observed stable provider/sublayer IDs belonging to the pinned Codex and
+Rejentt fixtures. It has not yet run on a Windows host. The
 App Server currently exposes initialization only and has no task or process
 operation, so there is no existing sandbox execution route to connect; this PR
 does not create one. A skipped fixture, unavailable backend, setup failure, or

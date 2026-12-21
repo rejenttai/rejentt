@@ -9,9 +9,25 @@ $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
 $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
 
 function Get-WfpNodeCanonical {
-    param([Parameter(Mandatory)][System.Xml.XmlNode]$Node)
+    param(
+        [Parameter(Mandatory)][System.Xml.XmlNode]$Node,
+        [System.Collections.Generic.Dictionary[string,string]]$ContextMap,
+        [switch]$IgnoreFilterKey,
+        [switch]$IgnoreContextKey
+    )
 
+    # WFP filter keys and provider-context keys are object handles, not policy
+    # semantics. Context references are replaced by the content fingerprint of
+    # the referenced context before comparing the two policy snapshots.
     if ($Node.LocalName -ieq 'filterId' -or $Node.LocalName -ieq 'runtimeId') { return '' }
+    if ($IgnoreFilterKey -and $Node.LocalName -ieq 'filterKey') { return '' }
+    if ($Node.LocalName -ieq 'providerContextKey') {
+        if ($IgnoreContextKey) { return '' }
+        $contextKey = ConvertTo-WfpGuidText $Node.InnerText.Trim()
+        if ($contextKey -and $ContextMap -and $ContextMap.ContainsKey($contextKey)) {
+            return "@providerContext=$($ContextMap[$contextKey])"
+        }
+    }
     $parts = [System.Collections.Generic.List[string]]::new()
     if ($null -ne $Node.Attributes) {
         foreach ($attribute in $Node.Attributes) {
@@ -21,7 +37,7 @@ function Get-WfpNodeCanonical {
     }
     foreach ($child in $Node.ChildNodes) {
         if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) {
-            $value = Get-WfpNodeCanonical -Node $child
+            $value = Get-WfpNodeCanonical -Node $child -ContextMap $ContextMap -IgnoreFilterKey:$IgnoreFilterKey -IgnoreContextKey:$IgnoreContextKey
             if ($value) { [void]$parts.Add($value) }
         } elseif ($child.NodeType -eq [System.Xml.XmlNodeType]::Text -or $child.NodeType -eq [System.Xml.XmlNodeType]::CDATA) {
             $value = $child.Value.Trim()
@@ -38,6 +54,7 @@ function Get-WfpPolicyFingerprint {
     $categoryNames = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
     $categoryRecords = [ordered]@{}
     $identities = [System.Collections.Generic.List[object]]::new()
+    $items = [System.Collections.Generic.List[object]]::new()
     foreach ($category in $categoryNames) {
         $categoryRecords[$category] = [System.Collections.Generic.List[string]]::new()
     }
@@ -60,52 +77,7 @@ function Get-WfpPolicyFingerprint {
                 foreach ($group in @($root.SelectNodes('//*') | Where-Object { $_.LocalName -ieq $category })) {
                     foreach ($item in $group.ChildNodes) {
                         if ($item.NodeType -eq [System.Xml.XmlNodeType]::Element) {
-                            $canonical = Get-WfpNodeCanonical -Node $item
-                            if (!$canonical) { continue }
-                            [void]$categoryRecords[$category].Add($canonical)
-                            $nameNode = $item.SelectSingleNode(".//*[local-name()='displayData']/*[local-name()='name']")
-                            $displayName = if ($null -eq $nameNode) { '' } else { $nameNode.InnerText }
-                            $owner = if ($displayName -match '(?i)rejentt') {
-                                'rejentt'
-                            } elseif ($displayName -match '(?i)codex') {
-                                'codex'
-                            } elseif ($displayName -match '(?i)mxc|processcontainer|psec') {
-                                'mxc'
-                            } elseif ($displayName -match '(?i)microsoft|windows') {
-                                'windows'
-                            } else {
-                                'other'
-                            }
-                            $identityMaterial = [System.Text.Encoding]::UTF8.GetBytes("$category`n$canonical")
-                            $identitySha256 = [System.Security.Cryptography.SHA256]::Create()
-                            try {
-                                $identityHash = [Convert]::ToHexString($identitySha256.ComputeHash($identityMaterial))
-                            } finally {
-                                $identitySha256.Dispose()
-                            }
-                            $keyField = switch ($category) {
-                                'providers' { 'providerKey' }
-                                'sublayers' { 'subLayerKey' }
-                                'layers' { 'layerKey' }
-                                'callouts' { 'calloutKey' }
-                                'providerContexts' { 'providerContextKey' }
-                                'filters' { 'filterKey' }
-                            }
-                            $keyNode = if ($keyField) {
-                                $item.SelectSingleNode(".//*[local-name()='$keyField']")
-                            } else {
-                                $null
-                            }
-                            $providerKeyNode = $item.SelectSingleNode(".//*[local-name()='providerKey']")
-                            $subLayerKeyNode = $item.SelectSingleNode(".//*[local-name()='subLayerKey']")
-                            [void]$identities.Add([PSCustomObject]@{
-                                Category = $category
-                                Owner = $owner
-                                Fingerprint = $identityHash
-                                Key = if ($null -eq $keyNode) { '' } else { $keyNode.InnerText.Trim() }
-                                ProviderKey = if ($null -eq $providerKeyNode) { '' } else { $providerKeyNode.InnerText.Trim() }
-                                SubLayerKey = if ($null -eq $subLayerKeyNode) { '' } else { $subLayerKeyNode.InnerText.Trim() }
-                            })
+                            [void]$items.Add([PSCustomObject]@{ Category = $category; Node = $item })
                         }
                     }
                 }
@@ -113,6 +85,75 @@ function Get-WfpPolicyFingerprint {
         }
     } finally {
         $reader.Dispose()
+    }
+    $contextMap = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in $items | Where-Object { $_.Category -ceq 'providerContexts' }) {
+        $keyNode = $entry.Node.SelectSingleNode(".//*[local-name()='providerContextKey']")
+        $contextKey = if ($null -eq $keyNode) { '' } else { ConvertTo-WfpGuidText $keyNode.InnerText.Trim() }
+        if (!$contextKey) { continue }
+        $contextCanonical = Get-WfpNodeCanonical -Node $entry.Node -IgnoreFilterKey -IgnoreContextKey
+        $contextSha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $contextHash = [Convert]::ToHexString($contextSha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($contextCanonical)))
+        } finally {
+            $contextSha256.Dispose()
+        }
+        $contextMap[$contextKey] = $contextHash
+    }
+    foreach ($entry in $items) {
+        $category = $entry.Category
+        $item = $entry.Node
+        $canonical = Get-WfpNodeCanonical -Node $item
+        $policyCanonical = if ($category -ceq 'providerContexts') {
+            Get-WfpNodeCanonical -Node $item -IgnoreFilterKey -IgnoreContextKey
+        } else {
+            Get-WfpNodeCanonical -Node $item -ContextMap $contextMap -IgnoreFilterKey
+        }
+        if (!$canonical -or !$policyCanonical) { continue }
+        [void]$categoryRecords[$category].Add("$category|$policyCanonical")
+        $nameNode = $item.SelectSingleNode(".//*[local-name()='displayData']/*[local-name()='name']")
+        $displayName = if ($null -eq $nameNode) { '' } else { $nameNode.InnerText }
+        $owner = if ($displayName -match '(?i)rejentt') {
+            'rejentt'
+        } elseif ($displayName -match '(?i)codex') {
+            'codex'
+        } elseif ($displayName -match '(?i)mxc|processcontainer|psec') {
+            'mxc'
+        } elseif ($displayName -match '(?i)microsoft|windows') {
+            'windows'
+        } else {
+            'other'
+        }
+        $identityMaterial = [System.Text.Encoding]::UTF8.GetBytes("$category`n$canonical")
+        $identitySha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $identityHash = [Convert]::ToHexString($identitySha256.ComputeHash($identityMaterial))
+        } finally {
+            $identitySha256.Dispose()
+        }
+        $keyField = switch ($category) {
+            'providers' { 'providerKey' }
+            'sublayers' { 'subLayerKey' }
+            'layers' { 'layerKey' }
+            'callouts' { 'calloutKey' }
+            'providerContexts' { 'providerContextKey' }
+            'filters' { 'filterKey' }
+        }
+        $keyNode = if ($keyField) {
+            $item.SelectSingleNode(".//*[local-name()='$keyField']")
+        } else {
+            $null
+        }
+        $providerKeyNode = $item.SelectSingleNode(".//*[local-name()='providerKey']")
+        $subLayerKeyNode = $item.SelectSingleNode(".//*[local-name()='subLayerKey']")
+        [void]$identities.Add([PSCustomObject]@{
+            Category = $category
+            Owner = $owner
+            Fingerprint = $identityHash
+            Key = if ($null -eq $keyNode) { '' } else { $keyNode.InnerText.Trim() }
+            ProviderKey = if ($null -eq $providerKeyNode) { '' } else { $providerKeyNode.InnerText.Trim() }
+            SubLayerKey = if ($null -eq $subLayerKeyNode) { '' } else { $subLayerKeyNode.InnerText.Trim() }
+        })
     }
     $records = [System.Collections.Generic.List[string]]::new()
     $categoryFingerprints = [System.Collections.Generic.List[object]]::new()
@@ -147,6 +188,44 @@ function Get-WfpPolicyFingerprint {
         }
     } finally {
         $sha256.Dispose()
+    }
+}
+
+function Test-WfpSemanticFingerprint {
+    param([Parameter(Mandatory)][string]$Root)
+
+    $contextOne = '11111111-1111-4111-8111-111111111111'
+    $contextTwo = '22222222-2222-4222-8222-222222222222'
+    $filterOne = '33333333-3333-4333-8333-333333333333'
+    $filterTwo = '44444444-4444-4444-8444-444444444444'
+    $provider = '55555555-5555-4555-8555-555555555555'
+    $sublayer = '66666666-6666-4666-8666-666666666666'
+    $fixture = @'
+<state>
+  <providers><item><providerKey>{PROVIDER}</providerKey><displayData><name>fixture</name></displayData></item></providers>
+  <sublayers><item><subLayerKey>{SUBLAYER}</subLayerKey><providerKey>{PROVIDER}</providerKey><displayData><name>fixture</name></displayData></item></sublayers>
+  <layers><item><layerKey>fixture-layer</layerKey><displayData><name>fixture</name></displayData></item></layers>
+  <providerContexts><item><providerContextKey>{CONTEXT}</providerContextKey><contextData><value>same-policy</value></contextData></item></providerContexts>
+  <filters><item><filterKey>{FILTER}</filterKey><providerKey>{PROVIDER}</providerKey><subLayerKey>{SUBLAYER}</subLayerKey><providerContextKey>{CONTEXT}</providerContextKey><layerKey>fixture-layer</layerKey><action><type>FWP_ACTION_BLOCK</type></action></item></filters>
+</state>
+'@
+    $firstXml = $fixture.Replace('{CONTEXT}', $contextOne).Replace('{FILTER}', $filterOne).Replace('{PROVIDER}', $provider).Replace('{SUBLAYER}', $sublayer)
+    $samePolicyXml = $fixture.Replace('{CONTEXT}', $contextTwo).Replace('{FILTER}', $filterTwo).Replace('{PROVIDER}', $provider).Replace('{SUBLAYER}', $sublayer)
+    $changedPolicyXml = $samePolicyXml.Replace('FWP_ACTION_BLOCK', 'FWP_ACTION_PERMIT')
+    $firstPath = Join-Path $Root 'wfp-semantic-fixture-first.xml'
+    $samePath = Join-Path $Root 'wfp-semantic-fixture-same.xml'
+    $changedPath = Join-Path $Root 'wfp-semantic-fixture-changed.xml'
+    Set-Content -LiteralPath $firstPath -Value $firstXml -Encoding utf8
+    Set-Content -LiteralPath $samePath -Value $samePolicyXml -Encoding utf8
+    Set-Content -LiteralPath $changedPath -Value $changedPolicyXml -Encoding utf8
+    $first = Get-WfpPolicyFingerprint -Path $firstPath
+    $same = Get-WfpPolicyFingerprint -Path $samePath
+    $changed = Get-WfpPolicyFingerprint -Path $changedPath
+    if ($first.Hash -cne $same.Hash) {
+        throw 'WFP semantic fingerprint changed when filter/context GUID handles changed without a policy change.'
+    }
+    if ($first.Hash -ceq $changed.Hash) {
+        throw 'WFP semantic fingerprint failed to detect a changed filter action.'
     }
 }
 
@@ -279,6 +358,7 @@ if ($Action -eq 'Capture') {
 
 $failures = [System.Collections.Generic.List[string]]::new()
 try {
+    Test-WfpSemanticFingerprint -Root $stateDir
     if (Test-Path -LiteralPath $testRoot) {
         Remove-Item -LiteralPath $testRoot -Recurse -Force
         $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
@@ -323,42 +403,61 @@ try {
         $identityDeltas = @{}
         foreach ($identity in $beforeIdentities) {
             if (!$observedIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
-                $bucket = "$($identity.Category)/$($identity.Owner)"
-                $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] - 1
+                $bucket = "removed/$($identity.Category)/$($identity.Owner)"
+                $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
             }
         }
         foreach ($identity in $observedIdentities) {
             if (!$beforeIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
-                $bucket = "$($identity.Category)/$($identity.Owner)"
+                $bucket = "added/$($identity.Category)/$($identity.Owner)"
                 $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
             }
         }
         $identityChanges = @($identityDeltas.Keys | Sort-Object | ForEach-Object {
-            if ($identityDeltas[$_] -ne 0) { "$_ count-delta=$($identityDeltas[$_])" }
+            if ($identityDeltas[$_] -ne 0) { "$_ count=$($identityDeltas[$_])" }
         } | Where-Object { $_ })
         $unsafeChanges = [System.Collections.Generic.List[string]]::new()
         $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers') })
         if ($unexpectedCategories.Count) {
             $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
         }
-        if ($removedIdentities.Count) {
-            $unsafeChanges.Add("$($removedIdentities.Count) WFP objects were removed during the test")
-        }
-        $unsupportedAdds = @($addedIdentities | Where-Object { $_.Category -notin @('providers', 'sublayers') })
-        if ($unsupportedAdds.Count) {
-            $unsafeChanges.Add("$($unsupportedAdds.Count) added WFP objects were not provider/sublayer registrations")
+        $removedRegistrations = @($removedIdentities | Where-Object { $_.Category -in @('providers', 'sublayers') })
+        if ($removedRegistrations.Count) {
+            $unsafeChanges.Add("$($removedRegistrations.Count) provider/sublayer registrations were removed during the test")
         }
         $addedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $addedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        # Delete only the stable registrations owned by the two sandbox
+        # implementations exercised by this fixture. A concurrent host
+        # component may add an unreferenced WFP registration on a runner; the
+        # temporary-runner guard alone does not establish ownership.
+        $approvedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($key in @(
+            '2e31d31c-3948-4753-9117-e5d1a6496f41', # pinned Codex
+            '38b3db00-6113-58e2-b9a3-8e8fdab10290'  # Rejentt adaptation
+        )) { [void]$approvedProviderKeys.Add($key) }
+        $approvedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($key in @(
+            'e65054fd-4d32-4c7c-95ef-621f0cf6431a', # pinned Codex
+            'd038eaa4-02e0-5712-9919-e065604f99e2'  # Rejentt adaptation
+        )) { [void]$approvedSubLayerKeys.Add($key) }
         $invalidKeyCount = 0
         foreach ($identity in $addedIdentities) {
-            $key = ConvertTo-WfpGuidText $identity.Key
-            if (!$key) {
-                $invalidKeyCount++
-            } elseif ($identity.Category -ceq 'providers') {
-                [void]$addedProviderKeys.Add($key)
-            } elseif ($identity.Category -ceq 'sublayers') {
-                [void]$addedSubLayerKeys.Add($key)
+            if ($identity.Category -ceq 'providers' -or $identity.Category -ceq 'sublayers') {
+                $key = ConvertTo-WfpGuidText $identity.Key
+                if (!$key) {
+                    $invalidKeyCount++
+                } elseif ($identity.Category -ceq 'providers') {
+                    [void]$addedProviderKeys.Add($key)
+                    if (!$approvedProviderKeys.Contains($key)) {
+                        $unsafeChanges.Add('a newly added provider is not owned by the pinned Codex or Rejentt fixture')
+                    }
+                } else {
+                    [void]$addedSubLayerKeys.Add($key)
+                    if (!$approvedSubLayerKeys.Contains($key)) {
+                        $unsafeChanges.Add('a newly added sublayer is not owned by the pinned Codex or Rejentt fixture')
+                    }
+                }
             }
         }
         if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count)) {
@@ -411,4 +510,4 @@ try {
 }
 
 if ($failures.Count) { throw ($failures -join '; ') }
-'Native MXC fixture cleanup completed; accounts, runner temp ACL, Firewall profiles and rules, and the WFP policy inventory matched their pre-test state.' >> $env:GITHUB_STEP_SUMMARY
+'Native MXC fixture cleanup completed; accounts, runner temp ACL, Firewall profiles and rules, and the semantic WFP policy matched their pre-test state.' >> $env:GITHUB_STEP_SUMMARY
