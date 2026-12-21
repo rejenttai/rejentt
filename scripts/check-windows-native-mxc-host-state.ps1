@@ -231,6 +231,59 @@ function Test-WfpSemanticFingerprint {
     }
 }
 
+function Save-StableWfpHostState {
+    param([Parameter(Mandatory)][ValidateSet('before', 'observed', 'after')][string]$Suffix)
+
+    # netsh can observe short-lived WFP objects while connections and provider
+    # registrations are being torn down. Require two consecutive equal
+    # semantic inventories so a transient sample cannot drive cleanup or make
+    # an unchanged host look modified. A persistently changing inventory still
+    # fails closed after the bounded observation window.
+    $previousPath = $null
+    $previousHash = $null
+    $stablePath = Join-Path $stateDir "wfp-$Suffix.xml"
+    $stableFingerprint = $null
+    $attempts = 24
+    try {
+        for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+            $samplePath = Join-Path $stateDir "wfp-$Suffix-sample-$attempt.xml"
+            netsh wfp show state "file=$samplePath" | Out-Null
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $samplePath)) {
+                throw "Could not record $Suffix WFP state sample $attempt"
+            }
+            $fingerprint = Get-WfpPolicyFingerprint -Path $samplePath
+            if ($previousHash -and $previousHash -ceq $fingerprint.Hash) {
+                $stableFingerprint = $fingerprint
+                if ($previousPath -and (Test-Path -LiteralPath $previousPath)) {
+                    Remove-Item -LiteralPath $previousPath -Force
+                }
+                Move-Item -LiteralPath $samplePath -Destination $stablePath -Force
+                break
+            }
+            if ($previousPath -and (Test-Path -LiteralPath $previousPath)) {
+                Remove-Item -LiteralPath $previousPath -Force
+            }
+            $previousHash = $fingerprint.Hash
+            $previousPath = $samplePath
+            Start-Sleep -Milliseconds 500
+        }
+        if ($null -eq $stableFingerprint) {
+            throw "WFP inventory did not remain stable across two consecutive samples for $Suffix after $attempts attempts"
+        }
+        $previousPath = $null
+        Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.sha256") -Value $stableFingerprint.Hash -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.count") -Value $stableFingerprint.ObjectCount -Encoding ascii
+        $stableFingerprint.Categories | ConvertTo-Json -Depth 3 -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.categories.json") -Encoding utf8
+        $stableFingerprint.Identities | ConvertTo-Json -Depth 3 -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.identities.json") -Encoding utf8
+    } finally {
+        if ($previousPath -and (Test-Path -LiteralPath $previousPath)) {
+            Remove-Item -LiteralPath $previousPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Save-WindowsHostState {
     param([Parameter(Mandatory)][ValidateSet('before', 'observed', 'after')][string]$Suffix)
 
@@ -250,18 +303,7 @@ function Save-WindowsHostState {
         Sort-Object Name, Direction, Action, Profile, PolicyStoreSourceType, PolicyStoreSource |
         ConvertTo-Json -Compress |
         Set-Content -LiteralPath (Join-Path $stateDir "firewall-rules-$Suffix.json") -Encoding utf8
-    $wfpPath = Join-Path $stateDir "wfp-$Suffix.xml"
-    netsh wfp show state "file=$wfpPath" | Out-Null
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $wfpPath)) {
-        throw "Could not record $Suffix WFP state"
-    }
-    $fingerprint = Get-WfpPolicyFingerprint -Path $wfpPath
-    Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.sha256") -Value $fingerprint.Hash -Encoding ascii
-    Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.count") -Value $fingerprint.ObjectCount -Encoding ascii
-    $fingerprint.Categories | ConvertTo-Json -Depth 3 -Compress |
-        Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.categories.json") -Encoding utf8
-    $fingerprint.Identities | ConvertTo-Json -Depth 3 -Compress |
-        Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.identities.json") -Encoding utf8
+    Save-StableWfpHostState -Suffix $Suffix
 }
 
 function ConvertTo-WfpGuidText {
@@ -463,124 +505,136 @@ try {
     } catch {
         $failures.Add("Could not safely restore Windows firewall rules after native MXC verification: $($_.Exception.Message)")
     }
+    # Firewall cleanup can remove its own WFP filters. Base registration
+    # cleanup on a stable post-firewall inventory rather than the earlier
+    # snapshot, which is retained only to identify exact firewall rule deltas.
+    $stableObservedWfp = $false
+    try {
+        Save-StableWfpHostState -Suffix observed
+        $stableObservedWfp = $true
+    } catch {
+        $failures.Add("Could not capture a stable WFP state after temporary firewall cleanup: $($_.Exception.Message)")
+    }
     $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
-    $observedWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.sha256') -Raw
     $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
-    if ($beforeWfpPolicy.Trim() -ne $observedWfpPolicy.Trim()) {
-        $observedCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.count') -Raw).Trim()
-        $beforeCategories = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.categories.json') -Raw | ConvertFrom-Json)
-        $observedCategories = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.categories.json') -Raw | ConvertFrom-Json)
-        $categoryChanges = [System.Collections.Generic.List[string]]::new()
-        $changedCategoryNames = [System.Collections.Generic.List[string]]::new()
-        foreach ($category in $beforeCategories) {
-            $observedCategory = $observedCategories | Where-Object { $_.Name -ceq $category.Name } | Select-Object -First 1
-            if ($null -eq $observedCategory) {
-                $categoryChanges.Add("$($category.Name) missing-after")
-                $changedCategoryNames.Add($category.Name)
-            } elseif ($category.Hash -cne $observedCategory.Hash) {
-                $delta = [int]$observedCategory.ObjectCount - [int]$category.ObjectCount
-                $categoryChanges.Add("$($category.Name) count-delta=$delta")
-                $changedCategoryNames.Add($category.Name)
-            }
-        }
-        $beforeIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
-        $observedIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.identities.json') -Raw | ConvertFrom-Json)
-        $beforeIdentitySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        $observedIdentitySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        foreach ($identity in $beforeIdentities) {
-            [void]$beforeIdentitySet.Add("$($identity.Category)|$($identity.Fingerprint)")
-        }
-        foreach ($identity in $observedIdentities) {
-            [void]$observedIdentitySet.Add("$($identity.Category)|$($identity.Fingerprint)")
-        }
-        $addedIdentities = @($observedIdentities | Where-Object {
-            !$beforeIdentitySet.Contains("$($_.Category)|$($_.Fingerprint)")
-        })
-        $removedIdentities = @($beforeIdentities | Where-Object {
-            !$observedIdentitySet.Contains("$($_.Category)|$($_.Fingerprint)")
-        })
-        $identityDeltas = @{}
-        foreach ($identity in $beforeIdentities) {
-            if (!$observedIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
-                $bucket = "removed/$($identity.Category)/$($identity.Owner)"
-                $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
-            }
-        }
-        foreach ($identity in $observedIdentities) {
-            if (!$beforeIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
-                $bucket = "added/$($identity.Category)/$($identity.Owner)"
-                $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
-            }
-        }
-        $identityChanges = @($identityDeltas.Keys | Sort-Object | ForEach-Object {
-            if ($identityDeltas[$_] -ne 0) { "$_ count=$($identityDeltas[$_])" }
-        } | Where-Object { $_ })
-        $unsafeChanges = [System.Collections.Generic.List[string]]::new()
-        $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts') })
-        if ($unexpectedCategories.Count) {
-            $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
-        }
-        $removedRegistrations = @($removedIdentities | Where-Object { $_.Category -in @('providers', 'sublayers', 'providerContexts') })
-        if ($removedRegistrations.Count) {
-            $unsafeChanges.Add("$($removedRegistrations.Count) provider, sublayer, or context registrations were removed during the test")
-        }
-        $addedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        $addedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        $addedProviderContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        $invalidKeyCount = 0
-        foreach ($identity in $addedIdentities) {
-            if ($identity.Category -in @('providers', 'sublayers', 'providerContexts')) {
-                $key = ConvertTo-WfpGuidText $identity.Key
-                if (!$key) {
-                    $invalidKeyCount++
-                } elseif ($identity.Category -ceq 'providers') {
-                    [void]$addedProviderKeys.Add($key)
-                } elseif ($identity.Category -ceq 'sublayers') {
-                    [void]$addedSubLayerKeys.Add($key)
-                } else {
-                    [void]$addedProviderContextKeys.Add($key)
+    if ($stableObservedWfp) {
+        $observedWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.sha256') -Raw
+        if ($beforeWfpPolicy.Trim() -ne $observedWfpPolicy.Trim()) {
+            $observedCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.count') -Raw).Trim()
+            $beforeCategories = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.categories.json') -Raw | ConvertFrom-Json)
+            $observedCategories = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.categories.json') -Raw | ConvertFrom-Json)
+            $categoryChanges = [System.Collections.Generic.List[string]]::new()
+            $changedCategoryNames = [System.Collections.Generic.List[string]]::new()
+            foreach ($category in $beforeCategories) {
+                $observedCategory = $observedCategories | Where-Object { $_.Name -ceq $category.Name } | Select-Object -First 1
+                if ($null -eq $observedCategory) {
+                    $categoryChanges.Add("$($category.Name) missing-after")
+                    $changedCategoryNames.Add($category.Name)
+                } elseif ($category.Hash -cne $observedCategory.Hash) {
+                    $delta = [int]$observedCategory.ObjectCount - [int]$category.ObjectCount
+                    $categoryChanges.Add("$($category.Name) count-delta=$delta")
+                    $changedCategoryNames.Add($category.Name)
                 }
             }
-        }
-        if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count -and !$addedProviderContextKeys.Count)) {
-            $unsafeChanges.Add('new provider, sublayer, or context identities were incomplete')
-        }
-        $providerReferences = @($observedIdentities | Where-Object {
-            $_.Category -notin @('providers', 'sublayers') -and
-            !($_.Category -ceq 'providerContexts' -and $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
-            (ConvertTo-WfpGuidText $_.ProviderKey) -and
-            $addedProviderKeys.Contains((ConvertTo-WfpGuidText $_.ProviderKey))
-        })
-        if ($providerReferences.Count) {
-            $unsafeChanges.Add("$($providerReferences.Count) non-registration objects reference newly added providers")
-        }
-        $subLayerReferences = @($observedIdentities | Where-Object {
-            $_.Category -ceq 'filters' -and
-            (ConvertTo-WfpGuidText $_.SubLayerKey) -and
-            $addedSubLayerKeys.Contains((ConvertTo-WfpGuidText $_.SubLayerKey))
-        })
-        if ($subLayerReferences.Count) {
-            $unsafeChanges.Add("$($subLayerReferences.Count) filters reference newly added sublayers")
-        }
-        $providerContextReferences = @($observedIdentities | Where-Object {
-            $_.Category -ceq 'filters' -and
-            (ConvertTo-WfpGuidText $_.ProviderContextKey) -and
-            $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.ProviderContextKey))
-        })
-        if ($providerContextReferences.Count) {
-            $unsafeChanges.Add("$($providerContextReferences.Count) filters reference newly added provider contexts")
-        }
-        if ($unsafeChanges.Count) {
-            $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); cleanup refused: $($unsafeChanges -join ', '))")
-        } else {
-            $providerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providers' } | ForEach-Object { [Guid]::Parse($_.Key) })
-            $subLayerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'sublayers' } | ForEach-Object { [Guid]::Parse($_.Key) })
-            $providerContextKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providerContexts' } | ForEach-Object { [Guid]::Parse($_.Key) })
-            try {
-                Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys -ProviderContextKeys $providerContextKeys
-                "Removed $($providerKeys.Count) newly-added, unreferenced WFP providers, $($subLayerKeys.Count) sublayers, and $($providerContextKeys.Count) provider contexts on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
-            } catch {
-                $failures.Add("Could not remove newly added unreferenced WFP provider/sublayer/context registrations: $($_.Exception.Message)")
+            $beforeIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
+            $observedIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.identities.json') -Raw | ConvertFrom-Json)
+            $beforeIdentitySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $observedIdentitySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($identity in $beforeIdentities) {
+                [void]$beforeIdentitySet.Add("$($identity.Category)|$($identity.Fingerprint)")
+            }
+            foreach ($identity in $observedIdentities) {
+                [void]$observedIdentitySet.Add("$($identity.Category)|$($identity.Fingerprint)")
+            }
+            $addedIdentities = @($observedIdentities | Where-Object {
+                !$beforeIdentitySet.Contains("$($_.Category)|$($_.Fingerprint)")
+            })
+            $removedIdentities = @($beforeIdentities | Where-Object {
+                !$observedIdentitySet.Contains("$($_.Category)|$($_.Fingerprint)")
+            })
+            $identityDeltas = @{}
+            foreach ($identity in $beforeIdentities) {
+                if (!$observedIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
+                    $bucket = "removed/$($identity.Category)/$($identity.Owner)"
+                    $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
+                }
+            }
+            foreach ($identity in $observedIdentities) {
+                if (!$beforeIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
+                    $bucket = "added/$($identity.Category)/$($identity.Owner)"
+                    $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
+                }
+            }
+            $identityChanges = @($identityDeltas.Keys | Sort-Object | ForEach-Object {
+                if ($identityDeltas[$_] -ne 0) { "$_ count=$($identityDeltas[$_])" }
+            } | Where-Object { $_ })
+            $unsafeChanges = [System.Collections.Generic.List[string]]::new()
+            $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts') })
+            if ($unexpectedCategories.Count) {
+                $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
+            }
+            $removedRegistrations = @($removedIdentities | Where-Object { $_.Category -in @('providers', 'sublayers', 'providerContexts') })
+            if ($removedRegistrations.Count) {
+                $unsafeChanges.Add("$($removedRegistrations.Count) provider, sublayer, or context registrations were removed during the test")
+            }
+            $addedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $addedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $addedProviderContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $invalidKeyCount = 0
+            foreach ($identity in $addedIdentities) {
+                if ($identity.Category -in @('providers', 'sublayers', 'providerContexts')) {
+                    $key = ConvertTo-WfpGuidText $identity.Key
+                    if (!$key) {
+                        $invalidKeyCount++
+                    } elseif ($identity.Category -ceq 'providers') {
+                        [void]$addedProviderKeys.Add($key)
+                    } elseif ($identity.Category -ceq 'sublayers') {
+                        [void]$addedSubLayerKeys.Add($key)
+                    } else {
+                        [void]$addedProviderContextKeys.Add($key)
+                    }
+                }
+            }
+            if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count -and !$addedProviderContextKeys.Count)) {
+                $unsafeChanges.Add('new provider, sublayer, or context identities were incomplete')
+            }
+            $providerReferences = @($observedIdentities | Where-Object {
+                $_.Category -notin @('providers', 'sublayers') -and
+                !($_.Category -ceq 'providerContexts' -and $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
+                (ConvertTo-WfpGuidText $_.ProviderKey) -and
+                $addedProviderKeys.Contains((ConvertTo-WfpGuidText $_.ProviderKey))
+            })
+            if ($providerReferences.Count) {
+                $unsafeChanges.Add("$($providerReferences.Count) non-registration objects reference newly added providers")
+            }
+            $subLayerReferences = @($observedIdentities | Where-Object {
+                $_.Category -ceq 'filters' -and
+                (ConvertTo-WfpGuidText $_.SubLayerKey) -and
+                $addedSubLayerKeys.Contains((ConvertTo-WfpGuidText $_.SubLayerKey))
+            })
+            if ($subLayerReferences.Count) {
+                $unsafeChanges.Add("$($subLayerReferences.Count) filters reference newly added sublayers")
+            }
+            $providerContextReferences = @($observedIdentities | Where-Object {
+                $_.Category -ceq 'filters' -and
+                (ConvertTo-WfpGuidText $_.ProviderContextKey) -and
+                $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.ProviderContextKey))
+            })
+            if ($providerContextReferences.Count) {
+                $unsafeChanges.Add("$($providerContextReferences.Count) filters reference newly added provider contexts")
+            }
+            if ($unsafeChanges.Count) {
+                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); cleanup refused: $($unsafeChanges -join ', '))")
+            } else {
+                $providerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providers' } | ForEach-Object { [Guid]::Parse($_.Key) })
+                $subLayerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'sublayers' } | ForEach-Object { [Guid]::Parse($_.Key) })
+                $providerContextKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providerContexts' } | ForEach-Object { [Guid]::Parse($_.Key) })
+                try {
+                    Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys -ProviderContextKeys $providerContextKeys
+                    "Removed $($providerKeys.Count) newly-added, unreferenced WFP providers, $($subLayerKeys.Count) sublayers, and $($providerContextKeys.Count) provider contexts on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
+                } catch {
+                    $failures.Add("Could not remove newly added unreferenced WFP provider/sublayer/context registrations: $($_.Exception.Message)")
+                }
             }
         }
     }
