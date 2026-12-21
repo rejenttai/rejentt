@@ -1658,12 +1658,16 @@ mod tests {
             }
 
             // Match Codex's Windows cancellation fixture: the root PowerShell starts a
-            // descendant, waits for its ready marker, then cancellation must stop the complete
-            // Job Object before that descendant can publish its survival marker.
+            // descendant, and cancellation begins only after the descendant publishes its PID.
             let descendant_ready = workspace_path.join("descendant-started");
             let descendant_survived = workspace_path.join("descendant-survived");
             let quote_powershell =
                 |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
+            let pwsh = std::env::var_os("ProgramFiles")
+                .map(std::path::PathBuf::from)
+                .map(|program_files| program_files.join("PowerShell\\7\\pwsh.exe"))
+                .filter(|path| path.is_file())
+                .ok_or_else(|| "Codex-parity cancellation requires PowerShell 7".to_owned())?;
             let descendant_script = format!(
                 "Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 1; Set-Content -LiteralPath '{}' -Value survived",
                 quote_powershell(&descendant_ready),
@@ -1676,37 +1680,48 @@ mod tests {
             let encoded_descendant_script =
                 base64::engine::general_purpose::STANDARD.encode(descendant_script_utf16);
             let parent_script = format!(
-                "Start-Process -WindowStyle Hidden -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_descendant_script}'); $deadline=(Get-Date).AddSeconds(10); while (!(Test-Path -LiteralPath '{ready}') -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 10 }}; if (!(Test-Path -LiteralPath '{ready}')) {{ throw 'descendant did not start' }}; Write-Output ready; Start-Sleep -Seconds 30",
+                "Start-Process -WindowStyle Hidden -FilePath '{pwsh}' -ArgumentList '-NoProfile','-EncodedCommand','{encoded_descendant_script}' -RedirectStandardOutput '{stdout}' -RedirectStandardError '{stderr}'; $deadline=(Get-Date).AddSeconds(10); while (!(Test-Path -LiteralPath '{ready}') -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 10 }}; if (!(Test-Path -LiteralPath '{ready}')) {{ throw 'descendant did not start' }}; Start-Sleep -Seconds 30",
+                pwsh = quote_powershell(&pwsh),
                 ready = quote_powershell(&descendant_ready),
+                stdout = quote_powershell(&workspace_path.join("descendant.stdout")),
+                stderr = quote_powershell(&workspace_path.join("descendant.stderr")),
             );
             let cancellation_request = HostProcessRequest::new(
-                "powershell.exe".into(),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    parent_script,
-                ],
+                pwsh.display().to_string(),
+                vec!["-NoProfile".into(), "-Command".into(), parent_script],
                 workspace_path.display().to_string(),
             )
             .map_err(str::to_owned)?
             .with_timeout_ms(Some(30_000));
             let cancelled = Arc::new(AtomicBool::new(false));
-            let cancellation_signal = Arc::clone(&cancelled);
-            let mut cancel_after_start = move |_run_id, _sequence, _stream, bytes: &[u8]| {
-                if String::from_utf8_lossy(bytes).contains("ready") {
-                    cancellation_signal.store(true, Ordering::SeqCst);
+            let cancellation_monitor_done = Arc::new(AtomicBool::new(false));
+            let ready_for_monitor = descendant_ready.clone();
+            let signal_for_monitor = Arc::clone(&cancelled);
+            let done_for_monitor = Arc::clone(&cancellation_monitor_done);
+            let cancellation_monitor = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !done_for_monitor.load(Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    if ready_for_monitor.is_file() {
+                        signal_for_monitor.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                ControlFlow::Continue(())
-            };
+            });
+            let mut no_output_observer =
+                |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
             let cancelled_result = run_sandboxed_exec_command_observed(
                 &cancellation_request,
                 &workspace,
                 TaskExecutionPolicy::default(),
-                cancelled,
+                Arc::clone(&cancelled),
                 allow_sandbox_spawn(),
-                &mut cancel_after_start,
+                &mut no_output_observer,
             );
+            cancellation_monitor_done.store(true, Ordering::SeqCst);
+            let _ = cancellation_monitor.join();
             trace_sandbox_logons("after cancellation");
             if cancelled_result.outcome != ProcessOutcome::Cancelled
                 || !cancelled_result.cleanup_confirmed
