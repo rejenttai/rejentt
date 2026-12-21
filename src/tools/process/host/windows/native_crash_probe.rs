@@ -2,7 +2,7 @@
 
 use super::{run_sandboxed_exec_command_observed, HostProcessRequest};
 use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ const CONTROLLER: &str = "REJENTT_WINDOWS_SANDBOX_CRASH_CONTROLLER";
 const PID_PREFIX: &str = "native-crash-payload-pid=";
 const FIXTURE: &str =
     "tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup";
+const CONTROLLER_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONTROLLER_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 
 pub(super) fn is_controller() -> bool {
     std::env::var(CONTROLLER).as_deref() == Ok("1")
@@ -80,26 +82,44 @@ pub(super) fn verify_controller_crash(root: &Path) -> Result<(), String> {
         .env("REJENTT_WINDOWS_SANDBOX_TEST_ROOT", root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("start crash controller: {error}"))?;
 
-    let result = (|| -> Result<(), String> {
-        let stdout = controller.stdout.take().ok_or("no controller stdout")?;
-        let (ready, receive) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(pid) = line
-                    .strip_prefix(PID_PREFIX)
-                    .and_then(|pid| pid.parse().ok())
-                {
-                    let _ = ready.send(pid);
-                    break;
-                }
+    let stdout = controller.stdout.take().ok_or("no controller stdout")?;
+    let stderr = controller.stderr.take().ok_or("no controller stderr")?;
+    let (ready, receive) = mpsc::sync_channel(1);
+    let (stdout_done, stdout_output) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if output.len() < MAX_CONTROLLER_DIAGNOSTIC_BYTES {
+                output.extend_from_slice(line.as_bytes());
+                output.push(b'\n');
+                output.truncate(MAX_CONTROLLER_DIAGNOSTIC_BYTES);
             }
-        });
+            if let Some(pid) = line
+                .strip_prefix(PID_PREFIX)
+                .and_then(|pid| pid.parse().ok())
+            {
+                let _ = ready.send(pid);
+            }
+        }
+        let _ = stdout_done.send(output);
+    });
+    let (stderr_done, stderr_output) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = BufReader::new(stderr)
+            .take(MAX_CONTROLLER_DIAGNOSTIC_BYTES as u64)
+            .read_to_end(&mut output);
+        let _ = stderr_done.send(output);
+    });
+
+    let result = (|| -> Result<(), String> {
         let pid = receive
-            .recv_timeout(Duration::from_secs(15))
-            .map_err(|error| format!("sandboxed payload did not report readiness: {error}"))?;
+            .recv_timeout(CONTROLLER_READY_TIMEOUT)
+            .map_err(|error| format!("sandboxed payload did not report readiness within {CONTROLLER_READY_TIMEOUT:?}: {error}"))?;
         // SAFETY: OpenProcess returns a new handle with only synchronization rights.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
@@ -130,9 +150,24 @@ pub(super) fn verify_controller_crash(root: &Path) -> Result<(), String> {
         Ok(())
     })();
 
-    if result.is_err() && controller.try_wait().ok().flatten().is_none() {
+    let controller_status = if controller.try_wait().ok().flatten().is_none() {
         let _ = controller.kill();
-        let _ = controller.wait();
+        controller.wait().ok()
+    } else {
+        controller.try_wait().ok().flatten()
+    };
+    let stdout = stdout_output
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| b"controller stdout remained open after cleanup".to_vec());
+    let stderr = stderr_output
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| b"controller stderr remained open after cleanup".to_vec());
+    if let Err(error) = result {
+        return Err(format!(
+            "{error}; controller_status={controller_status:?}; controller_stdout={}; controller_stderr={}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        ));
     }
-    result
+    Ok(())
 }

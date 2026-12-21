@@ -188,6 +188,14 @@ impl WorkspaceRoot {
         &self.path
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn process_directory_descriptor(
+        &self,
+        relative: &std::ffi::OsStr,
+    ) -> io::Result<File> {
+        super::open_workspace_directory_at(self, relative)
+    }
+
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
         Ok(fstat_directory(&self.descriptor)?.identity)
     }

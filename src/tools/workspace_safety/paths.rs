@@ -55,6 +55,19 @@ pub(super) fn open_workspace_directory(
     open_workspace_relative(root, path, true).map(DirHandle::from_file)
 }
 
+/// Open a workspace-relative directory through the captured root descriptor.
+///
+/// Native process launchers use the returned handle to pin their working directory
+/// across pathname changes between policy validation and process creation.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_workspace_directory_at(
+    root: &WorkspaceRoot,
+    path: &OsStr,
+) -> std::io::Result<File> {
+    open_workspace_relative(root, path, true)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.message()))
+}
+
 /// Open a workspace-relative directory without following any symlink component.
 ///
 /// Process working directories use this stricter walk because a symlink could select another

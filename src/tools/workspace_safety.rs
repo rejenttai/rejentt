@@ -22,6 +22,8 @@ mod tests;
 pub(crate) use create::{create_directory_at, create_text_file, create_text_file_at};
 pub(crate) use listing::{list_directory, list_task_directory_names_at};
 pub(crate) use patch::MAX_PATCH_BYTES;
+#[cfg(target_os = "macos")]
+pub(crate) use paths::open_workspace_directory_at;
 #[cfg(target_os = "linux")]
 pub(crate) use paths::open_workspace_directory_no_follow;
 pub(crate) use read::{

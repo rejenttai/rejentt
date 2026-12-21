@@ -1318,8 +1318,32 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     observer: &mut dyn ProcessOutputObserver,
     session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
+    run_sandboxed_exec_command_with_session_hook(
+        request,
+        workspace,
+        policy,
+        cancelled,
+        spawn_gate,
+        observer,
+        session,
+        || {},
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_sandboxed_exec_command_with_session_hook(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
+    before_spawn: impl FnOnce(),
+) -> ProcessResult {
     use rejentt_sandbox::{ExecFilesystemAccess, ExecNetworkAccess};
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
 
@@ -1388,6 +1412,11 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             "the task workspace path no longer names its captured directory".into(),
         );
     }
+    let workspace_directory =
+        match workspace.process_directory_descriptor(std::ffi::OsStr::new(".")) {
+            Ok(directory) => directory,
+            Err(error) => return setup_failed(error.to_string()),
+        };
     let protected_paths = if filesystem == ExecFilesystemAccess::WorkspaceWrite {
         match capture_macos_workspace_protections(&workspace_path, &cancelled) {
             Ok(paths) => paths,
@@ -1425,6 +1454,22 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
         return result;
     }
+    let relative_cwd = match cwd.strip_prefix(&workspace_path) {
+        Ok(path) => path,
+        Err(_) => {
+            let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+            result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
+            return result;
+        }
+    };
+    let cwd_directory = match workspace.process_directory_descriptor(relative_cwd.as_os_str()) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+            result.diagnostic = Some(error.to_string());
+            return result;
+        }
+    };
     let temp_directory = match tempfile::Builder::new()
         .prefix("rejentt-sandbox-")
         .tempdir()
@@ -1476,7 +1521,6 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         .env("LANG", "C")
         .env("HOME", &home_directory)
         .env("TMPDIR", &temp_directory_path)
-        .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1486,10 +1530,39 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     };
     // Keep the marker pipe private to sandbox-exec and its short-lived shell trampoline. The
     // shell closes it before `exec`, so payload descendants cannot hold the host reader open.
-    // SAFETY: this pre-exec callback uses only async-signal-safe fcntl on a descriptor owned by
-    // this launch and returns an OS error without touching shared Rust state.
+    // Pin cwd to the captured workspace tree and check its pathname against the captured root in
+    // the child immediately before exec; a replaced root never redirects the working directory.
+    // SAFETY: this callback uses only async-signal-safe fchdir, fstat, fstatat and fcntl on
+    // descriptors owned by this launch and returns OS errors without touching shared Rust state.
+    let workspace_path_c = match std::ffi::CString::new(workspace_path.as_os_str().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => return setup_failed("sandbox workspace path contains a NUL byte".into()),
+    };
+    let workspace_directory_fd = workspace_directory.as_raw_fd();
+    let cwd_directory_fd = cwd_directory.as_raw_fd();
     unsafe {
-        command.pre_exec(move || {
+        command.pre_exec(move || unsafe {
+            if libc::fchdir(cwd_directory_fd) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut captured = std::mem::zeroed::<libc::stat>();
+            let mut current = std::mem::zeroed::<libc::stat>();
+            if libc::fstat(workspace_directory_fd, &mut captured) != 0
+                || libc::fstatat(
+                    libc::AT_FDCWD,
+                    workspace_path_c.as_ptr(),
+                    &mut current,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if captured.st_dev != current.st_dev
+                || captured.st_ino != current.st_ino
+                || current.st_mode & libc::S_IFMT != libc::S_IFDIR
+            {
+                return Err(io::Error::from_raw_os_error(libc::ESTALE));
+            }
             let flags = libc::fcntl(status_fd, libc::F_GETFD);
             if flags < 0 || libc::fcntl(status_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                 return Err(io::Error::last_os_error());
@@ -1509,6 +1582,24 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             ),
         );
     }
+    let captured_metadata = match workspace_directory.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let current_metadata = match std::fs::symlink_metadata(&workspace_path) {
+        Ok(metadata) => metadata,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    if !captured_metadata.is_dir()
+        || !current_metadata.is_dir()
+        || captured_metadata.dev() != current_metadata.dev()
+        || captured_metadata.ino() != current_metadata.ino()
+    {
+        return setup_failed("the task workspace path changed during sandbox setup".into());
+    }
+    // Test seams run after the parent-side check so native fixtures can exercise the child's
+    // descriptor-pinned pre-exec identity check in the last pathname race window.
+    before_spawn();
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     let mut result = run_prepared_command(PreparedHostProcess {
@@ -3691,6 +3782,61 @@ mod tests {
                     .iter()
                     .all(|record| record.status == rejentt_sandbox::SandboxEvidenceStatus::Applied)
         }));
+
+        // Replace the pathname after the parent-side check, in the final spawn race window. The
+        // child must fail its handle-to-path identity check before sandbox-exec or the payload.
+        let race_workspace = temporary_path.join("race-workspace");
+        let displaced_race_workspace = temporary_path.join("captured-race-workspace");
+        let race_replacement = temporary_path.join("race-replacement");
+        fs::create_dir(&race_workspace).unwrap();
+        fs::create_dir(&race_replacement).unwrap();
+        fs::write(
+            race_replacement.join("canary.txt"),
+            "replacement remains intact",
+        )
+        .unwrap();
+        let race_root = capture_workspace_root_at(&race_workspace).unwrap();
+        let race_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf escaped > raced-write.txt; printf payload-started".into(),
+            ],
+            race_workspace.display().to_string(),
+        )
+        .unwrap();
+        let mut race_observer =
+            |_run_id, _sequence, _stream, _bytes: &[u8]| std::ops::ControlFlow::Continue(());
+        let race_result = super::run_sandboxed_exec_command_with_session_hook(
+            &race_request,
+            &race_root,
+            TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..base_policy
+            },
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut race_observer,
+            None,
+            || {
+                fs::rename(&race_workspace, &displaced_race_workspace).unwrap();
+                std::os::unix::fs::symlink(&race_replacement, &race_workspace).unwrap();
+            },
+        );
+        fs::remove_file(&race_workspace).unwrap();
+        fs::rename(&displaced_race_workspace, &race_workspace).unwrap();
+        assert_eq!(
+            race_result.outcome,
+            ProcessOutcome::SpawnFailed,
+            "workspace replacement before child exec must fail before payload execution: {race_result:?}"
+        );
+        assert!(race_result.stdout.is_empty(), "{race_result:?}");
+        assert!(race_result.cleanup_confirmed, "{race_result:?}");
+        assert!(!race_workspace.join("raced-write.txt").exists());
+        assert_eq!(
+            fs::read_to_string(race_replacement.join("canary.txt")).unwrap(),
+            "replacement remains intact"
+        );
 
         // A captured workspace whose pathname is replaced before launch must fail closed before
         // the replacement directory can be treated as the authorized workspace.
