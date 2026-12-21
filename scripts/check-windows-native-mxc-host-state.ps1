@@ -284,6 +284,43 @@ function Save-StableWfpHostState {
     }
 }
 
+function Test-WfpBaselineRestored {
+    param(
+        [Parameter(Mandatory)][string]$ExpectedHash,
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+    )
+
+    # WFP and networking can retain short-lived policy objects after the
+    # sandbox process exits. Accept cleanup only after the complete semantic
+    # inventory matches the pre-test baseline twice consecutively. If it does
+    # not return within the bounded window, the caller captures the remaining
+    # state and applies the strict registration/reference checks below.
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $previousHash = $null
+    $attempt = 0
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $attempt++
+        $samplePath = Join-Path $stateDir "wfp-observed-baseline-wait-$attempt.xml"
+        try {
+            netsh wfp show state "file=$samplePath" | Out-Null
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $samplePath)) {
+                throw "Could not record WFP baseline-wait sample $attempt"
+            }
+            $fingerprint = Get-WfpPolicyFingerprint -Path $samplePath
+            if ($previousHash -ceq $ExpectedHash -and $fingerprint.Hash -ceq $ExpectedHash) {
+                return $true
+            }
+            $previousHash = $fingerprint.Hash
+        } finally {
+            if (Test-Path -LiteralPath $samplePath) {
+                Remove-Item -LiteralPath $samplePath -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
 function Save-WindowsHostState {
     param([Parameter(Mandatory)][ValidateSet('before', 'observed', 'after')][string]$Suffix)
 
@@ -509,15 +546,19 @@ try {
     # cleanup on a stable post-firewall inventory rather than the earlier
     # snapshot, which is retained only to identify exact firewall rule deltas.
     $stableObservedWfp = $false
+    $wfpBaselineRestoredAfterWait = $false
+    $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
+    $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
     try {
-        Save-StableWfpHostState -Suffix observed
+        $wfpBaselineRestoredAfterWait = Test-WfpBaselineRestored -ExpectedHash $beforeWfpPolicy.Trim() -TimeoutSeconds 180
+        if (!$wfpBaselineRestoredAfterWait) {
+            Save-StableWfpHostState -Suffix observed
+        }
         $stableObservedWfp = $true
     } catch {
         $failures.Add("Could not capture a stable WFP state after temporary firewall cleanup: $($_.Exception.Message)")
     }
-    $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
-    $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
-    if ($stableObservedWfp) {
+    if ($stableObservedWfp -and !$wfpBaselineRestoredAfterWait) {
         $observedWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.sha256') -Raw
         if ($beforeWfpPolicy.Trim() -ne $observedWfpPolicy.Trim()) {
             $observedCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.count') -Raw).Trim()
