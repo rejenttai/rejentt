@@ -61,6 +61,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Foundation::GetLastError;
@@ -481,6 +482,7 @@ fn spawn_input_loop(
     hpc_handle: Arc<StdMutex<Option<HPCON>>>,
     job: Arc<JobObject>,
     process: NonOwningProcessHandle,
+    termination_requested: Arc<AtomicBool>,
     log_dir: Option<PathBuf>,
 ) -> std::thread::JoinHandle<()> {
     // SAFETY: The spawn path transfers the pipe's write end to this input loop.
@@ -491,6 +493,7 @@ fn spawn_input_loop(
             let msg = match read_frame(&mut reader) {
                 Ok(Some(v)) => v,
                 Ok(None) | Err(_) => {
+                    termination_requested.store(true, Ordering::SeqCst);
                     terminate_job_or_process(&job, &process, log_dir.as_deref());
                     break;
                 }
@@ -567,6 +570,7 @@ fn spawn_input_loop(
                     }
                 }
                 Message::Terminate { .. } => {
+                    termination_requested.store(true, Ordering::SeqCst);
                     terminate_job_or_process(&job, &process, log_dir.as_deref());
                 }
                 Message::SpawnRequest { .. } => {}
@@ -681,12 +685,14 @@ pub fn main() -> Result<()> {
         None
     };
 
+    let termination_requested = Arc::new(AtomicBool::new(false));
     let _input_thread = spawn_input_loop(
         pipe_read,
         stdin_handle,
         Arc::clone(&hpc_handle),
         Arc::clone(&job),
         NonOwningProcessHandle(pi.hProcess),
+        Arc::clone(&termination_requested),
         log_dir_owned,
     );
 
@@ -720,9 +726,11 @@ pub fn main() -> Result<()> {
         false
     };
 
-    if !timed_out && child_stopped && req.terminate_descendants_on_exit {
+    let termination_requested = termination_requested.load(Ordering::SeqCst);
+    if !timed_out && child_stopped && (req.terminate_descendants_on_exit || termination_requested) {
         // A one-shot capture owns the complete process-tree lifetime. Interactive sessions
-        // keep the reference backend's normal descendant-preservation behavior.
+        // keep the reference backend's normal descendant-preservation behavior unless they
+        // were explicitly cancelled.
     } else if !timed_out && child_stopped {
         if let Err(err) = job.preserve_descendants() {
             log_note(
@@ -732,7 +740,7 @@ pub fn main() -> Result<()> {
         }
     }
 
-    let cleanup_required = timed_out || req.terminate_descendants_on_exit;
+    let cleanup_required = timed_out || req.terminate_descendants_on_exit || termination_requested;
     let process_tree_stopped = if cleanup_required {
         let job_empty = terminate_job_and_confirm_empty(&job, log_dir);
         child_stopped && job_empty

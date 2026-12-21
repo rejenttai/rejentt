@@ -92,6 +92,7 @@ pub(crate) fn start_runner_stdout_reader(
         exit_tx,
         runner_process,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
 }
 
@@ -102,6 +103,7 @@ pub(crate) fn start_runner_stdout_reader_with_cleanup(
     exit_tx: oneshot::Sender<i32>,
     runner_process: Option<std::os::windows::io::OwnedHandle>,
     cleanup_confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    termination_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let exit = loop {
@@ -163,9 +165,11 @@ pub(crate) fn start_runner_stdout_reader_with_cleanup(
         };
         let runner_stopped = runner_process
             .is_none_or(|process| crate::runner_client::stop_runner_process(&process).is_ok());
-        let process_tree_stopped =
-            exit.is_some_and(|(_, _, process_tree_stopped)| process_tree_stopped);
-        let confirmed = runner_stopped && process_tree_stopped;
+        let confirmed = runner_completion_confirmed(
+            exit,
+            runner_stopped,
+            termination_requested.load(std::sync::atomic::Ordering::Acquire),
+        );
         cleanup_confirmed.store(confirmed, std::sync::atomic::Ordering::Release);
         let exit_code = exit.map_or(
             -1,
@@ -175,6 +179,20 @@ pub(crate) fn start_runner_stdout_reader_with_cleanup(
         );
         let _ = exit_tx.send(exit_code);
     });
+}
+
+/// A normal Codex-compatible session exit may preserve detached descendants. A timeout or
+/// explicit cancellation must instead confirm that the Job Object is empty before reporting
+/// completion. In every case, the command runner itself must have stopped.
+fn runner_completion_confirmed(
+    exit: Option<(i32, bool, bool)>,
+    runner_stopped: bool,
+    termination_requested: bool,
+) -> bool {
+    runner_stopped
+        && exit.is_some_and(|(_, timed_out, process_tree_stopped)| {
+            process_tree_stopped || (!timed_out && !termination_requested)
+        })
 }
 
 pub(crate) fn make_runner_resizer(

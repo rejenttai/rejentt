@@ -5,6 +5,7 @@ use std::os::windows::io::OwnedHandle;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -56,17 +57,23 @@ async fn disconnected_control_pipe_terminates_elevated_helper_and_descendants() 
     let descendant = unsafe { OwnedHandle::from_raw_handle(descendant as _) };
     let process = helper.raw_handle().context("helper process handle")?;
 
+    let termination_requested = Arc::new(AtomicBool::new(false));
     let input_loop = spawn_input_loop(
         tempfile::tempfile()?,
         /*stdin_handle*/ None,
         Arc::new(Mutex::new(None)),
         Arc::clone(&job),
         NonOwningProcessHandle(process),
+        Arc::clone(&termination_requested),
         /*log_dir*/ None,
     );
     input_loop
         .join()
         .expect("elevated runner input loop should stop after pipe disconnect");
+    anyhow::ensure!(
+        termination_requested.load(Ordering::SeqCst),
+        "control-pipe disconnect did not mark the process tree for cleanup"
+    );
 
     let status = tokio::time::timeout(Duration::from_secs(/*secs*/ 2), helper.wait())
         .await

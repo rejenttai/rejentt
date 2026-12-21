@@ -241,9 +241,12 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
 
     let outbound_tx = start_runner_pipe_writer(pipe_write);
     let writer_handle = start_runner_stdin_writer(writer_rx, outbound_tx.clone(), tty, stdin_open);
+    let termination_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let terminator = {
         let outbound_tx = outbound_tx.clone();
+        let termination_requested = std::sync::Arc::clone(&termination_requested);
         Some(Box::new(move || {
+            termination_requested.store(true, std::sync::atomic::Ordering::Release);
             let _ = outbound_tx.send(FramedMessage {
                 version: IPC_PROTOCOL_VERSION,
                 message: Message::Terminate {
@@ -261,6 +264,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
         exit_tx,
         Some(runner_process),
         std::sync::Arc::clone(&cleanup_confirmed),
+        termination_requested,
     );
 
     let spawned = finish_driver_spawn(
