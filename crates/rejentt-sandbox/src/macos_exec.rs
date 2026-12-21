@@ -5,6 +5,7 @@
 //! temporary-directory and network selections, and the final task-scoped spawn authorization.
 
 use crate::{ExecFilesystemAccess, ExecNetworkAccess};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -87,6 +88,24 @@ pub fn build_macos_exec_arguments_with_protected_paths(
             Ok(value)
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let protected_ancestors = if filesystem == ExecFilesystemAccess::WorkspaceWrite {
+        protected_paths
+            .iter()
+            .flat_map(|path| {
+                Path::new(path)
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|ancestor| ancestor.starts_with(&workspace))
+                    .map(|ancestor| ancestor.to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
 
     let mut arguments = vec![
         OsString::from("-p"),
@@ -95,6 +114,7 @@ pub fn build_macos_exec_arguments_with_protected_paths(
             network,
             status_fd,
             protected_paths.len(),
+            protected_ancestors.len(),
         )),
         OsString::from(format!("-DWORKSPACE={workspace}")),
         OsString::from(format!("-DTEMP_DIR={temp_directory}")),
@@ -108,6 +128,11 @@ pub fn build_macos_exec_arguments_with_protected_paths(
         }
         for (index, path) in protected_paths.iter().enumerate() {
             arguments.push(OsString::from(format!("-DPROTECTED_PATH_{index}={path}")));
+        }
+        for (index, path) in protected_ancestors.iter().enumerate() {
+            arguments.push(OsString::from(format!(
+                "-DPROTECTED_ANCESTOR_{index}={path}"
+            )));
         }
     }
     arguments.extend([
@@ -151,6 +176,7 @@ fn seatbelt_profile(
     network: ExecNetworkAccess,
     status_fd: i32,
     protected_path_count: usize,
+    protected_ancestor_count: usize,
 ) -> String {
     let mut sections = vec![
         SEATBELT_BASE_POLICY.to_owned(),
@@ -204,5 +230,12 @@ fn seatbelt_profile(
         sections.push("(allow network-outbound)\n(allow network-inbound)".to_owned());
     }
     sections.push("(deny mach-lookup (xpc-service-name-prefix \"\"))".to_owned());
+    for index in 0..protected_ancestor_count {
+        // A writable ancestor can otherwise be renamed to move its protected descendant
+        // outside the path carveout. Match Codex's unlink denial for protected directories.
+        sections.push(format!(
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"PROTECTED_ANCESTOR_{index}\"))))"
+        ));
+    }
     sections.join("\n")
 }

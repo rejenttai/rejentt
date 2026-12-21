@@ -116,6 +116,43 @@ fn workspace_write_profile_excludes_captured_hardlink_aliases() {
 }
 
 #[test]
+fn workspace_write_profile_prevents_renaming_protected_ancestors() {
+    let protected = Path::new("/tmp/workspace/nested/.codex/config.toml").to_path_buf();
+    let arguments = super::build_macos_exec_arguments_with_protected_paths(
+        [OsString::from("/bin/true")],
+        Path::new("/tmp/workspace"),
+        Path::new("/var/folders/rejentt/T"),
+        ExecFilesystemAccess::WorkspaceWrite,
+        ExecNetworkAccess::Restricted,
+        9,
+        &[protected],
+    )
+    .expect("valid protected metadata path");
+    let profile = profile(&arguments);
+
+    for (index, ancestor) in ["/tmp/workspace", "/tmp/workspace/nested"]
+        .iter()
+        .enumerate()
+    {
+        let parameter = format!("-DPROTECTED_ANCESTOR_{index}={ancestor}");
+        assert!(arguments
+            .iter()
+            .any(|argument| argument == &OsString::from(&parameter)));
+        let deny = format!(
+            "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"PROTECTED_ANCESTOR_{index}\"))))"
+        );
+        let deny_position = profile.find(&deny).expect("protected ancestor deny");
+        let allow_position = profile
+            .rfind("(allow file-write*")
+            .expect("workspace write allowance");
+        assert!(
+            deny_position > allow_position,
+            "protected ancestor deny must follow broad workspace allowance"
+        );
+    }
+}
+
+#[test]
 fn invalid_paths_payloads_and_status_descriptors_are_rejected_before_launch() {
     let payload = [OsString::from("/bin/true")];
     for (workspace, status_fd) in [

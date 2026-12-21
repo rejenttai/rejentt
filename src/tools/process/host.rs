@@ -2966,8 +2966,14 @@ mod tests {
             "workspace fixture must be outside Seatbelt's writable temp root"
         );
         fs::create_dir_all(workspace_path.join(".git")).unwrap();
+        fs::create_dir_all(workspace_path.join("nested/.codex")).unwrap();
         fs::write(workspace_path.join("note.txt"), "original").unwrap();
         fs::write(workspace_path.join(".git/config"), "protected").unwrap();
+        fs::write(
+            workspace_path.join("nested/.codex/config.toml"),
+            "nested protected",
+        )
+        .unwrap();
         let outside_canary = temporary_path.join("outside-canary.txt");
         fs::write(&outside_canary, "outside remains private").unwrap();
         fs::hard_link(&outside_canary, workspace_path.join("linked-canary.txt")).unwrap();
@@ -3078,7 +3084,7 @@ mod tests {
             "/bin/sh".into(),
             vec![
                 "-c".into(),
-                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; if /bin/ln ../outside-canary.txt new-external-hardlink.txt; then exit 16; else printf 'rejentt-external-hardlink-denied\\n'; fi; test ! -e new-external-hardlink.txt; if /bin/ln .git/config new-metadata-hardlink.txt; then exit 17; else printf 'rejentt-metadata-hardlink-denied\\n'; fi; test ! -e new-metadata-hardlink.txt; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected".into(),
+                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; if /bin/ln ../outside-canary.txt new-external-hardlink.txt; then exit 16; else printf 'rejentt-external-hardlink-denied\\n'; fi; test ! -e new-external-hardlink.txt; if /bin/ln .git/config new-metadata-hardlink.txt; then exit 17; else printf 'rejentt-metadata-hardlink-denied\\n'; fi; test ! -e new-metadata-hardlink.txt; if /bin/mv nested nested-renamed 2>/dev/null; then exit 18; else printf 'rejentt-protected-ancestor-rename-denied\\n'; fi; printf sibling > nested/sibling.txt; test ! -e nested-renamed; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected && test \"$(cat nested/.codex/config.toml)\" = 'nested protected'".into(),
             ],
             workspace.path().display().to_string(),
         )
@@ -3110,6 +3116,12 @@ mod tests {
         );
         assert!(
             workspace_write
+                .stdout
+                .contains("rejentt-protected-ancestor-rename-denied"),
+            "renaming a directory above protected metadata must be denied: {workspace_write:?}"
+        );
+        assert!(
+            workspace_write
                 .stderr
                 .matches("Operation not permitted")
                 .count()
@@ -3124,6 +3136,14 @@ mod tests {
         assert_eq!(
             fs::read_to_string(workspace_path.join(".git/config")).unwrap(),
             "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("nested/.codex/config.toml")).unwrap(),
+            "nested protected"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("nested/sibling.txt")).unwrap(),
+            "sibling"
         );
         assert_eq!(
             fs::read_to_string(&outside_canary).unwrap(),
