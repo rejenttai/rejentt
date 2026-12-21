@@ -1331,6 +1331,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)] // The final-spawn hook is a deterministic native race fixture seam.
 fn run_sandboxed_exec_command_with_session_hook(
     request: &HostProcessRequest,
     workspace: &crate::tools::WorkspaceRoot,
@@ -1532,16 +1533,16 @@ fn run_sandboxed_exec_command_with_session_hook(
     // shell closes it before `exec`, so payload descendants cannot hold the host reader open.
     // Pin cwd to the captured workspace tree and check its pathname against the captured root in
     // the child immediately before exec; a replaced root never redirects the working directory.
-    // SAFETY: this callback uses only async-signal-safe fchdir, fstat, fstatat and fcntl on
-    // descriptors owned by this launch and returns OS errors without touching shared Rust state.
     let workspace_path_c = match std::ffi::CString::new(workspace_path.as_os_str().as_bytes()) {
         Ok(path) => path,
         Err(_) => return setup_failed("sandbox workspace path contains a NUL byte".into()),
     };
     let workspace_directory_fd = workspace_directory.as_raw_fd();
     let cwd_directory_fd = cwd_directory.as_raw_fd();
+    // SAFETY: the post-fork callback uses only async-signal-safe descriptor operations, writes no
+    // shared Rust state, and returns OS errors before exec if the captured path is replaced.
     unsafe {
-        command.pre_exec(move || unsafe {
+        command.pre_exec(move || {
             if libc::fchdir(cwd_directory_fd) != 0 {
                 return Err(io::Error::last_os_error());
             }
