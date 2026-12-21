@@ -1,6 +1,6 @@
 //! Task option resolution and model-source preparation.
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use super::super::config::load_windows_sandbox_defaults;
 #[cfg(any(windows, test))]
 use super::super::config::WindowsSandboxDefaults;
@@ -24,7 +24,7 @@ use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", test))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -133,12 +133,8 @@ where
     #[cfg(windows)]
     if use_config && !arguments.no_config {
         if let Some(paths) = user_settings_paths() {
-            let configured = load_windows_sandbox_defaults(&paths.model)
-                .map_err(|cause| TaskOptionError::usage(cause.to_string()))?;
-            if let Some(configured) = configured {
-                apply_windows_sandbox_defaults(&mut execution_policy, configured)
-                    .map_err(TaskOptionError::usage)?;
-            }
+            load_and_apply_windows_sandbox_defaults(&mut execution_policy, &paths.model)
+                .map_err(TaskOptionError::usage)?;
         }
     }
     if let Some(approval) = arguments.requested_approval_policy {
@@ -375,6 +371,19 @@ pub(super) fn prepare_model_source(
 }
 
 #[cfg(any(windows, test))]
+fn load_and_apply_windows_sandbox_defaults(
+    execution_policy: &mut TaskExecutionPolicy,
+    path: &Path,
+) -> Result<(), String> {
+    let Some(configured) =
+        load_windows_sandbox_defaults(path).map_err(|cause| cause.to_string())?
+    else {
+        return Ok(());
+    };
+    apply_windows_sandbox_defaults(execution_policy, configured).map_err(str::to_owned)
+}
+
+#[cfg(any(windows, test))]
 fn apply_windows_sandbox_defaults(
     execution_policy: &mut TaskExecutionPolicy,
     configured: WindowsSandboxDefaults,
@@ -513,5 +522,21 @@ mod execution_policy_tests {
             policy.validate().is_err(),
             "explicit MXC must obey its veto"
         );
+    }
+
+    #[test]
+    fn windows_user_config_loads_from_a_file_into_the_shared_policy() {
+        let directory = crate::test_support::TempDir::new();
+        let path = directory.write_file(
+            "config.toml",
+            b"[windows]\nsandbox = 'elevated'\nallow_mxc = false\n",
+        );
+        let mut policy = TaskExecutionPolicy::default();
+
+        load_and_apply_windows_sandbox_defaults(&mut policy, &path)
+            .expect("parse and apply per-user Windows defaults");
+
+        assert_eq!(policy.windows_sandbox, WindowsSandboxMode::Elevated);
+        assert!(!policy.windows_mxc_allowed);
     }
 }
