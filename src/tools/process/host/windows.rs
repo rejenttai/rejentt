@@ -2075,7 +2075,7 @@ mod tests {
             TaskExecutionPolicy,
         };
         use base64::Engine as _;
-        use std::net::{TcpListener, TcpStream};
+        use std::net::{TcpListener, TcpStream, UdpSocket};
         use std::ops::ControlFlow;
 
         if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
@@ -2163,7 +2163,7 @@ mod tests {
             std::fs::create_dir_all(&codex_home).map_err(|error| error.to_string())?;
             std::fs::write(
                 &codex_home.join("config.toml"),
-                "[windows]\nallow_mxc = true\nsandbox = \"mxc\"\n",
+                "[windows]\nallow_mxc = true\nsandbox = \"mxc\"\n\n[permissions.mxc-network-enabled]\nextends = \":workspace\"\n\n[permissions.mxc-network-enabled.network]\nenabled = true\n",
             )
             .map_err(|error| error.to_string())?;
             std::fs::write(workspace_path.join("readable.txt"), b"readable")
@@ -2404,6 +2404,21 @@ mod tests {
                 .map_err(|error| format!("host loopback listener failed: {error}"))?;
             drop(host_connection);
             drop(host_accepted);
+            let host_udp = UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+            host_udp
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .map_err(|error| error.to_string())?;
+            let host_udp_address = host_udp.local_addr().map_err(|error| error.to_string())?;
+            host_udp
+                .send_to(b"host-udp-control", host_udp_address)
+                .map_err(|error| format!("host UDP loopback control send failed: {error}"))?;
+            let mut host_udp_control = [0_u8; 32];
+            let (host_udp_length, _) = host_udp
+                .recv_from(&mut host_udp_control)
+                .map_err(|error| format!("host UDP loopback control receive failed: {error}"))?;
+            if &host_udp_control[..host_udp_length] != b"host-udp-control" {
+                return Err("host UDP loopback control returned unexpected bytes".to_owned());
+            }
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
@@ -2433,6 +2448,108 @@ mod tests {
                     ));
                 }
                 println!("Pinned Codex and Rejentt both denied host-loopback network access on this Windows host.");
+            } else {
+                let _ = finish_loopback_listener(stop_listener, listener_thread)?;
+            }
+
+            let start_udp_listener = || -> Result<(u16, std::thread::JoinHandle<bool>), String> {
+                let socket = UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|error| error.to_string())?;
+                let port = socket
+                    .local_addr()
+                    .map_err(|error| error.to_string())?
+                    .port();
+                let thread = std::thread::spawn(move || {
+                    let mut request = [0_u8; 128];
+                    match socket.recv_from(&mut request) {
+                        Ok((length, peer)) if &request[..length] == b"rejentt-native-udp-probe" => {
+                            socket.send_to(b"ack", peer).is_ok()
+                        }
+                        _ => false,
+                    }
+                });
+                Ok((port, thread))
+            };
+            let udp_probe_script = |port: u16| {
+                format!(
+                    "$client=New-Object Net.Sockets.UdpClient; $client.Client.ReceiveTimeout=2000; $peer=New-Object Net.IPEndPoint([Net.IPAddress]::Any,0); try {{$bytes=[Text.Encoding]::UTF8.GetBytes('rejentt-native-udp-probe'); [void]$client.Send($bytes,$bytes.Length,'127.0.0.1',{port}); $reply=$client.Receive([ref]$peer); if ([Text.Encoding]::UTF8.GetString($reply) -ne 'ack') {{ exit 2 }}; exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
+                )
+            };
+
+            if let Some(codex) = &codex_reference {
+                let (port, listener_thread) = start_udp_listener()?;
+                let codex_udp = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    ":workspace",
+                    &workspace_path,
+                    &[
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &udp_probe_script(port),
+                    ],
+                )?;
+                let reached_host = listener_thread
+                    .join()
+                    .map_err(|_| "Codex UDP listener panicked".to_owned())?;
+                if codex_udp.status.code() != Some(1) || reached_host {
+                    return Err(format!(
+                        "pinned Codex restricted UDP effect was not denied: {codex_udp:?}, reached_host={reached_host}"
+                    ));
+                }
+
+                let (port, listener_thread) = start_udp_listener()?;
+                let codex_udp_enabled = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    "mxc-network-enabled",
+                    &workspace_path,
+                    &[
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &udp_probe_script(port),
+                    ],
+                )?;
+                let reached_host = listener_thread
+                    .join()
+                    .map_err(|_| "Codex UDP listener panicked".to_owned())?;
+                if !codex_udp_enabled.status.success() || !reached_host {
+                    return Err(format!(
+                        "pinned Codex enabled UDP effect failed: {codex_udp_enabled:?}, reached_host={reached_host}"
+                    ));
+                }
+            }
+
+            let (port, stop_listener, listener_thread) = start_loopback_listener()?;
+            let probe_script = format!(
+                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
+            );
+            if let Some(codex) = &codex_reference {
+                let codex_enabled_network = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    "mxc-network-enabled",
+                    &workspace_path,
+                    &[
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &probe_script,
+                    ],
+                )?;
+                let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
+                if !codex_enabled_network.status.success() || !accepted {
+                    return Err(format!(
+                        "pinned Codex enabled TCP loopback effect failed: {codex_enabled_network:?}, accepted={accepted}"
+                    ));
+                }
             } else {
                 let _ = finish_loopback_listener(stop_listener, listener_thread)?;
             }
@@ -2474,6 +2591,39 @@ mod tests {
                 ));
             }
 
+            let (port, listener_thread) = start_udp_listener()?;
+            let restricted_udp_request = HostProcessRequest::new(
+                "powershell.exe".into(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    udp_probe_script(port),
+                ],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let restricted_udp = run_sandboxed_exec_command_observed(
+                &restricted_udp_request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    network: NetworkPolicy::Restricted,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            let reached_host = listener_thread
+                .join()
+                .map_err(|_| "Rejentt UDP listener panicked".to_owned())?;
+            if restricted_udp.outcome != ProcessOutcome::Exited(1) || reached_host {
+                return Err(format!(
+                    "restricted Windows UDP effect was not denied: {restricted_udp:?}, reached_host={reached_host}"
+                ));
+            }
+
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
                 "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
@@ -2506,6 +2656,42 @@ mod tests {
                 return Err(format!(
                     "enabled Windows network effect was not allowed: {enabled:?}, accepted={accepted}"
                 ));
+            }
+
+            let (port, listener_thread) = start_udp_listener()?;
+            let enabled_udp_request = HostProcessRequest::new(
+                "powershell.exe".into(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    udp_probe_script(port),
+                ],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let enabled_udp = run_sandboxed_exec_command_observed(
+                &enabled_udp_request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    network: NetworkPolicy::Enabled,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            let reached_host = listener_thread
+                .join()
+                .map_err(|_| "Rejentt UDP listener panicked".to_owned())?;
+            if enabled_udp.outcome != ProcessOutcome::Exited(0) || !reached_host {
+                return Err(format!(
+                    "enabled Windows UDP effect failed: {enabled_udp:?}, reached_host={reached_host}"
+                ));
+            }
+            if codex_reference.is_some() {
+                println!("Pinned Codex and Rejentt matched restricted and enabled Windows UDP loopback effects.");
             }
 
             let pwsh = std::env::var_os("ProgramFiles")
