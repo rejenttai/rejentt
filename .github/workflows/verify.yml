@@ -534,11 +534,14 @@ jobs:
           components: rustfmt, clippy
       - name: Install x64 Rust target for native Windows 11 emulation
         run: rustup target add x86_64-pc-windows-msvc
-      - name: Build the integrated x64 native MXC fixture
+      - name: Build the CLI MXC wrapper and integrated x64 native fixture
         timeout-minutes: 100
-        run: >-
-          cargo test --locked --target x86_64-pc-windows-msvc --lib
-          --no-run
+        shell: pwsh
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc --bin rejentt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc --lib --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build the pinned Codex Windows reference for full qualification
         if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 120
@@ -549,9 +552,14 @@ jobs:
           CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
+          $rustupHome = (rustup show home).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$rustupHome) { throw 'Could not resolve the installed Rust toolchain home.' }
+          $env:RUSTUP_HOME = $rustupHome
           $cargoHome = Join-Path $env:RUNNER_TEMP 'c'
           New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
           $env:CARGO_HOME = $cargoHome
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $reference = Join-Path $env:RUNNER_TEMP 'codex-native-reference'
           $target = Join-Path $env:RUNNER_TEMP 'codex-native-target'
           git init $reference

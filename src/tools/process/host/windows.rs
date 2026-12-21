@@ -314,12 +314,56 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                     .into_iter()
                     .map(|path| path.into_path_buf())
                     .collect(),
-                tty,
             };
+            let launcher = match rejentt_windows_mxc_sandbox::create_launcher_invocation(mxc_spec) {
+                Ok(launcher) => launcher,
+                Err(error) => {
+                    return windows_sandbox_empty_result(
+                        ProcessOutcome::SandboxSetupFailed,
+                        output_limit,
+                        started,
+                        Some(format!("prepare native MXC wrapper: {error:#}")),
+                        true,
+                    )
+                }
+            };
+            let program = launcher.program.clone();
+            let args = launcher.args.clone();
+            let command_cwd = launcher.command_cwd.clone();
+            let environment = launcher.environment.clone();
+            let mut command = std::process::Command::new(&program);
+            command
+                .args(&args)
+                .current_dir(&command_cwd)
+                .env_clear()
+                .envs(&environment);
             (
-                std::process::Command::new("rejentt-windows-mxc-native-sandbox-session"),
+                command,
                 Box::new(move |_command| {
-                    let future = async move { rejentt_windows_mxc_sandbox::spawn(mxc_spec) };
+                    let future = async move {
+                        if tty {
+                            rejentt_pty::spawn_pty_process(
+                                &program,
+                                &args,
+                                &command_cwd,
+                                &environment,
+                                &None,
+                                rejentt_pty::TerminalSize::default(),
+                                rejentt_pty::ChildFds::Inherited(&[]),
+                            )
+                            .await
+                        } else {
+                            rejentt_pty::spawn_pipe_process(
+                                &program,
+                                &args,
+                                &command_cwd,
+                                &environment,
+                                &None,
+                                &[],
+                            )
+                            .await
+                        }
+                    };
                     run_windows_spawn_future(future).map_err(|error| {
                         io::Error::other(format!("start native MXC sandbox session: {error:#}"))
                     })
@@ -414,7 +458,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         cleanup
             .as_ref()
-            .is_some_and(|state| state.load(Ordering::Acquire))
+            .is_none_or(|state| state.load(Ordering::Acquire))
             && caller_cleanup.as_ref().is_none_or(|confirm| confirm())
     });
     let process_id = match session.registry.insert(

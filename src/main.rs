@@ -1,6 +1,13 @@
 use std::io::{self, IsTerminal};
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|argument| {
+        argument.as_os_str()
+            == std::ffi::OsStr::new(rejentt_windows_mxc_sandbox::REJENTT_WINDOWS_MXC_ARG1)
+    }) {
+        rejentt_windows_mxc_sandbox::run_main();
+    }
     if std::env::args_os().len() == 1
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()

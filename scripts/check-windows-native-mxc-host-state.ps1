@@ -8,24 +8,58 @@ $ErrorActionPreference = 'Stop'
 $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
 $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
 
+function Get-WfpNodeCanonical {
+    param([Parameter(Mandatory)][System.Xml.XmlNode]$Node)
+
+    if ($Node.LocalName -ieq 'filterId' -or $Node.LocalName -ieq 'runtimeId') { return '' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    if ($null -ne $Node.Attributes) {
+        foreach ($attribute in $Node.Attributes) {
+            if ($attribute.LocalName -ieq 'filterId' -or $attribute.LocalName -ieq 'runtimeId') { continue }
+            [void]$parts.Add("@$($attribute.LocalName)=$($attribute.Value.Trim())")
+        }
+    }
+    foreach ($child in $Node.ChildNodes) {
+        if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+            $value = Get-WfpNodeCanonical -Node $child
+            if ($value) { [void]$parts.Add($value) }
+        } elseif ($child.NodeType -eq [System.Xml.XmlNodeType]::Text -or $child.NodeType -eq [System.Xml.XmlNodeType]::CDATA) {
+            $value = $child.Value.Trim()
+            if ($value) { [void]$parts.Add("#text=$value") }
+        }
+    }
+    $parts.Sort([System.StringComparer]::Ordinal)
+    return "$($Node.LocalName){$($parts.ToArray() -join ';')}"
+}
+
 function Get-WfpPolicyFingerprint {
     param([Parameter(Mandatory)][string]$Path)
 
-    $raw = Get-Content -LiteralPath $Path -Raw
-    if ($raw -notmatch '<\s*(providers|filters)\b') {
-        throw 'WFP policy inventory did not contain provider or filter objects'
+    $document = [System.Xml.XmlDocument]::new()
+    $document.PreserveWhitespace = $false
+    $document.Load($Path)
+    $records = [System.Collections.Generic.List[string]]::new()
+    foreach ($category in @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')) {
+        foreach ($group in @($document.SelectNodes('//*') | Where-Object { $_.LocalName -ieq $category })) {
+            foreach ($item in $group.ChildNodes) {
+                if ($item.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+                    $canonical = Get-WfpNodeCanonical -Node $item
+                    if ($canonical) { [void]$records.Add($canonical) }
+                }
+            }
+        }
     }
-    # netsh assigns fresh filter IDs whenever it renders the same host state.
-    # Keep every other byte in the WFP inventory so changed providers, rules,
-    # callouts, contexts, layers, conditions, and actions still change the hash.
-    $canonical = [System.Text.RegularExpressions.Regex]::Replace(
-        $raw,
-        '(?is)<(filterId|runtimeId)\b[^>]*>.*?</\1\s*>',
-        ''
-    ) -replace "`r`n?", "`n"
+    if ($records.Count -eq 0) {
+        throw 'WFP policy inventory contained no provider, layer, callout, context, or filter objects'
+    }
+    $records.Sort([System.StringComparer]::Ordinal)
+    $canonical = $records.ToArray() -join "`n"
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
-        return [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)))
+        return [PSCustomObject]@{
+            Hash = [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)))
+            ObjectCount = $records.Count
+        }
     } finally {
         $sha256.Dispose()
     }
@@ -56,7 +90,8 @@ function Save-WindowsHostState {
         throw "Could not record $Suffix WFP state"
     }
     $fingerprint = Get-WfpPolicyFingerprint -Path $wfpPath
-    Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.sha256") -Value $fingerprint -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.sha256") -Value $fingerprint.Hash -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.count") -Value $fingerprint.ObjectCount -Encoding ascii
 }
 
 if ($Action -eq 'Capture') {
@@ -90,7 +125,9 @@ try {
     $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
     $afterWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.sha256') -Raw
     if ($beforeWfpPolicy.Trim() -ne $afterWfpPolicy.Trim()) {
-        $failures.Add('WFP provider/filter policy inventory changed during native MXC verification')
+        $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
+        $afterCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.count') -Raw).Trim()
+        $failures.Add("WFP provider/filter policy inventory changed during native MXC verification (object count $beforeCount/$afterCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($afterWfpPolicy.Trim().Substring(0,12)))")
     }
 } catch {
     $failures.Add("Could not verify Windows host security state: $($_.Exception.Message)")

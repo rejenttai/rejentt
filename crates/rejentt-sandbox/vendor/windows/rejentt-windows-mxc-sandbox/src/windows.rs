@@ -45,43 +45,28 @@ pub(super) fn log_launch(event: impl std::fmt::Display) {
 
 /// Build the SDK request from host-owned, already authorized launch state.
 pub(super) fn prepare_request(
-    spec: crate::MxcSandboxSpec,
+    command: crate::MxcCommand,
+    environment: std::collections::HashMap<String, String>,
 ) -> Result<mxc_sdk::v1::ContainerRequest> {
     log_launch("phase=prepare_request");
     let preparing = Instant::now();
-    ensure!(
-        crate::is_available(),
-        "native MXC is unavailable on this Windows build"
-    );
-    for required in ["SYSTEMDRIVE", "LOCALAPPDATA", "SYSTEMROOT"] {
+    for required in ["SYSTEMDRIVE", "LOCALAPPDATA"] {
         ensure!(
-            spec.environment
+            environment
                 .iter()
-                .any(|(key, value)| key.eq_ignore_ascii_case(required) && !value.is_empty()),
+                .any(|(key, value)| { key.eq_ignore_ascii_case(required) && !value.is_empty() }),
             "native MXC requires a nonempty host {required} environment value"
         );
     }
-    let env = spec
-        .environment
+    let env = environment
         .into_iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>();
-    let command = crate::MxcCommand {
-        permissions: spec.permission_profile,
-        sandbox_policy_cwd: spec.sandbox_policy_cwd,
-        workspace_roots: spec.workspace_roots,
-        command: spec.command,
-        deny_read_paths: spec.deny_read_paths,
-    };
-    let volume_roots = volume_roots(&command.sandbox_policy_cwd, &spec.command_cwd)?;
+    let command_cwd = std::env::current_dir()?;
+    let volume_roots = volume_roots(&command.sandbox_policy_cwd, &command_cwd)?;
     let platform_roots = platform_read_roots()?;
-    let request = crate::policy::build_request(
-        &command,
-        &spec.command_cwd,
-        env,
-        &volume_roots,
-        &platform_roots,
-    )?;
+    let request =
+        crate::policy::build_request(&command, &command_cwd, env, &volume_roots, &platform_roots)?;
     log_launch(format_args!(
         "phase=request_ready prep_ms={}",
         preparing.elapsed().as_millis()
