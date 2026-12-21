@@ -2505,9 +2505,19 @@ mod tests {
                 ));
             }
 
+            let pwsh = std::env::var_os("ProgramFiles")
+                .map(std::path::PathBuf::from)
+                .map(|program_files| program_files.join("PowerShell\\7\\pwsh.exe"))
+                .filter(|path| path.is_file())
+                .ok_or_else(|| "Codex-parity process checks require PowerShell 7".to_owned())?;
             let timeout_request = HostProcessRequest::new(
-                "cmd.exe".into(),
-                vec!["/d".into(), "/c".into(), "ping -n 60 127.0.0.1 >NUL".into()],
+                pwsh.display().to_string(),
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Seconds 60".into(),
+                ],
                 workspace_path.display().to_string(),
             )
             .map_err(str::to_owned)?
@@ -2532,11 +2542,6 @@ mod tests {
             let descendant_survived = workspace_path.join("descendant-survived");
             let quote_powershell =
                 |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
-            let pwsh = std::env::var_os("ProgramFiles")
-                .map(std::path::PathBuf::from)
-                .map(|program_files| program_files.join("PowerShell\\7\\pwsh.exe"))
-                .filter(|path| path.is_file())
-                .ok_or_else(|| "Codex-parity cancellation requires PowerShell 7".to_owned())?;
             let descendant_script = format!(
                 "Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 1; Set-Content -LiteralPath '{}' -Value survived",
                 quote_powershell(&descendant_ready),
