@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Keep each packaged channel's service and pipe separate while accounts remain shared.
 //! An unpackaged client may use a routing hint; service admission still verifies OS identity.
 

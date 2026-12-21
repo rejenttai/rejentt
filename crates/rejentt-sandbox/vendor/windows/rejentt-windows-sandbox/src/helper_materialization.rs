@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Resolve sandbox helpers and materialize legacy executables with inherited sandbox ACLs.
 //! An explicit registered-runtime request never falls through to copying or PATH lookup;
 //! the service and startup handshake independently verify the installed image.

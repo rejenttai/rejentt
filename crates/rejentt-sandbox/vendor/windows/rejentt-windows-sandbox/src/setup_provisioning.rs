@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Privileged sandbox setup shared by the setup helper and the service's ProvisionOnly path.
 //! Full and read-ACL setup remain helper entrypoints; only they may launch a read-ACL child.
 //! Command-line account provisioning cannot enter the service's admitted Core path.

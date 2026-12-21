@@ -1,3 +1,4 @@
+# Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 # sandbox_smoketests.py
 # Run a suite of smoke tests against the Windows sandbox via the Codex CLI
 # Requires: Python 3.8+ on Windows. No pip requirements.

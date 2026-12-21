@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 use crate::acl::revoke_ace;
 use crate::deny_read_acl::apply_deny_read_acls;
 use crate::deny_read_acl::lexical_path_key;

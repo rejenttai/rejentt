@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Exercises account preparation with real marker files and DPAPI credentials.
 //! Setup and account lookup callbacks isolate machine state. This does not exercise
 //! the public wrapper, native account queries, payload serialization, singleflight,

@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Prepare local policy paths in the sandbox's trusted system-alias namespace.
 //! Normalize grants and restrictions once per operation without resolving mutable symlinks.
 //! Check native macOS ASCII aliases before approving protected metadata writes.

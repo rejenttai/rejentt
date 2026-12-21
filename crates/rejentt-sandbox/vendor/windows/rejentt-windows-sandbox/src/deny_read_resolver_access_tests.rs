@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 use super::resolve_windows_deny_read_paths;
 use pretty_assertions::assert_eq;
 use rejentt_absolute_path::AbsolutePathBuf;

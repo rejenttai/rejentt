@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Adapted from OpenAI Codex at commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0).
 //! Rejentt adds the product launch gate, bounded capture, and explicit cleanup evidence.
 

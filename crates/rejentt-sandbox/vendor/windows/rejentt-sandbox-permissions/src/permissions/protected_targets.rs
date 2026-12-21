@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Protects metadata targets across writable roots and the path entries used to resolve denials.
 
 use super::FileSystemPolicyProjection;

@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Persists the authenticated sandbox owner across service restarts and package updates.
 //! The shared store keeps the service's existing key, bounded REG_SZ format, and semantics.
 

@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 use super::windows_common::finish_driver_spawn;
 use super::windows_common::make_runner_resizer;
 use super::windows_common::start_runner_pipe_writer;

@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Adapts authenticated service provisioning to the existing setup transaction.
 //! The caller owns admission, directory pins, and the setup mutex.
 

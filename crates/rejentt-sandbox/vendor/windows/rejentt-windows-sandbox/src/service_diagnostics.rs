@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Best-effort, numeric service-stop evidence. Core exports it only when SCM says stopped.
 //! Missing/older records stay unknown; no event-log text or user data is collected.
 

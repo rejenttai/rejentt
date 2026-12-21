@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Issues a salt followed by shuffled decimal IDs from `000`–`999`, then `001000`–`999999`.
 //! Each pool uses a four-round Feistel permutation with BLAKE3 and cycle-walking.
 //! The seed can be varied across sessions to change the order in which IDs are issued.

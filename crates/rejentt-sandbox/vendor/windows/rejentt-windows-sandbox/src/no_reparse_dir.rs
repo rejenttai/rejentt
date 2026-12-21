@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Opens local directories without traversing reparse points. Callers choose
 //! access, sharing, and creation behavior and retain handles for their operation.
 //! Handle-relative guard files keep pinned directories from becoming reparses.

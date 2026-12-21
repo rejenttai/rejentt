@@ -1,3 +1,4 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 //! Select the requested runtime without inferring authority from directory or manifest text.
 //! Registered runners still require OS package identity and the exact staged runner image.
 
