@@ -146,6 +146,7 @@ function Get-WfpPolicyFingerprint {
         }
         $providerKeyNode = $item.SelectSingleNode(".//*[local-name()='providerKey']")
         $subLayerKeyNode = $item.SelectSingleNode(".//*[local-name()='subLayerKey']")
+        $providerContextKeyNode = $item.SelectSingleNode(".//*[local-name()='providerContextKey']")
         [void]$identities.Add([PSCustomObject]@{
             Category = $category
             Owner = $owner
@@ -153,6 +154,7 @@ function Get-WfpPolicyFingerprint {
             Key = if ($null -eq $keyNode) { '' } else { $keyNode.InnerText.Trim() }
             ProviderKey = if ($null -eq $providerKeyNode) { '' } else { $providerKeyNode.InnerText.Trim() }
             SubLayerKey = if ($null -eq $subLayerKeyNode) { '' } else { $subLayerKeyNode.InnerText.Trim() }
+            ProviderContextKey = if ($null -eq $providerContextKeyNode) { '' } else { $providerContextKeyNode.InnerText.Trim() }
         })
     }
     $records = [System.Collections.Generic.List[string]]::new()
@@ -270,13 +272,95 @@ function ConvertTo-WfpGuidText {
     catch { return '' }
 }
 
+function Restore-NewTestFirewallRules {
+    param(
+        [Parameter(Mandatory)][string]$BeforePath,
+        [Parameter(Mandatory)][string]$ObservedPath
+    )
+
+    if ($env:GITHUB_ACTIONS -cne 'true' -or !$env:RUNNER_TEMP) {
+        throw 'Refusing firewall-rule cleanup outside an isolated GitHub Actions runner.'
+    }
+    $testRuleNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in @(
+        'rejentt_sandbox_offline_block_outbound',
+        'rejentt_sandbox_offline_block_inbound',
+        'rejentt_sandbox_offline_block_loopback_tcp',
+        'rejentt_sandbox_offline_block_loopback_udp',
+        'rejentt_sandbox_offline_allow_loopback_proxy'
+    )) { [void]$testRuleNames.Add($name) }
+
+    $beforeRules = @(Get-Content -LiteralPath $BeforePath -Raw | ConvertFrom-Json)
+    $observedRules = @(Get-Content -LiteralPath $ObservedPath -Raw | ConvertFrom-Json)
+    $beforeByName = @{}
+    $observedByName = @{}
+    foreach ($rule in $beforeRules) {
+        $name = [string]$rule.Name
+        if (!$beforeByName.ContainsKey($name)) { $beforeByName[$name] = [System.Collections.Generic.List[string]]::new() }
+        $record = [ordered]@{
+            Name = $rule.Name
+            Enabled = $rule.Enabled
+            Direction = $rule.Direction
+            Action = $rule.Action
+            Profile = $rule.Profile
+            PolicyStoreSourceType = $rule.PolicyStoreSourceType
+            PolicyStoreSource = $rule.PolicyStoreSource
+        }
+        [void]$beforeByName[$name].Add(($record | ConvertTo-Json -Compress))
+    }
+    foreach ($rule in $observedRules) {
+        $name = [string]$rule.Name
+        if (!$observedByName.ContainsKey($name)) { $observedByName[$name] = [System.Collections.Generic.List[string]]::new() }
+        $record = [ordered]@{
+            Name = $rule.Name
+            Enabled = $rule.Enabled
+            Direction = $rule.Direction
+            Action = $rule.Action
+            Profile = $rule.Profile
+            PolicyStoreSourceType = $rule.PolicyStoreSourceType
+            PolicyStoreSource = $rule.PolicyStoreSource
+        }
+        [void]$observedByName[$name].Add(($record | ConvertTo-Json -Compress))
+    }
+    $allNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $beforeByName.Keys) { [void]$allNames.Add($name) }
+    foreach ($name in $observedByName.Keys) { [void]$allNames.Add($name) }
+    $addedTestRuleNames = [System.Collections.Generic.List[string]]::new()
+    $unknownAddedRuleCount = 0
+    $removedRuleCount = 0
+    $modifiedRuleCount = 0
+    foreach ($name in $allNames) {
+        $beforeRecords = if ($beforeByName.ContainsKey($name)) { @($beforeByName[$name] | Sort-Object) -join "`n" } else { '' }
+        $observedRecords = if ($observedByName.ContainsKey($name)) { @($observedByName[$name] | Sort-Object) -join "`n" } else { '' }
+        if (!$beforeRecords -and $observedRecords) {
+            if ($testRuleNames.Contains($name)) {
+                [void]$addedTestRuleNames.Add($name)
+            } else {
+                $unknownAddedRuleCount++
+            }
+        } elseif ($beforeRecords -and !$observedRecords) {
+            $removedRuleCount++
+        } elseif ($beforeRecords -cne $observedRecords) {
+            $modifiedRuleCount++
+        }
+    }
+    if ($unknownAddedRuleCount -or $removedRuleCount -or $modifiedRuleCount) {
+        throw "Firewall state contained $unknownAddedRuleCount added rules outside the native fixture's exact rule names, $removedRuleCount removed rules, and $modifiedRuleCount modified existing rules."
+    }
+    if ($addedTestRuleNames.Count) {
+        Remove-NetFirewallRule -Name $addedTestRuleNames.ToArray() -ErrorAction Stop
+    }
+    return $addedTestRuleNames.Count
+}
+
 function Remove-WfpRegistrations {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$ProviderKeys,
-        [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$SubLayerKeys
+        [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$SubLayerKeys,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$ProviderContextKeys
     )
 
-    if ($ProviderKeys.Count -eq 0 -and $SubLayerKeys.Count -eq 0) { return }
+    if ($ProviderKeys.Count -eq 0 -and $SubLayerKeys.Count -eq 0 -and $ProviderContextKeys.Count -eq 0) { return }
     if ($env:GITHUB_ACTIONS -cne 'true' -or !$env:RUNNER_TEMP) {
         throw 'Refusing WFP cleanup outside an isolated GitHub Actions runner.'
     }
@@ -296,6 +380,7 @@ public static class RejenttWfpCleanup
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmTransactionCommit0(IntPtr engineHandle);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmTransactionAbort0(IntPtr engineHandle);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engineHandle, ref Guid key);
+    [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmProviderContextDeleteByKey0(IntPtr engineHandle, ref Guid key);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmProviderDeleteByKey0(IntPtr engineHandle, ref Guid key);
 
     private static void EnsureSuccess(uint result, string operation)
@@ -303,7 +388,7 @@ public static class RejenttWfpCleanup
         if (result != 0) throw new InvalidOperationException(operation + " returned 0x" + result.ToString("X8"));
     }
 
-    public static void Remove(Guid[] subLayerKeys, Guid[] providerKeys)
+    public static void Remove(Guid[] subLayerKeys, Guid[] providerContextKeys, Guid[] providerKeys)
     {
         IntPtr engine;
         EnsureSuccess(FwpmEngineOpen0(null, 0xffffffffu, IntPtr.Zero, IntPtr.Zero, out engine), "FwpmEngineOpen0");
@@ -318,6 +403,12 @@ public static class RejenttWfpCleanup
                 var deleteKey = key;
                 var result = FwpmSubLayerDeleteByKey0(engine, ref deleteKey);
                 if (result != 0 && result != 0x80320007u) EnsureSuccess(result, "FwpmSubLayerDeleteByKey0");
+            }
+            foreach (var key in providerContextKeys)
+            {
+                var deleteKey = key;
+                var result = FwpmProviderContextDeleteByKey0(engine, ref deleteKey);
+                if (result != 0 && result != 0x80320006u) EnsureSuccess(result, "FwpmProviderContextDeleteByKey0");
             }
             foreach (var key in providerKeys)
             {
@@ -337,7 +428,7 @@ public static class RejenttWfpCleanup
 }
 '@
     }
-    [RejenttWfpCleanup]::Remove($SubLayerKeys, $ProviderKeys)
+    [RejenttWfpCleanup]::Remove($SubLayerKeys, $ProviderContextKeys, $ProviderKeys)
 }
 
 if ($Action -eq 'Capture') {
@@ -364,6 +455,14 @@ try {
         $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
     }
     Save-WindowsHostState -Suffix observed
+    try {
+        $removedFirewallRules = Restore-NewTestFirewallRules -BeforePath (Join-Path $stateDir 'firewall-rules-before.json') -ObservedPath (Join-Path $stateDir 'firewall-rules-observed.json')
+        if ($removedFirewallRules) {
+            "Removed $removedFirewallRules newly-added, exact-name native sandbox firewall rules from the temporary runner." >> $env:GITHUB_STEP_SUMMARY
+        }
+    } catch {
+        $failures.Add("Could not safely restore Windows firewall rules after native MXC verification: $($_.Exception.Message)")
+    }
     $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
     $observedWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.sha256') -Raw
     $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
@@ -417,34 +516,38 @@ try {
             if ($identityDeltas[$_] -ne 0) { "$_ count=$($identityDeltas[$_])" }
         } | Where-Object { $_ })
         $unsafeChanges = [System.Collections.Generic.List[string]]::new()
-        $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers') })
+        $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts') })
         if ($unexpectedCategories.Count) {
             $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
         }
-        $removedRegistrations = @($removedIdentities | Where-Object { $_.Category -in @('providers', 'sublayers') })
+        $removedRegistrations = @($removedIdentities | Where-Object { $_.Category -in @('providers', 'sublayers', 'providerContexts') })
         if ($removedRegistrations.Count) {
-            $unsafeChanges.Add("$($removedRegistrations.Count) provider/sublayer registrations were removed during the test")
+            $unsafeChanges.Add("$($removedRegistrations.Count) provider, sublayer, or context registrations were removed during the test")
         }
         $addedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $addedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $addedProviderContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $invalidKeyCount = 0
         foreach ($identity in $addedIdentities) {
-            if ($identity.Category -ceq 'providers' -or $identity.Category -ceq 'sublayers') {
+            if ($identity.Category -in @('providers', 'sublayers', 'providerContexts')) {
                 $key = ConvertTo-WfpGuidText $identity.Key
                 if (!$key) {
                     $invalidKeyCount++
                 } elseif ($identity.Category -ceq 'providers') {
                     [void]$addedProviderKeys.Add($key)
-                } else {
+                } elseif ($identity.Category -ceq 'sublayers') {
                     [void]$addedSubLayerKeys.Add($key)
+                } else {
+                    [void]$addedProviderContextKeys.Add($key)
                 }
             }
         }
-        if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count)) {
-            $unsafeChanges.Add('new provider/sublayer identities were incomplete')
+        if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count -and !$addedProviderContextKeys.Count)) {
+            $unsafeChanges.Add('new provider, sublayer, or context identities were incomplete')
         }
         $providerReferences = @($observedIdentities | Where-Object {
             $_.Category -notin @('providers', 'sublayers') -and
+            !($_.Category -ceq 'providerContexts' -and $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
             (ConvertTo-WfpGuidText $_.ProviderKey) -and
             $addedProviderKeys.Contains((ConvertTo-WfpGuidText $_.ProviderKey))
         })
@@ -459,16 +562,25 @@ try {
         if ($subLayerReferences.Count) {
             $unsafeChanges.Add("$($subLayerReferences.Count) filters reference newly added sublayers")
         }
+        $providerContextReferences = @($observedIdentities | Where-Object {
+            $_.Category -ceq 'filters' -and
+            (ConvertTo-WfpGuidText $_.ProviderContextKey) -and
+            $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.ProviderContextKey))
+        })
+        if ($providerContextReferences.Count) {
+            $unsafeChanges.Add("$($providerContextReferences.Count) filters reference newly added provider contexts")
+        }
         if ($unsafeChanges.Count) {
             $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); cleanup refused: $($unsafeChanges -join ', '))")
         } else {
             $providerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providers' } | ForEach-Object { [Guid]::Parse($_.Key) })
             $subLayerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'sublayers' } | ForEach-Object { [Guid]::Parse($_.Key) })
+            $providerContextKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providerContexts' } | ForEach-Object { [Guid]::Parse($_.Key) })
             try {
-                Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys
-                "Removed $($providerKeys.Count) newly-added, unreferenced WFP provider registrations and $($subLayerKeys.Count) sublayer registrations on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
+                Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys -ProviderContextKeys $providerContextKeys
+                "Removed $($providerKeys.Count) newly-added, unreferenced WFP providers, $($subLayerKeys.Count) sublayers, and $($providerContextKeys.Count) provider contexts on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
             } catch {
-                $failures.Add("Could not remove newly added unreferenced WFP provider/sublayer registrations: $($_.Exception.Message)")
+                $failures.Add("Could not remove newly added unreferenced WFP provider/sublayer/context registrations: $($_.Exception.Message)")
             }
         }
     }
