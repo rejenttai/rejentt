@@ -558,8 +558,6 @@ jobs:
           $cargoHome = Join-Path $env:RUNNER_TEMP 'c'
           New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
           $env:CARGO_HOME = $cargoHome
-          rustup target add x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $reference = Join-Path $env:RUNNER_TEMP 'codex-native-reference'
           $target = Join-Path $env:RUNNER_TEMP 'codex-native-target'
           git init $reference
@@ -571,8 +569,12 @@ jobs:
           if ((git -C $reference rev-parse HEAD).Trim() -ne $env:CODEX_REFERENCE_COMMIT) {
             throw 'Pinned Codex source checkout does not match the requested commit.'
           }
-          $env:CARGO_TARGET_DIR = $target
           Set-Location (Join-Path $reference 'codex-rs')
+          # Install the Windows target for Codex's pinned 1.99.1 toolchain,
+          # rather than the toolchain selected in the Rejentt checkout.
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CARGO_TARGET_DIR = $target
           cargo build --locked --target x86_64-pc-windows-msvc -p codex-cli --bin codex
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $codex = Join-Path $target 'x86_64-pc-windows-msvc\debug\codex.exe'
