@@ -118,7 +118,11 @@ native backend for managed read-only or workspace-write execution. Automatic
 selection checks host availability and policy compatibility before launch;
 setup or launch failure never retries through another backend. An explicit
 backend is strict, and is rejected with Full Access, external sandbox mode, or
-on non-Windows hosts. `--windows-allow-mxc false` disables MXC for this task;
+on non-Windows hosts. The user-level `config.toml` accepts Codex-compatible
+`[windows]` settings: `sandbox` may be `mxc`, `elevated`, or `unelevated`, and
+`allow_mxc = false` disables MXC. Command-line options override those backend
+preferences. `windows.sandbox` is strict, and an unavailable explicit backend
+fails closed. `--windows-allow-mxc false` disables MXC for this task;
 automatic selection then considers only the compatible restricted-token or
 pre-provisioned elevated backend, and explicit MXC selection fails closed.
 The legacy `full-access` permission preset is not an approval policy; select
@@ -136,9 +140,11 @@ selects individual categories. Use a comma-separated subset of those exact
 names to enable only the listed categories.
 
 The approval preference is stored in the dedicated per-user settings file,
-independent of provider credentials and model defaults. `REJENTT_CONFIG`,
-workspace files, model output, and checkpoints cannot select or elevate a
-policy. `task --no-config` uses `on-request`. Every task prints the effective
+independent of provider credentials and model defaults. Windows backend
+preferences are read only from the ordinary per-user `config.toml`; the
+`REJENTT_CONFIG` model-default override, workspace files, model output, and
+checkpoints cannot select or elevate a policy. `task --no-config` uses
+`on-request` and the automatic Windows backend choice. Every task prints the effective
 approval, sandbox, and network policies before provider work starts; a checkpoint
 does not restore older policy settings.
 
@@ -1347,7 +1353,8 @@ unknown.
 ### Default model from a user configuration file (opt in)
 
 Creating the file below is your opt-in: when it exists and you pass neither
-`--model` nor `--provider`, `rejentt task` uses its model selection. Manual
+`--model` nor `--provider`, `rejentt task` uses its model selection. The same
+per-user file can set Windows backend defaults. Manual
 mode preserves the configured provider/model exactly; automatic mode uses the
 saved provider as its scope anchor and reports a selected route and reason.
 Without the file, nothing changes.
@@ -1355,28 +1362,37 @@ Without the file, nothing changes.
 ```toml
 # ~/.config/rejentt/config.toml
 provider = "ollama"   # optional; built-in selector or enabled profile ID
-model = "qwen3"       # required when the file sets anything
+model = "qwen3"       # required when configuring a model selection
 # routing_mode = "automatic"
 # allow_cross_provider_data_transfer = "true"
 # fallback_budget_micro_usd = "250000"
+#
+# [windows]
+# sandbox = "unelevated" # or "elevated" or "mxc"
+# allow_mxc = false
 ```
 
 - **Location:** `$REJENTT_CONFIG` (absolute path), else
   `$XDG_CONFIG_HOME/rejentt/config.toml`, else `$HOME/.config/rejentt/config.toml`.
   Rejentt never reads a configuration file from a task workspace, so repository
-  contents cannot choose where your task data is sent.
+  contents cannot choose where your task data is sent. The `[windows]` block is
+  read only from this ordinary per-user path; `REJENTT_CONFIG` does not set the
+  sandbox backend.
 - **Precedence:** passing `--model` or `--provider` (alone or together) ignores
-  the file entirely; the file's provider is never combined with a flag.
+  its model selection; the file's provider is never combined with a flag.
+  Windows backend settings still apply unless a task flag overrides them.
   `--no-config` ignores model defaults and saved credentials for one run.
 - **Visibility:** when the file applies, Rejentt prints
   `rejentt: using model '...' (provider: ...) from <path>` to standard error
   before the task starts.
-- **Format:** a small TOML subset: single-line, quoted `key = "value"`
-  assignments, blank lines, and `#` comments. Basic and literal TOML strings are
-  supported; decoded control characters are rejected. `provider`, `model`,
-  `routing_mode`, `allow_cross_provider_data_transfer`, and
-  `fallback_budget_micro_usd` are accepted; tables, multiline strings, duplicate
-  or unknown keys, files over 16 KiB, and non-UTF-8 files are rejected. Routing
+- **Format:** a small TOML subset: single-line assignments, blank lines, and
+  `#` comments. Basic and literal TOML strings are
+  supported; decoded control characters are rejected. The `windows.allow_mxc`
+  field accepts the TOML booleans `true` or `false`. `provider`, `model`,
+  `routing_mode`, `allow_cross_provider_data_transfer`,
+  `fallback_budget_micro_usd`, and the `[windows]` `sandbox` and `allow_mxc`
+  keys are accepted; other tables, multiline strings, duplicate or unknown keys,
+  files over 16 KiB, and non-UTF-8 files are rejected. Routing
   settings require a model default. A
   present but invalid file fails the command with status 2 instead of being
   skipped.

@@ -1,5 +1,9 @@
 //! Task option resolution and model-source preparation.
 
+#[cfg(windows)]
+use super::super::config::load_windows_sandbox_defaults;
+#[cfg(any(windows, test))]
+use super::super::config::WindowsSandboxDefaults;
 use super::super::config::{ModelDefaults, RoutingMode};
 use super::super::help::usage_error;
 use super::super::model_routing::{ModelRoutingService, RouteResolution};
@@ -14,6 +18,8 @@ use super::super::settings::{
 use super::options::TaskArguments;
 use super::repository_context::read_repository_context_json;
 use crate::brain::{ModelDecisionSource, ModelProvider};
+#[cfg(any(windows, test))]
+use crate::tools::permission_policy::WindowsSandboxMode;
 use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
 use std::borrow::Cow;
 use std::io::{self, Write};
@@ -124,6 +130,17 @@ where
         None => ApprovalPolicy::OnRequest,
     };
     let mut execution_policy = TaskExecutionPolicy::for_approval(approval_policy);
+    #[cfg(windows)]
+    if use_config && !arguments.no_config {
+        if let Some(paths) = user_settings_paths() {
+            let configured = load_windows_sandbox_defaults(&paths.model)
+                .map_err(|cause| TaskOptionError::usage(cause.to_string()))?;
+            if let Some(configured) = configured {
+                apply_windows_sandbox_defaults(&mut execution_policy, configured)
+                    .map_err(TaskOptionError::usage)?;
+            }
+        }
+    }
     if let Some(approval) = arguments.requested_approval_policy {
         execution_policy.approval = approval;
     }
@@ -357,6 +374,20 @@ pub(super) fn prepare_model_source(
     Ok(model_source)
 }
 
+#[cfg(any(windows, test))]
+fn apply_windows_sandbox_defaults(
+    execution_policy: &mut TaskExecutionPolicy,
+    configured: WindowsSandboxDefaults,
+) -> Result<(), &'static str> {
+    if let Some(mode) = configured.sandbox {
+        execution_policy.windows_sandbox = WindowsSandboxMode::parse(&mode)?;
+    }
+    if let Some(allow_mxc) = configured.allow_mxc {
+        execution_policy.windows_mxc_allowed = allow_mxc;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod execution_policy_tests {
     use super::*;
@@ -453,5 +484,34 @@ mod execution_policy_tests {
             SandboxMode::ExternalSandbox
         );
         assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
+    }
+
+    #[test]
+    fn windows_user_defaults_select_a_strict_backend_and_veto_mxc() {
+        let mut policy = TaskExecutionPolicy::default();
+        apply_windows_sandbox_defaults(
+            &mut policy,
+            WindowsSandboxDefaults {
+                sandbox: Some("unelevated".to_owned()),
+                allow_mxc: Some(false),
+            },
+        )
+        .expect("supported Codex-compatible backend settings");
+
+        assert_eq!(policy.windows_sandbox, WindowsSandboxMode::Unelevated);
+        assert!(!policy.windows_mxc_allowed);
+
+        apply_windows_sandbox_defaults(
+            &mut policy,
+            WindowsSandboxDefaults {
+                sandbox: Some("mxc".to_owned()),
+                allow_mxc: Some(false),
+            },
+        )
+        .expect("parser validates supported backend names");
+        assert!(
+            policy.validate().is_err(),
+            "explicit MXC must obey its veto"
+        );
     }
 }

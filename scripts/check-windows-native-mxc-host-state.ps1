@@ -35,7 +35,11 @@ function Get-WfpNodeCanonical {
 function Get-WfpPolicyFingerprint {
     param([Parameter(Mandatory)][string]$Path)
 
-    $records = [System.Collections.Generic.List[string]]::new()
+    $categoryNames = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
+    $categoryRecords = [ordered]@{}
+    foreach ($category in $categoryNames) {
+        $categoryRecords[$category] = [System.Collections.Generic.List[string]]::new()
+    }
     $settings = [System.Xml.XmlReaderSettings]::new()
     # WFP state dumps can contain several top-level sections; retain strict
     # XML parsing while accepting the fragment structure emitted by netsh.
@@ -51,12 +55,12 @@ function Get-WfpPolicyFingerprint {
             if ($reader.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
             $root = $document.ReadNode($reader)
             if ($null -eq $root) { continue }
-            foreach ($category in @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')) {
+            foreach ($category in $categoryNames) {
                 foreach ($group in @($root.SelectNodes('//*') | Where-Object { $_.LocalName -ieq $category })) {
                     foreach ($item in $group.ChildNodes) {
                         if ($item.NodeType -eq [System.Xml.XmlNodeType]::Element) {
                             $canonical = Get-WfpNodeCanonical -Node $item
-                            if ($canonical) { [void]$records.Add($canonical) }
+                            if ($canonical) { [void]$categoryRecords[$category].Add($canonical) }
                         }
                     }
                 }
@@ -64,6 +68,24 @@ function Get-WfpPolicyFingerprint {
         }
     } finally {
         $reader.Dispose()
+    }
+    $records = [System.Collections.Generic.List[string]]::new()
+    $categoryFingerprints = [System.Collections.Generic.List[object]]::new()
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($category in $categoryNames) {
+            $items = $categoryRecords[$category]
+            $items.Sort([System.StringComparer]::Ordinal)
+            foreach ($item in $items) { [void]$records.Add($item) }
+            $categoryCanonical = $items.ToArray() -join "`n"
+            [void]$categoryFingerprints.Add([PSCustomObject]@{
+                Name = $category
+                ObjectCount = $items.Count
+                Hash = [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($categoryCanonical)))
+            })
+        }
+    } finally {
+        $sha256.Dispose()
     }
     if ($records.Count -eq 0) {
         throw 'WFP policy inventory contained no provider, layer, callout, context, or filter objects'
@@ -75,6 +97,7 @@ function Get-WfpPolicyFingerprint {
         return [PSCustomObject]@{
             Hash = [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)))
             ObjectCount = $records.Count
+            Categories = $categoryFingerprints.ToArray()
         }
     } finally {
         $sha256.Dispose()
@@ -108,6 +131,8 @@ function Save-WindowsHostState {
     $fingerprint = Get-WfpPolicyFingerprint -Path $wfpPath
     Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.sha256") -Value $fingerprint.Hash -Encoding ascii
     Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.count") -Value $fingerprint.ObjectCount -Encoding ascii
+    $fingerprint.Categories | ConvertTo-Json -Depth 3 -Compress |
+        Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.categories.json") -Encoding utf8
 }
 
 if ($Action -eq 'Capture') {
@@ -143,7 +168,19 @@ try {
     if ($beforeWfpPolicy.Trim() -ne $afterWfpPolicy.Trim()) {
         $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
         $afterCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.count') -Raw).Trim()
-        $failures.Add("WFP provider/filter policy inventory changed during native MXC verification (object count $beforeCount/$afterCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($afterWfpPolicy.Trim().Substring(0,12)))")
+        $beforeCategories = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.categories.json') -Raw | ConvertFrom-Json)
+        $afterCategories = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.categories.json') -Raw | ConvertFrom-Json)
+        $categoryChanges = [System.Collections.Generic.List[string]]::new()
+        foreach ($category in $beforeCategories) {
+            $afterCategory = $afterCategories | Where-Object { $_.Name -ceq $category.Name } | Select-Object -First 1
+            if ($null -eq $afterCategory) {
+                $categoryChanges.Add("$($category.Name) missing-after")
+            } elseif ($category.Hash -cne $afterCategory.Hash) {
+                $delta = [int]$afterCategory.ObjectCount - [int]$category.ObjectCount
+                $categoryChanges.Add("$($category.Name) count-delta=$delta")
+            }
+        }
+        $failures.Add("WFP provider/filter policy inventory changed during native MXC verification (object count $beforeCount/$afterCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($afterWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '))")
     }
 } catch {
     $failures.Add("Could not verify Windows host security state: $($_.Exception.Message)")

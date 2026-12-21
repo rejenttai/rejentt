@@ -1,14 +1,13 @@
 //! Optional user-level defaults for `rejentt task`.
 //!
-//! The file accepts top-level string assignments and TOML comments. Credentials
-//! are kept in a separate per-user credential store; environment variables
-//! override the stored values.
+//! The file contains optional model defaults and Codex-compatible Windows
+//! backend preferences. Credentials are kept in a separate per-user credential
+//! store; environment variables override the stored values.
 //!
 //! Rejentt reads the file only from the user's own configuration location, never
 //! from a task workspace, so repository contents cannot change which service
 //! receives task data.
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
@@ -95,6 +94,8 @@ pub(super) enum ConfigValidationError {
     InvalidRoutingMode,
     InvalidCrossProviderTransfer,
     InvalidFallbackBudget,
+    InvalidWindowsSandbox,
+    InvalidWindowsMxcAllowed,
     ProviderRequiresModel,
     RoutingRequiresModel,
     AutomaticRoutingRequired,
@@ -110,10 +111,12 @@ impl std::fmt::Display for ConfigValidationError {
             Self::InvalidToml => f.write_str("invalid TOML syntax; values must be quoted strings"),
             Self::EmptyValue(key) => write!(f, "{key} must not be empty"),
             Self::ControlCharacters(key) => write!(f, "{key} must not contain control characters"),
-            Self::UnknownKey => f.write_str("unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd)"),
+            Self::UnknownKey => f.write_str("unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, windows.sandbox, windows.allow_mxc)"),
             Self::InvalidRoutingMode => f.write_str("routing_mode must be manual or automatic"),
             Self::InvalidCrossProviderTransfer => f.write_str("allow_cross_provider_data_transfer must be true or false"),
             Self::InvalidFallbackBudget => write!(f, "fallback budget must be between 1 and {MAX_FALLBACK_BUDGET_MICRO_USD} micro-USD"),
+            Self::InvalidWindowsSandbox => f.write_str("windows.sandbox must be elevated, unelevated, or mxc"),
+            Self::InvalidWindowsMxcAllowed => f.write_str("windows.allow_mxc must be true or false"),
             Self::ProviderRequiresModel => f.write_str("provider requires model"),
             Self::RoutingRequiresModel => f.write_str("routing settings require a model default"),
             Self::AutomaticRoutingRequired => f.write_str("cross-provider routing and fallback require automatic routing"),
@@ -172,6 +175,16 @@ struct ParsedConfig {
     routing_mode: Option<RoutingMode>,
     allow_cross_provider_data_transfer: Option<bool>,
     fallback_budget_micro_usd: Option<u64>,
+    windows_sandbox: Option<String>,
+    windows_allow_mxc: Option<bool>,
+}
+
+/// Windows backend defaults from the trusted user configuration file.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+pub(crate) struct WindowsSandboxDefaults {
+    pub(crate) sandbox: Option<String>,
+    pub(crate) allow_mxc: Option<bool>,
 }
 
 /// Chooses the configuration file location.
@@ -271,6 +284,31 @@ pub(super) fn load_model_defaults(path: &Path) -> Result<Option<ModelDefaults>, 
     }))
 }
 
+/// Loads Codex-compatible `[windows]` backend selection defaults.
+///
+/// Callers choose a host-owned configuration path. This function only parses
+/// the same strict file format used for model defaults and never reads project
+/// configuration on its own.
+#[cfg(any(windows, test))]
+pub(super) fn load_windows_sandbox_defaults(
+    path: &Path,
+) -> Result<Option<WindowsSandboxDefaults>, ConfigLoadError> {
+    let Some(text) = read_config_text(path)? else {
+        return Ok(None);
+    };
+    let parsed = parse_config(&text).map_err(|problem| ConfigLoadError::Invalid {
+        path: path.to_path_buf(),
+        problem,
+    })?;
+    if parsed.windows_sandbox.is_none() && parsed.windows_allow_mxc.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(WindowsSandboxDefaults {
+        sandbox: parsed.windows_sandbox,
+        allow_mxc: parsed.windows_allow_mxc,
+    }))
+}
+
 fn read_config_text(path: &Path) -> Result<Option<String>, ConfigLoadError> {
     let io_error = |source| ConfigLoadError::Io {
         path: path.to_path_buf(),
@@ -305,34 +343,93 @@ fn read_config_text(path: &Path) -> Result<Option<String>, ConfigLoadError> {
 
 fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
     let mut seen = BTreeSet::new();
+    let mut section = None::<String>;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with('[') {
-            return Err(ConfigValidationError::TablesUnsupported);
+            let header = line
+                .split_once('#')
+                .map_or(line, |(header, _)| header)
+                .trim();
+            if header != "[windows]" || !seen.insert("[windows]".to_owned()) {
+                return Err(ConfigValidationError::TablesUnsupported);
+            }
+            section = Some("windows".to_owned());
+            continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             return Err(ConfigValidationError::ExpectedAssignment);
         };
         let key = key.trim();
-        if !seen.insert(key) {
-            return Err(ConfigValidationError::DuplicateKey(key.to_owned()));
+        let full_key = if section.as_deref() == Some("windows") {
+            format!("windows.{key}")
+        } else {
+            key.to_owned()
+        };
+        if !seen.insert(full_key.clone()) {
+            return Err(ConfigValidationError::DuplicateKey(full_key));
         }
-        if !is_single_line_quoted_string(value) {
+        if full_key == "windows.allow_mxc"
+            && !matches!(
+                value.split_once('#').map_or(value, |(v, _)| v).trim(),
+                "true" | "false"
+            )
+        {
+            return Err(ConfigValidationError::InvalidWindowsMxcAllowed);
+        }
+        let value_is_valid = if full_key == "windows.allow_mxc" {
+            true
+        } else {
+            is_single_line_quoted_string(value)
+        };
+        if !value_is_valid {
             return Err(ConfigValidationError::ExpectedQuotedString);
         }
     }
-    let values = toml::from_str::<BTreeMap<String, String>>(text)
-        .map_err(|_| ConfigValidationError::InvalidToml)?;
+    let values =
+        toml::from_str::<toml::Value>(text).map_err(|_| ConfigValidationError::InvalidToml)?;
+    let values = values
+        .as_table()
+        .ok_or(ConfigValidationError::InvalidToml)?;
     let mut parsed = ParsedConfig::default();
     for (key, value) in values {
+        if key == "windows" {
+            let windows = value.as_table().ok_or(ConfigValidationError::InvalidToml)?;
+            for (windows_key, windows_value) in windows {
+                match windows_key.as_str() {
+                    "sandbox" => {
+                        let sandbox = windows_value
+                            .as_str()
+                            .ok_or(ConfigValidationError::ExpectedQuotedString)?;
+                        if !matches!(sandbox, "elevated" | "unelevated" | "mxc") {
+                            return Err(ConfigValidationError::InvalidWindowsSandbox);
+                        }
+                        parsed.windows_sandbox = Some(sandbox.to_owned());
+                    }
+                    "allow_mxc" => {
+                        parsed.windows_allow_mxc = Some(
+                            windows_value
+                                .as_bool()
+                                .ok_or(ConfigValidationError::InvalidWindowsMxcAllowed)?,
+                        );
+                    }
+                    _ => return Err(ConfigValidationError::UnknownKey),
+                }
+            }
+            continue;
+        }
+        let value = value
+            .as_str()
+            .ok_or(ConfigValidationError::ExpectedQuotedString)?
+            .to_owned();
         if value.is_empty() {
-            return Err(ConfigValidationError::EmptyValue(key));
+            return Err(ConfigValidationError::EmptyValue(key.to_owned()));
         }
         if value.chars().any(char::is_control) {
-            return Err(ConfigValidationError::ControlCharacters(key));
+            return Err(ConfigValidationError::ControlCharacters(key.to_owned()));
         }
         match key.as_str() {
             "provider" => parsed.provider = Some(value),
@@ -423,12 +520,14 @@ mod tests {
             (r#"model = "bad\q""#, InvalidToml, "invalid TOML syntax; values must be quoted strings"),
             ("model = ''", EmptyValue("model".into()), "model must not be empty"),
             (r#"model = "a\nb""#, ControlCharacters("model".into()), "model must not contain control characters"),
-            ("unsupported = 'value'", UnknownKey, "unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd)"),
+            ("unsupported = 'value'", UnknownKey, "unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, windows.sandbox, windows.allow_mxc)"),
             ("routing_mode = 'other'", InvalidRoutingMode, "routing_mode must be manual or automatic"),
             ("allow_cross_provider_data_transfer = 'other'", InvalidCrossProviderTransfer, "allow_cross_provider_data_transfer must be true or false"),
             ("fallback_budget_micro_usd = '0'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
             ("fallback_budget_micro_usd = '1000000001'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
             ("fallback_budget_micro_usd = 'invalid'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
+            ("[windows]\nsandbox = 'automatic'", InvalidWindowsSandbox, "windows.sandbox must be elevated, unelevated, or mxc"),
+            ("[windows]\nallow_mxc = 'false'", InvalidWindowsMxcAllowed, "windows.allow_mxc must be true or false"),
         ] {
             let actual = parse_config(text).unwrap_err();
             assert_eq!(actual, expected);
@@ -617,6 +716,33 @@ mod tests {
         let parsed = parse_config("model = 'qwen3'\n").unwrap();
 
         assert_eq!(parsed.model.as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn parses_codex_windows_sandbox_settings_in_table_and_dotted_forms() {
+        for text in [
+            "[windows]\nsandbox = 'mxc'\nallow_mxc = false\n",
+            "windows.sandbox = 'mxc'\nwindows.allow_mxc = false\n",
+        ] {
+            let parsed = parse_config(text).unwrap();
+            assert_eq!(parsed.windows_sandbox.as_deref(), Some("mxc"));
+            assert_eq!(parsed.windows_allow_mxc, Some(false));
+        }
+    }
+
+    #[test]
+    fn windows_settings_can_share_the_user_model_config_without_changing_model_defaults() {
+        let directory = TempDir::new();
+        let path = directory.write_file(
+            "config.toml",
+            b"model = 'qwen3'\n[windows]\nsandbox = 'unelevated'\nallow_mxc = false\n",
+        );
+
+        let model = load_model_defaults(&path).unwrap().unwrap();
+        assert_eq!(model.model, "qwen3");
+        let windows = load_windows_sandbox_defaults(&path).unwrap().unwrap();
+        assert_eq!(windows.sandbox.as_deref(), Some("unelevated"));
+        assert_eq!(windows.allow_mxc, Some(false));
     }
 
     #[test]
