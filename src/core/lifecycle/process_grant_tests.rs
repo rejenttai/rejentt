@@ -1579,14 +1579,29 @@ fn exec_command_session_rejects_unknown_session_without_revoking_the_active_proc
         .expect("unknown process IDs return a typed result");
     assert_eq!(unknown.outcome, crate::ProcessOutcome::Denied);
 
-    let completed = session
+    let mut completed = session
         .write_stdin(task_id, turn_id, process_id, "right\n", 2_000, None)
         .expect("the original process session remains authorized");
+    let mut stdout = completed.stdout.clone();
+    // A yield is a maximum wait, not a completion guarantee under scheduler delay.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while completed.outcome == crate::ProcessOutcome::Running
+        && std::time::Instant::now() < deadline
+    {
+        let remaining_ms = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .clamp(1, 1_000) as u64;
+        completed = session
+            .write_stdin(task_id, turn_id, process_id, "", remaining_ms, None)
+            .expect("the original process session remains authorized while it finishes");
+        stdout.push_str(&completed.stdout);
+    }
     assert_eq!(
         completed.outcome,
         crate::ProcessOutcome::Exited(0),
         "{completed:?}"
     );
-    assert!(completed.stdout.contains("received:right"), "{completed:?}");
+    assert!(stdout.contains("received:right"), "{completed:?}");
     assert!(completed.cleanup_confirmed, "{completed:?}");
 }
