@@ -117,7 +117,9 @@ impl ResolvedWindowsSandboxPermissions {
         Ok(())
     }
 
-    pub(crate) fn has_full_disk_read_access(&self) -> bool {
+    /// Returns whether the profile has the full-read filesystem shape required
+    /// by the legacy restricted-token backend.
+    pub fn has_full_disk_read_access(&self) -> bool {
         self.file_system.has_full_disk_read_access()
     }
 

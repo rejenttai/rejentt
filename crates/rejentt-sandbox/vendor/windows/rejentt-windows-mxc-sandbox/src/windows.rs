@@ -69,6 +69,7 @@ pub(super) fn prepare_request(
     let command = crate::MxcCommand {
         permissions: spec.permission_profile,
         sandbox_policy_cwd: spec.sandbox_policy_cwd,
+        workspace_roots: spec.workspace_roots,
         command: spec.command,
         deny_read_paths: spec.deny_read_paths,
     };

@@ -72,7 +72,14 @@ class WorkflowPauseTests(unittest.TestCase):
 
 
 class AggregateGateTests(unittest.TestCase):
-    def gate(self, scope, plan="success", platform="success"):
+    def gate(
+        self,
+        scope,
+        plan="success",
+        platform="success",
+        event="workflow_dispatch",
+        windows11="success",
+    ):
         source = WORKFLOW.read_text(encoding="utf-8")
         step = source.split("      - name: Require all selected platform checks to pass\n", 1)[1]
         shell = dedent(step.split("        run: |\n", 1)[1])
@@ -81,17 +88,24 @@ class AggregateGateTests(unittest.TestCase):
             env = {
                 **os.environ,
                 "PLAN_RESULT": plan,
+                "RUN_EVENT": event,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
+                "WINDOWS11_NATIVE_SANDBOX_RESULT": windows11,
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
             return result.returncode, summary.read_text()
 
     def test_successful_selected_platforms(self):
-        for scope in ("full", "macos-paused"):
-            with self.subTest(scope=scope):
-                code, summary = self.gate(scope)
+        cases = (
+            ("full", "workflow_dispatch"),
+            ("macos-paused", "pull_request"),
+            ("macos-paused", "push"),
+        )
+        for scope, event in cases:
+            with self.subTest(scope=scope, event=event):
+                code, summary = self.gate(scope, event=event)
                 self.assertEqual(code, 0)
                 self.assertEqual("NOT_RUN" in summary, scope == "macos-paused")
 
@@ -106,6 +120,20 @@ class AggregateGateTests(unittest.TestCase):
         for scope in ("", "unknown", "linux-only"):
             with self.subTest(scope=scope):
                 self.assertNotEqual(self.gate(scope)[0], 0)
+
+    def test_native_windows_mxc_is_required_on_pull_requests_and_manual_full_runs(self):
+        self.assertNotEqual(
+            self.gate("full", event="workflow_dispatch", windows11="skipped")[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.gate("macos-paused", event="pull_request", windows11="unavailable")[0],
+            0,
+        )
+        self.assertEqual(
+            self.gate("macos-paused", event="push", windows11="skipped")[0],
+            0,
+        )
 
     def test_manual_aggregate_is_not_the_pr_check(self):
         source = WORKFLOW.read_text(encoding="utf-8")

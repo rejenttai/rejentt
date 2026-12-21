@@ -2571,7 +2571,9 @@ fn resolve_candidate_path(path: &Path, cwd: &Path) -> Option<AbsolutePathBuf> {
 ///
 /// Rejects absolute paths, traversal, Windows drive changes, and any result
 /// outside the root so foreign-platform permission rules cannot escape scope.
-fn resolve_scoped_workspace_path(root: &PathUri, subpath: &str) -> Option<PathUri> {
+/// Resolve a workspace-relative policy path without allowing it to leave the
+/// host-authorized workspace root.
+pub fn resolve_scoped_workspace_path(root: &PathUri, subpath: &str) -> Option<PathUri> {
     let convention = root.infer_path_convention()?;
     if subpath.starts_with('/')
         || convention == PathConvention::Windows && subpath.starts_with('\\')

@@ -9,6 +9,7 @@
 use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
 use super::{host_result_for_profile, HostProcessRequest, HostResultDetails, ProcessSessionLaunch};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
+use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
 use rejentt_sandbox::{
     ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream, SpawnAction,
     SpawnAuthorizationGate, SpawnGateError,
@@ -16,6 +17,7 @@ use rejentt_sandbox::{
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -258,30 +260,129 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let env_map = restricted_windows_environment();
-    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home)
-        .into_iter()
-        .map(|path| path.into_path_buf())
-        .collect();
-    let tty = request.tty;
-    let mxc_spec = rejentt_windows_mxc_sandbox::MxcSandboxSpec {
-        permission_profile,
-        sandbox_policy_cwd: workspace_path,
-        command: argv,
-        command_cwd: cwd,
-        environment: env_map,
-        deny_read_paths,
-        tty,
-    };
-    let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |_command| {
-        let future = async move { rejentt_windows_mxc_sandbox::spawn(mxc_spec) };
-        run_windows_spawn_future(future).map_err(|error| {
-            io::Error::other(format!("start native MXC sandbox session: {error:#}"))
-        })
-    });
-    let spawned = match spawn_gate(
-        std::process::Command::new("rejentt-windows-mxc-native-sandbox-session"),
-        spawn,
+    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
+    let mxc_available = policy.windows_mxc_allowed && rejentt_windows_mxc_sandbox::is_available();
+    let elevated_ready = rejentt_sandbox::windows_sandbox_setup_is_complete(&rejentt_home);
+    let resolved_permissions = rejentt_sandbox::WindowsSandboxResolvedPermissions::
+        try_from_permission_profile_for_workspace_roots(&permission_profile, &workspace_roots)
+        .ok();
+    let elevated_policy_supported = elevated_ready
+        && resolved_permissions.as_ref().is_some_and(|permissions| {
+            permissions
+                .validate_elevated_filesystem_policy(Path::new(&cwd))
+                .is_ok()
+        });
+    let restricted_token_policy_supported = resolved_permissions
+        .as_ref()
+        .is_some_and(|permissions| permissions.has_full_disk_read_access())
+        && deny_read_paths.is_empty();
+    let backend = match select_windows_sandbox_backend(
+        policy.windows_sandbox,
+        policy.network,
+        mxc_available,
+        elevated_policy_supported,
+        restricted_token_policy_supported,
     ) {
+        Ok(backend) => backend,
+        Err(message) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxUnavailable,
+                output_limit,
+                started,
+                Some(message.into()),
+                true,
+            )
+        }
+    };
+    let tty = request.tty;
+    let (spawn_command, spawn): (
+        std::process::Command,
+        SpawnAction<rejentt_pty::SpawnedProcess>,
+    ) = match backend {
+        SelectedWindowsSandboxBackend::Mxc => {
+            let mxc_spec = rejentt_windows_mxc_sandbox::MxcSandboxSpec {
+                permission_profile,
+                sandbox_policy_cwd: workspace_path,
+                workspace_roots: workspace_roots
+                    .iter()
+                    .map(|root| root.as_path().to_path_buf())
+                    .collect(),
+                command: argv,
+                command_cwd: cwd,
+                environment: env_map,
+                deny_read_paths: deny_read_paths
+                    .into_iter()
+                    .map(|path| path.into_path_buf())
+                    .collect(),
+                tty,
+            };
+            (
+                std::process::Command::new("rejentt-windows-mxc-native-sandbox-session"),
+                Box::new(move |_command| {
+                    let future = async move { rejentt_windows_mxc_sandbox::spawn(mxc_spec) };
+                    run_windows_spawn_future(future).map_err(|error| {
+                        io::Error::other(format!("start native MXC sandbox session: {error:#}"))
+                    })
+                }),
+            )
+        }
+        SelectedWindowsSandboxBackend::Elevated | SelectedWindowsSandboxBackend::Unelevated => {
+            let level = match backend {
+                SelectedWindowsSandboxBackend::Elevated => {
+                    rejentt_sandbox::WindowsSandboxLevel::Elevated
+                }
+                SelectedWindowsSandboxBackend::Unelevated => {
+                    rejentt_sandbox::WindowsSandboxLevel::RestrictedToken
+                }
+                SelectedWindowsSandboxBackend::Mxc => unreachable!(),
+            };
+            let timeout_ms = wall_limit.map(|limit| limit.as_millis().min(u64::MAX as u128) as u64);
+            let backend_name = match backend {
+                SelectedWindowsSandboxBackend::Elevated => "elevated",
+                SelectedWindowsSandboxBackend::Unelevated => "unelevated",
+                SelectedWindowsSandboxBackend::Mxc => unreachable!(),
+            };
+            (
+                std::process::Command::new(format!(
+                    "rejentt-windows-{backend_name}-native-sandbox-session"
+                )),
+                Box::new(move |_command| {
+                    let future = async move {
+                        rejentt_sandbox::spawn_windows_sandbox_session_for_level(
+                            rejentt_sandbox::WindowsSandboxSessionRequest {
+                                permission_profile: &permission_profile,
+                                workspace_roots: &workspace_roots,
+                                rejentt_home: &rejentt_home,
+                                command: argv,
+                                cwd: &cwd,
+                                env_map,
+                                windows_sandbox_level: level,
+                                proxy_enforced: false,
+                                network_proxy_restricting_sid: None,
+                                proxy_settings_mode:
+                                    rejentt_sandbox::WindowsSandboxProxySettingsMode::Reconcile,
+                                timeout_ms,
+                                read_roots_override: None,
+                                read_roots_include_platform_defaults: false,
+                                write_roots_override: None,
+                                deny_read_paths_override: &deny_read_paths,
+                                deny_write_paths_override: &[],
+                                tty,
+                                stdin_open: true,
+                            },
+                        )
+                        .await
+                    };
+                    run_windows_spawn_future(future).map_err(|error| {
+                        io::Error::other(format!(
+                            "start native Windows {backend_name} sandbox session: {error:#}"
+                        ))
+                    })
+                }),
+            )
+        }
+    };
+    let spawned = match spawn_gate(spawn_command, spawn) {
         Ok(spawned) => spawned,
         Err(SpawnGateError::Denied) => {
             return windows_sandbox_empty_result(
@@ -307,13 +408,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let cleanup = spawned.session.cleanup_confirmation();
-    let mut sandbox_evidence =
-        rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
-            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
-            policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
-            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
-        );
-    sandbox_evidence.mark_windows_mxc_exec_applied();
+    let mut sandbox_evidence = windows_sandbox_evidence(backend, policy);
     session.sandbox_evidence = Some(sandbox_evidence);
     let caller_cleanup = session.cleanup_barrier.take();
     let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
@@ -432,18 +527,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         result.output_bytes = output_bytes;
         result.truncated = truncated;
     }
-    result.sandbox_evidence = Some(
-        rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
-            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
-            policy.network == crate::tools::permission_policy::NetworkPolicy::Restricted,
-            policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
-        ),
-    );
-    result
-        .sandbox_evidence
-        .as_mut()
-        .expect("Windows evidence was just attached")
-        .mark_windows_mxc_exec_applied();
+    result.sandbox_evidence = Some(windows_sandbox_evidence(backend, policy));
     result.run_id = run_id;
     result
 }
@@ -470,6 +554,102 @@ where
         runtime.block_on(future)
     };
     result.map_err(|error| io::Error::other(error.to_string()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelectedWindowsSandboxBackend {
+    Mxc,
+    Elevated,
+    Unelevated,
+}
+
+fn select_windows_sandbox_backend(
+    selection: WindowsSandboxMode,
+    network: NetworkPolicy,
+    mxc_available: bool,
+    elevated_policy_supported: bool,
+    restricted_token_policy_supported: bool,
+) -> Result<SelectedWindowsSandboxBackend, &'static str> {
+    match selection {
+        WindowsSandboxMode::Mxc if mxc_available => Ok(SelectedWindowsSandboxBackend::Mxc),
+        WindowsSandboxMode::Mxc => Err(
+            "the explicitly selected Windows MXC backend is unavailable on this host; no fallback was attempted",
+        ),
+        WindowsSandboxMode::Elevated if elevated_policy_supported => {
+            Ok(SelectedWindowsSandboxBackend::Elevated)
+        }
+        WindowsSandboxMode::Elevated => Err(
+            "the explicitly selected elevated Windows sandbox is unavailable or cannot enforce this filesystem policy; no fallback was attempted",
+        ),
+        WindowsSandboxMode::Unelevated if network == NetworkPolicy::Restricted => Err(
+            "the explicitly selected unelevated Windows token backend cannot enforce restricted networking",
+        ),
+        WindowsSandboxMode::Unelevated if restricted_token_policy_supported => {
+            Ok(SelectedWindowsSandboxBackend::Unelevated)
+        }
+        WindowsSandboxMode::Unelevated => Err(
+            "the explicitly selected unelevated Windows token backend cannot enforce the host secret-file restrictions",
+        ),
+        WindowsSandboxMode::Automatic if network == NetworkPolicy::Restricted => {
+            if mxc_available {
+                Ok(SelectedWindowsSandboxBackend::Mxc)
+            } else if elevated_policy_supported {
+                Ok(SelectedWindowsSandboxBackend::Elevated)
+            } else {
+                Err(
+                    "restricted Windows network policy requires native MXC or a pre-provisioned elevated Windows backend",
+                )
+            }
+        }
+        WindowsSandboxMode::Automatic if restricted_token_policy_supported => {
+            Ok(SelectedWindowsSandboxBackend::Unelevated)
+        }
+        WindowsSandboxMode::Automatic if mxc_available => {
+            Ok(SelectedWindowsSandboxBackend::Mxc)
+        }
+        WindowsSandboxMode::Automatic if elevated_policy_supported => {
+            Ok(SelectedWindowsSandboxBackend::Elevated)
+        }
+        WindowsSandboxMode::Automatic => Err(
+            "no available Windows sandbox backend can enforce the selected filesystem and network policy",
+        ),
+    }
+}
+
+fn windows_sandbox_evidence(
+    backend: SelectedWindowsSandboxBackend,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+) -> rejentt_sandbox::SandboxIsolationEvidence {
+    let workspace_write =
+        policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite;
+    let network_restricted = policy.network == NetworkPolicy::Restricted;
+    match backend {
+        SelectedWindowsSandboxBackend::Mxc => {
+            let mut evidence =
+                rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
+                    workspace_write,
+                    network_restricted,
+                    workspace_write,
+                );
+            evidence.mark_windows_mxc_exec_applied();
+            evidence
+        }
+        SelectedWindowsSandboxBackend::Elevated | SelectedWindowsSandboxBackend::Unelevated => {
+            let backend = if backend == SelectedWindowsSandboxBackend::Elevated {
+                rejentt_sandbox::SandboxBackend::WindowsElevated
+            } else {
+                rejentt_sandbox::SandboxBackend::WindowsRestrictedToken
+            };
+            let mut evidence =
+                rejentt_sandbox::SandboxIsolationEvidence::requested_windows_native_exec(
+                    backend,
+                    workspace_write,
+                    network_restricted,
+                );
+            evidence.mark_windows_exec_applied();
+            evidence
+        }
+    }
 }
 
 fn windows_sandbox_empty_result(
@@ -1381,7 +1561,8 @@ mod tests {
     use super::super::{run, run_with_limits, HostProcessRequest};
     use super::{
         normalize_windows_process_path, path_within_windows_root,
-        run_sandboxed_exec_command_observed,
+        run_sandboxed_exec_command_observed, select_windows_sandbox_backend,
+        SelectedWindowsSandboxBackend,
     };
     use crate::ProcessOutcome;
     use rejentt_sandbox::{SpawnAction, SpawnGateError};
@@ -1398,6 +1579,106 @@ mod tests {
         let executable = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         HostProcessRequest::new(executable, args, std::env::temp_dir().display().to_string())
             .expect("bounded Windows command")
+    }
+
+    #[test]
+    fn automatic_windows_backend_selection_uses_a_backend_that_enforces_network_policy() {
+        use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
+
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Restricted,
+                true,
+                false,
+                true,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Mxc)
+        );
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Restricted,
+                false,
+                true,
+                true,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Elevated)
+        );
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Automatic,
+            NetworkPolicy::Restricted,
+            false,
+            false,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn automatic_windows_backend_keeps_the_unelevated_native_path_for_open_network() {
+        use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
+
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Enabled,
+                true,
+                true,
+                true,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Unelevated)
+        );
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Enabled,
+                true,
+                true,
+                false,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Mxc)
+        );
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Enabled,
+                false,
+                true,
+                false,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Elevated)
+        );
+    }
+
+    #[test]
+    fn explicit_windows_backend_failures_do_not_fall_back() {
+        use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
+
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Mxc,
+            NetworkPolicy::Restricted,
+            false,
+            true,
+            true,
+        )
+        .is_err());
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Elevated,
+            NetworkPolicy::Restricted,
+            true,
+            false,
+            true,
+        )
+        .is_err());
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Unelevated,
+            NetworkPolicy::Restricted,
+            true,
+            true,
+            true,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1432,6 +1713,237 @@ mod tests {
     fn allow_session_spawn() -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>
     {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    fn run_pinned_codex_sandbox(
+        codex: &std::path::Path,
+        codex_home: &std::path::Path,
+        profile: &str,
+        cwd: &std::path::Path,
+        argv: &[&str],
+    ) -> Result<std::process::Output, String> {
+        let mut command = Command::new(codex);
+        command
+            .arg("sandbox")
+            .arg("--permission-profile")
+            .arg(profile)
+            .arg("--cd")
+            .arg(cwd)
+            .arg("--")
+            .args(argv)
+            .current_dir(cwd)
+            .env_clear();
+        for key in [
+            "APPDATA",
+            "COMSPEC",
+            "LOCALAPPDATA",
+            "NUMBER_OF_PROCESSORS",
+            "PATH",
+            "PATHEXT",
+            "PROCESSOR_ARCHITECTURE",
+            "PROCESSOR_IDENTIFIER",
+            "PROGRAMDATA",
+            "SYSTEMDRIVE",
+            "SYSTEMROOT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "WINDIR",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
+            .env("CODEX_HOME", codex_home)
+            .output()
+            .map_err(|error| format!("launch pinned Codex sandbox reference: {error}"))
+    }
+
+    #[test]
+    #[ignore = "requires native Windows restricted-token support and explicit CI authorization"]
+    fn real_windows_unelevated_sandbox_enforces_workspace_and_session_contract() {
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            NetworkPolicy, SandboxMode, TaskExecutionPolicy, WindowsSandboxMode,
+        };
+        use std::ops::ControlFlow;
+
+        if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
+            panic!("real Windows sandbox test requires REJENTT_REAL_SANDBOX=1");
+        }
+
+        let temporary = tempfile::tempdir().expect("restricted-token Windows fixture");
+        let config_home = temporary.path().join("config");
+        std::fs::create_dir_all(&config_home).expect("create isolated Rejentt config root");
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+
+        let cases = (|| -> Result<(), String> {
+            let workspace_path = temporary.path().join("workspace");
+            std::fs::create_dir_all(&workspace_path).map_err(|error| error.to_string())?;
+            let workspace = capture_workspace_root_at(&workspace_path)
+                .map_err(|error| format!("capture workspace: {error:?}"))?;
+            let cwd = workspace_path.display().to_string();
+            let mut observer =
+                |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
+            let workspace_policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                network: NetworkPolicy::Enabled,
+                windows_sandbox: WindowsSandboxMode::Unelevated,
+                windows_mxc_allowed: true,
+                ..TaskExecutionPolicy::default()
+            };
+            let write = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    "echo native-unelevated>allowed.txt".into(),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?;
+            let written = run_sandboxed_exec_command_observed(
+                &write,
+                &workspace,
+                workspace_policy,
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if written.outcome != ProcessOutcome::Exited(0)
+                || std::fs::read(workspace_path.join("allowed.txt"))
+                    .ok()
+                    .as_deref()
+                    != Some(b"native-unelevated\r\n")
+                || !written.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.backend()
+                        == Some(rejentt_sandbox::SandboxBackend::WindowsRestrictedToken)
+                })
+            {
+                return Err(format!("unelevated workspace write failed: {written:?}"));
+            }
+
+            let profile = std::env::var_os("USERPROFILE")
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Windows runner has no USERPROFILE".to_owned())?;
+            let outside = tempfile::tempdir_in(&profile).map_err(|error| error.to_string())?;
+            let outside_file = outside.path().join("denied.txt");
+            let denied = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    format!("echo denied>\"{}\"", outside_file.display()),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?;
+            let denied_result = run_sandboxed_exec_command_observed(
+                &denied,
+                &workspace,
+                workspace_policy,
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if denied_result.outcome != ProcessOutcome::Exited(1) || outside_file.exists() {
+                return Err(format!(
+                    "unelevated backend allowed a write outside the workspace: {denied_result:?}"
+                ));
+            }
+
+            let request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/v:on".into(),
+                    "/c".into(),
+                    "set /p line= & echo received:!line!".into(),
+                ],
+                cwd,
+            )
+            .map_err(str::to_owned)?
+            .with_yield_time_ms(250);
+            let registry = crate::tools::process::ProcessSessionRegistry::default();
+            let owner = crate::tools::process::ProcessSessionOwner {
+                task_id: uuid::Uuid::new_v4(),
+                turn_id: uuid::Uuid::new_v4(),
+                generation: 1,
+            };
+            let launch = super::super::ProcessSessionLaunch {
+                registry: &registry,
+                owner,
+                yield_time: Duration::from_millis(250),
+                cleanup_barrier: None,
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            };
+            let session_policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::ReadOnly,
+                network: NetworkPolicy::Enabled,
+                windows_sandbox: WindowsSandboxMode::Unelevated,
+                windows_mxc_allowed: true,
+                ..TaskExecutionPolicy::default()
+            };
+            let yielded = super::run_sandboxed_exec_command_with_session(
+                &request,
+                &workspace,
+                session_policy,
+                Arc::new(AtomicBool::new(false)),
+                allow_session_spawn(),
+                &mut observer,
+                Some(launch),
+            );
+            if yielded.outcome != ProcessOutcome::Running
+                || !yielded.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.backend()
+                        == Some(rejentt_sandbox::SandboxBackend::WindowsRestrictedToken)
+                })
+            {
+                return Err(format!("unelevated session did not yield: {yielded:?}"));
+            }
+            let process_id = yielded
+                .session_id
+                .ok_or_else(|| format!("unelevated session omitted its ID: {yielded:?}"))?;
+            let completed = registry
+                .poll(
+                    crate::tools::process::ProcessSessionPoll {
+                        process_id,
+                        owner,
+                        input: Some(b"unelevated-resume\r\n"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_secs(2)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut observer,
+                )
+                .map_err(|outcome| format!("resume unelevated session: {outcome:?}"))?;
+            if completed.outcome != ProcessOutcome::Exited(0)
+                || !completed.stdout.contains("received:unelevated-resume")
+                || !completed.cleanup_confirmed
+                || !completed.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.backend()
+                        == Some(rejentt_sandbox::SandboxBackend::WindowsRestrictedToken)
+                })
+            {
+                return Err(format!(
+                    "unelevated session failed to resume: {completed:?}"
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Some(previous_xdg) = previous_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", previous_xdg);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        cases.expect("native Windows unelevated sandbox enforcement");
     }
 
     #[test]
@@ -1521,6 +2033,13 @@ mod tests {
         if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
             panic!("real Windows sandbox test requires REJENTT_REAL_SANDBOX=1");
         }
+        let codex_reference =
+            std::env::var_os("REJENTT_CODEX_REFERENCE_BINARY").map(std::path::PathBuf::from);
+        if std::env::var("REJENTT_REQUIRE_CODEX_REFERENCE").as_deref() == Ok("1")
+            && codex_reference.is_none()
+        {
+            panic!("full Windows parity verification requires the pinned Codex binary");
+        }
         if super::native_crash_probe::is_controller() {
             super::native_crash_probe::run_controller();
             return;
@@ -1592,6 +2111,13 @@ mod tests {
         let cases = (|| -> Result<(), String> {
             let workspace_path = test_root.join("workspace");
             std::fs::create_dir_all(&workspace_path).map_err(|error| error.to_string())?;
+            let codex_home = test_root.join("codex-home");
+            std::fs::create_dir_all(&codex_home).map_err(|error| error.to_string())?;
+            std::fs::write(
+                &codex_home.join("config.toml"),
+                "[windows]\nallow_mxc = true\nsandbox = \"mxc\"\n",
+            )
+            .map_err(|error| error.to_string())?;
             std::fs::write(workspace_path.join("readable.txt"), b"readable")
                 .map_err(|error| error.to_string())?;
             let workspace = capture_workspace_root_at(&workspace_path)
@@ -1600,6 +2126,34 @@ mod tests {
             let output_path = workspace_path.join("effect.txt");
             let mut observer =
                 |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
+            if let Some(codex) = &codex_reference {
+                let codex_read = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    ":read-only",
+                    &workspace_path,
+                    &["cmd.exe", "/d", "/c", "type readable.txt"],
+                )?;
+                if !codex_read.status.success()
+                    || !String::from_utf8_lossy(&codex_read.stdout).contains("readable")
+                {
+                    return Err(format!(
+                        "pinned Codex native read-only allowed effect failed: {codex_read:?}"
+                    ));
+                }
+                let codex_denied = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    ":read-only",
+                    &workspace_path,
+                    &["cmd.exe", "/d", "/c", "echo denied>effect.txt"],
+                )?;
+                if codex_denied.status.code() != Some(1) || output_path.exists() {
+                    return Err(format!(
+                        "pinned Codex native read-only denial failed: {codex_denied:?}"
+                    ));
+                }
+            }
             let read = HostProcessRequest::new(
                 "cmd.exe".into(),
                 vec!["/d".into(), "/c".into(), "type readable.txt".into()],
@@ -1749,6 +2303,24 @@ mod tests {
                     "workspace-write allowed effect failed: {allowed_write:?}; effect={written_effect:?}"
                 ));
             }
+            if let Some(codex) = &codex_reference {
+                std::fs::remove_file(&output_path).map_err(|error| error.to_string())?;
+                let codex_write = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    ":workspace",
+                    &workspace_path,
+                    &["cmd.exe", "/d", "/c", "echo denied>effect.txt"],
+                )?;
+                let codex_effect = std::fs::read(&output_path).ok();
+                if !codex_write.status.success() || codex_effect.as_deref() != Some(b"denied\r\n") {
+                    return Err(format!(
+                        "pinned Codex native workspace-write effect failed: {codex_write:?}; effect={codex_effect:?}"
+                    ));
+                }
+                std::fs::remove_file(&output_path).map_err(|error| error.to_string())?;
+                println!("Pinned Codex and Rejentt both enforced read-only and workspace-write effects on this Windows host.");
+            }
 
             let terminal_request = HostProcessRequest::new(
                 "cmd.exe".into(),
@@ -1784,6 +2356,38 @@ mod tests {
                 .map_err(|error| format!("host loopback listener failed: {error}"))?;
             drop(host_connection);
             drop(host_accepted);
+
+            let (port, stop_listener, listener_thread) = start_loopback_listener()?;
+            let probe_script = format!(
+                "$client=New-Object Net.Sockets.TcpClient; try {{$client.Connect('127.0.0.1',{port}); exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
+            );
+            if let Some(codex) = &codex_reference {
+                let codex_network = run_pinned_codex_sandbox(
+                    codex,
+                    &codex_home,
+                    ":workspace",
+                    &workspace_path,
+                    &[
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &probe_script,
+                    ],
+                )?;
+                let accepted = finish_loopback_listener(stop_listener, listener_thread)?;
+                if codex_network.status.code() != Some(1)
+                    || accepted
+                    || !String::from_utf8_lossy(&codex_network.stderr).contains("SocketException")
+                {
+                    return Err(format!(
+                        "pinned Codex native restricted-network effect failed: {codex_network:?}, accepted={accepted}"
+                    ));
+                }
+                println!("Pinned Codex and Rejentt both denied host-loopback network access on this Windows host.");
+            } else {
+                let _ = finish_loopback_listener(stop_listener, listener_thread)?;
+            }
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(

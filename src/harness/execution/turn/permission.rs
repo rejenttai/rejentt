@@ -666,6 +666,8 @@ mod work_mode_tests {
         let policy = TaskExecutionPolicy {
             approval: ApprovalPolicy::OnRequest,
             sandbox: SandboxMode::WorkspaceWrite,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
@@ -742,6 +744,8 @@ mod work_mode_tests {
             let policy = TaskExecutionPolicy {
                 approval,
                 sandbox: SandboxMode::WorkspaceWrite,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
                 network: NetworkPolicy::Restricted,
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             };
@@ -823,6 +827,8 @@ mod work_mode_tests {
             let policy = TaskExecutionPolicy {
                 approval,
                 sandbox: SandboxMode::DangerFullAccess,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
                 network: NetworkPolicy::Enabled,
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             };
@@ -886,6 +892,8 @@ mod work_mode_tests {
         let policy = TaskExecutionPolicy {
             approval: ApprovalPolicy::Never,
             sandbox: crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };

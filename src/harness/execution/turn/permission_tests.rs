@@ -469,6 +469,8 @@ fn untrusted_shell_command_requires_approval_and_never_uses_a_host_bypass() {
     let policy = TaskExecutionPolicy {
         approval: ApprovalPolicy::UnlessTrusted,
         sandbox: SandboxMode::WorkspaceWrite,
+        windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+        windows_mxc_allowed: true,
         network: NetworkPolicy::Restricted,
         resources: ProcessResourcePolicy::ReferenceDefaults,
     };

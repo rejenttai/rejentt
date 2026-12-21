@@ -25,6 +25,7 @@ use rejentt_sandbox_permissions::models::PermissionProfile;
 struct MxcCommand {
     permissions: PermissionProfile,
     sandbox_policy_cwd: PathBuf,
+    workspace_roots: Vec<PathBuf>,
     command: Vec<String>,
     deny_read_paths: Vec<PathBuf>,
 }
@@ -36,6 +37,7 @@ struct MxcCommand {
 pub struct MxcSandboxSpec {
     pub permission_profile: PermissionProfile,
     pub sandbox_policy_cwd: PathBuf,
+    pub workspace_roots: Vec<PathBuf>,
     pub command: Vec<String>,
     pub command_cwd: PathBuf,
     pub environment: HashMap<String, String>,
@@ -72,6 +74,7 @@ pub fn prepare_file_system_policy(
     policy: rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy,
     env: &HashMap<String, String>,
     policy_cwd: &AbsolutePathBuf,
+    workspace_roots: &[AbsolutePathBuf],
     command_cwd: &Path,
 ) -> Result<rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy> {
     use rejentt_path_uri::PathUri;
@@ -93,10 +96,15 @@ pub fn prepare_file_system_policy(
         .into_iter()
         .map(PathUri::from_host_native_path)
         .collect::<std::io::Result<Vec<_>>>()?;
+    let workspace_roots = workspace_roots
+        .iter()
+        .map(|root| PathUri::from_host_native_path(root.as_path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
     Ok(policy::materialize_volume_roots(
         policy,
         &volumes,
         &read_volumes,
+        &workspace_roots,
     )?)
 }
 

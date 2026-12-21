@@ -113,6 +113,14 @@ Task-level `--approval-policy untrusted|on-request|granular[:CATEGORIES]|never`,
 `--network-policy restricted|enabled` select independent policy axes. The former `--permission-mode ask|risk-based` spelling remains a compatibility
 alias (`ask` maps to `on-request`; `risk-based` maps to granular with all five
 categories enabled); new settings should use `--approval-policy`.
+On Windows, `--windows-sandbox-mode auto|mxc|elevated|unelevated` selects the
+native backend for managed read-only or workspace-write execution. Automatic
+selection checks host availability and policy compatibility before launch;
+setup or launch failure never retries through another backend. An explicit
+backend is strict, and is rejected with Full Access, external sandbox mode, or
+on non-Windows hosts. `--windows-allow-mxc false` disables MXC for this task;
+automatic selection then considers only the compatible restricted-token or
+pre-provisioned elevated backend, and explicit MXC selection fails closed.
 The legacy `full-access` permission preset is not an approval policy; select
 `--sandbox-mode danger-full-access` to explicitly authorize unsandboxed host
 execution for this invocation. `--approval-policy never` does not select or

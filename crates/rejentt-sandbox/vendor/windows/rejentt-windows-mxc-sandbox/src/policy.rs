@@ -32,6 +32,7 @@ use rejentt_sandbox_permissions::permissions::FileSystemPath;
 use rejentt_sandbox_permissions::permissions::FileSystemPolicyProjection;
 use rejentt_sandbox_permissions::permissions::FileSystemSandboxPolicy;
 use rejentt_sandbox_permissions::permissions::FileSystemSpecialPath;
+use rejentt_sandbox_permissions::permissions::resolve_scoped_workspace_path;
 use rejentt_windows_sandbox::cmd_script_command_line;
 use rejentt_windows_sandbox::expand_windows_deny_read_paths;
 use rejentt_windows_sandbox::resolve_windows_deny_read_paths;
@@ -223,11 +224,16 @@ pub(super) fn build_request(
         .iter()
         .map(PathUri::from_host_native_path)
         .collect::<std::io::Result<Vec<_>>>()?;
+    let workspace_roots = command
+        .workspace_roots
+        .iter()
+        .map(PathUri::from_host_native_path)
+        .collect::<std::io::Result<Vec<_>>>()?;
     #[cfg(windows)]
     let read_volumes = crate::windows::implicit_read_roots(volume_roots, cwd, command_cwd)?;
     #[cfg(not(windows))]
     let read_volumes = volumes.clone();
-    let fs = materialize_volume_roots(policy.clone(), &volumes, &read_volumes)?;
+    let fs = materialize_volume_roots(policy.clone(), &volumes, &read_volumes, &workspace_roots)?;
     let absolute_cwd = AbsolutePathBuf::from_absolute_path(cwd)
         .map_err(|error| PolicyError::PolicyResolution(error.to_string()))?;
     let (roots, denied_paths) = if fs == policy {
@@ -441,6 +447,7 @@ pub(super) fn materialize_volume_roots(
     mut fs: FileSystemSandboxPolicy,
     volume_roots: &[PathUri],
     implicit_read_roots: &[PathUri],
+    workspace_roots: &[PathUri],
 ) -> Result<FileSystemSandboxPolicy, PolicyError> {
     let mut entries = Vec::new();
     for entry in fs.entries {
@@ -460,10 +467,32 @@ pub(super) fn materialize_volume_roots(
                 }));
             }
             FileSystemPath::Special {
-                value:
-                    FileSystemSpecialPath::ProjectRoots { .. }
-                    | FileSystemSpecialPath::Tmpdir
-                    | FileSystemSpecialPath::SlashTmp,
+                value: FileSystemSpecialPath::ProjectRoots { subpath },
+            } => {
+                if workspace_roots.is_empty() {
+                    return Err(PolicyError::PolicyResolution(
+                        "MXC project-root grant has no host-authorized workspace roots".to_owned(),
+                    ));
+                }
+                for root in workspace_roots {
+                    let path = match subpath {
+                        Some(subpath) => {
+                            resolve_scoped_workspace_path(root, subpath).ok_or_else(|| {
+                                PolicyError::PolicyResolution(
+                                    "MXC project-root subpath leaves its authorized workspace root"
+                                        .to_owned(),
+                                )
+                            })?
+                        }
+                        None => root.clone(),
+                    };
+                    let mut materialized = entry.clone();
+                    materialized.path = FileSystemPath::Path { path };
+                    entries.push(materialized);
+                }
+            }
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::Tmpdir | FileSystemSpecialPath::SlashTmp,
             } => return Err(PolicyError::UnsupportedSymbolicPath),
             FileSystemPath::Path { .. }
             | FileSystemPath::GlobPattern { .. }

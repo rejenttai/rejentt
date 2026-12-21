@@ -3,7 +3,9 @@ use super::verified_task::normalize_verification_path;
 use crate::brain::{provider_descriptor, ModelProvider, OpenAiCompatibleProvider};
 use crate::harness::context::MAX_OBSERVATION_BYTES;
 use crate::harness::verification::MAX_COMPLETION_CHECKS;
-use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, PermissionMode, SandboxMode};
+use crate::tools::permission_policy::{
+    ApprovalPolicy, NetworkPolicy, PermissionMode, SandboxMode, WindowsSandboxMode,
+};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -16,6 +18,8 @@ pub(super) struct TaskArguments {
     pub(super) requested_permission_mode: Option<PermissionMode>,
     pub(super) requested_approval_policy: Option<ApprovalPolicy>,
     pub(super) requested_sandbox_mode: Option<SandboxMode>,
+    pub(super) requested_windows_sandbox_mode: Option<WindowsSandboxMode>,
+    pub(super) requested_windows_mxc_allowed: Option<bool>,
     pub(super) requested_network_policy: Option<NetworkPolicy>,
     pub(super) sandbox_profile_offline: bool,
     pub(super) workspace: Option<PathBuf>,
@@ -102,6 +106,8 @@ pub(super) fn parse_task_arguments(
     let mut requested_permission_mode = None;
     let mut requested_approval_policy = None;
     let mut requested_sandbox_mode = None;
+    let mut requested_windows_sandbox_mode = None;
+    let mut requested_windows_mxc_allowed = None;
     let mut requested_network_policy = None;
     let mut sandbox_profile_offline = false;
     let mut workspace = None;
@@ -179,6 +185,37 @@ pub(super) fn parse_task_arguments(
                 };
                 requested_network_policy =
                     Some(NetworkPolicy::parse(value).map_err(Cow::Borrowed)?);
+                position += 1;
+            }
+            "--windows-sandbox-mode" => {
+                if requested_windows_sandbox_mode.is_some() {
+                    return Err(Cow::Borrowed(
+                        "--windows-sandbox-mode may be provided only once",
+                    ));
+                }
+                let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
+                    return Err(Cow::Borrowed(
+                        "--windows-sandbox-mode needs auto, mxc, elevated, or unelevated",
+                    ));
+                };
+                requested_windows_sandbox_mode =
+                    Some(WindowsSandboxMode::parse(value).map_err(Cow::Borrowed)?);
+                position += 1;
+            }
+            "--windows-allow-mxc" => {
+                if requested_windows_mxc_allowed.is_some() {
+                    return Err(Cow::Borrowed(
+                        "--windows-allow-mxc may be provided only once",
+                    ));
+                }
+                let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
+                    return Err(Cow::Borrowed("--windows-allow-mxc needs true or false"));
+                };
+                requested_windows_mxc_allowed = match value {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => return Err(Cow::Borrowed("--windows-allow-mxc needs true or false")),
+                };
                 position += 1;
             }
             "--sandbox-profile" => {
@@ -521,6 +558,8 @@ pub(super) fn parse_task_arguments(
         requested_permission_mode,
         requested_approval_policy,
         requested_sandbox_mode,
+        requested_windows_sandbox_mode,
+        requested_windows_mxc_allowed,
         requested_network_policy,
         sandbox_profile_offline,
         workspace,
@@ -556,6 +595,10 @@ mod usage_tests {
             "never",
             "--sandbox-mode",
             "danger-full-access",
+            "--windows-sandbox-mode",
+            "mxc",
+            "--windows-allow-mxc",
+            "false",
             "--network-policy",
             "enabled",
         ]
@@ -571,6 +614,11 @@ mod usage_tests {
             parsed.requested_sandbox_mode,
             Some(SandboxMode::DangerFullAccess)
         );
+        assert_eq!(
+            parsed.requested_windows_sandbox_mode,
+            Some(WindowsSandboxMode::Mxc)
+        );
+        assert_eq!(parsed.requested_windows_mxc_allowed, Some(false));
         assert_eq!(
             parsed.requested_network_policy,
             Some(NetworkPolicy::Enabled)
@@ -608,7 +656,21 @@ mod usage_tests {
                 "--network-policy",
                 "restricted",
             ],
+            vec![
+                "--windows-sandbox-mode",
+                "mxc",
+                "--windows-sandbox-mode",
+                "elevated",
+            ],
+            vec![
+                "--windows-allow-mxc",
+                "true",
+                "--windows-allow-mxc",
+                "false",
+            ],
+            vec!["--windows-allow-mxc", "sometimes"],
             vec!["--sandbox-mode", "full-access"],
+            vec!["--windows-sandbox-mode", "unsupported"],
             vec!["--permission-mode", "full-access"],
         ] {
             assert!(

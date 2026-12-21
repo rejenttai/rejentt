@@ -135,6 +135,12 @@ where
             execution_policy.network = crate::tools::permission_policy::NetworkPolicy::Enabled;
         }
     }
+    if let Some(windows_sandbox) = arguments.requested_windows_sandbox_mode {
+        execution_policy.windows_sandbox = windows_sandbox;
+    }
+    if let Some(allow_mxc) = arguments.requested_windows_mxc_allowed {
+        execution_policy.windows_mxc_allowed = allow_mxc;
+    }
     if let Some(network) = arguments.requested_network_policy {
         execution_policy.network = network;
     }

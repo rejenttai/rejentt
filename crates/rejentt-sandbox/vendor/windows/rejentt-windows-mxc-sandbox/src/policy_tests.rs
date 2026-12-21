@@ -64,7 +64,7 @@ fn symbolic_root_precedence_is_independent_of_drive_and_cwd() -> Result<()> {
     ]);
     for access in [Read, Write, Deny] {
         fs.entries[0].access = access;
-        let resolved = materialize_volume_roots(fs.clone(), &volumes, &volumes[..2])?;
+        let resolved = materialize_volume_roots(fs.clone(), &volumes, &volumes[..2], &[])?;
         for volume in &volumes {
             let cwd = volume.join("work")?;
             let context = FileSystemSandboxPolicyContext {
@@ -94,9 +94,170 @@ fn symbolic_root_precedence_is_independent_of_drive_and_cwd() -> Result<()> {
         Read,
     ));
     assert!(matches!(
-        materialize_volume_roots(fs, &volumes, &volumes),
+        materialize_volume_roots(fs, &volumes, &volumes, &[]),
         Err(PolicyError::UnsupportedSymbolicPath)
     ));
+    Ok(())
+}
+
+#[test]
+fn project_root_symbols_materialize_only_host_authorized_roots() -> Result<()> {
+    use FileSystemAccessMode::Deny;
+    use FileSystemAccessMode::Read;
+    use FileSystemAccessMode::Write;
+
+    let temporary = tempfile::tempdir()?;
+    let roots = [
+        temporary.path().join("first-workspace"),
+        temporary.path().join("second-workspace"),
+    ];
+    let roots = roots
+        .iter()
+        .map(PathUri::from_host_native_path)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::project_roots(None),
+            },
+            Write,
+        ),
+        FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::project_roots(Some(".git".to_owned())),
+            },
+            Read,
+        ),
+    ]);
+
+    let materialized = materialize_volume_roots(policy, &[], &[], &roots)?;
+    assert!(materialized.entries.iter().all(|entry| {
+        !matches!(
+            &entry.path,
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::ProjectRoots { .. }
+            }
+        )
+    }));
+    for root in &roots {
+        let context = FileSystemSandboxPolicyContext {
+            cwd: root,
+            workspace_roots: std::slice::from_ref(root),
+            user_home_dir: None,
+            temporary_directories: None,
+        };
+        assert_eq!(materialized.resolve_access(root, &context), Write);
+        assert_eq!(
+            materialized.resolve_access(&root.join(".git")?, &context),
+            Read
+        );
+        assert_eq!(
+            materialized.resolve_access(&root.join("outside")?, &context),
+            Write
+        );
+    }
+    let outside = PathUri::from_host_native_path(&temporary.path().join("outside-workspace"))?;
+    let outside_context = FileSystemSandboxPolicyContext {
+        cwd: &outside,
+        workspace_roots: std::slice::from_ref(&outside),
+        user_home_dir: None,
+        temporary_directories: None,
+    };
+    assert_eq!(
+        materialized.resolve_access(&outside, &outside_context),
+        Deny
+    );
+
+    let symbolic = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::project_roots(None),
+        },
+        Write,
+    )]);
+    assert!(matches!(
+        materialize_volume_roots(symbolic, &[], &[], &[]),
+        Err(PolicyError::PolicyResolution(message))
+            if message == "MXC project-root grant has no host-authorized workspace roots"
+    ));
+    Ok(())
+}
+
+#[test]
+fn project_root_subpaths_cannot_escape_host_authorized_roots() -> Result<()> {
+    use FileSystemAccessMode::Write;
+
+    let root = PathUri::parse("file:///C:/authorized/workspace")?;
+    for subpath in [r"..\outside", r"\outside", r"C:\outside", r"D:\outside"] {
+        let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::project_roots(Some(subpath.to_owned())),
+            },
+            Write,
+        )]);
+        assert!(
+            matches!(
+                materialize_volume_roots(policy, &[], &[], std::slice::from_ref(&root)),
+                Err(PolicyError::PolicyResolution(message))
+                    if message == "MXC project-root subpath leaves its authorized workspace root"
+            ),
+            "project-root subpath must stay beneath its captured workspace: {subpath:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_write_profile_materializes_project_roots_before_mxc_request() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let workspace = temporary.path().join("workspace");
+    let temporary_directory = temporary.path().join("workload-temp");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::create_dir_all(workspace.join(".git"))?;
+    std::fs::create_dir_all(&temporary_directory)?;
+
+    let workspace_root = AbsolutePathBuf::from_absolute_path(&workspace)?;
+    let profile = PermissionProfile::workspace_write_with(
+        std::slice::from_ref(&workspace_root),
+        NetworkSandboxPolicy::Restricted,
+        /*exclude_tmpdir_env_var*/ false,
+        /*exclude_slash_tmp*/ false,
+    );
+    let env = vec![
+        format!("TEMP={}", temporary_directory.display()),
+        format!("TMP={}", temporary_directory.display()),
+    ];
+    let command = MxcCommand {
+        permissions: profile,
+        sandbox_policy_cwd: temporary.path().to_path_buf(),
+        workspace_roots: vec![workspace.clone()],
+        command: vec!["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()],
+        deny_read_paths: Vec::new(),
+    };
+
+    let request = build_request(
+        &command,
+        &workspace,
+        env,
+        &[temporary.path().to_path_buf()],
+        &[],
+    )?;
+    let filesystem = request.filesystem.expect("MXC filesystem policy");
+    let workspace_text = workspace.to_string_lossy();
+    let protected_git = workspace.join(".git").to_string_lossy().to_string();
+    assert!(
+        filesystem
+            .readwrite_paths
+            .iter()
+            .any(|path| path == workspace_text.as_ref()),
+        "workspace-write must retain the host-authorized workspace grant: {filesystem:?}"
+    );
+    assert!(
+        filesystem
+            .readonly_paths
+            .iter()
+            .any(|path| path == &protected_git),
+        "workspace-write must retain the protected Git metadata carveout: {filesystem:?}"
+    );
     Ok(())
 }
 
@@ -132,7 +293,7 @@ fn approved_command_expands_volume_roots_without_retaining_original_grants() -> 
     ]);
     let approved = policy.for_approved_command(&context);
     assert_eq!(approved.resolve_access(&formerly_readonly, &context), Deny);
-    let translated = materialize_volume_roots(approved, &volumes, &volumes[..1])?;
+    let translated = materialize_volume_roots(approved, &volumes, &volumes[..1], &[])?;
     assert_eq!(
         [
             &volumes[0],
@@ -171,6 +332,7 @@ fn command(permissions: &PermissionProfile, cwd: &Path) -> MxcCommand {
     MxcCommand {
         permissions: permissions.clone(),
         sandbox_policy_cwd: cwd.to_owned(),
+        workspace_roots: vec![cwd.to_owned()],
         command: vec!["program.exe".to_owned(), "--arg".to_owned()],
         deny_read_paths: Vec::new(),
     }
@@ -195,6 +357,7 @@ fn request_preserves_exact_argv_cwd_environment_and_host_secret_denies() -> Resu
     let parsed = MxcCommand {
         permissions: profile,
         sandbox_policy_cwd: root.path().to_owned(),
+        workspace_roots: vec![root.path().to_owned()],
         command: argv,
         deny_read_paths: vec![secret.clone()],
     };
@@ -287,6 +450,46 @@ fn native_grants_preserve_denies_and_read_only_carveouts() -> Result<()> {
                 .collect::<Vec<_>>(),
             vec![denied.to_str().unwrap().to_owned()],
         )
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_write_profile_resolves_project_roots_before_mxc_request_creation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = canonical_root(&temp)?;
+    let workspace_roots = [AbsolutePathBuf::from_absolute_path(&root)?];
+    let profile = PermissionProfile::workspace_write_with(
+        &workspace_roots,
+        NetworkSandboxPolicy::Restricted,
+        /*exclude_tmpdir_env_var*/ false,
+        /*exclude_slash_tmp*/ false,
+    );
+
+    let request = build_request(&command(&profile, &root), &root, Vec::new(), &[], &[])?;
+    let filesystem = request.filesystem.expect("MXC filesystem policy");
+    assert!(
+        filesystem
+            .readwrite_paths
+            .contains(&root.to_string_lossy().into_owned())
+    );
+    assert!(
+        filesystem
+            .readwrite_paths
+            .iter()
+            .all(|path| !path.starts_with(":"))
+    );
+    assert!(
+        filesystem
+            .readonly_paths
+            .iter()
+            .all(|path| !path.starts_with(":"))
+    );
+    assert!(
+        filesystem
+            .denied_paths
+            .iter()
+            .all(|path| !path.starts_with(":"))
     );
     Ok(())
 }

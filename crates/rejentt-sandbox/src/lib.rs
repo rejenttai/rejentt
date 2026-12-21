@@ -6,6 +6,10 @@
 //! or environment values.
 
 #[cfg(target_os = "windows")]
+pub use rejentt_sandbox_permissions::config_types::{
+    WindowsSandboxLevel, WindowsSandboxProxySettingsMode,
+};
+#[cfg(target_os = "windows")]
 pub use rejentt_windows_sandbox::{
     clean_up_packaged_windows_sandbox as clean_up_windows_sandbox,
     run_windows_sandbox_capture_for_permission_profile_elevated,
@@ -17,6 +21,13 @@ pub use rejentt_windows_sandbox::{
     ElevatedSandboxSpawnGateError, NetworkSandboxPolicy as WindowsSandboxNetworkPolicy,
     PermissionProfile as WindowsSandboxPermissionProfile, WindowsSandboxCancellationToken,
     MAX_ELEVATED_CAPTURE_OUTPUT_BYTES,
+};
+#[cfg(target_os = "windows")]
+pub use rejentt_windows_sandbox::{
+    sandbox_setup_is_complete as windows_sandbox_setup_is_complete,
+    spawn_windows_sandbox_session_for_level,
+    ResolvedWindowsSandboxPermissions as WindowsSandboxResolvedPermissions,
+    WindowsSandboxSessionRequest,
 };
 
 use serde::Serialize;
@@ -1316,6 +1327,7 @@ pub enum SandboxBackend {
     Bubblewrap,
     Seatbelt,
     WindowsElevated,
+    WindowsRestrictedToken,
     WindowsMxc,
 }
 
@@ -1558,8 +1570,16 @@ impl SandboxIsolationEvidence {
     /// Record the native Windows controls selected for a general `exec_command` launch.
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
-    pub fn requested_windows_exec(workspace_write: bool, network_restricted: bool) -> Self {
-        let mut evidence = Self::new(Some(SandboxBackend::WindowsElevated));
+    pub fn requested_windows_native_exec(
+        backend: SandboxBackend,
+        workspace_write: bool,
+        network_restricted: bool,
+    ) -> Self {
+        debug_assert!(matches!(
+            backend,
+            SandboxBackend::WindowsElevated | SandboxBackend::WindowsRestrictedToken
+        ));
+        let mut evidence = Self::new(Some(backend));
         for control in [
             SandboxControl::SandboxRuntime,
             SandboxControl::WindowsSandboxIdentity,

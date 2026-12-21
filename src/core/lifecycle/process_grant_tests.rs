@@ -1446,6 +1446,8 @@ fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
             TaskExecutionPolicy {
                 approval: ApprovalPolicy::OnRequest,
                 sandbox: SandboxMode::ExternalSandbox,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
                 network: NetworkPolicy::Restricted,
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             },
@@ -1537,6 +1539,8 @@ fn exec_command_session_rejects_unknown_session_without_revoking_the_active_proc
             TaskExecutionPolicy {
                 approval: ApprovalPolicy::OnRequest,
                 sandbox: SandboxMode::DangerFullAccess,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
                 network: NetworkPolicy::Enabled,
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             },

@@ -208,6 +208,35 @@ impl SandboxMode {
     }
 }
 
+/// Windows native backend selection. `Automatic` selects a backend before spawning the payload
+/// only when it can enforce the complete task policy; an explicit choice never falls back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowsSandboxMode {
+    Automatic,
+    Mxc,
+    Elevated,
+    Unelevated,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for WindowsSandboxMode {
+    fn default() -> Self {
+        Self::Automatic
+    }
+}
+
+impl WindowsSandboxMode {
+    pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "auto" => Ok(Self::Automatic),
+            "mxc" => Ok(Self::Mxc),
+            "elevated" => Ok(Self::Elevated),
+            "unelevated" => Ok(Self::Unelevated),
+            _ => Err("Windows sandbox mode must be auto, mxc, elevated, or unelevated"),
+        }
+    }
+}
+
 /// Network reachability is selected separately from filesystem access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NetworkPolicy {
@@ -270,6 +299,8 @@ impl Default for ProcessResourcePolicy {
 pub(crate) struct TaskExecutionPolicy {
     pub(crate) approval: ApprovalPolicy,
     pub(crate) sandbox: SandboxMode,
+    pub(crate) windows_sandbox: WindowsSandboxMode,
+    pub(crate) windows_mxc_allowed: bool,
     pub(crate) network: NetworkPolicy,
     pub(crate) resources: ProcessResourcePolicy,
 }
@@ -279,6 +310,8 @@ impl Default for TaskExecutionPolicy {
         Self {
             approval: ApprovalPolicy::OnRequest,
             sandbox: SandboxMode::ReadOnly,
+            windows_sandbox: WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         }
@@ -292,6 +325,8 @@ impl TaskExecutionPolicy {
         Self {
             approval,
             sandbox: SandboxMode::WorkspaceWrite,
+            windows_sandbox: WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         }
@@ -302,6 +337,8 @@ impl TaskExecutionPolicy {
         Self {
             approval,
             sandbox: SandboxMode::DangerFullAccess,
+            windows_sandbox: WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Enabled,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         }
@@ -314,6 +351,8 @@ impl TaskExecutionPolicy {
         Self {
             approval,
             sandbox,
+            windows_sandbox: WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: if sandbox == SandboxMode::DangerFullAccess {
                 NetworkPolicy::Enabled
             } else {
@@ -335,6 +374,25 @@ impl TaskExecutionPolicy {
                 || limits.process_count == Some(0)
             {
                 return Err("explicit process resource limits must be greater than zero");
+            }
+        }
+        if self.windows_sandbox == WindowsSandboxMode::Mxc && !self.windows_mxc_allowed {
+            return Err("MXC is disabled by the Windows sandbox policy");
+        }
+        if !self.windows_mxc_allowed && !cfg!(target_os = "windows") {
+            return Err("Windows MXC policy options are only available on Windows");
+        }
+        if self.windows_sandbox != WindowsSandboxMode::Automatic {
+            if !matches!(
+                self.sandbox,
+                SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
+            ) {
+                return Err(
+                    "an explicit Windows backend requires read-only or workspace-write sandbox mode",
+                );
+            }
+            if !cfg!(target_os = "windows") {
+                return Err("explicit Windows backend selection is only available on Windows");
             }
         }
         if self.sandbox == SandboxMode::DangerFullAccess
@@ -573,6 +631,8 @@ mod tests {
         let policy = TaskExecutionPolicy {
             approval: ApprovalPolicy::Never,
             sandbox: SandboxMode::WorkspaceWrite,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
@@ -889,6 +949,73 @@ mod tests {
         assert_eq!(
             policy.validate(),
             Err("danger-full-access has unrestricted networking in the reference policy")
+        );
+    }
+
+    #[test]
+    fn explicit_windows_backend_cannot_be_ignored_by_another_sandbox_mode() {
+        for sandbox in [SandboxMode::DangerFullAccess, SandboxMode::ExternalSandbox] {
+            let policy = TaskExecutionPolicy {
+                sandbox,
+                windows_sandbox: super::WindowsSandboxMode::Mxc,
+                windows_mxc_allowed: true,
+                network: if sandbox == SandboxMode::DangerFullAccess {
+                    NetworkPolicy::Enabled
+                } else {
+                    NetworkPolicy::Restricted
+                },
+                ..TaskExecutionPolicy::default()
+            };
+            assert_eq!(
+                policy.validate(),
+                Err("an explicit Windows backend requires read-only or workspace-write sandbox mode")
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_windows_backend_is_platform_scoped() {
+        let policy = TaskExecutionPolicy {
+            windows_sandbox: super::WindowsSandboxMode::Mxc,
+            windows_mxc_allowed: true,
+            ..TaskExecutionPolicy::default()
+        };
+        assert_eq!(
+            policy.validate(),
+            if cfg!(target_os = "windows") {
+                Ok(())
+            } else {
+                Err("explicit Windows backend selection is only available on Windows")
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_mxc_is_rejected_when_the_host_policy_disallows_it() {
+        let policy = TaskExecutionPolicy {
+            windows_sandbox: super::WindowsSandboxMode::Mxc,
+            windows_mxc_allowed: false,
+            ..TaskExecutionPolicy::default()
+        };
+        assert_eq!(
+            policy.validate(),
+            Err("MXC is disabled by the Windows sandbox policy")
+        );
+    }
+
+    #[test]
+    fn windows_mxc_opt_out_is_platform_scoped() {
+        let policy = TaskExecutionPolicy {
+            windows_mxc_allowed: false,
+            ..TaskExecutionPolicy::default()
+        };
+        assert_eq!(
+            policy.validate(),
+            if cfg!(target_os = "windows") {
+                Ok(())
+            } else {
+                Err("Windows MXC policy options are only available on Windows")
+            }
         );
     }
 

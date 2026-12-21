@@ -3526,6 +3526,8 @@ mod tests {
             TaskExecutionPolicy {
                 approval: ApprovalPolicy::OnRequest,
                 sandbox: SandboxMode::ReadOnly,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
                 network: NetworkPolicy::Restricted,
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             },
@@ -3639,6 +3641,8 @@ mod tests {
         let base_policy = TaskExecutionPolicy {
             approval: ApprovalPolicy::OnRequest,
             sandbox: SandboxMode::ReadOnly,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
@@ -4253,6 +4257,8 @@ mod tests {
             TaskExecutionPolicy {
                 approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
                 sandbox: SandboxMode::ReadOnly,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
                 network: NetworkPolicy::Restricted,
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             },
@@ -4380,6 +4386,8 @@ mod tests {
         let workspace_write_enabled = TaskExecutionPolicy {
             approval: ApprovalPolicy::OnRequest,
             sandbox: SandboxMode::WorkspaceWrite,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Enabled,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
@@ -4556,6 +4564,8 @@ mod tests {
         let policy = TaskExecutionPolicy {
             approval: ApprovalPolicy::OnRequest,
             sandbox: SandboxMode::WorkspaceWrite,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
             network: NetworkPolicy::Restricted,
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
