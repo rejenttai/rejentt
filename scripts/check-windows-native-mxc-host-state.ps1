@@ -35,19 +35,35 @@ function Get-WfpNodeCanonical {
 function Get-WfpPolicyFingerprint {
     param([Parameter(Mandatory)][string]$Path)
 
-    $document = [System.Xml.XmlDocument]::new()
-    $document.PreserveWhitespace = $false
-    $document.Load($Path)
     $records = [System.Collections.Generic.List[string]]::new()
-    foreach ($category in @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')) {
-        foreach ($group in @($document.SelectNodes('//*') | Where-Object { $_.LocalName -ieq $category })) {
-            foreach ($item in $group.ChildNodes) {
-                if ($item.NodeType -eq [System.Xml.XmlNodeType]::Element) {
-                    $canonical = Get-WfpNodeCanonical -Node $item
-                    if ($canonical) { [void]$records.Add($canonical) }
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    # WFP state dumps can contain several top-level sections; retain strict
+    # XML parsing while accepting the fragment structure emitted by netsh.
+    $settings.ConformanceLevel = [System.Xml.ConformanceLevel]::Fragment
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = [System.Xml.XmlReader]::Create($Path, $settings)
+    try {
+        $document = [System.Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        $document.PreserveWhitespace = $false
+        while ($reader.Read()) {
+            if ($reader.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+            $root = $document.ReadNode($reader)
+            if ($null -eq $root) { continue }
+            foreach ($category in @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')) {
+                foreach ($group in @($root.SelectNodes('//*') | Where-Object { $_.LocalName -ieq $category })) {
+                    foreach ($item in $group.ChildNodes) {
+                        if ($item.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+                            $canonical = Get-WfpNodeCanonical -Node $item
+                            if ($canonical) { [void]$records.Add($canonical) }
+                        }
+                    }
                 }
             }
         }
+    } finally {
+        $reader.Dispose()
     }
     if ($records.Count -eq 0) {
         throw 'WFP policy inventory contained no provider, layer, callout, context, or filter objects'
