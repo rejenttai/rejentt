@@ -542,6 +542,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc --lib --no-run
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testHarnessDirectories = @(
+            Get-ChildItem -LiteralPath 'target\x86_64-pc-windows-msvc\debug\build\rejentt' -Filter 'rejentt-*.exe' -File -Recurse |
+              ForEach-Object { $_.DirectoryName } |
+              Select-Object -Unique
+          )
+          if ($testHarnessDirectories.Count -ne 1) {
+            throw "Expected one integrated test-harness directory, found $($testHarnessDirectories.Count)."
+          }
+          $cli = 'target\x86_64-pc-windows-msvc\debug\rejentt.exe'
+          $harnessWrapper = Join-Path $testHarnessDirectories[0] 'rejentt.exe'
+          Copy-Item -LiteralPath $cli -Destination $harnessWrapper
+          if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $harnessWrapper).Hash) {
+            throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
+          }
       - name: Build the pinned Codex Windows reference for full qualification
         if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 120
