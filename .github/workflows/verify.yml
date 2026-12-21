@@ -606,11 +606,120 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+  verify-windows11-native-mxc:
+    # The standard x64 Windows image is Server 2025 and does not expose the
+    # PSEC API set required by Codex's pinned ProcessContainer backend. Run the
+    # integrated x64 test binary under Windows 11 x64 emulation on an isolated
+    # Windows 11 ARM64 GitHub-hosted VM during explicit full qualification.
+    if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install x64 Rust target for native Windows 11 emulation
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Capture Windows host security state
+        id: host-state
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
+          $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
+          if (Test-Path $stateDir) { throw 'Refusing to reuse a Windows host-state snapshot directory' }
+          if (Test-Path $testRoot) { throw 'Refusing to reuse a native MXC fixture directory' }
+          New-Item -ItemType Directory -Path $stateDir | Out-Null
+          Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' |
+            Select-Object Name, SID, AccountType, Disabled, Lockout |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'accounts-before.json') -Encoding utf8
+          Get-Acl -LiteralPath $env:RUNNER_TEMP |
+            Select-Object Owner, Group, Sddl | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'temp-acl-before.json') -Encoding utf8
+          Get-NetFirewallProfile |
+            Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, AllowInboundRules, AllowLocalFirewallRules, AllowLocalIPsecRules, NotifyOnListen, LogFileName, LogMaxSizeKilobytes, LogAllowed, LogBlocked |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'firewall-profiles-before.json') -Encoding utf8
+          Get-NetFirewallRule -PolicyStore ActiveStore |
+            Select-Object Name, Enabled, Direction, Action, Profile, PolicyStoreSourceType, PolicyStoreSource |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $stateDir 'firewall-rules-before.json') -Encoding utf8
+          netsh wfp show state "file=$(Join-Path $stateDir 'wfp-before.xml')" | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $stateDir 'wfp-before.xml'))) { throw 'Could not record pre-test WFP state' }
+          "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
+          "REJENTT_WINDOWS_SANDBOX_STATE_DIR=$stateDir" >> $env:GITHUB_ENV
+          'Windows 11 x64-emulation native MXC run is isolated; account, ACL, firewall, and WFP state were captured.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify native MXC through the integrated x64 exec path
+        timeout-minutes: 100
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: >-
+          cargo test --locked --target x86_64-pc-windows-msvc --lib
+          tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup
+          -- --ignored --exact --show-output
+      - name: Verify native MXC cleanup and unchanged host state
+        if: always() && steps.host-state.outcome == 'success'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failures = [System.Collections.Generic.List[string]]::new()
+          $stateDir = $env:REJENTT_WINDOWS_SANDBOX_STATE_DIR
+          $testRoot = $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT
+          if (Test-Path $testRoot) {
+            Remove-Item -LiteralPath $testRoot -Recurse -Force
+            $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
+          }
+          $accountsAfter = Join-Path $stateDir 'accounts-after.json'
+          Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' |
+            Select-Object Name, SID, AccountType, Disabled, Lockout |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $accountsAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'accounts-before.json') -Raw) -ne (Get-Content $accountsAfter -Raw)) {
+            $failures.Add('Local account identities or flags changed during native MXC verification')
+          }
+          $aclAfter = Join-Path $stateDir 'temp-acl-after.json'
+          Get-Acl -LiteralPath $env:RUNNER_TEMP |
+            Select-Object Owner, Group, Sddl | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $aclAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'temp-acl-before.json') -Raw) -ne (Get-Content $aclAfter -Raw)) {
+            $failures.Add('Runner temporary-directory ACL changed during native MXC verification')
+          }
+          $profilesAfter = Join-Path $stateDir 'firewall-profiles-after.json'
+          Get-NetFirewallProfile |
+            Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, AllowInboundRules, AllowLocalFirewallRules, AllowLocalIPsecRules, NotifyOnListen, LogFileName, LogMaxSizeKilobytes, LogAllowed, LogBlocked |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $profilesAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'firewall-profiles-before.json') -Raw) -ne (Get-Content $profilesAfter -Raw)) {
+            $failures.Add('Windows Firewall profile settings changed during native MXC verification')
+          }
+          $rulesAfter = Join-Path $stateDir 'firewall-rules-after.json'
+          Get-NetFirewallRule -PolicyStore ActiveStore |
+            Select-Object Name, Enabled, Direction, Action, Profile, PolicyStoreSourceType, PolicyStoreSource |
+            Sort-Object Name | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $rulesAfter -Encoding utf8
+          if ((Get-Content (Join-Path $stateDir 'firewall-rules-before.json') -Raw) -ne (Get-Content $rulesAfter -Raw)) {
+            $failures.Add('Windows Firewall rules changed during native MXC verification')
+          }
+          $wfpAfter = Join-Path $stateDir 'wfp-after.xml'
+          netsh wfp show state "file=$wfpAfter" | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $wfpAfter)) {
+            $failures.Add('Could not record post-test WFP state')
+          } elseif (((Get-FileHash (Join-Path $stateDir 'wfp-before.xml') -Algorithm SHA256).Hash) -ne ((Get-FileHash $wfpAfter -Algorithm SHA256).Hash)) {
+            $failures.Add('WFP state changed during native MXC verification')
+          }
+          Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
+          if ($failures.Count) { throw ($failures -join '; ') }
+          'Native MXC fixture cleanup completed; accounts, runner temp ACL, Firewall profiles and rules, and WFP snapshot match their pre-test state.' >> $env:GITHUB_STEP_SUMMARY
   verify:
     # Manual runs must not publish the PR's required/advisory check name.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms]
+    needs: [plan-platforms, verify-platforms, verify-windows11-native-mxc]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -619,12 +728,20 @@ jobs:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
+          WINDOWS11_MXC_RESULT: ${{ needs.verify-windows11-native-mxc.result }}
         run: |
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PLATFORM_SCOPE" = "full" ]; then
+            printf '### Windows 11 native MXC verification: %s\n' "$WINDOWS11_MXC_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
             echo 'macOS: NOT_RUN. This gate certifies only Linux and Windows, not full platform readiness.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
             echo "::error::Selected platform checks did not all succeed ($PLATFORM_RESULT). Inspect individual jobs for test failures, cancellations, or runner provisioning problems. Rerun affected jobs only when appropriate."
+            exit 1
+          fi
+          if [ "$PLATFORM_SCOPE" = "full" ] && [ "$WINDOWS11_MXC_RESULT" != "success" ]; then
+            echo "::error::Windows 11 native MXC qualification did not pass ($WINDOWS11_MXC_RESULT)."
             exit 1
           fi
