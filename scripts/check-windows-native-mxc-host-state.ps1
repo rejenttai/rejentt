@@ -37,6 +37,7 @@ function Get-WfpPolicyFingerprint {
 
     $categoryNames = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
     $categoryRecords = [ordered]@{}
+    $identities = [System.Collections.Generic.List[object]]::new()
     foreach ($category in $categoryNames) {
         $categoryRecords[$category] = [System.Collections.Generic.List[string]]::new()
     }
@@ -60,7 +61,33 @@ function Get-WfpPolicyFingerprint {
                     foreach ($item in $group.ChildNodes) {
                         if ($item.NodeType -eq [System.Xml.XmlNodeType]::Element) {
                             $canonical = Get-WfpNodeCanonical -Node $item
-                            if ($canonical) { [void]$categoryRecords[$category].Add($canonical) }
+                            if (!$canonical) { continue }
+                            [void]$categoryRecords[$category].Add($canonical)
+                            $nameNode = $item.SelectSingleNode(".//*[local-name()='displayData']/*[local-name()='name']")
+                            $displayName = if ($null -eq $nameNode) { '' } else { $nameNode.InnerText }
+                            $owner = if ($displayName -match '(?i)rejentt') {
+                                'rejentt'
+                            } elseif ($displayName -match '(?i)codex') {
+                                'codex'
+                            } elseif ($displayName -match '(?i)mxc|processcontainer|psec') {
+                                'mxc'
+                            } elseif ($displayName -match '(?i)microsoft|windows') {
+                                'windows'
+                            } else {
+                                'other'
+                            }
+                            $identityMaterial = [System.Text.Encoding]::UTF8.GetBytes("$category`n$canonical")
+                            $identitySha256 = [System.Security.Cryptography.SHA256]::Create()
+                            try {
+                                $identityHash = [Convert]::ToHexString($identitySha256.ComputeHash($identityMaterial))
+                            } finally {
+                                $identitySha256.Dispose()
+                            }
+                            [void]$identities.Add([PSCustomObject]@{
+                                Category = $category
+                                Owner = $owner
+                                Fingerprint = $identityHash
+                            })
                         }
                     }
                 }
@@ -98,6 +125,7 @@ function Get-WfpPolicyFingerprint {
             Hash = [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)))
             ObjectCount = $records.Count
             Categories = $categoryFingerprints.ToArray()
+            Identities = $identities.ToArray()
         }
     } finally {
         $sha256.Dispose()
@@ -133,6 +161,8 @@ function Save-WindowsHostState {
     Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.count") -Value $fingerprint.ObjectCount -Encoding ascii
     $fingerprint.Categories | ConvertTo-Json -Depth 3 -Compress |
         Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.categories.json") -Encoding utf8
+    $fingerprint.Identities | ConvertTo-Json -Depth 3 -Compress |
+        Set-Content -LiteralPath (Join-Path $stateDir "wfp-policy-$Suffix.identities.json") -Encoding utf8
 }
 
 if ($Action -eq 'Capture') {
@@ -180,7 +210,33 @@ try {
                 $categoryChanges.Add("$($category.Name) count-delta=$delta")
             }
         }
-        $failures.Add("WFP provider/filter policy inventory changed during native MXC verification (object count $beforeCount/$afterCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($afterWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '))")
+        $beforeIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
+        $afterIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.identities.json') -Raw | ConvertFrom-Json)
+        $beforeIdentitySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $afterIdentitySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($identity in $beforeIdentities) {
+            [void]$beforeIdentitySet.Add("$($identity.Category)|$($identity.Fingerprint)")
+        }
+        foreach ($identity in $afterIdentities) {
+            [void]$afterIdentitySet.Add("$($identity.Category)|$($identity.Fingerprint)")
+        }
+        $identityDeltas = @{}
+        foreach ($identity in $beforeIdentities) {
+            if (!$afterIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
+                $bucket = "$($identity.Category)/$($identity.Owner)"
+                $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] - 1
+            }
+        }
+        foreach ($identity in $afterIdentities) {
+            if (!$beforeIdentitySet.Contains("$($identity.Category)|$($identity.Fingerprint)")) {
+                $bucket = "$($identity.Category)/$($identity.Owner)"
+                $identityDeltas[$bucket] = [int]$identityDeltas[$bucket] + 1
+            }
+        }
+        $identityChanges = @($identityDeltas.Keys | Sort-Object | ForEach-Object {
+            if ($identityDeltas[$_] -ne 0) { "$_ count-delta=$($identityDeltas[$_])" }
+        } | Where-Object { $_ })
+        $failures.Add("WFP provider/filter policy inventory changed during native MXC verification (object count $beforeCount/$afterCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($afterWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '))")
     }
 } catch {
     $failures.Add("Could not verify Windows host security state: $($_.Exception.Message)")
