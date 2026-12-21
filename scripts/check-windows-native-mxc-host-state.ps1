@@ -113,6 +113,10 @@ function Get-WfpPolicyFingerprint {
         [void]$categoryRecords[$category].Add("$category|$policyCanonical")
         $nameNode = $item.SelectSingleNode(".//*[local-name()='displayData']/*[local-name()='name']")
         $displayName = if ($null -eq $nameNode) { '' } else { $nameNode.InnerText }
+        # Display names are useful for tracing a changed registration to its
+        # owner. Keep only a short, path-free form for public CI diagnostics.
+        $safeDisplayName = ($displayName -replace '[^A-Za-z0-9 ._()\-]', '?').Trim()
+        if ($safeDisplayName.Length -gt 80) { $safeDisplayName = $safeDisplayName.Substring(0, 80) }
         $owner = if ($displayName -match '(?i)rejentt') {
             'rejentt'
         } elseif ($displayName -match '(?i)codex') {
@@ -150,6 +154,7 @@ function Get-WfpPolicyFingerprint {
         [void]$identities.Add([PSCustomObject]@{
             Category = $category
             Owner = $owner
+            DisplayName = $safeDisplayName
             Fingerprint = $identityHash
             Key = if ($null -eq $keyNode) { '' } else { $keyNode.InnerText.Trim() }
             ProviderKey = if ($null -eq $providerKeyNode) { '' } else { $providerKeyNode.InnerText.Trim() }
@@ -609,6 +614,12 @@ try {
             $identityChanges = @($identityDeltas.Keys | Sort-Object | ForEach-Object {
                 if ($identityDeltas[$_] -ne 0) { "$_ count=$($identityDeltas[$_])" }
             } | Where-Object { $_ })
+            $registrationLabels = @($addedIdentities | Where-Object {
+                $_.Category -in @('providers', 'sublayers')
+            } | ForEach-Object {
+                $name = if ($_.DisplayName) { $_.DisplayName } else { '(unnamed)' }
+                "$($_.Category)/$($_.Owner)/$name"
+            } | Sort-Object -Unique)
             $unsafeChanges = [System.Collections.Generic.List[string]]::new()
             $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts') })
             if ($unexpectedCategories.Count) {
@@ -665,7 +676,7 @@ try {
                 $unsafeChanges.Add("$($providerContextReferences.Count) filters reference newly added provider contexts")
             }
             if ($unsafeChanges.Count) {
-                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); cleanup refused: $($unsafeChanges -join ', '))")
+                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); added registration labels: $($registrationLabels -join ', '); cleanup refused: $($unsafeChanges -join ', '))")
             } else {
                 $providerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providers' } | ForEach-Object { [Guid]::Parse($_.Key) })
                 $subLayerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'sublayers' } | ForEach-Object { [Guid]::Parse($_.Key) })
