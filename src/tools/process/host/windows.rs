@@ -2452,26 +2452,57 @@ mod tests {
                 let _ = finish_loopback_listener(stop_listener, listener_thread)?;
             }
 
-            let start_udp_listener = || -> Result<(u16, std::thread::JoinHandle<bool>), String> {
+            let start_udp_listener = || -> Result<
+                (
+                    u16,
+                    std::sync::mpsc::Sender<()>,
+                    std::thread::JoinHandle<bool>,
+                ),
+                String,
+            > {
                 let socket = UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
                 socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(Duration::from_millis(100)))
                     .map_err(|error| error.to_string())?;
                 let port = socket
                     .local_addr()
                     .map_err(|error| error.to_string())?
                     .port();
+                let (stop_sender, stop_receiver) = std::sync::mpsc::channel();
                 let thread = std::thread::spawn(move || {
                     let mut request = [0_u8; 128];
-                    match socket.recv_from(&mut request) {
-                        Ok((length, peer)) if &request[..length] == b"rejentt-native-udp-probe" => {
-                            socket.send_to(b"ack", peer).is_ok()
+                    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                    loop {
+                        match socket.recv_from(&mut request) {
+                            Ok((length, peer)) => {
+                                return &request[..length] == b"rejentt-native-udp-probe"
+                                    && socket.send_to(b"ack", peer).is_ok();
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => return false,
                         }
-                        _ => false,
+                        if stop_receiver.try_recv().is_ok()
+                            || std::time::Instant::now() >= deadline
+                        {
+                            return false;
+                        }
                     }
                 });
-                Ok((port, thread))
+                Ok((port, stop_sender, thread))
             };
+            let finish_udp_listener =
+                |stop_sender: std::sync::mpsc::Sender<()>,
+                 listener_thread: std::thread::JoinHandle<bool>| {
+                    let _ = stop_sender.send(());
+                    listener_thread
+                        .join()
+                        .map_err(|_| "UDP listener panicked".to_owned())
+                };
             let udp_probe_script = |port: u16| {
                 format!(
                     "$client=New-Object Net.Sockets.UdpClient; $client.Client.ReceiveTimeout=2000; $peer=New-Object Net.IPEndPoint([Net.IPAddress]::Any,0); try {{$bytes=[Text.Encoding]::UTF8.GetBytes('rejentt-native-udp-probe'); [void]$client.Send($bytes,$bytes.Length,'127.0.0.1',{port}); $reply=$client.Receive([ref]$peer); if ([Text.Encoding]::UTF8.GetString($reply) -ne 'ack') {{ exit 2 }}; exit 0}} catch {{[Console]::Error.WriteLine($_.Exception.ToString()); exit 1}} finally {{$client.Dispose()}}"
@@ -2479,7 +2510,7 @@ mod tests {
             };
 
             if let Some(codex) = &codex_reference {
-                let (port, listener_thread) = start_udp_listener()?;
+                let (port, stop_listener, listener_thread) = start_udp_listener()?;
                 let codex_udp = run_pinned_codex_sandbox(
                     codex,
                     &codex_home,
@@ -2492,17 +2523,16 @@ mod tests {
                         "-Command",
                         &udp_probe_script(port),
                     ],
-                )?;
-                let reached_host = listener_thread
-                    .join()
-                    .map_err(|_| "Codex UDP listener panicked".to_owned())?;
+                );
+                let reached_host = finish_udp_listener(stop_listener, listener_thread)?;
+                let codex_udp = codex_udp?;
                 if codex_udp.status.code() != Some(1) || reached_host {
                     return Err(format!(
                         "pinned Codex restricted UDP effect was not denied: {codex_udp:?}, reached_host={reached_host}"
                     ));
                 }
 
-                let (port, listener_thread) = start_udp_listener()?;
+                let (port, stop_listener, listener_thread) = start_udp_listener()?;
                 let codex_udp_enabled = run_pinned_codex_sandbox(
                     codex,
                     &codex_home,
@@ -2515,10 +2545,9 @@ mod tests {
                         "-Command",
                         &udp_probe_script(port),
                     ],
-                )?;
-                let reached_host = listener_thread
-                    .join()
-                    .map_err(|_| "Codex UDP listener panicked".to_owned())?;
+                );
+                let reached_host = finish_udp_listener(stop_listener, listener_thread)?;
+                let codex_udp_enabled = codex_udp_enabled?;
                 if !codex_udp_enabled.status.success() || !reached_host {
                     return Err(format!(
                         "pinned Codex enabled UDP effect failed: {codex_udp_enabled:?}, reached_host={reached_host}"
@@ -2591,7 +2620,7 @@ mod tests {
                 ));
             }
 
-            let (port, listener_thread) = start_udp_listener()?;
+            let (port, stop_listener, listener_thread) = start_udp_listener()?;
             let restricted_udp_request = HostProcessRequest::new(
                 "powershell.exe".into(),
                 vec![
@@ -2615,9 +2644,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            let reached_host = listener_thread
-                .join()
-                .map_err(|_| "Rejentt UDP listener panicked".to_owned())?;
+            let reached_host = finish_udp_listener(stop_listener, listener_thread)?;
             if restricted_udp.outcome != ProcessOutcome::Exited(1) || reached_host {
                 return Err(format!(
                     "restricted Windows UDP effect was not denied: {restricted_udp:?}, reached_host={reached_host}"
@@ -2658,7 +2685,7 @@ mod tests {
                 ));
             }
 
-            let (port, listener_thread) = start_udp_listener()?;
+            let (port, stop_listener, listener_thread) = start_udp_listener()?;
             let enabled_udp_request = HostProcessRequest::new(
                 "powershell.exe".into(),
                 vec![
@@ -2682,9 +2709,7 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            let reached_host = listener_thread
-                .join()
-                .map_err(|_| "Rejentt UDP listener panicked".to_owned())?;
+            let reached_host = finish_udp_listener(stop_listener, listener_thread)?;
             if enabled_udp.outcome != ProcessOutcome::Exited(0) || !reached_host {
                 return Err(format!(
                     "enabled Windows UDP effect failed: {enabled_udp:?}, reached_host={reached_host}"
