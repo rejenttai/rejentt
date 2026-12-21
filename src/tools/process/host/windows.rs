@@ -1306,6 +1306,7 @@ mod tests {
             NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
             TaskExecutionPolicy,
         };
+        use base64::Engine as _;
         use std::net::{TcpListener, TcpStream};
         use std::ops::ControlFlow;
 
@@ -1656,17 +1657,40 @@ mod tests {
                 ));
             }
 
+            // Match Codex's Windows cancellation fixture: the root PowerShell starts a
+            // descendant, waits for its ready marker, then cancellation must stop the complete
+            // Job Object before that descendant can publish its survival marker.
+            let descendant_ready = workspace_path.join("descendant-started");
+            let descendant_survived = workspace_path.join("descendant-survived");
+            let quote_powershell =
+                |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
+            let descendant_script = format!(
+                "Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 1; Set-Content -LiteralPath '{}' -Value survived",
+                quote_powershell(&descendant_ready),
+                quote_powershell(&descendant_survived),
+            );
+            let descendant_script_utf16 = descendant_script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            let encoded_descendant_script =
+                base64::engine::general_purpose::STANDARD.encode(descendant_script_utf16);
+            let parent_script = format!(
+                "Start-Process -WindowStyle Hidden -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_descendant_script}'); $deadline=(Get-Date).AddSeconds(10); while (!(Test-Path -LiteralPath '{ready}') -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 10 }}; if (!(Test-Path -LiteralPath '{ready}')) {{ throw 'descendant did not start' }}; Write-Output ready; Start-Sleep -Seconds 30",
+                ready = quote_powershell(&descendant_ready),
+            );
             let cancellation_request = HostProcessRequest::new(
                 "powershell.exe".into(),
                 vec![
                     "-NoProfile".into(),
                     "-NonInteractive".into(),
                     "-Command".into(),
-                    "Write-Output ready; Start-Sleep -Seconds 30".into(),
+                    parent_script,
                 ],
                 workspace_path.display().to_string(),
             )
-            .map_err(str::to_owned)?;
+            .map_err(str::to_owned)?
+            .with_timeout_ms(Some(30_000));
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancellation_signal = Arc::clone(&cancelled);
             let mut cancel_after_start = move |_run_id, _sequence, _stream, bytes: &[u8]| {
@@ -1690,6 +1714,13 @@ mod tests {
                 return Err(format!(
                     "cancelled Windows sandbox command did not terminate and confirm cleanup: {cancelled_result:?}"
                 ));
+            }
+            std::thread::sleep(Duration::from_millis(1_100));
+            if descendant_survived.exists() {
+                return Err(
+                    "Windows sandbox descendant survived cancellation and wrote its marker"
+                        .to_owned(),
+                );
             }
             assert_no_sandbox_logons("after cancellation")?;
 
