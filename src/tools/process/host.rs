@@ -406,10 +406,9 @@ fn drain_pipe(
                     }
                     output.retained += retained;
                     output.limit_exceeded |= retained < count;
-                    if retained > 0
-                        && output_delivery
-                            .deliver(stream, &buffer[..retained])?
-                            .is_break()
+                    if output_delivery
+                        .deliver(stream, &buffer[..count])?
+                        .is_break()
                     {
                         return Ok(PipeDrainOutcome::ObserverStopped);
                     }
@@ -4763,7 +4762,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_full_access_supervisor_enforces_timeout_cancellation_and_output_bounds() {
-        use super::{run_with_limits, HOST_EXEC_OUTPUT_LIMIT};
+        use super::{run_with_limits, run_with_limits_and_observer, HOST_EXEC_OUTPUT_LIMIT};
+        use std::ops::ControlFlow;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::thread;
@@ -4811,7 +4811,12 @@ mod tests {
             "/tmp".into(),
         )
         .expect("valid output request");
-        let output_limited = run_with_limits(
+        let mut observed = Vec::new();
+        let mut observer = |_, _, _, bytes: &[u8]| {
+            observed.extend_from_slice(bytes);
+            ControlFlow::Continue(())
+        };
+        let output_limited = run_with_limits_and_observer(
             &output_request,
             Arc::new(AtomicBool::new(false)),
             Box::new(|command, spawn| {
@@ -4819,12 +4824,14 @@ mod tests {
             }),
             Duration::from_secs(2),
             10,
+            &mut observer,
         );
         assert_eq!(output_limited.outcome, ProcessOutcome::Exited(0));
         assert!(output_limited.truncated);
         assert_eq!(output_limited.output_bytes, 10);
         assert!(output_limited.cleanup_confirmed, "{output_limited:?}");
         assert!(output_limited.succeeded());
+        assert_eq!(observed.len(), 100);
     }
 
     #[test]
@@ -5297,7 +5304,7 @@ mod tests {
             [ProcessOutputStream::Stdout, ProcessOutputStream::Stderr]
         );
         assert_eq!(observed[0].2, b"abc");
-        assert_eq!(observed[1].2, b"de");
+        assert_eq!(observed[1].2, b"def");
         assert_eq!(
             observed.iter().map(|event| event.0).collect::<Vec<_>>(),
             [1, 2]
@@ -5307,9 +5314,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn output_truncation_keeps_draining_until_the_command_finishes() {
-        use super::{run_with_limits, HostProcessRequest};
+        use super::{run_with_limits_and_observer, HostProcessRequest};
         use crate::test_support::TempDir;
         use std::fs;
+        use std::ops::ControlFlow;
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
         use std::time::Duration;
@@ -5328,12 +5336,18 @@ mod tests {
         )
         .expect("valid output truncation request");
 
-        let result = run_with_limits(
+        let mut observed = Vec::new();
+        let mut observer = |_, _, _, bytes: &[u8]| {
+            observed.extend_from_slice(bytes);
+            ControlFlow::Continue(())
+        };
+        let result = run_with_limits_and_observer(
             &request,
             Arc::new(AtomicBool::new(false)),
             unrestricted_test_gate(),
             Duration::from_secs(5),
             10,
+            &mut observer,
         );
 
         assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
@@ -5341,6 +5355,7 @@ mod tests {
         assert_eq!(result.output_bytes, 10, "{result:?}");
         assert!(result.cleanup_confirmed, "{result:?}");
         assert_eq!(fs::read(marker).unwrap(), b"done");
+        assert_eq!(observed.len(), 2_097_152);
     }
 
     #[cfg(target_os = "linux")]

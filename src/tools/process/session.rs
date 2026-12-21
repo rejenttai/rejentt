@@ -259,16 +259,24 @@ impl ProcessSessionRegistry {
         let mut output_delivery = ProcessOutputDelivery::new(process.run_id, Some(observer));
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let mut response_bytes = 0;
         loop {
             let mut state = process
                 .state
                 .lock()
                 .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
             while let Some((stream, bytes)) = state.pending.pop_front() {
+                state.pending_bytes = state.pending_bytes.saturating_sub(bytes.len());
+                let retained = process
+                    .output_limit
+                    .saturating_sub(response_bytes)
+                    .min(bytes.len());
                 match stream {
-                    ProcessOutputStream::Stdout => stdout.extend_from_slice(&bytes),
-                    ProcessOutputStream::Stderr => stderr.extend_from_slice(&bytes),
+                    ProcessOutputStream::Stdout => stdout.extend_from_slice(&bytes[..retained]),
+                    ProcessOutputStream::Stderr => stderr.extend_from_slice(&bytes[..retained]),
                 }
+                response_bytes += retained;
+                state.truncated |= retained < bytes.len();
                 if !matches!(
                     output_delivery.deliver(stream, &bytes),
                     Ok(ControlFlow::Continue(()))
@@ -461,14 +469,50 @@ impl std::fmt::Debug for ManagedProcess {
 #[derive(Default)]
 struct SessionOutput {
     pending: VecDeque<(ProcessOutputStream, Vec<u8>)>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    output_bytes: usize,
-    total_bytes: usize,
+    pending_bytes: usize,
     truncated: bool,
     streams_closed: usize,
     forced_outcome: Option<ProcessOutcome>,
     diagnostic: Option<String>,
+}
+
+const RETAINED_OUTPUT_CHUNKS_PER_PROCESS: usize = 50_000;
+
+// Match the pinned exec server's bounded output history: evict old bytes and chunks while the
+// child keeps running, and let callers observe truncation in the returned process result.
+fn retain_process_output(
+    state: &mut SessionOutput,
+    output_limit: usize,
+    stream: ProcessOutputStream,
+    bytes: &[u8],
+) {
+    if !bytes.is_empty() {
+        state.pending_bytes = state.pending_bytes.saturating_add(bytes.len());
+        state.pending.push_back((stream, bytes.to_vec()));
+    }
+    while state.pending_bytes > output_limit
+        || state.pending.len() > RETAINED_OUTPUT_CHUNKS_PER_PROCESS
+    {
+        let Some(front_len) = state.pending.front().map(|(_, bytes)| bytes.len()) else {
+            break;
+        };
+        let excess_bytes = state.pending_bytes.saturating_sub(output_limit);
+        let discard_all = excess_bytes == 0;
+        let discarded = if discard_all {
+            front_len
+        } else {
+            excess_bytes.min(front_len)
+        };
+        if discard_all || discarded == front_len {
+            state.pending.pop_front();
+        } else {
+            if let Some((_, oldest)) = state.pending.front_mut() {
+                oldest.drain(..discarded);
+            }
+        }
+        state.pending_bytes = state.pending_bytes.saturating_sub(discarded);
+        state.truncated = true;
+    }
 }
 
 fn collect_output(
@@ -484,24 +528,7 @@ fn collect_output(
                 return;
             }
         };
-        state.total_bytes = state.total_bytes.saturating_add(bytes.len());
-        let retained = process.output_limit.saturating_sub(state.output_bytes);
-        if retained < bytes.len() {
-            state.truncated = true;
-            state
-                .forced_outcome
-                .get_or_insert(ProcessOutcome::OutputLimitExceeded);
-            process.handle.request_terminate();
-        }
-        let retained_bytes = bytes[..retained.min(bytes.len())].to_vec();
-        if !retained_bytes.is_empty() {
-            state.output_bytes += retained_bytes.len();
-            match stream {
-                ProcessOutputStream::Stdout => state.stdout.extend_from_slice(&retained_bytes),
-                ProcessOutputStream::Stderr => state.stderr.extend_from_slice(&retained_bytes),
-            }
-            state.pending.push_back((stream, retained_bytes));
-        }
+        retain_process_output(&mut state, process.output_limit, stream, &bytes);
         process.changed.notify_all();
     }
     if let Ok(mut state) = process.state.lock() {
@@ -676,8 +703,9 @@ impl ManagedProcess {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_output_token_budget, truncate_output_middle, ManagedProcess, ProcessSessionInsert,
-        ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry, MAX_SESSIONS,
+        apply_output_token_budget, retain_process_output, truncate_output_middle, ManagedProcess,
+        ProcessSessionInsert, ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
+        SessionOutput, MAX_SESSIONS, RETAINED_OUTPUT_CHUNKS_PER_PROCESS,
     };
     use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
     use rejentt_pty::spawn_from_std_child_blocking;
@@ -706,6 +734,48 @@ mod tests {
 
         assert!(truncated);
         assert_eq!(output, "a…1 tokens truncated…d");
+    }
+
+    #[test]
+    fn default_session_output_limit_retains_recent_output_without_terminating() {
+        let mut state = SessionOutput::default();
+
+        retain_process_output(
+            &mut state,
+            4,
+            rejentt_sandbox::ProcessOutputStream::Stdout,
+            b"abcdefgh",
+        );
+
+        assert!(state.forced_outcome.is_none());
+        assert!(state.truncated);
+        assert_eq!(state.pending_bytes, 4);
+        assert_eq!(
+            state.pending,
+            [(
+                rejentt_sandbox::ProcessOutputStream::Stdout,
+                b"efgh".to_vec()
+            )]
+        );
+    }
+
+    #[test]
+    fn session_output_history_caps_tiny_chunks_without_terminating() {
+        let mut state = SessionOutput::default();
+
+        for _ in 0..=RETAINED_OUTPUT_CHUNKS_PER_PROCESS {
+            retain_process_output(
+                &mut state,
+                usize::MAX,
+                rejentt_sandbox::ProcessOutputStream::Stdout,
+                b"x",
+            );
+        }
+
+        assert!(state.forced_outcome.is_none());
+        assert!(state.truncated);
+        assert_eq!(state.pending.len(), RETAINED_OUTPUT_CHUNKS_PER_PROCESS);
+        assert_eq!(state.pending_bytes, RETAINED_OUTPUT_CHUNKS_PER_PROCESS);
     }
 
     #[test]
@@ -822,6 +892,64 @@ mod tests {
         assert_eq!(second.outcome, ProcessOutcome::Exited(0));
         assert!(second.cleanup_confirmed);
         assert!(second.stdout.contains("resumed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yielded_process_keeps_running_past_output_retention_limit() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "head -c 2048 /dev/zero"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn output fixture");
+        let spawned = spawn_from_std_child_blocking(child, Box::new(|| {}), false)
+            .expect("adapt output fixture");
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(20),
+            turn_id: Uuid::from_u128(21),
+            generation: 22,
+        };
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(23),
+                    output_limit: 1_024,
+                    timeout: Some(Duration::from_secs(5)),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register output fixture");
+
+        let result = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: None,
+                    close_stdin: true,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: true,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("poll output fixture");
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_eq!(result.output_bytes, 1_024, "{result:?}");
+        assert!(result.truncated, "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
     }
 
     #[cfg(unix)]

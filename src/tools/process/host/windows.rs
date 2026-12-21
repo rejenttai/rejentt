@@ -1116,7 +1116,10 @@ fn drain_pipe(
         }
         output.retained += retained;
         output.limit_exceeded |= retained < read as usize;
-        if retained > 0 && delivery.deliver(stream, &buffer[..retained])?.is_break() {
+        if delivery
+            .deliver(stream, &buffer[..read as usize])?
+            .is_break()
+        {
             output.observer_stopped = true;
             output.observer_panicked = delivery.observer_panicked();
             return Ok(PipeDrainOutcome::ObserverStopped);

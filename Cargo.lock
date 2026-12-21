@@ -2110,8 +2110,11 @@ version = "0.0.0-dev.1"
 dependencies = [
  "dirs",
  "dunce",
+ "pretty_assertions",
  "schemars",
  "serde",
+ "serde_json",
+ "tempfile",
  "ts-rs",
 ]
 
@@ -2141,10 +2144,12 @@ name = "rejentt-path-uri"
 version = "0.0.0-dev.1"
 dependencies = [
  "base64 0.22.1",
+ "pretty_assertions",
  "rejentt-absolute-path",
  "rejentt-model-facing-id",
  "schemars",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "ts-rs",
  "url",
