@@ -37,8 +37,3 @@ ACL, firewall, and WFP state before and after the fixture, including failure
 cleanup. No developer machine or Host Security Policy is modified. An
 unavailable backend, setup failure, skipped check, ignored fixture, or
 source-only comparison leaves its acceptance item open.
-
-OpenCode is not used as a native sandbox parity reference. Its
-[`SECURITY.md` at commit `13761bd53ec34aa971ced34d2ca9cbfefc1de9bb`](https://github.com/anomalyco/opencode/blob/13761bd53ec34aa971ced34d2ca9cbfefc1de9bb/SECURITY.md)
-states that OpenCode does not provide sandbox isolation and describes its
-permission prompts as a user experience feature.

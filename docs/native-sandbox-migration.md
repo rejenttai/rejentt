@@ -97,8 +97,3 @@ External-sandbox claims are limited to scenarios with a real caller-owned
 outer boundary. The App Server has no task execution route to integrate in
 this migration. A green check that omitted any applicable native fixture
 leaves that acceptance item open.
-
-OpenCode is not used as a native sandbox baseline. Its
-[`SECURITY.md` at commit `13761bd53ec34aa971ced34d2ca9cbfefc1de9bb`](https://github.com/anomalyco/opencode/blob/13761bd53ec34aa971ced34d2ca9cbfefc1de9bb/SECURITY.md)
-describes no sandbox isolation and treats permission prompts as a user
-experience feature.
