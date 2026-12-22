@@ -1,4 +1,4 @@
-"""Verify filesystem and network confinement through an installed Unix CLI."""
+"""Verify native confinement and process sessions through an installed Unix CLI."""
 
 import argparse
 import json
@@ -19,6 +19,13 @@ GOAL = "Run the installed sandbox filesystem fixture."
 COMPLETION = "Installed sandbox fixture completed."
 NETWORK_GOAL = "Check the sandbox network policy against a local listener."
 NETWORK_COMPLETION = "Network fixture completed."
+PROCESS_SESSION_GOAL = "Run the process session parity fixture."
+PROCESS_SESSION_COMPLETION = "Process session fixture completed."
+PROCESS_SESSION_COMMAND = (
+    'IFS= read -r line; printf "stdin:%s\\n" "$line"; '
+    'printf "process-stdout-marker\\n"; '
+    'printf "process-stderr-marker\\n" >&2'
+)
 UDP_PROBE_RS = r'''
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -226,6 +233,175 @@ def verify_mode(cli, mode, bundle_only, codex):
                 if writable:
                     effect.unlink()
                 verify_reference(codex, workspace, root, writable)
+
+
+def verify_process_session(cli, bundle_only, codex):
+    """Compare a real resumed direct-argv session with the pinned native launcher."""
+    expected_stdout = "stdin:process-session-input\nprocess-stdout-marker\n"
+    expected_stderr = "process-stderr-marker\n"
+    with tempfile.TemporaryDirectory(prefix="rejentt-native-process-session-") as directory:
+        root = Path(directory).resolve()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        config = root / "rejentt"
+        config.mkdir(mode=0o700)
+        replies = [
+            (
+                "exec_command",
+                {
+                    "executable": "/bin/sh",
+                    "argv": ["-c", PROCESS_SESSION_COMMAND],
+                    "yield_time_ms": 250,
+                },
+            ),
+            (
+                "write_stdin",
+                {
+                    # The isolated CLI process starts at the first public
+                    # process-session id. This asserts that the yielded handle
+                    # returned by exec_command is the one resumed here.
+                    "session_id": 1000,
+                    "chars": "process-session-input\n",
+                    "yield_time_ms": 250,
+                },
+            ),
+            ("complete_task", {"result": PROCESS_SESSION_COMPLETION}),
+        ]
+        expected_messages = [
+            (PROCESS_SESSION_GOAL,),
+            (),
+            (
+                "stdin:process-session-input",
+                "process-stdout-marker",
+                "process-stderr-marker",
+                "stdin_write_queued",
+            ),
+        ]
+        with OllamaFixture(
+            replies,
+            literal_goal=PROCESS_SESSION_GOAL,
+            expected_messages=expected_messages,
+        ) as model:
+            profile = config / "provider-profiles.json"
+            with os.fdopen(
+                os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+            ) as file:
+                json.dump(
+                    {
+                        "version": 1,
+                        "profiles": [
+                            {
+                                "id": "sandbox-process-session-fixture",
+                                "label": "Sandbox process session fixture",
+                                "enabled": True,
+                                "protocol": "ollama-chat",
+                                "endpoint": model.endpoint,
+                            }
+                        ],
+                    },
+                    file,
+                )
+            env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath}
+            if bundle_only:
+                env["REJENTT_FORCE_BUNDLED_BWRAP"] = "1"
+            with subprocess.Popen(
+                [
+                    str(cli),
+                    "task",
+                    "--no-config",
+                    "--provider",
+                    "sandbox-process-session-fixture",
+                    "--model",
+                    "fixture-model",
+                    "--goal",
+                    PROCESS_SESSION_GOAL,
+                    "--max-actions",
+                    "3",
+                    "--sandbox-mode",
+                    "read-only",
+                    "--network-policy",
+                    "restricted",
+                    "--approval-policy",
+                    "never",
+                ],
+                cwd=workspace,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as child:
+                try:
+                    model.step(len(replies))
+                    stdout, stderr = child.communicate(timeout=20)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    if child.poll() is None:
+                        child.kill()
+                    stdout, stderr = child.communicate()
+                    raise RuntimeError(
+                        f"installed process-session fixture did not finish\n{stdout}\n{stderr}"
+                    ) from error
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+            if child.returncode != 0 or PROCESS_SESSION_COMPLETION not in stdout:
+                raise RuntimeError(
+                    "installed process-session task failed or did not complete\n"
+                    f"{stdout}\n{stderr}"
+                )
+
+    if codex is None:
+        print(
+            "Installed CLI yielded and resumed a native direct-argv session with stdin/stdout/stderr.",
+            flush=True,
+        )
+        return
+
+    with tempfile.TemporaryDirectory(prefix="codex-native-process-session-") as directory:
+        root = Path(directory).resolve()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        codex_home = root / "codex-reference"
+        codex_home.mkdir(mode=0o700)
+        result = subprocess.run(
+            [
+                str(codex),
+                "sandbox",
+                "-P",
+                ":read-only",
+                "--cd",
+                str(workspace),
+                "--",
+                "/bin/sh",
+                "-c",
+                PROCESS_SESSION_COMMAND,
+            ],
+            cwd=workspace,
+            env={
+                "HOME": str(root),
+                "CODEX_HOME": str(codex_home),
+                "PATH": os.defpath,
+                "LC_ALL": "C",
+            },
+            input="process-session-input\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if (
+            result.returncode != 0
+            or expected_stdout not in result.stdout
+            or expected_stderr not in result.stderr
+        ):
+            raise RuntimeError(
+                "pinned Codex native launcher did not match the direct process result\n"
+                f"exit={result.returncode}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+    print(
+        "Pinned Codex and installed Rejentt both delivered stdin and matched direct-command stdout/stderr on this host.",
+        flush=True,
+    )
 
 
 def verify_network_policy(
@@ -512,6 +688,11 @@ def main():
                             label = f"{mode} {network_policy} {transport} {address}: {error}"
                             failures.append(label)
                             print(f"Comparison mismatch: {label}", file=sys.stderr, flush=True)
+        try:
+            verify_process_session(cli, args.bundled_bwrap, codex)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            failures.append(f"direct process session comparison: {error}")
+            print(f"Comparison mismatch: {failures[-1]}", file=sys.stderr, flush=True)
     if failures:
         raise SystemExit(
             f"{len(failures)} pinned Codex native sandbox comparison(s) diverged; see the "
