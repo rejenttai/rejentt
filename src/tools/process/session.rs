@@ -37,18 +37,21 @@ const STDIN_CLOSED_DIAGNOSTIC: &str =
     "stdin input was not queued because the process stdin writer is closed";
 
 fn queue_stdin_input(
-    writer: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    writer: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
     input: Option<&[u8]>,
 ) -> (Option<bool>, Option<&'static str>) {
     match input.filter(|input| !input.is_empty()) {
-        Some(input) => match writer.try_send(input.to_vec()) {
-            Ok(()) => (Some(true), None),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
-            }
+        Some(input) => match writer {
+            Some(writer) => match writer.try_send(input.to_vec()) {
+                Ok(()) => (Some(true), None),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
+                }
+            },
+            None => (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC)),
         },
         None => (None, None),
     }
@@ -123,6 +126,25 @@ impl ProcessSessionRegistry {
         spawned: SpawnedProcess,
         request: ProcessSessionInsert,
     ) -> Result<i32, ProcessSessionInsertError> {
+        self.insert_inner(spawned, request, None)
+    }
+
+    #[cfg(test)]
+    fn insert_with_stdin_writer(
+        &self,
+        spawned: SpawnedProcess,
+        request: ProcessSessionInsert,
+        stdin_writer: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<i32, ProcessSessionInsertError> {
+        self.insert_inner(spawned, request, Some(stdin_writer))
+    }
+
+    fn insert_inner(
+        &self,
+        spawned: SpawnedProcess,
+        request: ProcessSessionInsert,
+        stdin_writer_override: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    ) -> Result<i32, ProcessSessionInsertError> {
         let ProcessSessionInsert {
             owner,
             profile,
@@ -136,6 +158,7 @@ impl ProcessSessionRegistry {
             guard,
         } = request;
         let handle = Arc::new(spawned.session);
+        let stdin_writer = stdin_writer_override.unwrap_or_else(|| handle.writer_sender());
         let mut sessions = match self.sessions.lock() {
             Ok(sessions) => sessions,
             Err(_) => {
@@ -180,6 +203,7 @@ impl ProcessSessionRegistry {
             finalizer,
             sandbox_evidence: Mutex::new(sandbox_evidence),
             handle,
+            stdin_writer: Mutex::new(Some(stdin_writer)),
             state: Mutex::new(SessionOutput::new(output_limit)),
             poll_lock: Mutex::new(()),
             _guard: Mutex::new(guard),
@@ -253,11 +277,17 @@ impl ProcessSessionRegistry {
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
 
+        let mut stdin_writer = process
+            .stdin_writer
+            .lock()
+            .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
         let (stdin_write_queued, stdin_write_rejection) =
-            queue_stdin_input(&process.handle.writer_sender(), input);
+            queue_stdin_input(stdin_writer.as_ref(), input);
         if close_stdin {
             process.handle.close_stdin();
+            stdin_writer.take();
         }
+        drop(stdin_writer);
 
         let min_wait = if empty_poll {
             MIN_EMPTY_POLL_TIME
@@ -468,6 +498,7 @@ struct ManagedProcess {
     finalizer: Option<ProcessSessionFinalizer>,
     sandbox_evidence: Mutex<Option<rejentt_sandbox::SandboxIsolationEvidence>>,
     handle: Arc<ProcessHandle>,
+    stdin_writer: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     state: Mutex<SessionOutput>,
     poll_lock: Mutex<()>,
     _guard: Mutex<Option<Box<dyn Send>>>,
@@ -880,17 +911,21 @@ mod tests {
     fn stdin_queue_reports_accepted_backpressured_and_closed_writes() {
         let (writer, receiver) = tokio::sync::mpsc::channel(1);
         assert_eq!(
-            queue_stdin_input(&writer, Some(b"first")),
+            queue_stdin_input(Some(&writer), Some(b"first")),
             (Some(true), None)
         );
         assert_eq!(
-            queue_stdin_input(&writer, Some(b"second")),
+            queue_stdin_input(Some(&writer), Some(b"second")),
             (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
         );
-        assert_eq!(queue_stdin_input(&writer, Some(b"")), (None, None));
+        assert_eq!(queue_stdin_input(Some(&writer), Some(b"")), (None, None));
         drop(receiver);
         assert_eq!(
-            queue_stdin_input(&writer, Some(b"after close")),
+            queue_stdin_input(Some(&writer), Some(b"after close")),
+            (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
+        );
+        assert_eq!(
+            queue_stdin_input(None, Some(b"after close")),
             (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
         );
     }
@@ -1131,7 +1166,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stdin_writes_do_not_block_yield_or_cancellation() {
+    fn stdin_backpressure_does_not_block_yield_or_cancellation() {
         use std::os::unix::process::CommandExt;
 
         let mut command = std::process::Command::new("/bin/sh");
@@ -1158,8 +1193,12 @@ mod tests {
             turn_id: Uuid::from_u128(31),
             generation: 32,
         };
+        let (stdin_writer, _stdin_receiver) = tokio::sync::mpsc::channel(1);
+        stdin_writer
+            .try_send(b"occupy the controlled stdin queue".to_vec())
+            .expect("fill controlled stdin queue");
         let process_id = registry
-            .insert(
+            .insert_with_stdin_writer(
                 spawned,
                 ProcessSessionInsert {
                     owner,
@@ -1173,6 +1212,7 @@ mod tests {
                     sandbox_evidence: None,
                     guard: None,
                 },
+                stdin_writer,
             )
             .expect("register backpressured session");
 
@@ -1195,13 +1235,12 @@ mod tests {
                 .expect("poll must remain responsive under stdin backpressure");
             assert!(write_started.elapsed() < Duration::from_secs(2));
             assert_eq!(result.outcome, ProcessOutcome::Running);
-            assert!(matches!(result.stdin_write_queued, Some(true | false)));
+            assert_eq!(result.stdin_write_queued, Some(false));
             assert_eq!(result.session_id, Some(process_id));
-            if result.stdin_write_queued == Some(false) {
-                assert!(result.diagnostic.as_deref().is_some_and(|diagnostic| {
-                    diagnostic.contains("backpressured; poll the session and retry")
-                }));
-            }
+            assert!(registry.contains(process_id, owner));
+            assert!(result.diagnostic.as_deref().is_some_and(|diagnostic| {
+                diagnostic.contains("backpressured; poll the session and retry")
+            }));
         }
 
         assert!(registry.terminate(process_id, owner, ProcessOutcome::Cancelled));
@@ -1330,6 +1369,7 @@ mod tests {
             finalizer: None,
             sandbox_evidence: Mutex::new(None),
             handle: Arc::clone(&resident_handle),
+            stdin_writer: Mutex::new(Some(resident_handle.writer_sender())),
             state: Mutex::new(super::SessionOutput::new(1_024)),
             poll_lock: Mutex::new(()),
             _guard: Mutex::new(None),
