@@ -355,15 +355,37 @@ impl HostProcessRequest {
             .collect()
     }
 
+    /// Command segments used by Codex's prefix-rule evaluator. The host request remains the
+    /// source of truth; lowering does not alter what the process backend will execute.
+    pub(crate) fn exec_policy_argvs(
+        &self,
+    ) -> Option<command_safety::is_dangerous_command::ExecPolicyCommands> {
+        let argv = self.command_safety_argv()?;
+        command_safety::is_dangerous_command::exec_policy_commands(
+            &argv,
+            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
+        )
+    }
+
+    pub(crate) fn exec_policy_command_requires_approval(
+        command: &[String],
+        origin: command_safety::is_dangerous_command::ExecPolicyCommandOrigin,
+    ) -> bool {
+        command_safety::is_dangerous_command::command_requires_approval_with_origin(
+            command,
+            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
+            origin,
+        )
+    }
+
     pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
         let Some(argv) = self.command_safety_argv() else {
             return true;
         };
-        command_safety::is_dangerous_command::dangerous_command_match(&argv).is_some()
-            || command_safety::is_dangerous_command::shell_invocation_is_unclassified(
-                &argv,
-                command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
-            )
+        command_safety::is_dangerous_command::command_requires_approval(
+            &argv,
+            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
+        )
     }
 }
 

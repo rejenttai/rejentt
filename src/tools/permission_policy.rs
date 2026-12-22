@@ -447,9 +447,9 @@ fn sandboxed_effect_decision(approval: ApprovalPolicy) -> PermissionDecision {
 }
 
 /// Evaluate a concrete `exec_command` after Codex's source-derived command classifier runs.
-/// Dangerous commands always require an explicit review; `never` forbids them. Ordinary commands
-/// run under the selected sandbox without a per-command prompt. Full Access is a sandbox choice
-/// made by trusted host code, independent from this command-approval decision.
+/// Dangerous commands follow Codex's `sandbox_approval` category; `never` forbids them. Ordinary
+/// commands run under the selected sandbox without a per-command prompt. Full Access is a sandbox
+/// choice made by trusted host code, independent from this command-approval decision.
 pub(crate) fn decide_exec_command_with_execution_policy(
     policy: TaskExecutionPolicy,
     dangerous_or_unclassified: bool,
@@ -457,6 +457,9 @@ pub(crate) fn decide_exec_command_with_execution_policy(
     if dangerous_or_unclassified {
         return match policy.approval {
             ApprovalPolicy::Never => PermissionDecision::Deny,
+            ApprovalPolicy::Granular(settings) if !settings.sandbox_approval => {
+                PermissionDecision::Allow
+            }
             ApprovalPolicy::UnlessTrusted
             | ApprovalPolicy::OnRequest
             | ApprovalPolicy::Granular(_) => PermissionDecision::Ask,
@@ -697,7 +700,7 @@ mod tests {
             (
                 ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                 PermissionDecision::Allow,
-                PermissionDecision::Ask,
+                PermissionDecision::Allow,
             ),
             (
                 ApprovalPolicy::Never,
@@ -773,6 +776,9 @@ mod tests {
                 super::decide_exec_command_with_execution_policy(policy, true),
                 if approval == ApprovalPolicy::Never {
                     PermissionDecision::Deny
+                } else if matches!(approval, ApprovalPolicy::Granular(settings) if !settings.sandbox_approval)
+                {
+                    PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask
                 },

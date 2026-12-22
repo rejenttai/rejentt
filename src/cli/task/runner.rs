@@ -7,7 +7,7 @@ use super::super::fallback_runtime::{
 };
 use super::super::help::{contains_help_before_terminator, usage_error, write_task_help};
 use super::super::model_selection::ProviderSelection;
-use super::super::settings::user_settings_paths;
+use super::super::settings::{load_exec_policy_rules, user_settings_paths};
 use super::super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
 };
@@ -27,6 +27,7 @@ use crate::brain::{ModelDecisionSource, ModelProvider};
 use crate::harness::execution::{ActionPermissionGate, ProcessInterruptRegistrar};
 use crate::task_lifecycle::TaskState;
 use crate::tools::permission_policy::SandboxMode;
+use rejentt_execpolicy::Policy;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -69,6 +70,19 @@ where
             Ok(options) => options,
             Err(cause) => return report_task_option_error(cause, error),
         };
+    let command_exec_policy = match user_settings_paths() {
+        Some(paths) => match load_exec_policy_rules(&paths.model) {
+            Ok(policy) => policy,
+            Err(cause) => {
+                return usage_error(
+                    error,
+                    Some("task"),
+                    &format!("cannot load user execution policy rules: {cause}"),
+                )
+            }
+        },
+        None => Policy::empty(),
+    };
 
     let early_task_session = if resolved.arguments.task_history_after.is_some() {
         let task_arguments = &resolved.arguments;
@@ -504,6 +518,7 @@ where
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
+    permission_gate = permission_gate.with_exec_policy(command_exec_policy);
     if host.workspace_reads_only {
         permission_gate = if host.auto_workspace_build {
             permission_gate.with_auto_workspace_build_shared_prompt()

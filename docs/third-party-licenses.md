@@ -19,6 +19,18 @@ uses libcap development files through pkg-config and links libcap; confirm the t
 libcap availability when preparing a distribution. Cargo's license audit allows this LGPL term
 only for the exact `rejentt-bwrap` workspace package version.
 
+## Codex execution policy source
+
+`crates/rejentt-sandbox/vendor/windows/rejentt-absolute-path`,
+`crates/rejentt-execpolicy-rules`, and
+`crates/rejentt-execpolicy` adapt the corresponding Apache-2.0 Rust source from
+[OpenAI Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
+The original policy engine and Starlark parser are retained with local crate
+names and integrated into Rejentt's host-owned authorization path. The source
+is modified; Rejentt does not link to or require Codex at runtime. The root
+[`NOTICE`](../NOTICE) preserves the upstream project attribution. Keep Apache-2.0
+terms and the source attribution with redistributed source or binaries.
+
 ## Rust dependencies
 
 `Cargo.toml` directly names dependencies including `ignore`, `libc`, `ring`, `rpassword`, `serde`, `serde_json`, `signal-hook`, `toml`, `ureq`, and `uuid`. It also declares optional TUI, platform-specific, build, and development dependencies. `Cargo.lock` pins the full dependency graph. Each crate retains its own licensing; the project's Apache-2.0 declaration does not override it.

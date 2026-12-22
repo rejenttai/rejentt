@@ -57,15 +57,16 @@ pub(super) struct TaskPermissionSnapshot {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
     task_cancellation: Arc<AtomicBool>,
-    sandboxed_exec_command: Option<SandboxedExecCommandGrant>,
+    exec_command_grant: Option<ExecCommandGrant>,
     active_host_cancellation: Option<Arc<AtomicBool>>,
     host_process_recovery_hold: bool,
 }
 
 #[derive(Clone, Debug)]
-struct SandboxedExecCommandGrant {
+struct ExecCommandGrant {
     turn_id: Uuid,
     request: crate::tools::process::HostProcessRequest,
+    sandbox_bypass: bool,
     workspace_identity: crate::tools::FileIdentity,
     workspace_revision: u64,
     generation: u64,
@@ -198,7 +199,7 @@ impl TaskSession {
                 snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
                 snapshot.policy = policy;
                 snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
-                snapshot.sandboxed_exec_command = None;
+                snapshot.exec_command_grant = None;
             } else {
                 snapshots.insert(
                     task_id,
@@ -206,7 +207,7 @@ impl TaskSession {
                         policy,
                         generation: 1,
                         task_cancellation: Arc::new(AtomicBool::new(false)),
-                        sandboxed_exec_command: None,
+                        exec_command_grant: None,
                         active_host_cancellation: None,
                         host_process_recovery_hold: false,
                     },
@@ -311,16 +312,18 @@ impl TaskSession {
     }
 
     /// Bind one shell request to the current task, turn, workspace identity and revision.
-    /// Approval creates no sandbox capabilities; execution still goes through a native backend.
-    pub(crate) fn authorize_sandboxed_exec_command_once(
+    /// Ordinary approval keeps the selected sandbox; a trusted explicit execpolicy allow may
+    /// authorize a one-shot managed-sandbox bypass for this exact request.
+    pub(crate) fn authorize_exec_command_once(
         &self,
         task_id: Uuid,
         turn_id: Uuid,
         request: crate::tools::process::HostProcessRequest,
+        sandbox_bypass: bool,
         lifetime: Duration,
     ) -> Result<(), &'static str> {
         if lifetime.is_zero() || lifetime > Duration::from_secs(60) {
-            return Err("sandboxed command grant lifetime is outside the supported range");
+            return Err("exec command grant lifetime is outside the supported range");
         }
         let task = self
             .running_workspace_task(task_id, turn_id)
@@ -341,7 +344,7 @@ impl TaskSession {
             .map_err(|_| "workspace identity is unavailable")?;
         let expires_at = std::time::Instant::now()
             .checked_add(lifetime)
-            .ok_or("sandboxed command grant expiry is out of range")?;
+            .ok_or("exec command grant expiry is out of range")?;
         let mut snapshots = self
             .permission_modes
             .lock()
@@ -354,11 +357,12 @@ impl TaskSession {
             || snapshot.active_host_cancellation.is_some()
             || snapshot.host_process_recovery_hold
         {
-            return Err("sandboxed command authorization is unavailable for this task state");
+            return Err("exec command authorization is unavailable for this task state");
         }
-        snapshot.sandboxed_exec_command = Some(SandboxedExecCommandGrant {
+        snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
             request,
+            sandbox_bypass,
             workspace_identity,
             workspace_revision,
             generation: snapshot.generation,
@@ -370,14 +374,14 @@ impl TaskSession {
 
     /// Consume the exact shell request after validating its task, turn, workspace identity and
     /// workspace revision. The caller holds a workspace read lease across process lifetime.
-    pub(crate) fn consume_sandboxed_exec_command_once(
+    pub(crate) fn consume_exec_command_once(
         &self,
         task_id: Uuid,
         turn_id: Uuid,
         request: &crate::tools::process::HostProcessRequest,
         workspace_identity: crate::tools::FileIdentity,
         workspace_revision: u64,
-    ) -> Result<(u64, Arc<AtomicBool>), &'static str> {
+    ) -> Result<(u64, Arc<AtomicBool>, bool), &'static str> {
         let task = self
             .running_workspace_task(task_id, turn_id)
             .map_err(|_| "task turn is not available")?;
@@ -409,12 +413,12 @@ impl TaskSession {
             || snapshot.active_host_cancellation.is_some()
             || snapshot.host_process_recovery_hold
         {
-            return Err("sandboxed command authorization is unavailable for this task state");
+            return Err("exec command authorization is unavailable for this task state");
         }
         let grant = snapshot
-            .sandboxed_exec_command
+            .exec_command_grant
             .as_mut()
-            .ok_or("sandboxed command authorization is unavailable")?;
+            .ok_or("exec command authorization is unavailable")?;
         if grant.turn_id != turn_id
             || grant.request != *request
             || grant.workspace_identity != workspace_identity
@@ -423,22 +427,20 @@ impl TaskSession {
             || grant.consumed
             || now >= grant.expires_at
         {
-            return Err("sandboxed command authorization is stale, mismatched, or expired");
+            return Err("exec command authorization is stale, mismatched, or expired");
         }
+        let sandbox_bypass = grant.sandbox_bypass;
         grant.consumed = true;
         let cancellation = Arc::clone(&snapshot.task_cancellation);
         snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
-        Ok((generation, cancellation))
+        Ok((generation, cancellation, sandbox_bypass))
     }
 
-    /// Return the task cancellation token only for the current unconsumed sandboxed command grant.
-    pub(crate) fn sandboxed_exec_command_cancellation(
-        &self,
-        task_id: Uuid,
-    ) -> Option<Arc<AtomicBool>> {
+    /// Return the task cancellation token only for the current unconsumed exec command grant.
+    pub(crate) fn exec_command_grant_cancellation(&self, task_id: Uuid) -> Option<Arc<AtomicBool>> {
         let snapshots = self.permission_modes.lock().ok()?;
         let snapshot = snapshots.get(&task_id)?;
-        let grant = snapshot.sandboxed_exec_command.as_ref()?;
+        let grant = snapshot.exec_command_grant.as_ref()?;
         (snapshot.generation == grant.generation
             && snapshot.policy.sandbox
                 != crate::tools::permission_policy::SandboxMode::DangerFullAccess
@@ -451,10 +453,10 @@ impl TaskSession {
     }
 
     /// Revoke an unconsumed sandboxed shell grant after interrupt registration fails.
-    pub(crate) fn revoke_sandboxed_exec_command(&self, task_id: Uuid) {
+    pub(crate) fn revoke_exec_command_grant(&self, task_id: Uuid) {
         if let Ok(mut snapshots) = self.permission_modes.lock() {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                snapshot.sandboxed_exec_command = None;
+                snapshot.exec_command_grant = None;
             }
         }
     }
@@ -1223,7 +1225,7 @@ impl TaskSession {
         }
         if let Ok(mut snapshots) = self.permission_modes.lock() {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                snapshot.sandboxed_exec_command = None;
+                snapshot.exec_command_grant = None;
                 if result.outcome != crate::ProcessOutcome::Running {
                     if snapshot
                         .active_host_cancellation
@@ -1245,8 +1247,9 @@ impl TaskSession {
     }
 
     /// Run `exec_command` through the shared task policy. Danger Full Access uses its
-    /// separately confirmed host backend; external-sandbox delegates confinement to the caller;
-    /// managed modes require an exact one-shot native-sandbox grant.
+    /// separately confirmed host backend; an explicit execpolicy allow may authorize one exact
+    /// host-process request; external-sandbox keeps its caller-owned boundary; other managed
+    /// requests require an exact one-shot native-sandbox grant.
     pub(crate) fn run_exec_command(
         &self,
         task_id: Uuid,
@@ -1306,7 +1309,7 @@ impl TaskSession {
             Err(_) => return Ok(denied()),
         };
         let resolved_request = request.resolve_working_directory(root.path());
-        let (generation, cancellation) = match self.consume_sandboxed_exec_command_once(
+        let (generation, cancellation, sandbox_bypass) = match self.consume_exec_command_once(
             task_id,
             turn_id,
             request,
@@ -1316,12 +1319,13 @@ impl TaskSession {
             Ok(grant) => grant,
             Err(_) => return Ok(denied()),
         };
-        let spawn_gate_context = SandboxedExecCommandSpawnGateContext {
+        let spawn_gate_context = ExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&self.permission_modes),
             task_id,
             turn_id,
             generation,
             request: request.clone(),
+            sandbox_bypass,
             workspace_identity,
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
@@ -1331,7 +1335,7 @@ impl TaskSession {
             Err(()) => {
                 if let Ok(mut snapshots) = self.permission_modes.lock() {
                     if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                        snapshot.sandboxed_exec_command = None;
+                        snapshot.exec_command_grant = None;
                         if snapshot
                             .active_host_cancellation
                             .as_ref()
@@ -1360,7 +1364,7 @@ impl TaskSession {
         });
         let mut result =
             if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
-                let spawn_gate = sandboxed_exec_command_spawn_gate(spawn_gate_context);
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
                 crate::tools::process::run_external_sandbox_exec_command_with_session(
                     &resolved_request,
                     policy.resources,
@@ -1369,8 +1373,18 @@ impl TaskSession {
                     observer,
                     process_session,
                 )
+            } else if sandbox_bypass {
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_host_process_with_session(
+                    &resolved_request,
+                    policy.resources,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                    process_session,
+                )
             } else {
-                let spawn_gate = sandboxed_exec_command_spawn_gate(spawn_gate_context);
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
                 crate::tools::process::run_sandboxed_exec_command_with_session(
                     &resolved_request,
                     root,
@@ -1396,7 +1410,7 @@ impl TaskSession {
         }
         if let Ok(mut snapshots) = self.permission_modes.lock() {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                snapshot.sandboxed_exec_command = None;
+                snapshot.exec_command_grant = None;
                 if result.outcome != crate::ProcessOutcome::Running {
                     if snapshot
                         .active_host_cancellation
@@ -1792,26 +1806,28 @@ fn full_access_host_spawn_gate(
     })
 }
 
-struct SandboxedExecCommandSpawnGateContext {
+struct ExecCommandSpawnGateContext {
     permission_modes: Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
     task_id: Uuid,
     turn_id: Uuid,
     generation: u64,
     request: crate::tools::process::HostProcessRequest,
+    sandbox_bypass: bool,
     workspace_identity: crate::tools::FileIdentity,
     workspace_revision: u64,
     cancellation: Arc<AtomicBool>,
 }
 
-fn sandboxed_exec_command_spawn_gate<T: 'static>(
-    context: SandboxedExecCommandSpawnGateContext,
+fn exec_command_spawn_gate<T: 'static>(
+    context: ExecCommandSpawnGateContext,
 ) -> SpawnAuthorizationGate<T> {
-    let SandboxedExecCommandSpawnGateContext {
+    let ExecCommandSpawnGateContext {
         permission_modes,
         task_id,
         turn_id,
         generation,
         request,
+        sandbox_bypass,
         workspace_identity,
         workspace_revision,
         cancellation,
@@ -1830,18 +1846,16 @@ fn sandboxed_exec_command_spawn_gate<T: 'static>(
                     .as_ref()
                     .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
                 && !snapshot.host_process_recovery_hold
-                && snapshot
-                    .sandboxed_exec_command
-                    .as_ref()
-                    .is_some_and(|grant| {
-                        grant.turn_id == turn_id
-                            && grant.request == request
-                            && grant.workspace_identity == workspace_identity
-                            && grant.workspace_revision == workspace_revision
-                            && grant.generation == generation
-                            && grant.consumed
-                            && std::time::Instant::now() < grant.expires_at
-                    })
+                && snapshot.exec_command_grant.as_ref().is_some_and(|grant| {
+                    grant.turn_id == turn_id
+                        && grant.request == request
+                        && grant.sandbox_bypass == sandbox_bypass
+                        && grant.workspace_identity == workspace_identity
+                        && grant.workspace_revision == workspace_revision
+                        && grant.generation == generation
+                        && grant.consumed
+                        && std::time::Instant::now() < grant.expires_at
+                })
                 && !cancellation.load(Ordering::SeqCst)
         });
         if !authorized {

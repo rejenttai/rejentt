@@ -1,11 +1,13 @@
 //! Per-user model defaults and provider credentials used by `rejentt setup`.
 
 mod credential_transaction;
+mod exec_policy;
 mod offline_process;
 mod permission_mode;
 mod private_files;
 
 pub(super) use credential_transaction::CredentialRecoveryOutcome;
+pub(super) use exec_policy::load_exec_policy_rules;
 
 use self::credential_transaction::{
     credential_journal_path, recover_credential_transaction, remove_credentials_unlocked,

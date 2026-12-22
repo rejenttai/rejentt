@@ -49,6 +49,99 @@ pub fn dangerous_command_match_for_platform(
     dangerous_command_match_with_depth(command, /*wrapper_depth*/ 0, platform)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecPolicyCommandOrigin {
+    Generic,
+    PowerShellLiteral,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExecPolicyCommands {
+    pub(crate) commands: Vec<Vec<String>>,
+    pub(crate) origin: ExecPolicyCommandOrigin,
+}
+
+/// Lower a command the same way the pinned Codex exec-policy evaluator does:
+/// plain POSIX shell command sequences and independent PowerShell statements
+/// are checked individually; all other invocations remain one argv.
+pub(crate) fn exec_policy_commands(
+    command: &[String],
+    platform: DangerousCommandPlatform,
+) -> Option<ExecPolicyCommands> {
+    if command.is_empty() {
+        return None;
+    }
+    // The pinned Codex evaluator first lowers literal POSIX shell commands on
+    // every host, then tries the Windows-specific PowerShell parser.
+    if let Some(commands) = parse_shell_lc_plain_commands(command) {
+        if !commands.is_empty() {
+            return Some(ExecPolicyCommands {
+                commands,
+                origin: ExecPolicyCommandOrigin::Generic,
+            });
+        }
+    }
+    if platform == DangerousCommandPlatform::Windows {
+        if let Some(commands) = windows_dangerous_commands::shell_invocation_commands(command) {
+            if !commands.is_empty() {
+                return Some(ExecPolicyCommands {
+                    commands,
+                    origin: ExecPolicyCommandOrigin::PowerShellLiteral,
+                });
+            }
+        }
+    }
+    Some(ExecPolicyCommands {
+        commands: vec![command.to_vec()],
+        origin: ExecPolicyCommandOrigin::Generic,
+    })
+}
+
+/// Whether one lowered argv segment needs the command-safety approval fallback.
+pub(crate) fn command_requires_approval(
+    command: &[String],
+    platform: DangerousCommandPlatform,
+) -> bool {
+    command_requires_approval_with_origin(command, platform, ExecPolicyCommandOrigin::Generic)
+}
+
+pub(crate) fn command_requires_approval_with_origin(
+    command: &[String],
+    platform: DangerousCommandPlatform,
+    origin: ExecPolicyCommandOrigin,
+) -> bool {
+    let matched = match origin {
+        ExecPolicyCommandOrigin::Generic if platform == DangerousCommandPlatform::host() => {
+            dangerous_command_match(command).is_some()
+        }
+        ExecPolicyCommandOrigin::Generic => {
+            dangerous_command_match_for_platform(command, platform).is_some()
+        }
+        ExecPolicyCommandOrigin::PowerShellLiteral => {
+            dangerous_powershell_literal_words_match(command, platform).is_some()
+        }
+    };
+    let unclassified = match origin {
+        ExecPolicyCommandOrigin::Generic => shell_invocation_is_unclassified(command, platform),
+        ExecPolicyCommandOrigin::PowerShellLiteral => false,
+    };
+    matched || unclassified
+}
+
+/// Return the PowerShell-specific rule matched by a strictly lowered literal command.
+pub(crate) fn dangerous_powershell_literal_words_match(
+    command: &[String],
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    if platform == DangerousCommandPlatform::Windows
+        && windows_dangerous_commands::is_dangerous_powershell_literal_words(command)
+    {
+        Some(DangerousCommandMatch::Other)
+    } else {
+        None
+    }
+}
+
 /// Return whether the shell syntax could not be fully classified by the pinned literal parsers.
 /// A missing dangerous-command match is not proof that a dynamic command is safe, so callers must
 /// keep this result separate from the dangerous match itself.
@@ -486,6 +579,35 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn exec_policy_lowering_uses_codex_shell_order_and_preserves_powershell_heuristics() {
+        let bash = vec_str(&["bash", "-lc", "printf ok && rm -f /tmp/example"]);
+        let lowered = exec_policy_commands(&bash, DangerousCommandPlatform::Windows)
+            .expect("non-empty command has policy argv");
+        assert_eq!(lowered.origin, ExecPolicyCommandOrigin::Generic);
+        assert_eq!(
+            lowered.commands,
+            vec![
+                vec_str(&["printf", "ok"]),
+                vec_str(&["rm", "-f", "/tmp/example"])
+            ]
+        );
+
+        let powershell = vec_str(&["pwsh.exe", "-Command", "Remove-Item -Force target"]);
+        let lowered = exec_policy_commands(&powershell, DangerousCommandPlatform::Windows)
+            .expect("non-empty command has policy argv");
+        assert_eq!(lowered.origin, ExecPolicyCommandOrigin::PowerShellLiteral);
+        assert_eq!(
+            lowered.commands,
+            vec![vec_str(&["Remove-Item", "-Force", "target"])]
+        );
+        assert!(command_requires_approval_with_origin(
+            &lowered.commands[0],
+            DangerousCommandPlatform::Windows,
+            lowered.origin,
+        ));
     }
 
     #[test]

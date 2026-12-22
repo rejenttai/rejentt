@@ -333,6 +333,23 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 A: MapAccess<'de>,
             {
                 let mut values = serde_json::Map::new();
+                let Some(first_key) = mapping.next_key::<String>()? else {
+                    return Ok(UniqueJson(Value::Object(values)));
+                };
+                // Starlark enables serde_json's `arbitrary_precision` feature for the shared
+                // dependency graph. Under that feature serde_json presents decimal numbers to
+                // custom visitors as a one-entry private map. Preserve exact model prices while
+                // continuing to check ordinary objects for duplicate keys.
+                if first_key == "$serde_json::private::Number" {
+                    let raw = mapping.next_value::<String>()?;
+                    if mapping.next_key::<String>()?.is_some() {
+                        return Err(de::Error::custom("invalid arbitrary-precision number"));
+                    }
+                    let number = raw.parse::<Number>().map_err(de::Error::custom)?;
+                    return Ok(UniqueJson(Value::Number(number)));
+                }
+                let UniqueJson(first_value) = mapping.next_value()?;
+                values.insert(first_key, first_value);
                 while let Some(key) = mapping.next_key::<String>()? {
                     if values.contains_key(&key) {
                         return Err(de::Error::custom("duplicate JSON object key"));
@@ -349,9 +366,114 @@ impl<'de> Deserialize<'de> for UniqueJson {
 }
 
 pub(super) fn parse_json_without_duplicate_keys(bytes: &[u8]) -> Result<Value, ()> {
+    // serde_json's `arbitrary_precision` feature represents numeric values to generic visitors
+    // with this private map key. Reject the same key when it appears in the source object so a
+    // user object cannot be mistaken for that internal number representation.
+    if contains_reserved_number_marker_key(bytes) {
+        return Err(());
+    }
     serde_json::from_slice::<UniqueJson>(bytes)
         .map(|UniqueJson(value)| value)
         .map_err(|_| ())
+}
+
+fn contains_reserved_number_marker_key(bytes: &[u8]) -> bool {
+    const MARKER: &str = "$serde_json::private::Number";
+
+    fn whitespace(bytes: &[u8], mut position: usize) -> usize {
+        while bytes
+            .get(position)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
+        {
+            position += 1;
+        }
+        position
+    }
+
+    fn string(bytes: &[u8], position: usize) -> Option<(String, usize)> {
+        if bytes.get(position) != Some(&b'"') {
+            return None;
+        }
+        let mut end = position + 1;
+        while let Some(byte) = bytes.get(end) {
+            match byte {
+                b'\\' => end = end.checked_add(2)?,
+                b'"' => {
+                    end += 1;
+                    let value = serde_json::from_slice(&bytes[position..end]).ok()?;
+                    return Some((value, end));
+                }
+                0..=0x1f => return None,
+                _ => end += 1,
+            }
+        }
+        None
+    }
+
+    fn value(bytes: &[u8], mut position: usize, depth: usize) -> Option<(bool, usize)> {
+        if depth > 128 {
+            return None;
+        }
+        position = whitespace(bytes, position);
+        match *bytes.get(position)? {
+            b'{' => {
+                position = whitespace(bytes, position + 1);
+                if bytes.get(position) == Some(&b'}') {
+                    return Some((false, position + 1));
+                }
+                loop {
+                    let (key, after_key) = string(bytes, position)?;
+                    if key == MARKER {
+                        return Some((true, after_key));
+                    }
+                    position = whitespace(bytes, after_key);
+                    if bytes.get(position) != Some(&b':') {
+                        return None;
+                    }
+                    let (found, after_value) = value(bytes, position + 1, depth + 1)?;
+                    if found {
+                        return Some((true, after_value));
+                    }
+                    position = whitespace(bytes, after_value);
+                    match bytes.get(position) {
+                        Some(b',') => position = whitespace(bytes, position + 1),
+                        Some(b'}') => return Some((false, position + 1)),
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                position = whitespace(bytes, position + 1);
+                if bytes.get(position) == Some(&b']') {
+                    return Some((false, position + 1));
+                }
+                loop {
+                    let (found, after_value) = value(bytes, position, depth + 1)?;
+                    if found {
+                        return Some((true, after_value));
+                    }
+                    position = whitespace(bytes, after_value);
+                    match bytes.get(position) {
+                        Some(b',') => position = whitespace(bytes, position + 1),
+                        Some(b']') => return Some((false, position + 1)),
+                        _ => return None,
+                    }
+                }
+            }
+            b'"' => string(bytes, position).map(|(_, end)| (false, end)),
+            _ => {
+                let start = position;
+                while bytes.get(position).is_some_and(|byte| {
+                    !matches!(byte, b',' | b']' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+                }) {
+                    position += 1;
+                }
+                (position > start).then_some((false, position))
+            }
+        }
+    }
+
+    value(bytes, 0, 0).is_some_and(|(found, _)| found)
 }
 
 fn has_duplicate_properties(properties: &[Value]) -> bool {

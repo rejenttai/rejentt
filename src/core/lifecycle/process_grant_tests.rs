@@ -1235,7 +1235,7 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
 }
 
 #[test]
-fn sandboxed_exec_gate_can_authorize_a_native_process_session_handle() {
+fn exec_command_gate_can_authorize_a_native_process_session_handle() {
     #[derive(Debug, Eq, PartialEq)]
     struct NativeSessionHandle(u8);
 
@@ -1256,18 +1256,19 @@ fn sandboxed_exec_gate_can_authorize_a_native_process_session_handle() {
     )
     .unwrap();
     session
-        .authorize_sandboxed_exec_command_once(
+        .authorize_exec_command_once(
             task_id,
             turn_id,
             request.clone(),
+            false,
             Duration::from_secs(60),
         )
         .unwrap();
     let task = session.get_task(task_id).unwrap();
     let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
     let (_revision_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
-    let (generation, cancellation) = session
-        .consume_sandboxed_exec_command_once(
+    let (generation, cancellation, sandbox_bypass) = session
+        .consume_exec_command_once(
             task_id,
             turn_id,
             &request,
@@ -1275,19 +1276,20 @@ fn sandboxed_exec_gate_can_authorize_a_native_process_session_handle() {
             workspace_revision,
         )
         .unwrap();
+    assert!(!sandbox_bypass);
 
-    let gate = sandboxed_exec_command_spawn_gate::<NativeSessionHandle>(
-        SandboxedExecCommandSpawnGateContext {
-            permission_modes: Arc::clone(&session.permission_modes),
-            task_id,
-            turn_id,
-            generation,
-            request: request.clone(),
-            workspace_identity,
-            workspace_revision,
-            cancellation,
-        },
-    );
+    let cancellation_for_mismatch = Arc::clone(&cancellation);
+    let gate = exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
+        permission_modes: Arc::clone(&session.permission_modes),
+        task_id,
+        turn_id,
+        generation,
+        request: request.clone(),
+        sandbox_bypass,
+        workspace_identity,
+        workspace_revision,
+        cancellation,
+    });
     let spawn_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let spawn_called_by_action = Arc::clone(&spawn_called);
     let result = gate(
@@ -1304,10 +1306,34 @@ fn sandboxed_exec_gate_can_authorize_a_native_process_session_handle() {
 
     assert_eq!(result, NativeSessionHandle(7));
     assert!(spawn_called.load(Ordering::SeqCst));
+
+    let mismatched_gate =
+        exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&session.permission_modes),
+            task_id,
+            turn_id,
+            generation,
+            request,
+            sandbox_bypass: true,
+            workspace_identity,
+            workspace_revision,
+            cancellation: cancellation_for_mismatch,
+        });
+    let mismatch_spawn_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mismatch_spawn_called_by_action = Arc::clone(&mismatch_spawn_called);
+    let mismatch_result = mismatched_gate(
+        std::process::Command::new("native-session-probe"),
+        Box::new(move |_command| {
+            mismatch_spawn_called_by_action.store(true, Ordering::SeqCst);
+            Ok(NativeSessionHandle(8))
+        }),
+    );
+    assert!(matches!(mismatch_result, Err(SpawnGateError::Denied)));
+    assert!(!mismatch_spawn_called.load(Ordering::SeqCst));
 }
 
 #[test]
-fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
+fn exec_command_grant_is_exact_one_shot_and_revision_bound() {
     let workspace = TempDir::with_prefix("sandboxed-exec-command-grant-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
     let task_id = session.create_task("sandboxed command grant").id();
@@ -1326,10 +1352,11 @@ fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
     )
     .unwrap();
     session
-        .authorize_sandboxed_exec_command_once(
+        .authorize_exec_command_once(
             task_id,
             turn_id,
             request.clone(),
+            false,
             Duration::from_secs(60),
         )
         .unwrap();
@@ -1345,7 +1372,7 @@ fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
     )
     .unwrap();
     assert!(session
-        .consume_sandboxed_exec_command_once(
+        .consume_exec_command_once(
             task_id,
             turn_id,
             &other_request,
@@ -1354,8 +1381,8 @@ fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
         )
         .is_err());
 
-    let (generation, cancellation) = session
-        .consume_sandboxed_exec_command_once(
+    let (generation, cancellation, sandbox_bypass) = session
+        .consume_exec_command_once(
             task_id,
             turn_id,
             &request,
@@ -1363,12 +1390,13 @@ fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
             workspace_revision,
         )
         .unwrap();
+    assert!(!sandbox_bypass);
     assert_eq!(
         generation,
         session.permission_modes.lock().unwrap()[&task_id].generation
     );
     assert!(session
-        .consume_sandboxed_exec_command_once(
+        .consume_exec_command_once(
             task_id,
             turn_id,
             &request,
@@ -1385,7 +1413,7 @@ fn sandboxed_exec_command_grant_is_exact_one_shot_and_revision_bound() {
     drop(_lease);
     let _mutation = stale_revision.begin_mutation().unwrap();
     assert!(session
-        .consume_sandboxed_exec_command_once(
+        .consume_exec_command_once(
             task_id,
             turn_id,
             &request,
@@ -1484,10 +1512,11 @@ fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
     );
 
     session
-        .authorize_sandboxed_exec_command_once(
+        .authorize_exec_command_once(
             task_id,
             turn_id,
             request.clone(),
+            false,
             Duration::from_secs(5),
         )
         .unwrap();

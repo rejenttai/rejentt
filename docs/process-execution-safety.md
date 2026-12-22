@@ -302,8 +302,8 @@ is resolved from that root.
 The provider-visible `full_access_host_process` direct-argv action was removed;
 its direct-argv form now shares the single `exec_command` action and task
 policy with shell commands. This avoids a second process permission channel and gives both forms
-one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Sandbox menu. Selecting `never` or approving an individual command cannot grant or escalate that sandbox mode. The command then runs as the current OS user with host filesystem
-and network access, without Rejentt confinement. CLI and the opt-in TUI route
+one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Sandbox menu. Approval policy and a human response cannot change task-wide sandbox mode. Separately, a trusted user execpolicy `allow` rule may authorize one exact `exec_command` request through the host process path when every lowered segment matches an explicit allow rule. The rule does not alter policy for other actions or later requests. This matches the pinned command-rule behavior while keeping the grant bound to the task, turn, request, workspace identity and revision and rechecking it at spawn. The command then runs as the current OS user with host filesystem
+and network access, without Rejentt managed confinement; explicit resource policy still applies through the host runner. A caller-owned outer `external-sandbox` remains in force. CLI and the opt-in TUI route
 reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The App Server remains initialization-only.
 
 The Unix supervisor uses a dedicated process group, no implicit wall timeout
