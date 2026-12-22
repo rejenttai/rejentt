@@ -1056,16 +1056,13 @@ mod tests {
                     "/Q".to_string(),
                     "/D".to_string(),
                     "/C".to_string(),
-                    "set /p line= & echo(!line!".to_string(),
+                    "more & echo resumed".to_string(),
                 ],
             )
         } else {
             (
                 "/bin/sh".to_string(),
-                vec![
-                    "-c".to_string(),
-                    "IFS= read -r line; printf '%s\\n' \"$line\"".to_string(),
-                ],
+                vec!["-c".to_string(), "cat; printf 'resumed\\n'".to_string()],
             )
         };
         let mut command = std::process::Command::new(program);
