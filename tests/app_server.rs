@@ -226,6 +226,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
     let provider_workspace = workspace.clone();
     let provider_thread = std::thread::spawn(move || {
         let mut requests = Vec::new();
+        let mut paths = Vec::new();
         let mut task_requests = 0;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -237,6 +238,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
             match provider.accept() {
                 Ok((mut stream, _)) => {
                     let (path, request) = read_provider_request(&mut stream).unwrap();
+                    paths.push(path.clone());
                     if path == "/api/tags" {
                         let response = json!({"models":[{"name":"qwen3"}]}).to_string();
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
@@ -291,7 +293,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
                 Err(error) => panic!("provider fixture accept failed: {error}"),
             }
         }
-        requests
+        (requests, paths)
     });
 
     let mut child = KillOnDrop(Some(
@@ -363,6 +365,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
     let mut approval_requested = false;
     let mut exec_command_selected = false;
     let mut observed_phases = Vec::new();
+    let mut observed_events = Vec::new();
     let completed = loop {
         let message = next_message(&line_receiver, &mut child);
         if message["method"] == "turn/event" {
@@ -371,6 +374,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
                 exec_command_selected = true;
             }
             observed_phases.push(phase);
+            observed_events.push(message["params"]["event"].clone());
         }
         match message["method"].as_str() {
             Some("approval/requested") => {
@@ -397,7 +401,8 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
     let output = child.wait_with_output();
     reader.join().unwrap();
     stop_provider.send(()).unwrap();
-    let requests = provider_thread.join().unwrap();
+    let (requests, provider_paths) = provider_thread.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let advertised_tools_by_request: Vec<Vec<String>> = requests
         .iter()
         .map(|request| {
@@ -416,15 +421,18 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
         .collect();
     assert!(
         exec_command_selected,
-        "the process command reached Runtime; observed phases={observed_phases:?}; completed={completed}; advertised tools per request={advertised_tools_by_request:?}"
+        "the process command reached Runtime; observed phases={observed_phases:?}; observed events={observed_events:?}; completed={completed}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
+        output.status
     );
     assert!(
         approval_requested,
-        "untrusted approval must reach the host; completed={completed}; advertised tools per request={advertised_tools_by_request:?}"
+        "untrusted approval must reach the host; completed={completed}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
+        output.status
     );
     assert_eq!(
         completed["params"]["result"]["status"], "completed",
-        "the process result must return through the retained chat session: {completed}; advertised tools per request={advertised_tools_by_request:?}"
+        "the process result must return through the retained chat session: {completed}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
+        output.status
     );
     assert!(output.status.success());
     assert!(
