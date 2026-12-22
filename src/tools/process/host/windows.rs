@@ -1661,6 +1661,53 @@ mod tests {
         cwd: &std::path::Path,
         argv: &[&str],
     ) -> Result<std::process::Output, String> {
+        pinned_codex_sandbox_command(codex, codex_home, profile, cwd, argv)
+            .output()
+            .map_err(|error| format!("launch pinned Codex sandbox reference: {error}"))
+    }
+
+    fn run_pinned_codex_sandbox_with_input(
+        codex: &std::path::Path,
+        codex_home: &std::path::Path,
+        profile: &str,
+        cwd: &std::path::Path,
+        argv: &[&str],
+        input: &[u8],
+    ) -> Result<std::process::Output, String> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut command = pinned_codex_sandbox_command(codex, codex_home, profile, cwd, argv);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("launch pinned Codex sandbox reference: {error}"))?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("pinned Codex sandbox stdin pipe was unavailable".to_owned());
+        };
+        if let Err(error) = stdin.write_all(input) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("write pinned Codex sandbox stdin: {error}"));
+        }
+        drop(stdin);
+        child
+            .wait_with_output()
+            .map_err(|error| format!("wait for pinned Codex sandbox reference: {error}"))
+    }
+
+    fn pinned_codex_sandbox_command(
+        codex: &std::path::Path,
+        codex_home: &std::path::Path,
+        profile: &str,
+        cwd: &std::path::Path,
+        argv: &[&str],
+    ) -> Command {
         let mut command = Command::new(codex);
         command
             .arg("sandbox")
@@ -1693,10 +1740,8 @@ mod tests {
                 command.env(key, value);
             }
         }
+        command.env("CODEX_HOME", codex_home);
         command
-            .env("CODEX_HOME", codex_home)
-            .output()
-            .map_err(|error| format!("launch pinned Codex sandbox reference: {error}"))
     }
 
     #[test]
@@ -1875,6 +1920,7 @@ mod tests {
                     "unelevated session failed to resume: {completed:?}"
                 ));
             }
+
             Ok(())
         })();
 
@@ -2611,6 +2657,125 @@ mod tests {
             }
             if codex_reference.is_some() {
                 println!("Pinned Codex and Rejentt matched restricted and enabled Windows UDP loopback effects.");
+            }
+
+            let session_command =
+                "set /p line= & echo received:!line! & echo process-stderr-marker 1>&2";
+            let session_request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/v:on".into(),
+                    "/c".into(),
+                    session_command.into(),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?
+            .with_yield_time_ms(250);
+            let session_registry = crate::tools::process::ProcessSessionRegistry::default();
+            let session_owner = crate::tools::process::ProcessSessionOwner {
+                task_id: uuid::Uuid::new_v4(),
+                turn_id: uuid::Uuid::new_v4(),
+                generation: 1,
+            };
+            let session_launch = super::super::ProcessSessionLaunch {
+                registry: &session_registry,
+                owner: session_owner,
+                yield_time: Duration::from_millis(250),
+                max_output_tokens: None,
+                cleanup_barrier: None,
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            };
+            let session_policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::ReadOnly,
+                network: NetworkPolicy::Restricted,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                ..TaskExecutionPolicy::default()
+            };
+            let yielded_session = super::run_sandboxed_exec_command_with_session(
+                &session_request,
+                &workspace,
+                session_policy,
+                Arc::new(AtomicBool::new(false)),
+                allow_session_spawn(),
+                &mut observer,
+                Some(session_launch),
+            );
+            let Some(process_id) = yielded_session.session_id else {
+                return Err(format!(
+                    "native Windows session did not yield: {yielded_session:?}"
+                ));
+            };
+            if yielded_session.outcome != ProcessOutcome::Running
+                || !yielded_session
+                    .sandbox_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| {
+                        evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
+                    })
+            {
+                return Err(format!(
+                    "native Windows session did not use MXC: {yielded_session:?}"
+                ));
+            }
+            let resumed_session = session_registry
+                .poll(
+                    crate::tools::process::ProcessSessionPoll {
+                        process_id,
+                        owner: session_owner,
+                        input: Some(b"windows-session-parity\r\n"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_secs(2)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut observer,
+                )
+                .map_err(|outcome| format!("resume native Windows session: {outcome:?}"))?;
+            if resumed_session.outcome != ProcessOutcome::Exited(0)
+                || !resumed_session
+                    .stdout
+                    .contains("received:windows-session-parity")
+                || !resumed_session.stderr.contains("process-stderr-marker")
+                || !resumed_session.cleanup_confirmed
+                || !resumed_session
+                    .sandbox_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| {
+                        evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
+                    })
+            {
+                return Err(format!(
+                    "native Windows session did not resume cleanly: {resumed_session:?}"
+                ));
+            }
+            if let Some(codex) = &codex_reference {
+                let codex_session = run_pinned_codex_sandbox_with_input(
+                    codex,
+                    &codex_home,
+                    ":read-only",
+                    &workspace_path,
+                    &["cmd.exe", "/d", "/v:on", "/c", session_command],
+                    b"windows-session-parity\r\n",
+                )?;
+                if !codex_session.status.success()
+                    || !String::from_utf8_lossy(&codex_session.stdout)
+                        .contains("received:windows-session-parity")
+                    || !String::from_utf8_lossy(&codex_session.stderr)
+                        .contains("process-stderr-marker")
+                {
+                    return Err(format!(
+                        "pinned Codex process I/O did not match the resumed Windows MXC session: {codex_session:?}; Rejentt={resumed_session:?}"
+                    ));
+                }
+                println!(
+                    "Pinned Codex and Rejentt matched Windows MXC process stdin/stdout/stderr across a yielded Rejentt session."
+                );
             }
 
             let pwsh = std::env::var_os("ProgramFiles")
