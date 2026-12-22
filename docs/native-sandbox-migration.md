@@ -58,7 +58,11 @@ Seatbelt policy. Windows supports `auto`, `mxc`, `elevated`, and `unelevated`
 selection and Codex-compatible per-user `sandbox` and `allow_mxc` settings.
 Explicit backend setup or launch failure does not retry through weaker
 isolation. A restricted-token backend that cannot apply a requested policy
-returns a failure before running the command.
+returns a failure before running the command. Codex may resolve `prefer_mxc`
+from server-provided feature state; Rejentt does not ingest that state, so its
+`auto` choice uses local backend availability and the selected host policy.
+This remains a documented selection difference; it does not turn MXC into a
+universal requirement or permit a weaker fallback.
 
 ## Fixed completion point
 
