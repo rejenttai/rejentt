@@ -270,7 +270,7 @@ impl Server<'_> {
                         "method": "turn/event",
                         "params": {
                             "requestId": request_id,
-                            "threadId": thread_id,
+                            "threadId": thread_id.to_string(),
                             "event": envelope,
                         }
                     }))?;
@@ -289,8 +289,8 @@ impl Server<'_> {
                         "params": {
                             "requestId": request_id,
                             "approvalId": approval_id,
-                            "taskId": task_id,
-                            "turnId": turn_id,
+                            "taskId": task_id.to_string(),
+                            "turnId": turn_id.to_string(),
                             "action": summary,
                         }
                     }))?;
@@ -376,7 +376,7 @@ impl Server<'_> {
         self.threads.insert(thread_id, HostedThread { chat, route });
         self.write_json(json!({
             "request_id": request.request_id,
-            "thread": {"id": thread_id, "title": title}
+            "thread": {"id": thread_id.to_string(), "title": title}
         }))
     }
 
@@ -574,8 +574,8 @@ impl Server<'_> {
                 "status": if result.exit_code == 0 { "completed" } else { "failed" },
                 "exitCode": result.exit_code,
                 "finalMessage": result.final_message.map(|message| json!({
-                    "taskId": message.task_id,
-                    "turnId": message.turn_id,
+                    "taskId": message.task_id.to_string(),
+                    "turnId": message.turn_id.to_string(),
                     "text": message.text,
                     "truncated": message.truncated,
                 })),
@@ -592,7 +592,7 @@ impl Server<'_> {
             "method": "turn/completed",
             "params": {
                 "requestId": request_id,
-                "threadId": thread_id,
+                "threadId": thread_id.to_string(),
                 "result": result,
             }
         }))
