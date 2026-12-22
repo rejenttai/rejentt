@@ -9,7 +9,7 @@ without taking over the terminal.
 | --- | --- | --- |
 | Try the interface | `--take-terminal` | Linux, macOS, Windows. Scripted replies only; no model or workspace tool. |
 | Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux, macOS, and Windows. Uses the saved manual built-in model; Enter submits with the `on-request` approval policy and workspace reads only through the shared task host. |
-| Choose a configured model identity | `--take-terminal --pick-model` | Linux, macOS, and Windows. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
+| Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
 | Read a saved CLI event stream | `--take-terminal --view-events-fd FD` | Linux and macOS. Uses a caller-supplied read-only descriptor for a regular file. |
 | Follow a running CLI task | `--take-terminal --follow-events-fd FD` | Linux and macOS. Read-only; uses a caller-supplied nonblocking pipe. Exiting the viewer sends no cancellation request to the CLI task. |
 | Inspect a saved task | `--inspect-checkpoint FILE` | Linux and macOS. Prints saved IDs and state without taking over the terminal or resuming. [Resume separately through the CLI](#saved-task-boundary). |

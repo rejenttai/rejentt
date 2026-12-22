@@ -20,11 +20,11 @@ pub(super) use viewport::ReplyViewport;
 
 #[derive(Clone, Copy)]
 pub(super) enum ComposerStatus {
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     Starting,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     LocalCancellationPending,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     LocalWorking {
         bright: bool,
     },
@@ -50,7 +50,7 @@ pub(super) enum ComposerMode {
     Preview,
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     LocalRead,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     LocalModel(Option<String>),
 }
 
@@ -84,7 +84,11 @@ fn key_hints(mode: &ComposerMode, running: bool, width: u16) -> &'static str {
                 "Enter: read | Esc: exit",
                 "Enter | Esc",
             ],
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))]
             ComposerMode::LocalModel(_) => &[
                 "Enter: send | Ctrl+O: newline | Esc: exit | PgUp/PgDn: reply",
                 "Enter: send | Ctrl+O: newline | Esc: exit",

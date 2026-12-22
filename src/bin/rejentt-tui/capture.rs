@@ -1,16 +1,16 @@
 //! Read-only presentation of one explicitly selected, recorded event stream.
 
 use rejentt::streaming::TaskInvocationOutcome;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use rejentt::streaming::{JsonlEventReader, StreamEnvelope, StreamEvent, TaskLifecycleTransition};
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use rejentt::task_lifecycle::{TaskActivityKind, TaskState};
 use std::io;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::num::NonZeroUsize;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::ops::Range;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use uuid::Uuid;
 
 mod status;
@@ -18,11 +18,11 @@ mod status;
 pub(super) use status::EventStatus;
 use status::TokenReport;
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 const MAX_EVENTS: u64 = 1024;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 const MAX_TEXT_BYTES: usize = 4096;
 
 #[derive(Default)]
@@ -32,29 +32,29 @@ pub(super) struct EventCapture {
     outcome: Option<TaskInvocationOutcome>,
     recovered_incomplete_tail: bool,
     token_report: Option<TokenReport>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     task: Option<Uuid>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     is_live: bool,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     active_usage_turn: Option<Uuid>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     last_usage_decision: Option<u64>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     reply_bytes: usize,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     reply_truncated: bool,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     after_activity: bool,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     last_text_item: Option<String>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     reply_ranges: Vec<Range<usize>>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     last_activity: Option<EventStatus>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     last_visible_activity_turn: Option<Uuid>,
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     reported_task_state: Option<TaskState>,
 }
 
@@ -67,7 +67,7 @@ pub(super) fn unsupported_capture_view() -> io::Error {
 }
 
 impl EventCapture {
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn live() -> Self {
         Self {
             is_live: true,
@@ -113,7 +113,7 @@ impl EventCapture {
         }
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES {
             return Err(invalid("invalid event capture size"));
@@ -130,7 +130,7 @@ impl EventCapture {
         Ok(capture)
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn decode_recovering_tail(bytes: &[u8]) -> io::Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES || bytes.ends_with(b"\n") {
             return Self::decode(bytes);
@@ -149,7 +149,7 @@ impl EventCapture {
         Ok(capture)
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn apply(&mut self, envelope: StreamEnvelope) -> io::Result<()> {
         if envelope.sequence > MAX_EVENTS || self.outcome.is_some() {
             return Err(invalid("too many events or events after the outcome"));
@@ -360,7 +360,7 @@ impl EventCapture {
         Ok(())
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn append_label(&mut self, label: &str) {
         if !self.text.is_empty() && !self.text.ends_with('\n') {
             self.text.push('\n');
@@ -369,12 +369,12 @@ impl EventCapture {
         self.after_activity = true;
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn reply_ranges(&self) -> &[Range<usize>] {
         &self.reply_ranges
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn live_reply_finished(&self, stream_ended: bool) -> bool {
         stream_ended || self.outcome.is_some()
     }
@@ -413,7 +413,7 @@ pub(super) fn duplicate_input(fd: i32) -> io::Result<(std::fs::File, i32)> {
     Ok((file, flags))
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn bind_task(task: &mut Option<Uuid>, id: &str) -> io::Result<()> {
     let id = Uuid::parse_str(id).map_err(|_| invalid("invalid captured task identity"))?;
     if task.is_some_and(|previous| previous != id) {
@@ -423,7 +423,7 @@ fn bind_task(task: &mut Option<Uuid>, id: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }

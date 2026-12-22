@@ -37,7 +37,7 @@ impl Editor {
         true
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn paste(&mut self, pasted: &str) -> bool {
         let remaining = INPUT_LIMIT - self.text.len();
         let mut normalized = String::new();

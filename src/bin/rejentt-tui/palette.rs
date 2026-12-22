@@ -110,7 +110,7 @@ impl Palette {
             .collect()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn paste(&mut self, text: &str) {
         if !text.chars().any(char::is_control) && self.search.paste(text) {
             self.selected = 0;

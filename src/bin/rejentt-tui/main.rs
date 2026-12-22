@@ -22,7 +22,7 @@ use adapter::Run;
 use capture::{EventCapture, EventStatus};
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -466,13 +466,13 @@ fn run_interactive_with_ready(
     if let Some(code) = shutdown.exit_code() {
         return Ok(code);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let paste_mode = events.is_none();
     let guard = TerminalGuard::enable_raw_mode(cleanup)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut guard = guard;
     let started = execute!(display, EnterAlternateScreen).and_then(|()| {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if paste_mode {
             // Remember the attempt before writing; even partial writes need cleanup.
             guard.paste_mode = true;
@@ -608,7 +608,7 @@ fn run_terminal_session<T>(
 struct TerminalGuard {
     active: bool,
     output: terminal_output::TerminalOutput,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     paste_mode: bool,
     #[cfg(windows)]
     input_mode: windows_input::InputMode,
@@ -622,7 +622,7 @@ impl TerminalGuard {
         Ok(Self {
             active: true,
             output,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             paste_mode: false,
             #[cfg(windows)]
             input_mode,
@@ -640,19 +640,19 @@ impl TerminalGuard {
         let restore_input = || self.input_mode.restore();
         #[cfg(not(windows))]
         let restore_input = terminal::disable_raw_mode;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let paste_mode = self.paste_mode;
         restore_steps(
             &mut self.output,
             restore_input,
             |output| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 let paste = if paste_mode {
                     execute!(output, DisableBracketedPaste)
                 } else {
                     Ok(())
                 };
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 let paste = Ok(());
                 let screen = execute!(output, LeaveAlternateScreen);
                 paste.and(screen)

@@ -159,6 +159,7 @@ impl std::fmt::Display for IncompatibleSessionModel {
 impl std::error::Error for IncompatibleSessionModel {}
 
 pub(super) enum LocalTask {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Read(LocalReadWorkspace),
     SessionChat(Arc<Mutex<ChatSession>>, SessionModelSelection),
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -170,6 +171,7 @@ pub(super) enum LocalTask {
 impl LocalTask {
     pub(super) fn start(&self, draft: &str) -> io::Result<RunningRead> {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Read(workspace) => RunningRead::start(workspace, draft),
             Self::SessionChat(chat, selection) => {
                 let route = selection.active_route().cloned().ok_or_else(|| {
@@ -304,6 +306,7 @@ impl LocalTask {
 
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Read(_) => super::view::ComposerMode::LocalRead,
             Self::SessionChat(_, selection) => session_composer_mode(selection),
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -333,7 +336,9 @@ impl LocalTask {
 
     pub(super) fn is_model(&self) -> bool {
         match self {
-            Self::Read(_) | Self::SessionChat(..) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Read(_) => false,
+            Self::SessionChat(..) => false,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::SessionChatFixture(..) | Self::ModelFixture(_) => true,
         }

@@ -28,11 +28,11 @@ pub(crate) fn render_state(
     // real task state (or draft line count) next, then the transcript and hints.
     let input_height = u16::from(height > 0) + extra_rows;
     let (label, color, cancellable, pulse_color) = match status_state {
-        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
         ComposerStatus::Starting => ("starting", Color::Yellow, true, None),
-        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
         ComposerStatus::LocalCancellationPending => ("cancelling", Color::Yellow, true, None),
-        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
         ComposerStatus::LocalWorking { bright } => (
             "running",
             Color::Yellow,
@@ -62,7 +62,7 @@ pub(crate) fn render_state(
     // The active route belongs to the composer, not the scrolling transcript.
     // Keep input and task status first, then the route before optional hints.
     let route: Option<&str> = match &mode {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         ComposerMode::LocalModel(route) => route.as_deref(),
         _ => None,
     };
