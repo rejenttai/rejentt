@@ -507,7 +507,7 @@ impl Server<'_> {
         self.write_json(json!({
             "request_id": request_id,
             "accepted": true,
-            "thread_id": thread_id,
+            "thread_id": thread_id.to_string(),
         }))
     }
 
