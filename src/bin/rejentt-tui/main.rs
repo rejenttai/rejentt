@@ -5,10 +5,10 @@ mod capture;
 mod editor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod live;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod local_read;
 mod modal;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod model_picker;
 mod palette;
 mod terminal_output;
@@ -156,7 +156,7 @@ fn run() -> io::Result<ExitCode> {
         {
             model_picker::run()
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         (Some(take), Some(mode), Some(root), None)
             if take == "--take-terminal" && mode == "--chat" =>
         {
@@ -276,10 +276,16 @@ fn write_help(mut output: impl Write) -> io::Result<()> {
          rejentt-tui --take-terminal --read-local WORKSPACE\n\n\
          Submit one relative file path at a time from an absolute workspace.\n\
          No model, file contents, or workspace changes.\n\
-         For a configured model chat, use --take-terminal --chat WORKSPACE.\n\
-         It uses the saved manual model and the Ask workspace-read-only policy.\n\
          Set REJENTT_TUI_REDUCED_MOTION=1 to hide the local working dot\n\
          while keeping the task status visible."
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    writeln!(
+        output,
+        "\nSession chat (Linux, macOS, and Windows):\n  \
+         rejentt-tui --take-terminal --chat WORKSPACE\n\n\
+         It uses the saved manual model and the Ask workspace-read-only policy.\n\
+         The selected task runs through the shared Runtime and host sandbox."
     )?;
     output.flush()
 }
@@ -293,7 +299,7 @@ enum EventInput {
     Live(i32),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LocalRead(LocalReadWorkspace),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     SessionChat(ChatSession),
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     SessionChatFixture(LocalReadWorkspace),
@@ -413,9 +419,9 @@ fn run_interactive_with_ready(
             "rejentt-tui requires an interactive terminal",
         ));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut local = None;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let local: Option<LocalReadWorkspace> = None;
     let mut events = match event_input {
         Some(EventInput::Recorded { fd, recover_tail }) => Some(EventView::Recorded(
@@ -428,7 +434,7 @@ fn run_interactive_with_ready(
             local = Some(local_read::LocalTask::Read(root));
             None
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         Some(EventInput::SessionChat(root)) => {
             let default = rejentt::cli::session_model_default()?;
             local = Some(local_read::LocalTask::SessionChat(
@@ -481,9 +487,13 @@ fn run_interactive_with_ready(
             match &mut events {
                 Some(events) => view_events(&mut terminal, &shutdown, events, ready),
                 None => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     let local = local.as_mut();
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "windows"
+                    )))]
                     let local = local.as_ref();
                     interact(&mut terminal, &shutdown, local)
                 }
@@ -857,41 +867,39 @@ fn modal_boundary_yields_after_a_burst_batch_and_does_not_replay_leftovers() {
 fn interact(
     terminal: &mut Terminal<CrosstermBackend<terminal_output::TerminalOutput>>,
     shutdown: &Shutdown,
-    #[cfg(any(target_os = "linux", target_os = "macos"))] mut local_task: Option<
-        &mut local_read::LocalTask,
-    >,
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))] _local_task: Option<
-        &LocalReadWorkspace,
-    >,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    mut local_task: Option<&mut local_read::LocalTask>,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    _local_task: Option<&LocalReadWorkspace>,
 ) -> io::Result<ExitCode> {
     let mut input = Editor::default();
     let mut palette = None::<palette::Palette>;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut model_menu = None::<model_picker::ModelMenu>;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let allow_models = local_task
         .as_deref()
         .and_then(local_read::LocalTask::session_model)
         .is_some();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let allow_models = false;
     let mut reply = view::ReplyViewport::default();
     let mut prompt = String::new();
     let mut history = view::PreviewHistory::default();
     let mut run: Option<Run> = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut local_result: Option<local_read::ReadResult> = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut local_warning: Option<&'static str> = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut pending_local: Option<local_read::RunningRead> = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut local_activity = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut local_started = false;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut working_pulse = local_read::WorkingPulse::default();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let reduced_motion =
         std::env::var_os("REJENTT_TUI_REDUCED_MOTION").is_some_and(|value| value == "1");
     let mut next_step = None;
@@ -944,7 +952,7 @@ fn interact(
             redraw = true;
         }
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         while let Some(progress) = pending_local
             .as_ref()
             .and_then(local_read::RunningRead::poll_progress)
@@ -955,7 +963,7 @@ fn interact(
             }
             redraw = true;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(result) = pending_local
             .as_ref()
             .and_then(local_read::RunningRead::poll)
@@ -966,9 +974,9 @@ fn interact(
             local_result = Some(result);
             redraw = true;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let local_busy = pending_local.is_some();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             let show_pulse = local_started
                 && !reduced_motion
@@ -977,10 +985,10 @@ fn interact(
                     .is_some_and(|read| !read.cancellation_requested());
             redraw |= working_pulse.update(Instant::now(), show_pulse);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let local_busy = false;
         let accepts_input = next_step.is_none() && !local_busy;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(menu) = model_menu.as_mut() {
             redraw |= menu.poll();
         }
@@ -989,7 +997,7 @@ fn interact(
             let snapshot = run.as_ref().map(Run::snapshot).transpose()?;
             let transcript = run.as_ref().map(Run::text);
             terminal.draw(|frame| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 if let Some(task) = local_task.as_deref() {
                     let previous = local_result.as_ref().map_or_else(
                         || local_activity.map_or("", local_read::ReadActivity::label),
@@ -1076,7 +1084,7 @@ fn interact(
 
         let next_poll =
             next_step.or_else(|| local_busy.then(|| Instant::now() + Duration::from_millis(40)));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let next_poll = next_poll.or_else(|| {
             model_menu
                 .as_ref()
@@ -1097,7 +1105,7 @@ fn interact(
                 result => result?,
             }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(menu) = model_menu.as_mut() {
             let size = terminal.size()?;
             let back = matches!(
@@ -1148,7 +1156,7 @@ fn interact(
         if let Some(menu) = &mut palette {
             match event {
                 Event::Resize(..) => redraw = true,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 Event::Paste(text) => {
                     menu.paste(&text);
                     redraw = true;
@@ -1177,7 +1185,11 @@ fn interact(
                                     reply.page_down();
                                 }
                                 palette::Command::Models | palette::Command::Connect => {
-                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    #[cfg(any(
+                                        target_os = "linux",
+                                        target_os = "macos",
+                                        target_os = "windows"
+                                    ))]
                                     match model_picker::ModelMenu::open_for_chat(
                                         command == palette::Command::Connect,
                                     ) {
@@ -1205,7 +1217,7 @@ fn interact(
         }
         match event {
             Event::Resize(..) => redraw = true,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             Event::Paste(text) if accepts_input => redraw |= input.paste(&text),
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 match key.code {
@@ -1227,7 +1239,11 @@ fn interact(
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             && key.kind == KeyEventKind::Press =>
                     {
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        ))]
                         if let Some(active) = pending_local.as_ref() {
                             active.request_cancel();
                             redraw = true;
@@ -1252,7 +1268,7 @@ fn interact(
                             redraw |= input.insert('\n');
                         }
                     }
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     _ if accepts_input
                         && allow_models
                         && requests_composer_submit(key)
@@ -1281,7 +1297,11 @@ fn interact(
                         && requests_composer_submit(key)
                         && !input.text().trim().is_empty() =>
                     {
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        ))]
                         if let Some(task) = local_task.as_deref() {
                             match task.start(input.text()) {
                                 Ok(pending) => {

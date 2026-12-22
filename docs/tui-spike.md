@@ -8,8 +8,8 @@ without taking over the terminal.
 | What you want to do | Mode | Availability and limits |
 | --- | --- | --- |
 | Try the interface | `--take-terminal` | Linux, macOS, Windows. Scripted replies only; no model or workspace tool. |
-| Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux and macOS. Uses the saved manual built-in model; Enter submits with the `on-request` approval policy and workspace reads only. |
-| Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
+| Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux, macOS, and Windows. Uses the saved manual built-in model; Enter submits with the `on-request` approval policy and workspace reads only through the shared task host. |
+| Choose a configured model identity | `--take-terminal --pick-model` | Linux, macOS, and Windows. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
 | Read a saved CLI event stream | `--take-terminal --view-events-fd FD` | Linux and macOS. Uses a caller-supplied read-only descriptor for a regular file. |
 | Follow a running CLI task | `--take-terminal --follow-events-fd FD` | Linux and macOS. Read-only; uses a caller-supplied nonblocking pipe. Exiting the viewer sends no cancellation request to the CLI task. |
 | Inspect a saved task | `--inspect-checkpoint FILE` | Linux and macOS. Prints saved IDs and state without taking over the terminal or resuming. [Resume separately through the CLI](#saved-task-boundary). |
@@ -17,7 +17,7 @@ without taking over the terminal.
 The standalone picker lists known, configured built-in routes without contacting a provider or modifying settings. It returns an identity for a caller to use separately; it does not set the default model, grant entitlement, or start a task. Widen a narrow terminal if the selected identity would be clipped.
 
 The scripted preview and read-only viewers do not connect to a model. The native
-chat pilot uses the existing task host instead. Open
+chat uses the existing task host and sandbox path on Linux, macOS, and Windows. Open
 `rejentt-tui --take-terminal --chat WORKSPACE` with an absolute workspace path.
 If no model is selected, use `/connect` as described below or run `rejentt setup`
 in a separate terminal, then restart chat. With a model selected, type a

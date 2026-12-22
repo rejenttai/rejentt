@@ -45,9 +45,10 @@ source obligation is not satisfied by shipping only a compiled helper.
 
 The existing Brain/Harness/Core/Tools path carries the approved command and
 selected sandbox policy to the native process boundary. CLI and TUI use that
-path; neither frontend owns sandbox or authorization decisions. The current
-App Server has initialization and protocol tests but no task or process
-operation, so this migration does not add a new App Server API.
+path; neither frontend owns sandbox or authorization decisions. TUI session
+chat now uses the same task host on Linux, macOS, and Windows. The App Server
+still has initialization and protocol tests but no task or process operation;
+that remains an open integration item for this migration.
 
 The shared process session supports direct argv or shell commands, PTY,
 stdin, yield/resume, cancellation, timeout, bounded output, process cleanup,
@@ -100,6 +101,6 @@ platform/mode/transport combinations that actually run. Process lifecycle,
 output/yield, cancellation, resource defaults, and approval/escalation need
 their own equivalent tests before being described as matched Codex behavior.
 External-sandbox claims are limited to scenarios with a real caller-owned
-outer boundary. The App Server has no task execution route to integrate in
-this migration. A green check that omitted any applicable native fixture
-leaves that acceptance item open.
+outer boundary. The App Server task and process route is not yet integrated,
+and remains required before completion. A green check that omitted any
+applicable native fixture leaves that acceptance item open.

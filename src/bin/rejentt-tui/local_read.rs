@@ -44,7 +44,7 @@ struct Frames {
     progress: mpsc::SyncSender<ReadProgress>,
     sent_started: bool,
     sent_activity: bool,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     release_path: Option<String>,
 }
 
@@ -55,7 +55,7 @@ impl Frames {
             progress,
             sent_started: false,
             sent_activity: false,
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             release_path: None,
         }
     }
@@ -86,7 +86,7 @@ impl Write for Frames {
         if let Some(activity) = prefix.activity.filter(|_| !self.sent_activity) {
             self.sent_activity = true;
             let _ = self.progress.try_send(ReadProgress::Activity(activity));
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             if let Some(path) = &self.release_path {
                 let deadline = Instant::now() + Duration::from_secs(12);
                 while !std::path::Path::new(path).exists() {
@@ -99,7 +99,7 @@ impl Write for Frames {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             if std::env::var_os(terminal_tests::BLOCKED_CHILD).as_deref()
                 == Some(std::ffi::OsStr::new("after-activity"))
             {
@@ -161,9 +161,9 @@ impl std::error::Error for IncompatibleSessionModel {}
 pub(super) enum LocalTask {
     Read(LocalReadWorkspace),
     SessionChat(Arc<Mutex<ChatSession>>, SessionModelSelection),
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     SessionChatFixture(LocalReadWorkspace, SessionModelSelection),
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     ModelFixture(LocalReadWorkspace),
 }
 
@@ -234,7 +234,7 @@ impl LocalTask {
                     result
                 })
             }
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::SessionChatFixture(workspace, selection) => {
                 let route = selection.active_route().cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
@@ -264,7 +264,7 @@ impl LocalTask {
                     }
                 })
             }
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::ModelFixture(workspace) => {
                 let workspace = workspace.clone();
                 let goal = draft.to_owned();
@@ -306,9 +306,9 @@ impl LocalTask {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
             Self::SessionChat(_, selection) => session_composer_mode(selection),
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::SessionChatFixture(_, selection) => session_composer_mode(selection),
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::ModelFixture(_) => super::view::ComposerMode::LocalModel(None),
         }
     }
@@ -316,7 +316,7 @@ impl LocalTask {
     pub(super) fn session_model(&self) -> Option<&SessionModelSelection> {
         match self {
             Self::SessionChat(_, model) => Some(model),
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::SessionChatFixture(_, model) => Some(model),
             _ => None,
         }
@@ -325,7 +325,7 @@ impl LocalTask {
     pub(super) fn session_model_mut(&mut self) -> Option<&mut SessionModelSelection> {
         match self {
             Self::SessionChat(_, model) => Some(model),
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::SessionChatFixture(_, model) => Some(model),
             _ => None,
         }
@@ -334,7 +334,7 @@ impl LocalTask {
     pub(super) fn is_model(&self) -> bool {
         match self {
             Self::Read(_) | Self::SessionChat(..) => false,
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             Self::SessionChatFixture(..) | Self::ModelFixture(_) => true,
         }
     }
@@ -412,7 +412,7 @@ fn submit(
     progress: mpsc::SyncSender<ReadProgress>,
     cancellation: &LocalReadCancellation,
 ) -> ReadResult {
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     if path == terminal_tests::PENDING_PATH
         && std::env::var_os(terminal_tests::BLOCKED_CHILD).as_deref()
             == Some(std::ffi::OsStr::new("cancel-before-bind"))
@@ -422,7 +422,7 @@ fn submit(
         }
     }
     let mut frames = Frames::new(progress);
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     {
         if std::env::var_os(terminal_tests::BLOCKED_CHILD).as_deref()
             == Some(std::ffi::OsStr::new("release-after-activity"))
@@ -553,7 +553,7 @@ pub(super) fn conversation<'a>(
     text
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod terminal_tests;
 
 #[cfg(test)]
