@@ -1278,20 +1278,17 @@ fn apply_bubblewrap_startup_diagnostic(result: &mut ProcessResult, status: Bubbl
         // an unrelated later message and cannot be treated as a sandbox startup failure.
         return;
     }
-    if status.child_started {
-        // Bubblewrap reports its namespace child before completing all mount and network setup.
-        // Without an exit record, the payload state is uncertain; preserve recovery conservatively.
-        result.outcome = ProcessOutcome::OutcomeUnknown;
-        result.diagnostic = Some(
-            "Bubblewrap reported a startup child but no command exit status after a required namespace operation failed".into(),
-        );
-    } else {
-        // A payload cannot spoof this classification: Bubblewrap has not emitted the child-pid
-        // status record that precedes handing control to its sandbox child.
-        result.outcome = ProcessOutcome::SandboxUnavailable;
-        result.diagnostic = Some(
-            "the host denied a required Bubblewrap namespace operation; sandboxed execution was not started".into(),
-        );
+    // Bubblewrap can report child-pid before its namespace child finishes setup, so that record
+    // alone does not mean the payload ran. Its exit-code record is emitted only after the setup
+    // pipe confirms that exec was reached. A complete status stream with the exact startup error
+    // and no exit record therefore identifies a pre-payload namespace failure in either launch
+    // path, including unprivileged uid-map setup inside the namespace child.
+    result.outcome = ProcessOutcome::SandboxUnavailable;
+    result.diagnostic = Some(
+        "the host denied a required Bubblewrap namespace operation; sandboxed execution was not started".into(),
+    );
+    if let Some(evidence) = &mut result.sandbox_evidence {
+        evidence.mark_linux_exec_unavailable();
     }
 }
 
@@ -3410,21 +3407,49 @@ mod tests {
         );
         assert_eq!(result.outcome, ProcessOutcome::Exited(1));
 
-        let mut uncertain_setup = crate::ProcessResult::empty_for_profile(
+        let mut child_setup_failure = crate::ProcessResult::empty_for_profile(
             ProcessOutcome::Exited(1),
             crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         );
-        uncertain_setup.stderr =
+        child_setup_failure.stderr =
             "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+        child_setup_failure.sandbox_evidence = Some(
+            rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(false, true, false),
+        );
         super::apply_bubblewrap_startup_diagnostic(
-            &mut uncertain_setup,
+            &mut child_setup_failure,
             super::BubblewrapStatus {
                 child_started: true,
                 exit_reported: false,
                 complete: true,
             },
         );
-        assert_eq!(uncertain_setup.outcome, ProcessOutcome::OutcomeUnknown);
+        assert_eq!(
+            child_setup_failure.outcome,
+            ProcessOutcome::SandboxUnavailable
+        );
+        assert!(child_setup_failure
+            .sandbox_evidence
+            .as_ref()
+            .expect("startup failure keeps typed control evidence")
+            .controls()
+            .iter()
+            .all(|record| record.status == rejentt_sandbox::SandboxEvidenceStatus::Unavailable));
+
+        let mut incomplete_status = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        incomplete_status.stderr = "bwrap: No permissions to create a new namespace\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut incomplete_status,
+            super::BubblewrapStatus {
+                child_started: true,
+                complete: false,
+                ..super::BubblewrapStatus::default()
+            },
+        );
+        assert_eq!(incomplete_status.outcome, ProcessOutcome::Exited(1));
 
         let mut unavailable = crate::ProcessResult::empty_for_profile(
             ProcessOutcome::Exited(1),

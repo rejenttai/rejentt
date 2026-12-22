@@ -1541,6 +1541,18 @@ impl SandboxIsolationEvidence {
         evidence
     }
 
+    /// Mark every requested control unavailable when Bubblewrap reports a required setup error
+    /// before its exit-status channel confirms that the payload reached exec.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn mark_linux_exec_unavailable(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Unavailable;
+            }
+        }
+    }
+
     /// Record the controls selected for a native macOS Seatbelt `exec_command` launch.
     #[cfg(target_os = "macos")]
     #[doc(hidden)]
