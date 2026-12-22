@@ -441,10 +441,11 @@ function Remove-WfpRegistrations {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$ProviderKeys,
         [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$SubLayerKeys,
-        [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$ProviderContextKeys
+        [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$ProviderContextKeys,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Guid[]]$FilterKeys
     )
 
-    if ($ProviderKeys.Count -eq 0 -and $SubLayerKeys.Count -eq 0 -and $ProviderContextKeys.Count -eq 0) { return }
+    if ($ProviderKeys.Count -eq 0 -and $SubLayerKeys.Count -eq 0 -and $ProviderContextKeys.Count -eq 0 -and $FilterKeys.Count -eq 0) { return }
     if ($env:GITHUB_ACTIONS -cne 'true' -or !$env:RUNNER_TEMP) {
         throw 'Refusing WFP cleanup outside an isolated GitHub Actions runner.'
     }
@@ -463,6 +464,7 @@ public static class RejenttWfpCleanup
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmTransactionBegin0(IntPtr engineHandle, uint flags);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmTransactionCommit0(IntPtr engineHandle);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmTransactionAbort0(IntPtr engineHandle);
+    [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmFilterDeleteByKey0(IntPtr engineHandle, ref Guid key);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engineHandle, ref Guid key);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmProviderContextDeleteByKey0(IntPtr engineHandle, ref Guid key);
     [DllImport("fwpuclnt.dll", ExactSpelling = true)] private static extern uint FwpmProviderDeleteByKey0(IntPtr engineHandle, ref Guid key);
@@ -472,7 +474,7 @@ public static class RejenttWfpCleanup
         if (result != 0) throw new InvalidOperationException(operation + " returned 0x" + result.ToString("X8"));
     }
 
-    public static void Remove(Guid[] subLayerKeys, Guid[] providerContextKeys, Guid[] providerKeys)
+    public static void Remove(Guid[] subLayerKeys, Guid[] providerContextKeys, Guid[] providerKeys, Guid[] filterKeys)
     {
         IntPtr engine;
         EnsureSuccess(FwpmEngineOpen0(null, 0xffffffffu, IntPtr.Zero, IntPtr.Zero, out engine), "FwpmEngineOpen0");
@@ -482,6 +484,17 @@ public static class RejenttWfpCleanup
         {
             EnsureSuccess(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
             transactionStarted = true;
+            // PSEC owns filter lifetime, but a controller crash can leave
+            // persistent filters behind after its process environment closes.
+            // Delete only filter GUIDs proven absent from the pre-test snapshot,
+            // before removing the exact newly-created registrations they use.
+            foreach (var key in filterKeys)
+            {
+                var deleteKey = key;
+                var result = FwpmFilterDeleteByKey0(engine, ref deleteKey);
+                if (result != 0 && result != 0x80320003u && result != 0x80320008u)
+                    EnsureSuccess(result, "FwpmFilterDeleteByKey0");
+            }
             foreach (var key in subLayerKeys)
             {
                 var deleteKey = key;
@@ -512,7 +525,7 @@ public static class RejenttWfpCleanup
 }
 '@
     }
-    [RejenttWfpCleanup]::Remove($SubLayerKeys, $ProviderContextKeys, $ProviderKeys)
+    [RejenttWfpCleanup]::Remove($SubLayerKeys, $ProviderContextKeys, $ProviderKeys, $FilterKeys)
 }
 
 if ($Action -eq 'Capture') {
@@ -562,10 +575,9 @@ try {
     $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
     $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
     try {
-        # WFP objects can outlive a terminated sandbox process while the host
-        # drains their filter references. Keep observing the exact baseline
-        # for ten minutes before deciding that registration cleanup is unsafe.
-        $wfpBaselineRestoredAfterWait = Test-WfpBaselineRestored -ExpectedHash $beforeWfpPolicy.Trim() -TimeoutSeconds 600
+        # Allow PSEC process-environment teardown to drain, then remove only
+        # exact WFP GUIDs proven absent from the pre-test inventory.
+        $wfpBaselineRestoredAfterWait = Test-WfpBaselineRestored -ExpectedHash $beforeWfpPolicy.Trim() -TimeoutSeconds 60
         if (!$wfpBaselineRestoredAfterWait) {
             Save-StableWfpHostState -Suffix observed
         }
@@ -631,7 +643,7 @@ try {
                 "$($_.Category)/$($_.Owner)/$name"
             } | Sort-Object -Unique)
             $unsafeChanges = [System.Collections.Generic.List[string]]::new()
-            $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts') })
+            $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts', 'filters') })
             if ($unexpectedCategories.Count) {
                 $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
             }
@@ -657,12 +669,40 @@ try {
                     }
                 }
             }
+            $addedFilterKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $unownedAddedFilterCount = 0
+            foreach ($identity in $addedIdentities | Where-Object { $_.Category -ceq 'filters' }) {
+                $key = ConvertTo-WfpGuidText $identity.Key
+                if (!$key) {
+                    $invalidKeyCount++
+                    continue
+                }
+                $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
+                $subLayerKey = ConvertTo-WfpGuidText $identity.SubLayerKey
+                $contextKey = ConvertTo-WfpGuidText $identity.ProviderContextKey
+                $referencesNewRegistration =
+                    ($providerKey -and $addedProviderKeys.Contains($providerKey)) -or
+                    ($subLayerKey -and $addedSubLayerKeys.Contains($subLayerKey)) -or
+                    ($contextKey -and $addedProviderContextKeys.Contains($contextKey))
+                if ($referencesNewRegistration) {
+                    [void]$addedFilterKeys.Add($key)
+                } else {
+                    $unownedAddedFilterCount++
+                }
+            }
             if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count -and !$addedProviderContextKeys.Count)) {
                 $unsafeChanges.Add('new provider, sublayer, or context identities were incomplete')
+            }
+            if ($removedIdentities.Count) {
+                $unsafeChanges.Add("$($removedIdentities.Count) pre-existing WFP objects disappeared during the test")
+            }
+            if ($unownedAddedFilterCount) {
+                $unsafeChanges.Add("$unownedAddedFilterCount new filters did not reference a newly-added provider, sublayer, or provider context")
             }
             $providerReferences = @($observedIdentities | Where-Object {
                 $_.Category -notin @('providers', 'sublayers') -and
                 !($_.Category -ceq 'providerContexts' -and $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
+                !($_.Category -ceq 'filters' -and $addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
                 (ConvertTo-WfpGuidText $_.ProviderKey) -and
                 $addedProviderKeys.Contains((ConvertTo-WfpGuidText $_.ProviderKey))
             })
@@ -672,7 +712,8 @@ try {
             $subLayerReferences = @($observedIdentities | Where-Object {
                 $_.Category -ceq 'filters' -and
                 (ConvertTo-WfpGuidText $_.SubLayerKey) -and
-                $addedSubLayerKeys.Contains((ConvertTo-WfpGuidText $_.SubLayerKey))
+                $addedSubLayerKeys.Contains((ConvertTo-WfpGuidText $_.SubLayerKey)) -and
+                !$addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key))
             })
             if ($subLayerReferences.Count) {
                 $unsafeChanges.Add("$($subLayerReferences.Count) filters reference newly added sublayers")
@@ -680,7 +721,8 @@ try {
             $providerContextReferences = @($observedIdentities | Where-Object {
                 $_.Category -ceq 'filters' -and
                 (ConvertTo-WfpGuidText $_.ProviderContextKey) -and
-                $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.ProviderContextKey))
+                $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.ProviderContextKey)) -and
+                !$addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key))
             })
             if ($providerContextReferences.Count) {
                 $unsafeChanges.Add("$($providerContextReferences.Count) filters reference newly added provider contexts")
@@ -691,11 +733,12 @@ try {
                 $providerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providers' } | ForEach-Object { [Guid]::Parse($_.Key) })
                 $subLayerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'sublayers' } | ForEach-Object { [Guid]::Parse($_.Key) })
                 $providerContextKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providerContexts' } | ForEach-Object { [Guid]::Parse($_.Key) })
+                $filterKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'filters' -and $addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key)) } | ForEach-Object { [Guid]::Parse($_.Key) })
                 try {
-                    Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys -ProviderContextKeys $providerContextKeys
-                    "Removed $($providerKeys.Count) newly-added, unreferenced WFP providers, $($subLayerKeys.Count) sublayers, and $($providerContextKeys.Count) provider contexts on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
+                    Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys -ProviderContextKeys $providerContextKeys -FilterKeys $filterKeys
+                    "Removed $($filterKeys.Count) newly-added WFP filters, $($providerKeys.Count) providers, $($subLayerKeys.Count) sublayers, and $($providerContextKeys.Count) provider contexts on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
                 } catch {
-                    $failures.Add("Could not remove newly added unreferenced WFP provider/sublayer/context registrations: $($_.Exception.Message)")
+                    $failures.Add("Could not remove newly added WFP filters and their exact provider/sublayer/context registrations: $($_.Exception.Message)")
                 }
             }
         }
