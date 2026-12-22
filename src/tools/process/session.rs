@@ -1056,13 +1056,13 @@ mod tests {
                     "/Q".to_string(),
                     "/D".to_string(),
                     "/C".to_string(),
-                    "more & echo resumed".to_string(),
+                    "more & echo done".to_string(),
                 ],
             )
         } else {
             (
                 "/bin/sh".to_string(),
-                vec!["-c".to_string(), "cat; printf 'resumed\\n'".to_string()],
+                vec!["-c".to_string(), "cat; printf 'done\\n'".to_string()],
             )
         };
         let mut command = std::process::Command::new(program);
@@ -1159,6 +1159,7 @@ mod tests {
         assert_eq!(second.stdin_write_queued, Some(true));
         assert!(second.cleanup_confirmed);
         assert!(second.stdout.contains("resumed"));
+        assert!(second.stdout.contains("done"));
     }
 
     #[cfg(unix)]
