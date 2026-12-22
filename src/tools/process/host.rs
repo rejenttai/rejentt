@@ -1554,7 +1554,11 @@ fn run_sandboxed_exec_command_with_session_hook(
         .env("LANG", "C")
         .env("HOME", &home_directory)
         .env("TMPDIR", &temp_directory_path)
-        .stdin(Stdio::null())
+        .stdin(if session.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let terminal = match prepare_native_output(&mut command, request.tty, session.is_some()) {
