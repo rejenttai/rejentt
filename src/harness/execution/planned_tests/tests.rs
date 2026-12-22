@@ -64,6 +64,7 @@ fn process_result(
     ProcessResult {
         run_id: Uuid::new_v4(),
         session_id: None,
+        stdin_write_queued: None,
         outcome,
         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
         stdout: stdout.to_owned(),

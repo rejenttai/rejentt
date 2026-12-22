@@ -360,6 +360,7 @@ mod tests {
                     result: ProcessResult {
                         run_id: uuid::Uuid::new_v4(),
                         session_id: None,
+                        stdin_write_queued: None,
                         outcome: ProcessOutcome::NoTestsMatched,
                         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                         stdout: String::new(),

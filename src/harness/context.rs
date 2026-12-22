@@ -425,6 +425,7 @@ mod tests {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
                 session_id: None,
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::NoTestsMatched,
                 profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                 stdout: String::new(),
@@ -463,6 +464,7 @@ mod tests {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
                 session_id: Some(7),
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::Running,
                 profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
                 stdout: "stdout chunk".to_owned(),
@@ -504,6 +506,7 @@ mod tests {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
                 session_id: None,
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::Exited(0),
                 profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                 stdout: "x".repeat(OBSERVATION_LIMIT - fixed_size),
@@ -530,6 +533,7 @@ mod tests {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
                 session_id: None,
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::Exited(0),
                 profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                 stdout: "x".repeat(OBSERVATION_LIMIT - fixed_size + 1),

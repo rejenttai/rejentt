@@ -469,6 +469,7 @@ fn process_result(outcome: ProcessOutcome, succeeded: bool) -> ProcessResult {
     ProcessResult {
         run_id: Uuid::new_v4(),
         session_id: None,
+        stdin_write_queued: None,
         outcome,
         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
         stdout: if succeeded {

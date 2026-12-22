@@ -490,7 +490,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
     },
     OperationDefinition {
         operation: WorkspaceOperation::WriteStdin,
-        description: "Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, sandbox, permission generation and resource policy that launched it. Use an empty chars string to poll without writing.",
+        description: "Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, sandbox, permission generation and resource policy that launched it. Check stdin_write_queued in the result after sending input; false means the input was not accepted and can be retried after polling the session. Use an empty chars string to poll without writing.",
         effect_class: EffectClass::ExecCommand,
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[

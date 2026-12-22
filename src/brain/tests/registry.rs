@@ -92,7 +92,7 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
             },
             {
                 "name":"write_stdin",
-                "description":"Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, sandbox, permission generation and resource policy that launched it. Use an empty chars string to poll without writing.",
+                "description":"Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, sandbox, permission generation and resource policy that launched it. Check stdin_write_queued in the result after sending input; false means the input was not accepted and can be retried after polling the session. Use an empty chars string to poll without writing.",
                 "parameters":{"type":"object","properties":{"session_id":{"type":"integer","minimum":1,"maximum":2147483647},"chars":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0},"max_output_tokens":{"type":"integer","minimum":0}},"required":["chars","session_id"],"additionalProperties":false}
             }
         ])

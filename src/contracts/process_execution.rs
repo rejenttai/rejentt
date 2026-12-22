@@ -82,6 +82,11 @@ pub struct ProcessResult {
     /// Codex-compatible session identifier, present while a process is resumable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<i32>,
+    /// For `write_stdin`, whether the input was accepted by the process-session transport queue.
+    /// `None` means this result did not carry an input write. This does not claim the child
+    /// consumed the bytes; a false value means the caller may retry after draining the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_write_queued: Option<bool>,
     pub outcome: ProcessOutcome,
     /// Host-selected profile that produced the result. The fixed Cargo value is omitted from
     /// serialized legacy results to preserve their existing public representation.
@@ -143,6 +148,7 @@ impl ProcessResult {
         Self {
             run_id: Uuid::new_v4(),
             session_id: None,
+            stdin_write_queued: None,
             outcome,
             profile: ProcessExecutionProfile::OfflineCargoTest,
             stdout: String::new(),

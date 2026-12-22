@@ -230,13 +230,13 @@ impl ProcessSessionRegistry {
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
 
-        if let Some(input) = input.filter(|input| !input.is_empty()) {
+        let stdin_write_queued = input.filter(|input| !input.is_empty()).map(|input| {
             process
                 .handle
                 .writer_sender()
-                .blocking_send(input.to_vec())
-                .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
-        }
+                .try_send(input.to_vec())
+                .is_ok()
+        });
         if close_stdin {
             process.handle.close_stdin();
         }
@@ -283,6 +283,14 @@ impl ProcessSessionRegistry {
             if completed || Instant::now() >= deadline {
                 let mut result =
                     process.snapshot(&state, collected, output_delivery.observer_panicked());
+                result.stdin_write_queued = stdin_write_queued;
+                if stdin_write_queued == Some(false) {
+                    let backpressure = "stdin input was not queued because the process transport is backpressured or closed; retry after polling the session";
+                    result.diagnostic = Some(match result.diagnostic.take() {
+                        Some(previous) => format!("{previous}; {backpressure}"),
+                        None => backpressure.to_owned(),
+                    });
+                }
                 drop(state);
                 apply_output_token_budget(
                     &mut result,
@@ -1079,8 +1087,122 @@ mod tests {
             )
             .expect("write stdin and wait");
         assert_eq!(second.outcome, ProcessOutcome::Exited(0));
+        assert_eq!(second.stdin_write_queued, Some(true));
         assert!(second.cleanup_confirmed);
         assert!(second.stdout.contains("resumed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_backpressure_does_not_block_yield_or_cancellation() {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let child = command.spawn().expect("spawn non-reading child");
+        let process_group = -(child.id() as i32);
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            // SAFETY: this test signals only the process group created for its child.
+            Box::new(move || unsafe {
+                libc::kill(process_group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .expect("adapt non-reading child");
+        let writer = spawned.session.writer_sender();
+        let mut filled_writer_queue = false;
+        for _ in 0..1_024 {
+            match writer.try_send(vec![b'x'; 65_536]) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    filled_writer_queue = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    panic!("stdin writer stopped before reaching backpressure");
+                }
+            }
+        }
+        assert!(
+            filled_writer_queue,
+            "fixture did not fill the bounded stdin queue"
+        );
+
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(30),
+            turn_id: Uuid::from_u128(31),
+            generation: 32,
+        };
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(33),
+                    output_limit: 1_024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register backpressured session");
+
+        for _ in 0..3 {
+            let write_started = std::time::Instant::now();
+            let result = registry
+                .poll(
+                    ProcessSessionPoll {
+                        process_id,
+                        owner,
+                        input: Some(b"this input must remain retryable"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::ZERO),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut crate::tools::process::discard_process_output,
+                )
+                .expect("poll must remain responsive under stdin backpressure");
+            assert!(write_started.elapsed() < Duration::from_secs(2));
+            assert_eq!(result.outcome, ProcessOutcome::Running);
+            assert_eq!(result.stdin_write_queued, Some(false));
+            assert_eq!(result.session_id, Some(process_id));
+            assert!(result
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.contains("input was not queued")));
+        }
+
+        assert!(registry.terminate(process_id, owner, ProcessOutcome::Cancelled));
+        let cancelled = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("poll cancelled process");
+        assert_eq!(cancelled.outcome, ProcessOutcome::Cancelled);
+        assert!(cancelled.cleanup_confirmed);
     }
 
     #[cfg(unix)]

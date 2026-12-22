@@ -290,8 +290,10 @@ carries Codex-compatible `cmd`, `shell`, `login`, `workdir`, and `timeout_ms`
 fields through the existing Brain → Harness → TaskSession path. An explicit
 `timeout_ms` is enforced by the process supervisor; an omitted timeout adds no
 Rejentt wall-clock limit, matching the interactive command model's lack of a
-default process timeout. The current call remains synchronous until process
-session management is integrated. It selects a supported shell kind
+default process timeout. Calls use the shared task-bound process-session
+transport: a bounded yield returns a resumable session ID, and `write_stdin`
+continues that session through the same TaskSession authorization path. It
+selects a supported shell kind
 from model input, then resolves the executable from the user shell or host paths;
 shell input is not executed as a path. Login shell behavior defaults to enabled.
 An omitted or empty `workdir` uses the captured task workspace; a relative path
@@ -310,9 +312,11 @@ cleanup polling. A caller-supplied `timeout_ms` is the wall limit; omitted means
 no additional Rejentt wall-clock limit. Output beyond the capture cap is drained
 and marked truncated while preserving the process exit status. Windows uses a
 Job Object to terminate the process tree and applies the caller-supplied timeout
-through the same bounded-output supervisor. The fixed byte cap and synchronous
-result still differ from Codex's token-based output budget and resumable session
-contract.
+through the same bounded-output supervisor. `write_stdin` reports whether bytes
+were queued; backpressure leaves the session available and rejects that input
+without blocking the yield or implying delivery. The fixed byte capture and
+subsequent token budget remain distinct from Codex's output behavior, and
+platform process-tree cleanup has the limits described below.
 Cancellation, explicit timeout, or unconfirmed cleanup cannot be reported as
 successful. On Unix, the cleanup flag covers only the launched
 process group and captured pipe EOF; a child that calls `setsid` or otherwise
