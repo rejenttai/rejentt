@@ -17,9 +17,10 @@ function Get-WfpNodeCanonical {
     )
 
     # WFP filter keys and provider-context keys are object handles, not policy
-    # semantics. Context references are replaced by the content fingerprint of
-    # the referenced context before comparing the two policy snapshots.
-    if ($Node.LocalName -ieq 'filterId' -or $Node.LocalName -ieq 'runtimeId') { return '' }
+    # semantics. Layer and provider-context IDs are engine-assigned identifiers;
+    # the stable layer/context contents carry the policy. Context references are
+    # replaced by the content fingerprint of the referenced context.
+    if ($Node.LocalName -match '^(filterId|runtimeId|layerId|providerContextId)$') { return '' }
     if ($IgnoreFilterKey -and $Node.LocalName -ieq 'filterKey') { return '' }
     if ($Node.LocalName -ieq 'providerContextKey') {
         if ($IgnoreContextKey) { return '' }
@@ -31,7 +32,7 @@ function Get-WfpNodeCanonical {
     $parts = [System.Collections.Generic.List[string]]::new()
     if ($null -ne $Node.Attributes) {
         foreach ($attribute in $Node.Attributes) {
-            if ($attribute.LocalName -ieq 'filterId' -or $attribute.LocalName -ieq 'runtimeId') { continue }
+            if ($attribute.LocalName -match '^(filterId|runtimeId|layerId|providerContextId)$') { continue }
             [void]$parts.Add("@$($attribute.LocalName)=$($attribute.Value.Trim())")
         }
     }
@@ -128,7 +129,10 @@ function Get-WfpPolicyFingerprint {
         } else {
             'other'
         }
-        $identityMaterial = [System.Text.Encoding]::UTF8.GetBytes("$category`n$canonical")
+        # Compare identities by normalized policy content. The exact WFP object
+        # keys remain available below for narrowly-scoped cleanup when policy
+        # actually references a newly-added provider or sublayer.
+        $identityMaterial = [System.Text.Encoding]::UTF8.GetBytes("$category`n$policyCanonical")
         $identitySha256 = [System.Security.Cryptography.SHA256]::Create()
         try {
             $identityHash = [Convert]::ToHexString($identitySha256.ComputeHash($identityMaterial))
@@ -207,17 +211,21 @@ function Test-WfpSemanticFingerprint {
     $filterTwo = '44444444-4444-4444-8444-444444444444'
     $provider = '55555555-5555-4555-8555-555555555555'
     $sublayer = '66666666-6666-4666-8666-666666666666'
+    $layerIdOne = '37'
+    $layerIdTwo = '91'
+    $contextIdOne = '4001'
+    $contextIdTwo = '9902'
     $fixture = @'
 <state>
   <providers><item><providerKey>{PROVIDER}</providerKey><displayData><name>fixture</name></displayData></item></providers>
   <sublayers><item><subLayerKey>{SUBLAYER}</subLayerKey><providerKey>{PROVIDER}</providerKey><displayData><name>fixture</name></displayData></item></sublayers>
-  <layers><item><layerKey>fixture-layer</layerKey><displayData><name>fixture</name></displayData></item></layers>
-  <providerContexts><item><providerContextKey>{CONTEXT}</providerContextKey><contextData><value>same-policy</value></contextData></item></providerContexts>
+  <layers><item><layerKey>fixture-layer</layerKey><layerId>{LAYER_ID}</layerId><displayData><name>fixture</name></displayData></item></layers>
+  <providerContexts><item><providerContextKey>{CONTEXT}</providerContextKey><providerContextId>{CONTEXT_ID}</providerContextId><contextData><value>same-policy</value></contextData></item></providerContexts>
   <filters><item><filterKey>{FILTER}</filterKey><providerKey>{PROVIDER}</providerKey><subLayerKey>{SUBLAYER}</subLayerKey><providerContextKey>{CONTEXT}</providerContextKey><layerKey>fixture-layer</layerKey><action><type>FWP_ACTION_BLOCK</type></action></item></filters>
 </state>
 '@
-    $firstXml = $fixture.Replace('{CONTEXT}', $contextOne).Replace('{FILTER}', $filterOne).Replace('{PROVIDER}', $provider).Replace('{SUBLAYER}', $sublayer)
-    $samePolicyXml = $fixture.Replace('{CONTEXT}', $contextTwo).Replace('{FILTER}', $filterTwo).Replace('{PROVIDER}', $provider).Replace('{SUBLAYER}', $sublayer)
+    $firstXml = $fixture.Replace('{CONTEXT}', $contextOne).Replace('{FILTER}', $filterOne).Replace('{PROVIDER}', $provider).Replace('{SUBLAYER}', $sublayer).Replace('{LAYER_ID}', $layerIdOne).Replace('{CONTEXT_ID}', $contextIdOne)
+    $samePolicyXml = $fixture.Replace('{CONTEXT}', $contextTwo).Replace('{FILTER}', $filterTwo).Replace('{PROVIDER}', $provider).Replace('{SUBLAYER}', $sublayer).Replace('{LAYER_ID}', $layerIdTwo).Replace('{CONTEXT_ID}', $contextIdTwo)
     $changedPolicyXml = $samePolicyXml.Replace('FWP_ACTION_BLOCK', 'FWP_ACTION_PERMIT')
     $firstPath = Join-Path $Root 'wfp-semantic-fixture-first.xml'
     $samePath = Join-Path $Root 'wfp-semantic-fixture-same.xml'
@@ -230,6 +238,11 @@ function Test-WfpSemanticFingerprint {
     $changed = Get-WfpPolicyFingerprint -Path $changedPath
     if ($first.Hash -cne $same.Hash) {
         throw 'WFP semantic fingerprint changed when filter/context GUID handles changed without a policy change.'
+    }
+    $firstIdentitySet = @($first.Identities | ForEach-Object { "$($_.Category)|$($_.Fingerprint)" } | Sort-Object -Unique)
+    $sameIdentitySet = @($same.Identities | ForEach-Object { "$($_.Category)|$($_.Fingerprint)" } | Sort-Object -Unique)
+    if (($firstIdentitySet -join "`n") -cne ($sameIdentitySet -join "`n")) {
+        throw 'WFP identity comparison changed when engine-assigned IDs and filter/context GUID handles changed without a policy change.'
     }
     if ($first.Hash -ceq $changed.Hash) {
         throw 'WFP semantic fingerprint failed to detect a changed filter action.'
