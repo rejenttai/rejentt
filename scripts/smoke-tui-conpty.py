@@ -116,7 +116,8 @@ class Output:
         self.chunks = Queue(maxsize=32)
         self.remaining = b""
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False,
+               allow_cursor_advance=False):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -125,6 +126,14 @@ class Output:
             re.compile(rb"(?:\x1b\[\?25[hl])*".join(re.escape(bytes([byte])) for byte in marker))
             if allow_cursor_visibility else None
         )
+        if allow_cursor_advance:
+            parts = [
+                rb"(?: |\x1b\[\d+C)" if byte == ord(" ") else re.escape(bytes([byte]))
+                for byte in marker
+            ]
+            pattern = re.compile(
+                rb"(?:\x1b\[\d+C)*".join(parts)
+            )
         while True:
             if pattern is None:
                 index = data.find(marker)
@@ -307,7 +316,10 @@ def exercise_compact_resize(c):
 
 
 def exercise_session_chat(c):
-    c.output.expect(b"No manual model selected")
+    # Ratatui emits cursor-forward commands between rendered words on native
+    # Windows terminals. Match the complete label while allowing only those
+    # known display movement bytes between its characters.
+    c.output.expect(b"No manual model selected", allow_cursor_advance=True)
     exit_with_escape(c)
 
 
