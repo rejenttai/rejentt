@@ -157,6 +157,33 @@ impl JobObject {
         }
     }
 
+    /// Strictly assigns and resumes a suspended process, returning the owned process handle.
+    ///
+    /// Unlike the compatibility-oriented [`Self::assign_and_resume_process`], assignment failure
+    /// terminates the suspended process and is returned to the caller. This is for execution paths
+    /// whose security contract requires containment before any user code can run.
+    pub fn assign_and_resume_process_strict(&self, process_id: u32) -> io::Result<ProcessHandle> {
+        let process = Self::open_process(
+            process_id,
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | SYNCHRONIZE,
+        )?;
+        if let Err(error) = self.assign_process(process.as_raw_handle()) {
+            let _ = Self::terminate_process_handle(&process);
+            let _ = Self::wait_for_exit(&process, Instant::now() + Duration::from_secs(5));
+            return Err(error);
+        }
+
+        let status = unsafe { NtResumeProcess(process.as_raw_handle().cast()) };
+        if !NT_SUCCESS(status) {
+            let _ = Self::terminate_process_handle(&process);
+            let _ = Self::wait_for_exit(&process, Instant::now() + Duration::from_secs(5));
+            return Err(io::Error::other(format!(
+                "failed to resume strictly contained process: NTSTATUS {status:#x}"
+            )));
+        }
+        Ok(process)
+    }
+
     /// Prepares a background child to be assigned to this job before it runs.
     ///
     /// Replaces all creation flags with `CREATE_SUSPENDED | CREATE_NO_WINDOW`.

@@ -15,7 +15,7 @@ use rejentt_sandbox::{
     SpawnAuthorizationGate, SpawnGateError,
 };
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ExitStatus, Stdio};
@@ -23,22 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-use windows_sys::Win32::System::Threading::{
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CLEANUP_WAIT: Duration = Duration::from_millis(500);
-const WATCHDOG_EXIT_CODE: u32 = 1;
 const WATCHDOG_CANCELLED: u8 = 1;
 const WATCHDOG_TIMED_OUT: u8 = 2;
 
@@ -827,126 +818,6 @@ fn windows_rejentt_secret_paths(
     .collect()
 }
 
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtResumeProcess(process_handle: HANDLE) -> i32;
-}
-
-struct JobObject {
-    handle: OwnedHandle,
-}
-
-impl JobObject {
-    fn create() -> io::Result<Self> {
-        // SAFETY: null attributes and name create an unnamed Job Object owned by this process.
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: CreateJobObjectW returned a new, exclusively owned handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
-        let job = Self { handle };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `limits` is the documented structure for this information class and remains
-        // live for the duration of the call; the Job Object handle is owned by `job`.
-        let set = unsafe {
-            SetInformationJobObject(
-                job.raw(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if set == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(job)
-    }
-
-    fn raw(&self) -> HANDLE {
-        self.handle.as_raw_handle().cast()
-    }
-
-    fn assign_and_resume(&self, child: &Child) -> io::Result<()> {
-        let process = child.as_raw_handle().cast();
-        // The child is suspended, so it cannot create a descendant before assignment.
-        // SAFETY: both handles remain owned and live across the API call.
-        let assigned = unsafe { AssignProcessToJobObject(self.raw(), process) };
-        if assigned == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `process` is the live process handle returned by std::process::Command::spawn;
-        // the process was created suspended and is assigned to this Job Object above.
-        let status = unsafe { NtResumeProcess(process) };
-        if status < 0 {
-            // SAFETY: the same owned process handle is valid for termination.
-            unsafe {
-                windows_sys::Win32::System::Threading::TerminateProcess(
-                    process,
-                    WATCHDOG_EXIT_CODE,
-                );
-            }
-            return Err(io::Error::other(format!(
-                "failed to resume suspended host process: NTSTATUS {status:#x}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn terminate_and_wait(&self) -> bool {
-        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: the output buffer matches JobObjectBasicAccountingInformation and is writable.
-        let queried = unsafe {
-            QueryInformationJobObject(
-                self.raw(),
-                JobObjectBasicAccountingInformation,
-                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if queried == 0 {
-            return false;
-        }
-        if accounting.ActiveProcesses == 0 {
-            return true;
-        }
-        // Kill any descendants that outlived the command process. The Job Object is configured
-        // to kill all remaining members again when its last handle closes.
-        if self.terminate_all().is_err() {
-            return false;
-        }
-        // SAFETY: waiting on a live Job Object handle is supported; the timeout is bounded.
-        if unsafe { WaitForSingleObject(self.raw(), CLEANUP_WAIT.as_millis() as u32) }
-            != WAIT_OBJECT_0
-        {
-            return false;
-        }
-        accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: same correctly sized writable output contract as above.
-        unsafe {
-            QueryInformationJobObject(
-                self.raw(),
-                JobObjectBasicAccountingInformation,
-                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-            ) != 0
-                && accounting.ActiveProcesses == 0
-        }
-    }
-
-    fn terminate_all(&self) -> io::Result<()> {
-        // SAFETY: `self.raw()` is an owned Job Object handle.
-        if unsafe { TerminateJobObject(self.raw(), WATCHDOG_EXIT_CODE) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 fn terminate_child_and_wait(child: &mut Child) -> bool {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return true;
@@ -973,7 +844,8 @@ struct JobObjectWatchdog {
 
 impl JobObjectWatchdog {
     fn start(
-        job: Arc<JobObject>,
+        job: Arc<rejentt_pty::JobObject>,
+        root: Arc<OwnedHandle>,
         cancelled: Arc<AtomicBool>,
         started: Instant,
         wall_limit: Option<Duration>,
@@ -997,7 +869,7 @@ impl JobObjectWatchdog {
                 };
                 if code != 0 {
                     worker_outcome.store(code, Ordering::SeqCst);
-                    let _ = job.terminate_all();
+                    let _ = job.terminate_and_wait(&root, CLEANUP_WAIT);
                     return;
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -1203,7 +1075,7 @@ pub(super) fn run_with_profile_and_observer(
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
 
-    let job = match JobObject::create() {
+    let job = match rejentt_pty::JobObject::create_without_breakaway() {
         Ok(job) => job,
         Err(error) => {
             return host_result(
@@ -1240,34 +1112,46 @@ pub(super) fn run_with_profile_and_observer(
             )
         }
     };
-    if let Err(error) = job.assign_and_resume(&child) {
-        let child_cleaned = terminate_child_and_wait(&mut child);
-        let cleanup_confirmed = child_cleaned && job.terminate_and_wait();
-        let mut result = host_result(
-            HostResultDetails::empty(
-                ProcessOutcome::SpawnFailed,
-                output_limit,
-                started.elapsed().as_millis() as u64,
-            )
-            .with_diagnostic(format!(
-                "host process was not resumed because Job Object assignment failed: {error}"
-            )),
-        );
-        result.cleanup_confirmed = cleanup_confirmed;
-        result.recovery_hold = !cleanup_confirmed;
-        result.run_id = run_id;
-        return result;
-    }
+    let root = match job.assign_and_resume_process_strict(child.id()) {
+        Ok(root) => Arc::new(root),
+        Err(error) => {
+            let child_cleaned = terminate_child_and_wait(&mut child);
+            let job_cleaned = match job.active_process_count() {
+                Ok(0) => true,
+                Ok(_) => {
+                    job.terminate().is_ok()
+                        && job.active_process_count().is_ok_and(|count| count == 0)
+                }
+                Err(_) => false,
+            };
+            let cleanup_confirmed = child_cleaned && job_cleaned;
+            let mut result = host_result(
+                HostResultDetails::empty(
+                    ProcessOutcome::SpawnFailed,
+                    output_limit,
+                    started.elapsed().as_millis() as u64,
+                )
+                .with_diagnostic(format!(
+                    "host process was not resumed because Job Object assignment failed: {error}"
+                )),
+            );
+            result.cleanup_confirmed = cleanup_confirmed;
+            result.recovery_hold = !cleanup_confirmed;
+            result.run_id = run_id;
+            return result;
+        }
+    };
     if let Some(session) = session {
         let job = Arc::new(job);
         let job_for_termination = Arc::clone(&job);
+        let root_for_termination = Arc::clone(&root);
         let terminator = Box::new(move || {
-            let _ = job_for_termination.terminate_all();
+            let _ = job_for_termination.terminate_and_wait(&root_for_termination, CLEANUP_WAIT);
         });
         let spawned = match rejentt_pty::spawn_from_std_child_blocking(child, terminator, false) {
             Ok(spawned) => spawned,
             Err(error) => {
-                let cleanup_confirmed = job.terminate_and_wait();
+                let cleanup_confirmed = job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
                 let mut result = host_result(
                     HostResultDetails::empty(
                         ProcessOutcome::OutcomeUnknown,
@@ -1285,8 +1169,12 @@ pub(super) fn run_with_profile_and_observer(
             }
         };
         let job_for_probe = Arc::clone(&job);
-        let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> =
-            Arc::new(move || job_for_probe.terminate_and_wait());
+        let root_for_probe = Arc::clone(&root);
+        let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            job_for_probe
+                .terminate_and_wait(&root_for_probe, CLEANUP_WAIT)
+                .is_ok()
+        });
         let process_id = match session.registry.insert(
             spawned,
             crate::tools::process::ProcessSessionInsert {
@@ -1304,7 +1192,8 @@ pub(super) fn run_with_profile_and_observer(
         ) {
             Ok(process_id) => process_id,
             Err(error) => {
-                let cleanup_confirmed = error.cleanup_confirmed && job.terminate_and_wait();
+                let cleanup_confirmed =
+                    error.cleanup_confirmed && job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
                 let mut result = host_result(
                     HostResultDetails::empty(
                         error.outcome,
@@ -1337,6 +1226,7 @@ pub(super) fn run_with_profile_and_observer(
                 session
                     .registry
                     .terminate(process_id, session.owner, outcome);
+                let cleanup_confirmed = job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
                 let mut result = host_result(
                     HostResultDetails::empty(
                         outcome,
@@ -1347,15 +1237,15 @@ pub(super) fn run_with_profile_and_observer(
                         "Windows process session state was unavailable; termination was requested",
                     ),
                 );
-                result.cleanup_confirmed = false;
-                result.recovery_hold = true;
+                result.cleanup_confirmed = cleanup_confirmed;
+                result.recovery_hold = !cleanup_confirmed;
                 result.run_id = run_id;
                 result
             }
         };
     }
     let Some(mut stdout) = child.stdout.take() else {
-        let job_cleaned = job.terminate_and_wait();
+        let job_cleaned = job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
         let mut result = host_result(
             HostResultDetails::empty(
                 ProcessOutcome::OutcomeUnknown,
@@ -1374,7 +1264,7 @@ pub(super) fn run_with_profile_and_observer(
         return result;
     };
     let Some(mut stderr) = child.stderr.take() else {
-        let job_cleaned = job.terminate_and_wait();
+        let job_cleaned = job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
         let mut result = host_result(
             HostResultDetails::empty(
                 ProcessOutcome::OutcomeUnknown,
@@ -1396,13 +1286,14 @@ pub(super) fn run_with_profile_and_observer(
     let job = Arc::new(job);
     let mut watchdog = match JobObjectWatchdog::start(
         Arc::clone(&job),
+        Arc::clone(&root),
         Arc::clone(&cancelled),
         started,
         wall_limit,
     ) {
         Ok(watchdog) => watchdog,
         Err(error) => {
-            let cleanup_confirmed = job.terminate_and_wait();
+            let cleanup_confirmed = job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
             let mut result = host_result(
                 HostResultDetails::empty(
                     ProcessOutcome::OutcomeUnknown,
@@ -1505,7 +1396,7 @@ pub(super) fn run_with_profile_and_observer(
     } else {
         let _ = watchdog.stop();
     }
-    let cleanup_confirmed = job.terminate_and_wait();
+    let cleanup_confirmed = job.terminate_and_wait(&root, CLEANUP_WAIT).is_ok();
     if status.is_none() {
         status = child.try_wait().ok().flatten();
     }
