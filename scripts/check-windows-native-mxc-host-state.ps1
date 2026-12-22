@@ -643,7 +643,10 @@ try {
                 "$($_.Category)/$($_.Owner)/$name"
             } | Sort-Object -Unique)
             $unsafeChanges = [System.Collections.Generic.List[string]]::new()
-            $unexpectedCategories = @($changedCategoryNames | Where-Object { $_ -notin @('providers', 'sublayers', 'providerContexts', 'filters') })
+            $unexpectedCategories = @($changedCategoryNames | Where-Object {
+                $categoryType = ($_ -split '/', 2)[0]
+                $categoryType -notin @('providers', 'sublayers', 'providerContexts', 'filters')
+            })
             if ($unexpectedCategories.Count) {
                 $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
             }
