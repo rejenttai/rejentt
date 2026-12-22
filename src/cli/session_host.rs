@@ -408,6 +408,31 @@ impl TuiApprovalMode {
         policy.setting_value()
     }
 
+    /// Parse the same canonical per-user approval setting for a trusted host
+    /// frontend that explicitly selects a policy for its Runtime process.
+    pub fn parse_setting(value: &str) -> Result<Self, &'static str> {
+        use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+
+        Ok(match ApprovalPolicy::parse(value)? {
+            ApprovalPolicy::UnlessTrusted => Self::Untrusted,
+            ApprovalPolicy::OnRequest => Self::OnRequest,
+            ApprovalPolicy::Granular(GranularApprovalPolicy {
+                sandbox_approval,
+                rules,
+                skill_approval,
+                request_permissions,
+                mcp_elicitations,
+            }) => Self::GranularCategories(TuiGranularApprovals {
+                sandbox_approval,
+                rules,
+                skill_approval,
+                request_permissions,
+                mcp_elicitations,
+            }),
+            ApprovalPolicy::Never => Self::Never,
+        })
+    }
+
     const fn needs_approval_channel(self) -> bool {
         match self {
             Self::Never => false,
@@ -421,6 +446,36 @@ impl TuiApprovalMode {
             Self::Untrusted | Self::OnRequest | Self::Granular => true,
         }
     }
+}
+
+/// Read the same per-user approval choice used by a fresh CLI task. A
+/// frontend can relay individual decisions, but cannot change this policy.
+pub fn session_approval_default() -> io::Result<TuiApprovalMode> {
+    use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+
+    let policy = match super::settings::user_settings_paths() {
+        Some(paths) => super::settings::load_permission_mode(&paths.permission_mode)
+            .map_err(io::Error::other)?,
+        None => ApprovalPolicy::OnRequest,
+    };
+    Ok(match policy {
+        ApprovalPolicy::UnlessTrusted => TuiApprovalMode::Untrusted,
+        ApprovalPolicy::OnRequest => TuiApprovalMode::OnRequest,
+        ApprovalPolicy::Granular(GranularApprovalPolicy {
+            sandbox_approval,
+            rules,
+            skill_approval,
+            request_permissions,
+            mcp_elicitations,
+        }) => TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+            sandbox_approval,
+            rules,
+            skill_approval,
+            request_permissions,
+            mcp_elicitations,
+        }),
+        ApprovalPolicy::Never => TuiApprovalMode::Never,
+    })
 }
 
 /// A filesystem sandbox selection independent of the edit-approval policy.
@@ -1008,6 +1063,73 @@ pub fn run_chat_session_message_events(
     cancellation: &LocalReadCancellation,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        TuiTurnAccess {
+            mode: TuiWorkMode::Plan,
+            build_scope: TuiSandboxScope::ReadOnly,
+            build_network: TuiNetworkScope::Restricted,
+            build_approval: TuiApprovalMode::OnRequest,
+        },
+        true,
+        None,
+    )
+}
+
+/// Execute a retained chat turn with the same host-selected access and
+/// one-shot approval path used by the native TUI. The frontend relays a
+/// decision for each exact action; it cannot change the selected policy after
+/// the turn starts. Danger Full Access still requires the separate native
+/// host authorization flow and is rejected by this entry point.
+pub fn run_chat_session_access_message_events<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    if access.effective_sandbox() == TuiSandboxScope::DangerFullAccess {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Danger Full Access requires its separate host authorization flow",
+        ));
+    }
+    if access.effective_approval().needs_approval_channel() && approval.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the selected approval policy requires approval-channel support",
+        ));
+    }
+    let workspace_reads_only = access.effective_sandbox() == TuiSandboxScope::ReadOnly;
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        access,
+        workspace_reads_only,
+        approval,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chat_session_message_events_internal<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    access: TuiTurnAccess,
+    workspace_reads_only: bool,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+) -> io::Result<ChatMessageTurn> {
     use crate::brain::ModelProvider;
 
     let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
@@ -1030,7 +1152,13 @@ pub fn run_chat_session_message_events(
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
     let context_report = std::cell::RefCell::new(None);
-    let args = session_turn_arguments(route, goal);
+    let args = session_turn_arguments_with_policy(
+        route,
+        goal,
+        access.effective_approval(),
+        access.effective_sandbox(),
+        access.effective_network(),
+    );
     let admitted = std::cell::Cell::new(false);
     let prepared = std::cell::RefCell::new(None);
     let title = std::cell::RefCell::new(None);
@@ -1077,6 +1205,8 @@ pub fn run_chat_session_message_events(
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
+        workspace_reads_only,
+        approval,
     );
     if !admitted.get() {
         // No decision or title request can run before the initial delivery
@@ -1386,6 +1516,7 @@ fn complete_frontend_result(
 
 const SESSION_MAX_ACTIONS: usize = 4;
 
+#[cfg(test)]
 fn session_turn_arguments(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
@@ -1497,6 +1628,58 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_chat_access_rejects_missing_approval_and_unconfirmed_full_access() {
+        use crate::frontend::session_model::SessionModelRoute;
+
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-app-server-access-");
+        let mut chat = super::super::ChatSession::new(dir.path()).unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+            connection_binding: None,
+        };
+        let mut events = |_event| Ok(());
+        let cancellation = LocalReadCancellation::default();
+        let mut mode = TuiWorkModeState::default();
+        mode.select(TuiWorkMode::Build, true).unwrap();
+
+        assert_eq!(
+            run_chat_session_access_message_events(
+                &mut chat,
+                &route,
+                "run a command",
+                mode.snapshot(),
+                &cancellation,
+                None,
+                &mut events,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Unsupported,
+        );
+
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        let mut deny = |_task, _turn, _action: &crate::agent_loop::WorkspaceAction| Ok(false);
+        assert_eq!(
+            run_chat_session_access_message_events(
+                &mut chat,
+                &route,
+                "run a command",
+                mode.snapshot(),
+                &cancellation,
+                Some(&mut deny),
+                &mut events,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+    }
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]

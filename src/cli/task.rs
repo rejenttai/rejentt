@@ -166,13 +166,14 @@ pub(super) fn answer_chars(result: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-struct TaskHost<'a> {
+struct TaskHost<'a, 'approval> {
     use_config: bool,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
     #[cfg(feature = "tui")]
     reasoning: Option<bool>,
-    workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
+    workspace_build_prompt:
+        Option<&'approval mut crate::harness::execution::PermissionPrompt<'approval>>,
     pinned_session: Option<TaskSession>,
     retained_chat: Option<RetainedChat<'a>>,
     pinned_setup_source: Option<ModelDecisionSource>,
@@ -291,12 +292,16 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     )
 }
 
-pub(super) fn run_pinned_frontend_task_in_chat(
+pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     arguments: &[OsString],
     output: &mut dyn Write,
-    retained: RetainedChat<'_>,
-    bind_cancellation: &BindCancellation<'_>,
-    on_answer: &DeliverAnswer<'_>,
+    retained: RetainedChat<'a>,
+    bind_cancellation: &'a BindCancellation<'a>,
+    on_answer: &'a DeliverAnswer<'a>,
+    workspace_reads_only: bool,
+    workspace_build_prompt: Option<
+        &'approval mut crate::harness::execution::PermissionPrompt<'approval>,
+    >,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,
@@ -306,9 +311,9 @@ pub(super) fn run_pinned_frontend_task_in_chat(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
-            workspace_reads_only: true,
+            workspace_reads_only,
             pinned_session: None,
-            workspace_build_prompt: None,
+            workspace_build_prompt,
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,

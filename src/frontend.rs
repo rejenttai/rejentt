@@ -28,6 +28,10 @@ pub const TASK_SNAPSHOT_CAPABILITY: &str = "rejentt.task-snapshot.v1";
 /// Capability for metadata-only terminal task outcomes, not saved pauses.
 pub const TASK_TERMINAL_OUTCOME_CAPABILITY: &str = "rejentt.task-terminal-outcome.v1";
 
+/// Capability for starting host-authorized task turns through the shared Runtime.
+/// Negotiation advertises methods; it does not select sandbox or approval policy.
+pub const TASK_EXECUTION_CAPABILITY: &str = "rejentt.task-execution.v1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FrontendInitError {
@@ -173,6 +177,7 @@ pub struct FrontendProtocol {
     task_history: bool,
     task_snapshot: bool,
     terminal_outcome: bool,
+    task_execution: bool,
 }
 
 impl FrontendProtocol {
@@ -192,6 +197,7 @@ impl FrontendProtocol {
                 TASK_HISTORY_CAPABILITY
                     | TASK_SNAPSHOT_CAPABILITY
                     | TASK_TERMINAL_OUTCOME_CAPABILITY
+                    | TASK_EXECUTION_CAPABILITY
             )
         }) {
             return Err(FrontendInitError::UnsupportedRequiredCapability);
@@ -203,6 +209,8 @@ impl FrontendProtocol {
                 || optional.contains(&TASK_SNAPSHOT_CAPABILITY),
             terminal_outcome: required.contains(&TASK_TERMINAL_OUTCOME_CAPABILITY)
                 || optional.contains(&TASK_TERMINAL_OUTCOME_CAPABILITY),
+            task_execution: required.contains(&TASK_EXECUTION_CAPABILITY)
+                || optional.contains(&TASK_EXECUTION_CAPABILITY),
         })
     }
 
@@ -216,6 +224,12 @@ impl FrontendProtocol {
 
     pub fn supports_task_snapshot(&self) -> bool {
         self.task_snapshot
+    }
+
+    /// Whether this frontend negotiated access to the host-owned task Runtime.
+    /// The host still selects every permission and sandbox policy.
+    pub fn supports_task_execution(&self) -> bool {
+        self.task_execution
     }
 
     /// Project an authoritative terminal event for an already authorized task and turn.

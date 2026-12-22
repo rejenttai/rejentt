@@ -46,9 +46,15 @@ source obligation is not satisfied by shipping only a compiled helper.
 The existing Brain/Harness/Core/Tools path carries the approved command and
 selected sandbox policy to the native process boundary. CLI and TUI use that
 path; neither frontend owns sandbox or authorization decisions. TUI session
-chat now uses the same task host on Linux, macOS, and Windows. The App Server
-still has initialization and protocol tests but no task or process operation;
-that remains an open integration item for this migration.
+chat and the persistent stdio App Server use that same task host on Linux,
+macOS, and Windows. The App Server negotiates task execution explicitly,
+creates a host-bound retained chat thread, and routes turns through the shared
+Runtime. It relays host permission requests, cancellation, stream events, and
+completion. Its `--sandbox-mode`, `--network-policy`, and optional
+`--approval-policy` values are selected by the trusted host process; requests
+cannot supply a workspace path or change any of those policies. App Server
+Full Access remains unavailable because the separate one-use host
+authorization flow is not exposed by this transport.
 
 The shared process session supports direct argv or shell commands, PTY,
 stdin, yield/resume, cancellation, timeout, bounded output, process cleanup,
@@ -100,7 +106,9 @@ Matched-host filesystem and network comparisons cover only the native
 platform/mode/transport combinations that actually run. Process lifecycle,
 output/yield, cancellation, resource defaults, and approval/escalation need
 their own equivalent tests before being described as matched Codex behavior.
-External-sandbox claims are limited to scenarios with a real caller-owned
-outer boundary. The App Server task and process route is not yet integrated,
-and remains required before completion. A green check that omitted any
-applicable native fixture leaves that acceptance item open.
+The App Server process path has a matched-host Linux exercise through the real
+stdio protocol, host approval relay, retained process session, stdin resume,
+and native Bubblewrap. macOS and Windows App Server exact-head runs remain
+required. External-sandbox claims are limited to scenarios with a real
+caller-owned outer boundary. A green check that omitted any applicable native
+fixture leaves that acceptance item open.

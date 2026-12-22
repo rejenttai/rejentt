@@ -41,15 +41,16 @@ mod tui_reasoning;
 #[cfg(feature = "tui")]
 pub use self::session_host::run_session_input_events;
 pub use self::session_host::{
-    prepare_tui_full_access_authorization, run_chat_session_message_events,
-    run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
-    run_tui_session_message_events, run_tui_session_message_turn,
+    prepare_tui_full_access_authorization, run_chat_session_access_message_events,
+    run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
+    run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
     run_tui_session_streaming_message_events, run_tui_session_turn,
-    run_tui_work_mode_message_events, tui_full_access_supported, ChatMessageTurn, FinalMessage,
-    LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiActionApproval,
-    TuiApprovalMode, TuiBuildApproval, TuiChatMessageTurn, TuiFinalMessage,
-    TuiFullAccessAuthorization, TuiFullAccessSession, TuiGranularApprovals, TuiMessageTurn,
-    TuiNetworkScope, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
+    run_tui_work_mode_message_events, session_approval_default, tui_full_access_supported,
+    ChatMessageTurn, FinalMessage, LocalReadCancellation, LocalReadWorkspace, MessageTurn,
+    SessionTurn, TuiActionApproval, TuiApprovalMode, TuiBuildApproval, TuiChatMessageTurn,
+    TuiFinalMessage, TuiFullAccessAuthorization, TuiFullAccessSession, TuiGranularApprovals,
+    TuiMessageTurn, TuiNetworkScope, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode,
+    TuiWorkModeState,
 };
 #[cfg(feature = "tui")]
 pub use self::session_host::{
@@ -125,7 +126,6 @@ pub fn configured_model_groups_for_current_user(
 }
 
 /// Native session picker with catalog-linked, configured profile routes.
-#[cfg(feature = "tui")]
 pub fn configured_session_model_groups_for_current_user(
 ) -> io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
     match model_routing::ModelRoutingService::for_current_user() {
@@ -136,7 +136,6 @@ pub fn configured_session_model_groups_for_current_user(
 
 /// Read the same non-secret model preference as a fresh CLI task without
 /// resolving automatic routing or contacting a provider.
-#[cfg(feature = "tui")]
 pub fn session_model_default() -> io::Result<crate::frontend::session_model::SessionModelDefault> {
     use crate::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 

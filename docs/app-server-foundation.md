@@ -1,72 +1,80 @@
-# Local App Server handshake probe
+# Local App Server
 
-Rejentt's App Server starts as an explicitly built Rust child process, not a
-service, a required CLI dependency, or an execution engine. This probe performs
-one initialization exchange and exits. It is not included in the CLI/TUI
-packages and has no network listener, task access, provider access, or mutation
-commands.
+Rejentt's opt-in App Server is a persistent stdio frontend to the existing
+host-owned Runtime. It does not create a second task engine, authorization
+path, or process backend. The frontend negotiates available protocol methods;
+the host process selects the workspace, model default, approval mode, sandbox,
+and network policy before it accepts requests.
 
-## Contract and transport
+## Runtime route
 
-- The client writes one UTF-8 JSON object followed by LF on stdin. The payload
-  bound is 4,096 bytes before LF. The server reads at most one extra byte to
-  distinguish a valid boundary frame from overflow.
-- The required request fields are a numeric `request_id`, a protocol
-  `version`, and `method: "initialize"`. The two capability arrays are
-  optional. The server returns a response on stdout and exits; EOF before any
-  frame sends no response. Stdout is reserved for protocol data.
-- Initialization reuses the neutral in-process frontend version. It grants no
-  authority, and the result has an empty capability list because this transport
-  does not implement any task operation yet. Required capabilities are rejected;
-  optional capabilities do not enable anything.
-- Errors are fixed codes. The server correlates valid envelopes by numeric
-  request ID; malformed, oversize, and truncated frames have a null request ID.
-  It neither echoes input nor attempts to recover the stream after an error.
-- JSON lines keep the initial local exchange small and directly inspectable
-  without an HTTP stack. This is a provisional handshake format, not a
-  multi-client, stable public API. Task snapshots and metadata history are later
-  work and must reuse the existing host-authorized projections.
+The host binds the server to its current working directory. A client cannot
+choose a workspace path, provider, approval mode, or sandbox policy in a
+request. `thread/start` loads the same saved model default as a fresh native
+session and creates the existing retained `ChatSession`. `turn/start` runs a
+message through the shared CLI session host, Brain, Harness, Core, Tools,
+TaskSession and native process backend.
 
-## Run and verify
+The host may select `--sandbox-mode read-only|workspace-write`,
+`--network-policy restricted|enabled`, and `--approval-policy` using the
+canonical `untrusted`, `on-request`, `granular[:CATEGORIES]`, or `never`
+values. Defaults are read-only filesystem access, restricted networking, and
+the per-user saved approval policy. Full Access is not exposed: it requires a
+separate one-use host authorization that this transport does not provide.
+Permission prompts are relayed through `approval/requested` and
+`approval/respond`; the frontend can answer one exact request but cannot
+change the selected policy.
 
-```sh
-printf '%s\n' '{"request_id":1,"version":1,"method":"initialize"}' |
-  cargo run --locked --no-default-features --features app-server --bin rejentt-app-server
-cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server
-```
+The server supports `initialize`, `thread/start`, `turn/start`,
+`turn/interrupt`, and `approval/respond`. Task execution must be explicitly
+negotiated with `rejentt.task-execution.v1`. Turns stream bounded metadata on
+`turn/event` and finish with `turn/completed`. The server allows one active
+turn, retains the thread's chat context across completed turns, denies pending
+approvals on disconnect, and waits for cancellation and process cleanup before
+exiting.
 
-Direct CLI and TUI builds remain independently usable. No JavaScript runtime or
-GUI is needed for the probe. The feature is opt-in and adds no dependencies.
+`exec_command`, `write_stdin`, PTY, input/output, yield/resume, timeout,
+cancellation, resources, and cleanup remain the existing shared process
+contract. The App Server does not implement these operations itself; the model
+uses the registered tools and the same TaskSession authorization and native
+backend as the other frontends.
 
-## Separate read-only process fixture
+## Transport
 
-`cargo test --locked --no-default-features --features app-server --test app_server_snapshot_fixture`
-runs a non-installed child with its own synthetic TaskSession over the same
-bounded frame transport. The host, not the request, binds a single task.
-The fixture projects its real lifecycle snapshot without returning goals or
-other tasks. It rejects a supplied task identifier, unsupported version, or
-mutation request. This fixture does not enable a snapshot method on the
-production handshake probe and does not read an existing workspace or session.
+- The client writes UTF-8 JSON objects, one per LF-terminated frame. Each
+  request is bounded to 4,096 bytes. EOF cleanly detaches and cancels an active
+  turn. Stdout carries protocol messages; stderr carries fixed host errors.
+- Requests use `request_id` and `method`. Initialization selects protocol
+  version and capabilities. The task-execution capability must be requested;
+  an unrequested method returns a fixed error.
+- The server uses local child-process stdio, not a network listener. The
+  handshake and capability negotiation do not authenticate a remote actor.
+  Authorization comes from the trusted process that launched the server and
+  from the existing per-action host permission gate.
+- The transport is a bounded local protocol, not a claim of full Codex App
+  Server schema compatibility. It currently accepts one text message per
+  turn and does not expose local or remote image transport, history paging, or
+  task snapshots.
 
-`cargo test --locked --no-default-features --features app-server --test app_server_history_fixture`
-reads two bounded pages through the existing history projection in another
-non-installed child. It keeps the acknowledgement cursor in that child and
-checks ordered metadata with no gaps or duplicate positions across pages. The
-fixture cannot select another task, accept a wire cursor or page size, or
-modify state. Production still handles initialization only.
-
-### Run the local probe example from source
-
-Build the optional probe and the example together, then run the example
-in the same Cargo output directory:
+## Build and verify
 
 ```sh
-cargo build --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
-cargo run --locked --no-default-features --features app-server --example app_server_probe
+cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
+cargo test --locked --no-default-features --features app-server --test app_server
+cargo test --locked --no-default-features --features app-server --test app_server_snapshot_fixture
+cargo test --locked --no-default-features --features app-server --test app_server_history_fixture
 ```
 
-The example only launches the trusted, co-built probe next to Cargo's
-`examples` directory. It takes no arguments, does not search `PATH`, and
-does not install the probe. Success requires one correlated initialize
-reply with no task capabilities, stdout EOF, and a successful child
-exit. It does not start a session, run a task, or open a network port.
+The App Server test uses an isolated local Ollama-compatible fixture and
+exercises a real `exec_command` under the host-selected read-only policy,
+relays an untrusted-mode approval, resumes the yielded process with
+`write_stdin`, and checks that verified cleanup reaches the retained task
+Runtime. It must fail if native sandbox setup or process execution fails; an
+unavailable sandbox is not a successful result. Native macOS and Windows
+App Server runs remain part of platform acceptance.
+
+`cargo build --locked --no-default-features --features app-server --bin
+rejentt-app-server --example app_server_probe` builds an optional, co-located
+client example. That example requests no task capabilities and verifies a
+single initialize response before closing stdin. It tests handshake behavior;
+it does not disable task execution in the server.

@@ -39,7 +39,7 @@ pub(super) fn run_task_impl<F>(
     output: &mut dyn Write,
     error: &mut dyn Write,
     model_endpoint: SocketAddr,
-    host: TaskHost<'_>,
+    host: TaskHost<'_, '_>,
     load_configured_selection: F,
 ) -> io::Result<i32>
 where

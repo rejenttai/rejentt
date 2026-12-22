@@ -5,6 +5,11 @@ mod client;
 use client::{HandshakeError, Initialize, Rejection};
 
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn exchange(input: &[u8], close_stdin: bool) -> Vec<u8> {
     app_server_support::exchange(
@@ -16,7 +21,7 @@ fn exchange(input: &[u8], close_stdin: bool) -> Vec<u8> {
 }
 
 fn reply(input: &[u8]) -> Value {
-    decode_reply(&exchange(input, false))
+    decode_reply(&exchange(input, true))
 }
 
 fn decode_reply(output: &[u8]) -> Value {
@@ -25,13 +30,24 @@ fn decode_reply(output: &[u8]) -> Value {
 }
 
 #[test]
-fn a_valid_initialize_is_correlated_without_advertising_task_access() {
+fn a_valid_initialize_is_correlated_without_unrequested_task_access() {
     let request = br#"{"version":1,"request_id":42,"method":"initialize","optional_capabilities":["rejentt.task-history.v1","future.private-marker"]}"#;
     let mut framed = request.to_vec();
     framed.extend_from_slice(b"\n");
     assert_eq!(
         reply(&framed),
         json!({"request_id":42,"status":"ok","version":1,"capabilities":[]})
+    );
+}
+
+#[test]
+fn task_execution_is_advertised_only_when_requested() {
+    let request = br#"{"version":1,"request_id":42,"method":"initialize","optional_capabilities":["rejentt.task-execution.v1"]}"#;
+    let mut framed = request.to_vec();
+    framed.extend_from_slice(b"\n");
+    assert_eq!(
+        reply(&framed),
+        json!({"request_id":42,"status":"ok","version":1,"capabilities":["rejentt.task-execution.v1"]})
     );
 }
 
@@ -66,9 +82,20 @@ fn framing_has_a_hard_bound_and_does_not_accept_partial_eof() {
 }
 
 #[test]
-fn the_probe_dispatches_only_one_frame_per_child() {
+fn persistent_server_rejects_reinitialization_without_dropping_the_session() {
     let input = b"{\"version\":1,\"request_id\":1,\"method\":\"initialize\"}\n{\"version\":1,\"request_id\":2,\"method\":\"initialize\"}\n";
-    assert_eq!(reply(input)["request_id"], 1);
+    let output = exchange(input, true);
+    let replies: Vec<Value> = output
+        .split(|&byte| byte == b'\n')
+        .filter(|frame| !frame.is_empty())
+        .map(|frame| serde_json::from_slice(frame).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["request_id"], 1);
+    assert_eq!(
+        replies[1],
+        json!({"request_id":2,"status":"error","code":"already_initialized"})
+    );
 }
 
 #[test]
@@ -77,19 +104,16 @@ fn typed_client_checks_a_real_one_shot_initialize_exchange() {
         request_id: 42,
         version: 1,
         method: "initialize",
-        optional_capabilities: &["rejentt.task-history.v1"],
+        optional_capabilities: &[],
     };
-    let mut two_frames = request.encode();
-    two_frames.extend_from_slice(&request.encode());
-    // Leave stdin open: the actual probe must exit after its single reply.
     assert_eq!(
-        client::verify_initialize(exchange(&two_frames, false).as_slice(), 42),
+        client::verify_initialize(exchange(&request.encode(), true).as_slice(), 42),
         Ok(())
     );
 
     request.version = 2;
     assert_eq!(
-        client::verify_initialize(exchange(&request.encode(), false).as_slice(), 42),
+        client::verify_initialize(exchange(&request.encode(), true).as_slice(), 42),
         Err(HandshakeError::Rejected(Rejection::UnsupportedVersion))
     );
 }
@@ -151,4 +175,475 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
         client::verify_initialize(boundary.as_slice(), 42),
         Err(HandshakeError::InvalidFrame)
     );
+}
+
+#[test]
+fn task_execution_uses_the_host_selected_native_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let config_home = root.path().join("config-home");
+    let home = root.path().join("home");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir_all(config_home.join("rejentt")).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        config_home.join("rejentt/config.toml"),
+        "provider = \"ollama\"\nmodel = \"qwen3\"\n",
+    )
+    .unwrap();
+    let provider = TcpListener::bind(("127.0.0.1", 11434))
+        .expect("the local model fixture needs the configured Ollama port");
+    provider.set_nonblocking(true).unwrap();
+    let (stop_provider, stop_receiver) = mpsc::channel::<()>();
+    let provider_workspace = workspace.clone();
+    let provider_thread = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        let mut task_requests = 0;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match stop_receiver.try_recv() {
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() >= deadline => break,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            match provider.accept() {
+                Ok((mut stream, _)) => {
+                    let (path, request) = read_provider_request(&mut stream).unwrap();
+                    if path == "/api/tags" {
+                        let response = json!({"models":[{"name":"qwen3"}]}).to_string();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                        continue;
+                    }
+                    if path == "/api/show" {
+                        let response = json!({"thinking":{"values":[false]}}).to_string();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                        continue;
+                    }
+                    assert_eq!(path, "/api/chat");
+                    requests.push(request);
+                    let response = if requests.last().is_some_and(|request| {
+                        request.get("tools").and_then(Value::as_array).is_some()
+                    }) {
+                        task_requests += 1;
+                        let (name, arguments) = if task_requests == 1 {
+                            ("exec_command", process_action(&provider_workspace))
+                        } else if task_requests == 2 {
+                            ("write_stdin", write_stdin_action(requests.last().unwrap()))
+                        } else {
+                            (
+                                "complete_task",
+                                json!({"result":"sandboxed process checked"}),
+                            )
+                        };
+                        json!({
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": format!("app_server_call_{task_requests}"),
+                                    "function": {"name": name, "arguments": arguments}
+                                }]
+                            },
+                            "done": true
+                        })
+                    } else {
+                        json!({
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"title\":\"Process check\"}"
+                            },
+                            "done": true
+                        })
+                    };
+                    let response = response.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("provider fixture accept failed: {error}"),
+            }
+        }
+        requests
+    });
+
+    let mut child = KillOnDrop(Some(
+        Command::new(env!("CARGO_BIN_EXE_rejentt-app-server"))
+            .args([
+                "--sandbox-mode",
+                "read-only",
+                "--network-policy",
+                "restricted",
+                "--approval-policy",
+                "untrusted",
+            ])
+            .current_dir(&workspace)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let mut stdin = child.0.as_mut().unwrap().stdin.take().unwrap();
+    let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+    let (lines, line_receiver) = mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) => {
+                    if lines.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    write_frame(
+        &mut stdin,
+        json!({
+            "request_id": 1,
+            "method": "initialize",
+            "version": 1,
+            "required_capabilities": ["rejentt.task-execution.v1"]
+        }),
+    );
+    assert_eq!(next_message(&line_receiver, &mut child)["status"], "ok");
+    write_frame(
+        &mut stdin,
+        json!({"request_id":2,"method":"thread/start","params":{}}),
+    );
+    let thread_reply = next_message(&line_receiver, &mut child);
+    let thread_id = thread_reply["thread"]["id"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("App Server did not resolve the host model route: {thread_reply}")
+        })
+        .to_owned();
+    write_frame(
+        &mut stdin,
+        json!({
+            "request_id": 3,
+            "method": "turn/start",
+            "params": {"threadId": thread_id, "message": "Run the requested process check."}
+        }),
+    );
+
+    let mut approval_requested = false;
+    let mut exec_command_selected = false;
+    let completed = loop {
+        let message = next_message(&line_receiver, &mut child);
+        if message["method"] == "turn/event"
+            && message["params"]["event"]["phase"]["type"] == "action_selected"
+            && message["params"]["event"]["phase"]["operation"] == "exec_command"
+        {
+            exec_command_selected = true;
+        }
+        match message["method"].as_str() {
+            Some("approval/requested") => {
+                assert!(!approval_requested, "one command gets one approval request");
+                approval_requested = true;
+                write_frame(
+                    &mut stdin,
+                    json!({
+                        "request_id": 4,
+                        "method": "approval/respond",
+                        "params": {
+                            "approvalId": message["params"]["approvalId"],
+                            "approved": true
+                        }
+                    }),
+                );
+                assert_eq!(next_message(&line_receiver, &mut child)["accepted"], true);
+            }
+            Some("turn/completed") => break message,
+            _ => {}
+        }
+    };
+    assert!(exec_command_selected, "the process command reached Runtime");
+    assert!(approval_requested, "untrusted approval must reach the host");
+    assert_eq!(
+        completed["params"]["result"]["status"], "completed",
+        "the process result must return through the retained chat session: {completed}"
+    );
+    drop(stdin);
+    let output = child.wait_with_output();
+    reader.join().unwrap();
+    stop_provider.send(()).unwrap();
+    let requests = provider_thread.join().unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected App Server stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        requests.len() >= 4,
+        "the process result returned to Runtime; requests={}, completed={completed}",
+        requests.len()
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| { contains_text(request, "\"cleanup_confirmed\":true") }),
+        "the resumed process returned verified cleanup evidence to the shared task Runtime"
+    );
+}
+
+struct KillOnDrop(Option<std::process::Child>);
+
+impl KillOnDrop {
+    fn wait_with_output(&mut self) -> std::process::Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn process_action(workspace: &std::path::Path) -> Value {
+    #[cfg(windows)]
+    let (executable, argv) = (
+        "cmd.exe",
+        vec![
+            "/V:ON".to_owned(),
+            "/C".to_owned(),
+            "set /p value= & echo app-server-native-!value!".to_owned(),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (executable, argv) = (
+        "/bin/sh",
+        vec![
+            "-c".to_owned(),
+            "IFS= read -r value; printf 'app-server-native-%s' \"$value\"".to_owned(),
+        ],
+    );
+    json!({
+        "executable":executable,
+        "argv":argv,
+        "workdir":workspace.display().to_string(),
+        "yield_time_ms":100
+    })
+}
+
+fn write_stdin_action(request: &Value) -> Value {
+    let session_id = find_session_id(request).unwrap_or_else(|| {
+        eprintln!("App Server follow-up messages: {}", request["messages"]);
+        panic!("yielded exec_command returned a session ID")
+    });
+    json!({
+        "session_id": session_id,
+        "chars": "app-server-input\n",
+        "yield_time_ms": 1_000,
+        "max_output_tokens": 1_000
+    })
+}
+
+fn find_session_id(value: &Value) -> Option<i64> {
+    match value {
+        Value::Object(object) => object
+            .get("session_id")
+            .and_then(Value::as_i64)
+            .or_else(|| object.values().find_map(find_session_id)),
+        Value::Array(values) => values.iter().find_map(find_session_id),
+        Value::String(contents) => serde_json::from_str::<Value>(contents)
+            .ok()
+            .and_then(|value| find_session_id(&value))
+            .or_else(|| {
+                contents
+                    .match_indices("\"session_id\":")
+                    .find_map(|(index, _)| {
+                        let digits: String = contents[index + 13..]
+                            .trim_start()
+                            .chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect();
+                        digits.parse().ok()
+                    })
+            }),
+        _ => None,
+    }
+}
+
+fn contains_text(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::Object(object) => object.values().any(|value| contains_text(value, needle)),
+        Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
+        Value::String(contents) => {
+            contents.contains(needle)
+                || serde_json::from_str::<Value>(contents)
+                    .ok()
+                    .is_some_and(|value| contains_text(&value, needle))
+        }
+        _ => false,
+    }
+}
+
+fn write_frame(stdin: &mut impl Write, value: Value) {
+    serde_json::to_writer(&mut *stdin, &value).unwrap();
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+}
+
+fn next_message(receiver: &mpsc::Receiver<String>, child: &mut KillOnDrop) -> Value {
+    let line = receiver.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|error| {
+        let status = child
+            .0
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten());
+        let mut stderr = String::new();
+        if status.is_some() {
+            if let Some(mut stream) = child.0.as_mut().and_then(|child| child.stderr.take()) {
+                let _ = stream.read_to_string(&mut stderr);
+            }
+        }
+        panic!("App Server did not send its next protocol event: {error}; status={status:?}; stderr={stderr:?}");
+    });
+    serde_json::from_str(&line).unwrap()
+}
+
+fn read_provider_request(stream: &mut TcpStream) -> std::io::Result<(String, Value)> {
+    const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let (header_end, method, path, content_length, chunked) = loop {
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "model request ended early",
+            ));
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let mut request_line = headers
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            let method = request_line.next().unwrap_or_default().to_owned();
+            let path = request_line
+                .next()
+                .ok_or_else(|| std::io::Error::other("model request has no HTTP path"))?
+                .to_owned();
+            let length = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            let chunked = headers.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("transfer-encoding")
+                        && value.to_ascii_lowercase().contains("chunked")
+                })
+            });
+            break (header_end, method, path, length, chunked);
+        }
+    };
+    let mut body_bytes = bytes.split_off(header_end + 4);
+    let body_bytes = if let Some(content_length) = content_length {
+        if content_length > MAX_REQUEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "model request exceeded its fixture limit",
+            ));
+        }
+        while body_bytes.len() < content_length {
+            let count = stream.read(&mut buffer)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "model request body ended early",
+                ));
+            }
+            body_bytes.extend_from_slice(&buffer[..count]);
+        }
+        body_bytes.truncate(content_length);
+        body_bytes
+    } else if chunked {
+        loop {
+            if let Some(decoded) = decode_chunked(&body_bytes)? {
+                break decoded;
+            }
+            if body_bytes.len() > MAX_REQUEST_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunked model request exceeded its fixture limit",
+                ));
+            }
+            let count = stream.read(&mut buffer)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "chunked model request ended early",
+                ));
+            }
+            body_bytes.extend_from_slice(&buffer[..count]);
+        }
+    } else if method == "GET" && body_bytes.is_empty() {
+        return Ok((path, Value::Null));
+    } else {
+        return Err(std::io::Error::other(format!(
+            "model request has neither content length nor chunked encoding: {}",
+            String::from_utf8_lossy(&bytes)
+        )));
+    };
+    let body = serde_json::from_slice(&body_bytes).map_err(std::io::Error::other)?;
+    Ok((path, body))
+}
+
+fn decode_chunked(bytes: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    const MAX_DECODED_BYTES: usize = 2 * 1024 * 1024;
+    let mut output = Vec::new();
+    let mut offset = 0;
+    loop {
+        let Some(line_end) = bytes[offset..].windows(2).position(|pair| pair == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&bytes[offset..offset + line_end])
+            .map_err(std::io::Error::other)?;
+        let length = usize::from_str_radix(line.split(';').next().unwrap_or_default(), 16)
+            .map_err(std::io::Error::other)?;
+        offset += line_end + 2;
+        if length == 0 {
+            return if bytes.len() >= offset + 2 {
+                Ok(Some(output))
+            } else {
+                Ok(None)
+            };
+        }
+        if length > MAX_DECODED_BYTES || output.len().saturating_add(length) > MAX_DECODED_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decoded model request exceeded its fixture limit",
+            ));
+        }
+        if bytes.len() < offset + length + 2 {
+            return Ok(None);
+        }
+        output.extend_from_slice(&bytes[offset..offset + length]);
+        offset += length;
+        if bytes[offset..offset + 2] != *b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid chunked model request",
+            ));
+        }
+        offset += 2;
+    }
 }
