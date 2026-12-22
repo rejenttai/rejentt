@@ -617,7 +617,7 @@ jobs:
           }
       - name: Verify native MXC cleanup and unchanged host state
         if: always() && steps.host-state.outcome == 'success'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
   verify:
     # Manual runs must not publish the PR's required/advisory check name.

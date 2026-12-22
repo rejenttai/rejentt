@@ -562,7 +562,10 @@ try {
     $beforeWfpPolicy = Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw
     $beforeCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw).Trim()
     try {
-        $wfpBaselineRestoredAfterWait = Test-WfpBaselineRestored -ExpectedHash $beforeWfpPolicy.Trim() -TimeoutSeconds 180
+        # WFP objects can outlive a terminated sandbox process while the host
+        # drains their filter references. Keep observing the exact baseline
+        # for ten minutes before deciding that registration cleanup is unsafe.
+        $wfpBaselineRestoredAfterWait = Test-WfpBaselineRestored -ExpectedHash $beforeWfpPolicy.Trim() -TimeoutSeconds 600
         if (!$wfpBaselineRestoredAfterWait) {
             Save-StableWfpHostState -Suffix observed
         }
