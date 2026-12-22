@@ -271,7 +271,14 @@ impl<'a> ActionPermissionGate<'a> {
                     action: workspace_action_name(action),
                 });
             }
-            self.authorize(task_id, turn_id, action, extensions)?;
+            if self.workspace_reads_only {
+                return Err(GoalTurnError::PermissionDenied {
+                    action: workspace_action_name(action),
+                });
+            }
+            // The active session is already bound to this task, turn, policy generation, and
+            // process grant. Resuming it does not ask for a second shell approval or reclassify
+            // stdin as a new dangerous command.
             return Ok(None);
         }
         match action {
@@ -745,6 +752,89 @@ fn workspace_edit_risk(action: &WorkspaceAction) -> AutoWorkspaceEditRisk {
 mod work_mode_tests {
     use super::*;
     use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy};
+
+    #[cfg(unix)]
+    #[test]
+    fn write_stdin_reuses_the_currently_authorized_process_session() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::TaskExecutionPolicy;
+
+        let workspace = tempfile::tempdir().expect("workspace fixture");
+        let mut session =
+            TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+        let task_id = session.create_task("resume an authorized process").id();
+        let turn_id = {
+            let task = session.get_task_mut(task_id).expect("task");
+            task.transition(TaskState::Running).expect("running task");
+            let turn_id = task.create_turn().expect("turn");
+            task.transition_turn(turn_id, TurnState::Running)
+                .expect("running turn");
+            turn_id
+        };
+        let policy = TaskExecutionPolicy::for_approval(ApprovalPolicy::Never);
+        session
+            .set_task_execution_policy(task_id, policy)
+            .expect("install task policy");
+        let request = crate::tools::process::HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "IFS= read -r line; printf 'authorized:%s\\n' \"$line\"".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .expect("process request")
+        .with_yield_time_ms(250);
+        session
+            .authorize_exec_command_once(
+                task_id,
+                turn_id,
+                request.clone(),
+                true,
+                OFFLINE_PROCESS_APPROVAL_LIFETIME,
+            )
+            .expect("grant exact process request");
+        let started = session
+            .run_exec_command(task_id, turn_id, &request)
+            .expect("start authorized process");
+        assert_eq!(
+            started.outcome,
+            crate::ProcessOutcome::Running,
+            "{started:?}"
+        );
+        let process_id = started.session_id.expect("running process session");
+
+        let action = WorkspaceAction::WriteStdin {
+            session_id: process_id,
+            chars: "authorized-session-input\n".into(),
+            yield_time_ms: 2_000,
+            max_output_tokens: None,
+        };
+        let mut gate = ActionPermissionGate::with_execution_policy(policy, true, None);
+        let permission = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+        let resumed = session
+            .write_stdin(
+                task_id,
+                turn_id,
+                process_id,
+                "authorized-session-input\n",
+                2_000,
+                None,
+            )
+            .expect("resume the active process so the fixture is cleaned up");
+
+        assert!(
+            permission.is_ok(),
+            "active session was re-authorized: {permission:?}"
+        );
+        assert_eq!(
+            resumed.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "{resumed:?}"
+        );
+        assert_eq!(resumed.stdout, "authorized:authorized-session-input\n");
+        assert!(resumed.cleanup_confirmed, "{resumed:?}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
