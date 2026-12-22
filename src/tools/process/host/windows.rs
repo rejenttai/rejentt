@@ -2535,7 +2535,7 @@ mod tests {
                     "-Command".into(),
                     probe_script,
                 ],
-                cwd,
+                cwd.clone(),
             )
             .map_err(str::to_owned)?;
             let restricted = run_sandboxed_exec_command_observed(
