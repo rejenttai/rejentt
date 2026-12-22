@@ -123,7 +123,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
         run: >-
-          cargo test --locked --lib
+          bash scripts/verify-native-test.sh cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes
           -- --ignored --exact --show-output
       - name: Verify native macOS Seatbelt process session
@@ -133,7 +133,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
         run: >-
-          cargo test --locked --lib
+          bash scripts/verify-native-test.sh cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           -- --ignored --exact --show-output
       - name: Test Linux sandbox crate
@@ -179,7 +179,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          "$REJENTT_NATIVE_TEST_BINARY"
+          bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
           --ignored --exact --show-output
       - name: Verify native Bubblewrap network boundaries
@@ -189,7 +189,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          "$REJENTT_NATIVE_TEST_BINARY"
+          bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
       - name: Verify native Bubblewrap process session
@@ -199,7 +199,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          "$REJENTT_NATIVE_TEST_BINARY"
+          bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           --ignored --exact --show-output
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
@@ -409,9 +409,9 @@ jobs:
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
           REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
         run: >-
-          "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
+          bash scripts/verify-native-test.sh "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
-          -- --ignored --exact --show-output
+          --ignored --exact --show-output
       - name: Verify release-profile bundled Bubblewrap network boundaries
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -419,9 +419,9 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_FORCE_BUNDLED_BWRAP: '1'
         run: >-
-          "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
+          bash scripts/verify-native-test.sh "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
-          -- --ignored --exact --show-output
+          --ignored --exact --show-output
       - name: Build the pinned Codex reference for the Unix comparison
         if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 70
