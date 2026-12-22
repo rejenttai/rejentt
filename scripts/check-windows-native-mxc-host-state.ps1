@@ -373,7 +373,8 @@ function Get-WfpMxcCleanupPlan {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$AddedIdentities,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$ObservedIdentities,
-        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$BaselineIdentities
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$BaselineIdentities,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RemovedIdentities
     )
 
     $unsafe = [System.Collections.Generic.List[string]]::new()
@@ -389,6 +390,12 @@ function Get-WfpMxcCleanupPlan {
     foreach ($identity in $BaselineIdentities) {
         $key = ConvertTo-WfpGuidText $identity.Key
         if ($key) { [void]$baselineKeys.Add("$($identity.Category)|$key") }
+    }
+    $removedRegistrations = @($RemovedIdentities | Where-Object {
+        $_.Category -in @('providers', 'sublayers', 'providerContexts')
+    })
+    if ($removedRegistrations.Count) {
+        $unsafe.Add("$($removedRegistrations.Count) pre-test WFP registrations disappeared during the test")
     }
 
     foreach ($identity in $AddedIdentities | Where-Object {
@@ -499,7 +506,7 @@ function Test-WfpMxcCleanupPlanner {
         Category = 'filters'; Owner = 'windows'; DisplayName = 'Windows Network Filter';
         Key = $unrelatedFilterKey; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
     }
-    $plan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter) -BaselineIdentities @()
+    $plan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter) -BaselineIdentities @() -RemovedIdentities @()
     if ($plan.Unsafe.Count -or @($plan.ProviderKeys).Count -ne 1 -or @($plan.SubLayerKeys).Count -ne 1 -or @($plan.ProviderContextKeys).Count -ne 1 -or @($plan.FilterKeys).Count -ne 1) {
         throw 'WFP cleanup planner did not isolate exact MXC registrations and their referencing filter.'
     }
@@ -511,7 +518,7 @@ function Test-WfpMxcCleanupPlanner {
         Category = 'filters'; Owner = 'windows'; DisplayName = 'Unowned filter';
         Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84935}'; ProviderKey = ''; SubLayerKey = $subLayerKey; ProviderContextKey = ''
     }
-    $unsafePlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $foreignFilter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $foreignFilter) -BaselineIdentities @()
+    $unsafePlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $foreignFilter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $foreignFilter) -BaselineIdentities @() -RemovedIdentities @()
     if (!$unsafePlan.Unsafe.Count) {
         throw 'WFP cleanup planner accepted a non-MXC filter that references an MXC registration.'
     }
@@ -524,7 +531,7 @@ function Test-WfpMxcCleanupPlanner {
         Category = 'providers'; Owner = 'mxc'; DisplayName = 'Tessera Sandbox Provider';
         Key = $providerKey; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
     }
-    $changedProviderPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($changedProvider) -ObservedIdentities @($changedProvider) -BaselineIdentities @($baselineProvider)
+    $changedProviderPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($changedProvider) -ObservedIdentities @($changedProvider) -BaselineIdentities @($baselineProvider) -RemovedIdentities @($baselineProvider)
     if (!$changedProviderPlan.Unsafe.Count -or @($changedProviderPlan.ProviderKeys).Count) {
         throw 'WFP cleanup planner selected a provider GUID present in the pre-test baseline.'
     }
@@ -537,7 +544,7 @@ function Test-WfpMxcCleanupPlanner {
         Category = 'filters'; Owner = 'mxc'; DisplayName = 'MXC Sandbox Filter';
         Key = $filterKey; ProviderKey = $providerKey; SubLayerKey = $subLayerKey; ProviderContextKey = $contextKey
     }
-    $changedFilterPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $changedFilter) -ObservedIdentities @($provider, $subLayer, $context, $changedFilter) -BaselineIdentities @($baselineFilter)
+    $changedFilterPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $changedFilter) -ObservedIdentities @($provider, $subLayer, $context, $changedFilter) -BaselineIdentities @($baselineFilter) -RemovedIdentities @($baselineFilter)
     if (!$changedFilterPlan.Unsafe.Count -or @($changedFilterPlan.FilterKeys).Count) {
         throw 'WFP cleanup planner selected a filter GUID present in the pre-test baseline.'
     }
@@ -830,7 +837,7 @@ try {
                 $name = if ($_.DisplayName) { $_.DisplayName } else { '(unnamed)' }
                 "$($_.Category)/$($_.Owner)/$name"
             } | Sort-Object -Unique)
-            $cleanupPlan = Get-WfpMxcCleanupPlan -AddedIdentities $addedIdentities -ObservedIdentities $observedIdentities -BaselineIdentities $beforeIdentities
+            $cleanupPlan = Get-WfpMxcCleanupPlan -AddedIdentities $addedIdentities -ObservedIdentities $observedIdentities -BaselineIdentities $beforeIdentities -RemovedIdentities $removedIdentities
             if ($cleanupPlan.Unsafe.Count) {
                 $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); added registration labels: $($registrationLabels -join ', '); exact MXC cleanup refused: $($cleanupPlan.Unsafe -join ', '))")
             } else {
