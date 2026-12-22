@@ -1,6 +1,7 @@
 //! Loads the user's Codex-compatible command rules for the shared task runtime.
 
 use super::{ensure_private_permissions_with_source, open_private_file};
+use crate::cli::config::{parse_config, MAX_CONFIG_BYTES};
 use rejentt_execpolicy::{Policy, PolicyParser};
 use std::fs;
 use std::io::{self, Read};
@@ -9,44 +10,29 @@ use std::path::{Path, PathBuf};
 const RULES_DIRECTORY: &str = "rules";
 const RULES_EXTENSION: &str = "rules";
 
-pub(in crate::cli) fn load_exec_policy_rules(config_path: &Path) -> io::Result<Policy> {
-    let rules_dir = config_path
+/// Loads user rules and, only after an explicit user trust decision, project
+/// rules from the task workspace. This mirrors Codex's user/project policy
+/// layers while keeping project files out of the authority path by default.
+pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
+    config_path: &Path,
+    workspace_path: Option<&Path>,
+) -> io::Result<Policy> {
+    let user_rules_dir = config_path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?
         .join(RULES_DIRECTORY);
-    let directory_metadata = match fs::symlink_metadata(&rules_dir) {
-        Ok(metadata) => metadata,
-        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(Policy::empty()),
-        Err(cause) => return Err(cause),
-    };
-    if !directory_metadata.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "execution policy path '{}' is not a directory",
-                rules_dir.display()
-            ),
-        ));
-    }
-    ensure_private_permissions_with_source(
-        &rules_dir,
-        &directory_metadata,
-        "execution policy directory",
-    )
-    .map_err(|cause| io::Error::other(format!("unsafe execution policy directory: {cause:?}")))?;
-
-    let mut policy_paths = collect_policy_paths(&rules_dir)?;
-    policy_paths.sort();
     let mut parser = PolicyParser::new();
-    for path in policy_paths {
-        let contents = read_private_rule_file(&path)?;
-        let identifier = path.to_string_lossy();
-        parser.parse(&identifier, &contents).map_err(|cause| {
-            io::Error::other(format!(
-                "invalid execution policy file '{}': {cause}",
-                path.display()
-            ))
-        })?;
+    if let Some(paths) = load_rule_paths(&user_rules_dir, true)? {
+        parse_rule_paths(&mut parser, paths, true)?;
+    }
+    if let Some(workspace_path) = workspace_path {
+        if let Some(project_root) = trusted_project_root(config_path, workspace_path)? {
+            for rules_dir in project_rule_directories(&project_root, workspace_path)? {
+                if let Some(paths) = load_rule_paths(&rules_dir, false)? {
+                    parse_rule_paths(&mut parser, paths, false)?;
+                }
+            }
+        }
     }
     let policy = parser.build();
     if !policy.network_rules().is_empty() {
@@ -55,6 +41,216 @@ pub(in crate::cli) fn load_exec_policy_rules(config_path: &Path) -> io::Result<P
         ));
     }
     Ok(policy)
+}
+
+fn load_rule_paths(directory: &Path, private: bool) -> io::Result<Option<Vec<PathBuf>>> {
+    if !private {
+        let Some(project_config_dir) = directory.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "project rules path has no parent",
+            ));
+        };
+        match fs::symlink_metadata(project_config_dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "project execution policy path '{}' is not a directory",
+                        project_config_dir.display()
+                    ),
+                ));
+            }
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) => return Err(cause),
+        }
+    }
+    let directory_metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(cause) => return Err(cause),
+    };
+    if !directory_metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "execution policy path '{}' is not a directory",
+                directory.display()
+            ),
+        ));
+    }
+    if private {
+        ensure_private_permissions_with_source(
+            directory,
+            &directory_metadata,
+            "execution policy directory",
+        )
+        .map_err(|cause| {
+            io::Error::other(format!("unsafe execution policy directory: {cause:?}"))
+        })?;
+    }
+    let mut paths = collect_policy_paths(directory)?;
+    paths.sort();
+    Ok(Some(paths))
+}
+
+fn parse_rule_paths(
+    parser: &mut PolicyParser,
+    paths: Vec<PathBuf>,
+    private: bool,
+) -> io::Result<()> {
+    for path in paths {
+        let contents = read_rule_file(&path, private)?;
+        let identifier = path.to_string_lossy();
+        parser.parse(&identifier, &contents).map_err(|cause| {
+            io::Error::other(format!(
+                "invalid execution policy file '{}': {cause}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn read_rule_file(path: &Path, private: bool) -> io::Result<String> {
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "execution policy path '{}' is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    if private {
+        ensure_private_permissions_with_source(path, &metadata, "execution policy file").map_err(
+            |cause| io::Error::other(format!("unsafe execution policy file: {cause:?}")),
+        )?;
+    }
+    let mut contents = String::new();
+    let mut file = file;
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result<Option<PathBuf>> {
+    let file = match open_private_file(config_path) {
+        Ok(file) => file,
+        // An unavailable or unsafe trust source cannot authorize project
+        // rules; user rules and the selected sandbox remain usable.
+        Err(_) => return Ok(None),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    if ensure_private_permissions_with_source(config_path, &metadata, "user config").is_err() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Ok(None);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let Ok(parsed) = parse_config(&text) else {
+        return Ok(None);
+    };
+    if !parsed
+        .project_trust
+        .values()
+        .any(|trust| *trust == Some(true))
+    {
+        return Ok(None);
+    }
+
+    let workspace = fs::canonicalize(workspace_path)?;
+    let mut candidates = vec![workspace.clone()];
+    let root_markers = parsed
+        .project_root_markers
+        .unwrap_or_else(|| vec![".git".to_owned()]);
+    if let Some(repository_root) = repository_root(&workspace, &root_markers)? {
+        if repository_root != workspace {
+            candidates.push(repository_root);
+        }
+    }
+    for candidate in candidates {
+        for (configured_path, trust_level) in &parsed.project_trust {
+            let configured_path = match fs::canonicalize(configured_path) {
+                Ok(path) => path,
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => continue,
+                Err(cause) => return Err(cause),
+            };
+            if same_native_path(&candidate, &configured_path) {
+                return Ok(if *trust_level == Some(true) {
+                    Some(candidate)
+                } else {
+                    None
+                });
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn repository_root(workspace: &Path, markers: &[String]) -> io::Result<Option<PathBuf>> {
+    if markers.is_empty() {
+        return Ok(None);
+    }
+    for candidate in workspace.ancestors() {
+        for marker in markers {
+            let marker_path = candidate.join(marker);
+            let Ok(metadata) = fs::metadata(&marker_path) else {
+                continue;
+            };
+            if marker == ".git"
+                && metadata.is_dir()
+                && fs::metadata(marker_path.join("HEAD")).is_err()
+            {
+                continue;
+            }
+            return fs::canonicalize(candidate).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn same_native_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn same_native_path(left: &Path, right: &Path) -> bool {
+    left == right
+}
+
+fn project_rule_directories(root: &Path, workspace: &Path) -> io::Result<Vec<PathBuf>> {
+    let relative = workspace.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "trusted project root is outside the task workspace",
+        )
+    })?;
+    let mut directories = vec![root.join(".codex").join(RULES_DIRECTORY)];
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        directories.push(current.join(".codex").join(RULES_DIRECTORY));
+    }
+    Ok(directories)
 }
 
 fn collect_policy_paths(directory: &Path) -> io::Result<Vec<PathBuf>> {
@@ -71,29 +267,9 @@ fn collect_policy_paths(directory: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn read_private_rule_file(path: &Path) -> io::Result<String> {
-    let file = open_private_file(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "execution policy path '{}' is not a regular file",
-                path.display()
-            ),
-        ));
-    }
-    ensure_private_permissions_with_source(path, &metadata, "execution policy file")
-        .map_err(|cause| io::Error::other(format!("unsafe execution policy file: {cause:?}")))?;
-    let mut contents = String::new();
-    let mut file = file;
-    file.read_to_string(&mut contents)?;
-    Ok(contents)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::load_exec_policy_rules;
+    use super::load_exec_policy_rules_for_workspace;
     use std::fs;
     use std::io::Write;
     use tempfile::tempdir;
@@ -126,10 +302,31 @@ mod tests {
         }
     }
 
+    fn write_private_config(config: &std::path::Path, body: &str) {
+        fs::write(config, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn project_trust_entry(path: &std::path::Path, trust_level: &str) -> String {
+        let key = toml::Value::String(path.to_string_lossy().into_owned()).to_string();
+        format!("[projects.{key}]\ntrust_level = \"{trust_level}\"\n")
+    }
+
+    fn write_project_rule(workspace: &std::path::Path, body: &str) {
+        let rules = workspace.join(".codex/rules");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(rules.join("default.rules"), body).unwrap();
+    }
+
     #[test]
     fn missing_rules_directory_loads_an_empty_policy() {
         let root = private_tempdir();
-        let policy = load_exec_policy_rules(&root.path().join("config.toml")).unwrap();
+        let policy =
+            load_exec_policy_rules_for_workspace(&root.path().join("config.toml"), None).unwrap();
         assert!(policy.rules().is_empty());
     }
 
@@ -149,7 +346,7 @@ mod tests {
         );
         let ignored = config.parent().unwrap().join("rules/readme.txt");
         fs::write(ignored, "not a policy").unwrap();
-        let policy = load_exec_policy_rules(&config).unwrap();
+        let policy = load_exec_policy_rules_for_workspace(&config, None).unwrap();
         let result = policy.check_with_options(
             &["tool".to_owned()],
             &|_| rejentt_execpolicy::Decision::Allow,
@@ -167,7 +364,7 @@ mod tests {
             "broken.rules",
             "prefix_rule(pattern = [\"tool\")\n",
         );
-        assert!(load_exec_policy_rules(&config).is_err());
+        assert!(load_exec_policy_rules_for_workspace(&config, None).is_err());
     }
 
     #[cfg(unix)]
@@ -187,7 +384,7 @@ mod tests {
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        assert!(load_exec_policy_rules(&config).is_err());
+        assert!(load_exec_policy_rules_for_workspace(&config, None).is_err());
     }
 
     #[test]
@@ -199,7 +396,7 @@ mod tests {
             "network.rules",
             "network_rule(host = \"example.com\", protocol = \"https\", decision = \"allow\")\n",
         );
-        let error = load_exec_policy_rules(&config).unwrap_err();
+        let error = load_exec_policy_rules_for_workspace(&config, None).unwrap_err();
         assert!(error.to_string().contains("network authorization contract"));
     }
 
@@ -224,7 +421,7 @@ mod tests {
         )
         .unwrap();
         symlink(outside, rules.join("linked.rules")).unwrap();
-        let policy = load_exec_policy_rules(&config).unwrap();
+        let policy = load_exec_policy_rules_for_workspace(&config, None).unwrap();
         assert!(policy.rules().is_empty());
     }
 
@@ -238,6 +435,110 @@ mod tests {
         let outside = root.path().join("outside");
         fs::create_dir(&outside).unwrap();
         symlink(outside, root.path().join("rules")).unwrap();
-        assert!(load_exec_policy_rules(&config).is_err());
+        assert!(load_exec_policy_rules_for_workspace(&config, None).is_err());
+    }
+
+    #[test]
+    fn explicitly_trusted_project_rules_are_loaded_after_user_rules() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        write_private_config(&config, &project_trust_entry(&workspace, "trusted"));
+        write_project_rule(
+            &workspace,
+            "prefix_rule(pattern = [\"trusted-project-tool\"], decision = \"allow\")\n",
+        );
+
+        let policy = load_exec_policy_rules_for_workspace(&config, Some(&workspace)).unwrap();
+        let result = policy.check_with_options(
+            &["trusted-project-tool".to_owned()],
+            &|_| rejentt_execpolicy::Decision::Prompt,
+            &rejentt_execpolicy::MatchOptions::default(),
+        );
+        assert_eq!(result.decision, rejentt_execpolicy::Decision::Allow);
+    }
+
+    #[test]
+    fn project_rules_need_explicit_trust_and_exact_workspace_precedes_repo_root() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let repository = root.path().join("repository");
+        let nested = repository.join("nested");
+        fs::create_dir_all(repository.join(".git")).unwrap();
+        fs::write(repository.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        write_project_rule(
+            &repository,
+            "prefix_rule(pattern = [\"trusted-project-tool\"], decision = \"allow\")\n",
+        );
+
+        write_private_config(&config, &project_trust_entry(&repository, "trusted"));
+        let inherited = load_exec_policy_rules_for_workspace(&config, Some(&nested)).unwrap();
+        assert_eq!(inherited.rules().len(), 1);
+
+        write_private_config(
+            &config,
+            &format!(
+                "{}{}",
+                project_trust_entry(&repository, "trusted"),
+                project_trust_entry(&nested, "untrusted")
+            ),
+        );
+        let overridden = load_exec_policy_rules_for_workspace(&config, Some(&nested)).unwrap();
+        assert!(overridden.rules().is_empty());
+    }
+
+    #[test]
+    fn configured_project_root_markers_select_nested_project_rules() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let repository = root.path().join("repository");
+        let nested = repository.join("nested");
+        fs::create_dir_all(repository.join(".hg")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        write_project_rule(
+            &repository,
+            "prefix_rule(pattern = [\"marker-project-tool\"], decision = \"allow\")\n",
+        );
+        let config_body = format!(
+            "project_root_markers = [\".hg\"]\n{}",
+            project_trust_entry(&repository, "trusted")
+        );
+        write_private_config(&config, &config_body);
+
+        let policy = load_exec_policy_rules_for_workspace(&config, Some(&nested)).unwrap();
+        assert_eq!(policy.rules().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_trust_config_does_not_authorize_project_rules_and_project_dirs_cannot_be_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let workspace = root.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let trusted = project_trust_entry(&workspace, "trusted");
+        write_private_config(&config, &trusted);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            load_exec_policy_rules_for_workspace(&config, Some(&workspace))
+                .unwrap()
+                .rules()
+                .is_empty()
+        );
+
+        write_private_config(&config, &trusted);
+        let outside = root.path().join("outside");
+        fs::create_dir_all(outside.join("rules")).unwrap();
+        fs::write(
+            outside.join("rules/default.rules"),
+            "prefix_rule(pattern = [\"linked-project-tool\"], decision = \"allow\")\n",
+        )
+        .unwrap();
+        symlink(&outside, workspace.join(".codex")).unwrap();
+        assert!(load_exec_policy_rules_for_workspace(&config, Some(&workspace)).is_err());
     }
 }

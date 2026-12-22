@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+pub(super) const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 const CONFIG_DIRECTORY: &str = "rejentt";
 const CONFIG_FILE: &str = "config.toml";
 
@@ -96,6 +96,9 @@ pub(super) enum ConfigValidationError {
     InvalidFallbackBudget,
     InvalidWindowsSandbox,
     InvalidWindowsMxcAllowed,
+    InvalidProjectTrustPath,
+    InvalidProjectTrustLevel,
+    InvalidProjectRootMarkers,
     ProviderRequiresModel,
     RoutingRequiresModel,
     AutomaticRoutingRequired,
@@ -111,12 +114,15 @@ impl std::fmt::Display for ConfigValidationError {
             Self::InvalidToml => f.write_str("invalid TOML syntax; values must be quoted strings"),
             Self::EmptyValue(key) => write!(f, "{key} must not be empty"),
             Self::ControlCharacters(key) => write!(f, "{key} must not contain control characters"),
-            Self::UnknownKey => f.write_str("unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, windows.sandbox, windows.allow_mxc)"),
+            Self::UnknownKey => f.write_str("unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, project_root_markers, windows.sandbox, windows.allow_mxc, projects.<path>.trust_level)"),
             Self::InvalidRoutingMode => f.write_str("routing_mode must be manual or automatic"),
             Self::InvalidCrossProviderTransfer => f.write_str("allow_cross_provider_data_transfer must be true or false"),
             Self::InvalidFallbackBudget => write!(f, "fallback budget must be between 1 and {MAX_FALLBACK_BUDGET_MICRO_USD} micro-USD"),
             Self::InvalidWindowsSandbox => f.write_str("windows.sandbox must be elevated, unelevated, or mxc"),
             Self::InvalidWindowsMxcAllowed => f.write_str("windows.allow_mxc must be true or false"),
+            Self::InvalidProjectTrustPath => f.write_str("project trust keys must be absolute native paths"),
+            Self::InvalidProjectTrustLevel => f.write_str("project trust_level must be trusted or untrusted"),
+            Self::InvalidProjectRootMarkers => f.write_str("project_root_markers must be an array of strings"),
             Self::ProviderRequiresModel => f.write_str("provider requires model"),
             Self::RoutingRequiresModel => f.write_str("routing settings require a model default"),
             Self::AutomaticRoutingRequired => f.write_str("cross-provider routing and fallback require automatic routing"),
@@ -169,14 +175,19 @@ pub(super) fn validate_route_settings(
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct ParsedConfig {
-    provider: Option<String>,
-    model: Option<String>,
-    routing_mode: Option<RoutingMode>,
-    allow_cross_provider_data_transfer: Option<bool>,
-    fallback_budget_micro_usd: Option<u64>,
-    windows_sandbox: Option<String>,
-    windows_allow_mxc: Option<bool>,
+pub(super) struct ParsedConfig {
+    pub(super) provider: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) routing_mode: Option<RoutingMode>,
+    pub(super) allow_cross_provider_data_transfer: Option<bool>,
+    pub(super) fallback_budget_micro_usd: Option<u64>,
+    pub(super) windows_sandbox: Option<String>,
+    pub(super) windows_allow_mxc: Option<bool>,
+    pub(super) project_root_markers: Option<Vec<String>>,
+    /// `Some(true)` is an explicit user trust decision. An entry without a
+    /// trust level is retained because Codex gives an exact cwd entry
+    /// precedence over a repository-root entry.
+    pub(super) project_trust: std::collections::BTreeMap<PathBuf, Option<bool>>,
 }
 
 /// Windows backend defaults from the trusted user configuration file.
@@ -341,11 +352,16 @@ fn read_config_text(path: &Path) -> Result<Option<String>, ConfigLoadError> {
         })
 }
 
-fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
+pub(super) fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
     let mut seen = BTreeSet::new();
     let mut section = None::<String>;
+    let mut project_root_markers_continues = false;
     for raw_line in text.lines() {
         let line = raw_line.trim();
+        if project_root_markers_continues {
+            project_root_markers_continues = !toml_array_closes_on_line(line);
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -354,20 +370,39 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
                 .split_once('#')
                 .map_or(line, |(header, _)| header)
                 .trim();
-            if header != "[windows]" || !seen.insert("[windows]".to_owned()) {
+            if header == "[windows]" {
+                if !seen.insert(header.to_owned()) {
+                    return Err(ConfigValidationError::TablesUnsupported);
+                }
+                section = Some("windows".to_owned());
+                continue;
+            }
+            if header.starts_with("[projects.")
+                && header.ends_with(']')
+                && !header.starts_with("[[")
+            {
+                if !seen.insert(header.to_owned()) {
+                    return Err(ConfigValidationError::TablesUnsupported);
+                }
+                // TOML parses and validates the quoted project key below. Keep
+                // its full spelling here so duplicate assignments in distinct
+                // project tables do not collide.
+                section = Some(header[1..header.len() - 1].to_owned());
+                continue;
+            }
+            if !seen.insert(header.to_owned()) {
                 return Err(ConfigValidationError::TablesUnsupported);
             }
-            section = Some("windows".to_owned());
-            continue;
+            return Err(ConfigValidationError::TablesUnsupported);
         }
         let Some((key, value)) = line.split_once('=') else {
             return Err(ConfigValidationError::ExpectedAssignment);
         };
         let key = key.trim();
-        let full_key = if section.as_deref() == Some("windows") {
-            format!("windows.{key}")
-        } else {
-            key.to_owned()
+        let full_key = match section.as_deref() {
+            Some("windows") => format!("windows.{key}"),
+            Some(project) if project.starts_with("projects.") => format!("{project}.{key}"),
+            _ => key.to_owned(),
         };
         if !seen.insert(full_key.clone()) {
             return Err(ConfigValidationError::DuplicateKey(full_key));
@@ -380,13 +415,17 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
         {
             return Err(ConfigValidationError::InvalidWindowsMxcAllowed);
         }
-        let value_is_valid = if full_key == "windows.allow_mxc" {
-            true
-        } else {
-            is_single_line_quoted_string(value)
-        };
+        let value_is_valid =
+            if full_key == "windows.allow_mxc" || full_key == "project_root_markers" {
+                true
+            } else {
+                is_single_line_quoted_string(value)
+            };
         if !value_is_valid {
             return Err(ConfigValidationError::ExpectedQuotedString);
+        }
+        if full_key == "project_root_markers" {
+            project_root_markers_continues = !toml_array_closes_on_line(value);
         }
     }
     let values =
@@ -419,6 +458,48 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
                     _ => return Err(ConfigValidationError::UnknownKey),
                 }
             }
+            continue;
+        }
+        if key == "projects" {
+            let projects = value.as_table().ok_or(ConfigValidationError::InvalidToml)?;
+            for (project_path, project_value) in projects {
+                let path = PathBuf::from(project_path);
+                if !path.is_absolute() {
+                    return Err(ConfigValidationError::InvalidProjectTrustPath);
+                }
+                let project = project_value
+                    .as_table()
+                    .ok_or(ConfigValidationError::InvalidToml)?;
+                let mut trust_level = None;
+                for (project_key, project_value) in project {
+                    if project_key != "trust_level" {
+                        return Err(ConfigValidationError::UnknownKey);
+                    }
+                    let value = project_value
+                        .as_str()
+                        .ok_or(ConfigValidationError::InvalidProjectTrustLevel)?;
+                    trust_level = Some(match value {
+                        "trusted" => true,
+                        "untrusted" => false,
+                        _ => return Err(ConfigValidationError::InvalidProjectTrustLevel),
+                    });
+                }
+                parsed.project_trust.insert(path, trust_level);
+            }
+            continue;
+        }
+        if key == "project_root_markers" {
+            let markers = value
+                .as_array()
+                .ok_or(ConfigValidationError::InvalidProjectRootMarkers)?;
+            let mut parsed_markers = Vec::with_capacity(markers.len());
+            for marker in markers {
+                let marker = marker
+                    .as_str()
+                    .ok_or(ConfigValidationError::InvalidProjectRootMarkers)?;
+                parsed_markers.push(marker.to_owned());
+            }
+            parsed.project_root_markers = Some(parsed_markers);
             continue;
         }
         let value = value
@@ -464,6 +545,34 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
         }
     }
     Ok(parsed)
+}
+
+fn toml_array_closes_on_line(value: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for character in value.chars() {
+        if quote == Some('"') && escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '#' => return false,
+            ']' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_single_line_quoted_string(value: &str) -> bool {
@@ -520,7 +629,7 @@ mod tests {
             (r#"model = "bad\q""#, InvalidToml, "invalid TOML syntax; values must be quoted strings"),
             ("model = ''", EmptyValue("model".into()), "model must not be empty"),
             (r#"model = "a\nb""#, ControlCharacters("model".into()), "model must not contain control characters"),
-            ("unsupported = 'value'", UnknownKey, "unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, windows.sandbox, windows.allow_mxc)"),
+            ("unsupported = 'value'", UnknownKey, "unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, project_root_markers, windows.sandbox, windows.allow_mxc, projects.<path>.trust_level)"),
             ("routing_mode = 'other'", InvalidRoutingMode, "routing_mode must be manual or automatic"),
             ("allow_cross_provider_data_transfer = 'other'", InvalidCrossProviderTransfer, "allow_cross_provider_data_transfer must be true or false"),
             ("fallback_budget_micro_usd = '0'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
@@ -728,6 +837,61 @@ mod tests {
             assert_eq!(parsed.windows_sandbox.as_deref(), Some("mxc"));
             assert_eq!(parsed.windows_allow_mxc, Some(false));
         }
+    }
+
+    #[test]
+    fn parses_only_explicit_native_project_trust_levels() {
+        let trusted = std::env::temp_dir().join("rejentt-trusted-project");
+        let untrusted = std::env::temp_dir().join("rejentt-untrusted-project");
+        let unknown = std::env::temp_dir().join("rejentt-unknown-project");
+        let key =
+            |path: &Path| toml::Value::String(path.to_string_lossy().into_owned()).to_string();
+        let text = format!(
+            "[projects.{}]\ntrust_level = 'trusted'\n[projects.{}]\ntrust_level = \"untrusted\"\n[projects.{}]\n",
+            key(&trusted),
+            key(&untrusted),
+            key(&unknown)
+        );
+        let parsed = parse_config(&text).unwrap();
+        assert_eq!(parsed.project_trust.get(&trusted), Some(&Some(true)));
+        assert_eq!(parsed.project_trust.get(&untrusted), Some(&Some(false)));
+        assert_eq!(parsed.project_trust.get(&unknown), Some(&None));
+    }
+
+    #[test]
+    fn rejects_relative_or_unknown_project_trust_settings() {
+        for text in [
+            "[projects.\"relative\"]\ntrust_level = \"trusted\"\n",
+            "[projects.\"/work/project\"]\ntrust_level = \"maybe\"\n",
+            "[projects.\"/work/project\"]\nmodel = \"untrusted-value\"\n",
+        ] {
+            assert!(parse_config(text).is_err(), "accepted {text:?}");
+        }
+    }
+
+    #[test]
+    fn parses_codex_project_root_markers_including_disabled_detection() {
+        assert_eq!(
+            parse_config("project_root_markers = [\".git\", \".hg\"]\n")
+                .unwrap()
+                .project_root_markers,
+            Some(vec![".git".to_owned(), ".hg".to_owned()])
+        );
+        assert_eq!(
+            parse_config("project_root_markers = []\n")
+                .unwrap()
+                .project_root_markers,
+            Some(Vec::new())
+        );
+        assert!(parse_config("project_root_markers = [\".git\", 3]\n").is_err());
+        assert_eq!(
+            parse_config(
+                "project_root_markers = [\n  \".git\", # repository root\n  \".hg\",\n]\n"
+            )
+            .unwrap()
+            .project_root_markers,
+            Some(vec![".git".to_owned(), ".hg".to_owned()])
+        );
     }
 
     #[test]

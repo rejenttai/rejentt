@@ -7,7 +7,7 @@ use super::super::fallback_runtime::{
 };
 use super::super::help::{contains_help_before_terminator, usage_error, write_task_help};
 use super::super::model_selection::ProviderSelection;
-use super::super::settings::{load_exec_policy_rules, user_settings_paths};
+use super::super::settings::{load_exec_policy_rules_for_workspace, user_settings_paths};
 use super::super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
 };
@@ -70,20 +70,6 @@ where
             Ok(options) => options,
             Err(cause) => return report_task_option_error(cause, error),
         };
-    let command_exec_policy = match user_settings_paths() {
-        Some(paths) => match load_exec_policy_rules(&paths.model) {
-            Ok(policy) => policy,
-            Err(cause) => {
-                return usage_error(
-                    error,
-                    Some("task"),
-                    &format!("cannot load user execution policy rules: {cause}"),
-                )
-            }
-        },
-        None => Policy::empty(),
-    };
-
     let early_task_session = if resolved.arguments.task_history_after.is_some() {
         let task_arguments = &resolved.arguments;
         Some(
@@ -344,6 +330,25 @@ where
         };
         owned_session = session;
         (&mut owned_session, task_id, turn_id, goal, history_start)
+    };
+    let command_exec_policy = match user_settings_paths() {
+        Some(paths) => {
+            let workspace_path = session
+                .task_workspace_root(task_id)
+                .ok()
+                .map(|workspace_root| workspace_root.path());
+            match load_exec_policy_rules_for_workspace(&paths.model, workspace_path) {
+                Ok(policy) => policy,
+                Err(cause) => {
+                    return usage_error(
+                        error,
+                        Some("task"),
+                        &format!("cannot load execution policy rules: {cause}"),
+                    )
+                }
+            }
+        }
+        None => Policy::empty(),
     };
     #[cfg(target_os = "linux")]
     if let (Some(configuration), Some(settings_path)) = (
