@@ -621,7 +621,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
         shell: pwsh
         run: |
-          $output = cargo test --locked --target x86_64-pc-windows-msvc --test app_server task_execution_uses_the_host_selected_native_sandbox -- --ignored --exact --show-output
+          $output = cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server task_execution_uses_the_host_selected_native_sandbox -- --ignored --exact --show-output
           $testExit = $LASTEXITCODE
           $output
           if ($testExit -ne 0) { exit $testExit }
