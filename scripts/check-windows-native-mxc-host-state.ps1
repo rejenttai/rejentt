@@ -536,6 +536,23 @@ function Test-WfpMxcCleanupPlanner {
         throw 'WFP cleanup planner selected a provider GUID present in the pre-test baseline.'
     }
 
+    $removedProviderArguments = @{
+        AddedIdentities = @()
+        ObservedIdentities = @()
+        BaselineIdentities = @($baselineProvider)
+        RemovedIdentities = @($baselineProvider)
+    }
+    $removedProviderPlan = Get-WfpMxcCleanupPlan @removedProviderArguments
+    if (
+        !$removedProviderPlan.Unsafe.Count -or
+        @($removedProviderPlan.ProviderKeys).Count -or
+        @($removedProviderPlan.SubLayerKeys).Count -or
+        @($removedProviderPlan.ProviderContextKeys).Count -or
+        @($removedProviderPlan.FilterKeys).Count
+    ) {
+        throw 'WFP cleanup planner accepted a removed baseline provider without replacement.'
+    }
+
     $changedFilter = [PSCustomObject]@{
         Category = 'filters'; Owner = 'mxc'; DisplayName = 'MXC Sandbox Filter changed';
         Key = $filterKey; ProviderKey = $providerKey; SubLayerKey = $subLayerKey; ProviderContextKey = $contextKey
