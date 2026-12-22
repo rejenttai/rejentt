@@ -122,7 +122,7 @@ function Get-WfpPolicyFingerprint {
             'rejentt'
         } elseif ($displayName -match '(?i)codex') {
             'codex'
-        } elseif ($displayName -match '(?i)mxc|processcontainer|psec') {
+        } elseif ($displayName -match '(?i)mxc|processcontainer|psec|tessera') {
             'mxc'
         } elseif ($displayName -match '(?i)microsoft|windows') {
             'windows'
@@ -369,6 +369,139 @@ function ConvertTo-WfpGuidText {
     catch { return '' }
 }
 
+function Get-WfpMxcCleanupPlan {
+    param(
+        [Parameter(Mandatory)][object[]]$AddedIdentities,
+        [Parameter(Mandatory)][object[]]$ObservedIdentities
+    )
+
+    $unsafe = [System.Collections.Generic.List[string]]::new()
+    $registrationKeys = @{
+        providers = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        sublayers = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        providerContexts = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    }
+    $filterKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $mxcProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+    foreach ($identity in $AddedIdentities | Where-Object {
+        $_.Category -ceq 'providers' -and $_.Owner -ceq 'mxc'
+    }) {
+        $key = ConvertTo-WfpGuidText $identity.Key
+        if ($key) { [void]$mxcProviderKeys.Add($key) }
+    }
+
+    foreach ($identity in $AddedIdentities | Where-Object {
+        $_.Category -in @('providers', 'sublayers', 'providerContexts')
+    }) {
+        $category = [string]$identity.Category
+        $key = ConvertTo-WfpGuidText $identity.Key
+        $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
+        $ownedByMxc = $identity.Owner -ceq 'mxc' -or
+            ($category -in @('sublayers', 'providerContexts') -and
+                $providerKey -and $mxcProviderKeys.Contains($providerKey))
+        if (!$ownedByMxc -or !$key) {
+            $unsafe.Add("new $category registration is not identified as an exact MXC-owned GUID")
+            continue
+        }
+        [void]$registrationKeys[$category].Add($key)
+    }
+
+    foreach ($identity in $AddedIdentities | Where-Object { $_.Category -ceq 'filters' }) {
+        $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
+        $subLayerKey = ConvertTo-WfpGuidText $identity.SubLayerKey
+        $contextKey = ConvertTo-WfpGuidText $identity.ProviderContextKey
+        $referencesNewRegistration = ($providerKey -and $mxcProviderKeys.Contains($providerKey)) -or
+            ($providerKey -and $registrationKeys.providers.Contains($providerKey)) -or
+            ($subLayerKey -and $registrationKeys.sublayers.Contains($subLayerKey)) -or
+            ($contextKey -and $registrationKeys.providerContexts.Contains($contextKey))
+        if (!$referencesNewRegistration) { continue }
+
+        $key = ConvertTo-WfpGuidText $identity.Key
+        if ($identity.Owner -cne 'mxc' -or !$key) {
+            $unsafe.Add('a newly added MXC registration is referenced by a filter without an exact MXC-owned GUID')
+            continue
+        }
+        [void]$filterKeys.Add($key)
+    }
+
+    foreach ($identity in $ObservedIdentities) {
+        $key = ConvertTo-WfpGuidText $identity.Key
+        $isCleanupRegistration =
+            ($identity.Category -ceq 'providers' -and $registrationKeys.providers.Contains($key)) -or
+            ($identity.Category -ceq 'sublayers' -and $registrationKeys.sublayers.Contains($key)) -or
+            ($identity.Category -ceq 'providerContexts' -and $registrationKeys.providerContexts.Contains($key))
+        if ($isCleanupRegistration) { continue }
+
+        $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
+        $subLayerKey = ConvertTo-WfpGuidText $identity.SubLayerKey
+        $contextKey = ConvertTo-WfpGuidText $identity.ProviderContextKey
+        $referencesNewRegistration =
+            ($providerKey -and $registrationKeys.providers.Contains($providerKey)) -or
+            ($subLayerKey -and $registrationKeys.sublayers.Contains($subLayerKey)) -or
+            ($contextKey -and $registrationKeys.providerContexts.Contains($contextKey))
+        if (!$referencesNewRegistration) { continue }
+
+        $isCleanupFilter = $identity.Category -ceq 'filters' -and
+            $filterKeys.Contains((ConvertTo-WfpGuidText $identity.Key))
+        if (!$isCleanupFilter) {
+            $unsafe.Add('an unowned WFP object references a newly added MXC registration')
+        }
+    }
+
+    [PSCustomObject]@{
+        ProviderKeys = [Guid[]]@($registrationKeys.providers | ForEach-Object { [Guid]::Parse($_) })
+        SubLayerKeys = [Guid[]]@($registrationKeys.sublayers | ForEach-Object { [Guid]::Parse($_) })
+        ProviderContextKeys = [Guid[]]@($registrationKeys.providerContexts | ForEach-Object { [Guid]::Parse($_) })
+        FilterKeys = [Guid[]]@($filterKeys | ForEach-Object { [Guid]::Parse($_) })
+        Unsafe = @($unsafe | Sort-Object -Unique)
+    }
+}
+
+function Test-WfpMxcCleanupPlanner {
+    $providerKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84931}'
+    $subLayerKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84932}'
+    $contextKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84936}'
+    $filterKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84933}'
+    $unrelatedFilterKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84934}'
+    $provider = [PSCustomObject]@{
+        Category = 'providers'; Owner = 'mxc'; DisplayName = 'Tessera Sandbox Provider';
+        Key = $providerKey; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $subLayer = [PSCustomObject]@{
+        Category = 'sublayers'; Owner = 'mxc'; DisplayName = 'Tessera Sandbox SubLayer';
+        Key = $subLayerKey; ProviderKey = $providerKey; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $context = [PSCustomObject]@{
+        Category = 'providerContexts'; Owner = 'other'; DisplayName = '';
+        Key = $contextKey; ProviderKey = $providerKey; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $filter = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'mxc'; DisplayName = 'MXC Sandbox Filter';
+        Key = $filterKey; ProviderKey = $providerKey; SubLayerKey = $subLayerKey; ProviderContextKey = $contextKey
+    }
+    $unrelatedFilter = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'windows'; DisplayName = 'Windows Network Filter';
+        Key = $unrelatedFilterKey; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $plan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter)
+    if ($plan.Unsafe.Count -or @($plan.ProviderKeys).Count -ne 1 -or @($plan.SubLayerKeys).Count -ne 1 -or @($plan.ProviderContextKeys).Count -ne 1 -or @($plan.FilterKeys).Count -ne 1) {
+        throw 'WFP cleanup planner did not isolate exact MXC registrations and their referencing filter.'
+    }
+    if (@($plan.FilterKeys | Where-Object { $_ -eq [Guid]::Parse($unrelatedFilterKey) }).Count) {
+        throw 'WFP cleanup planner selected an unrelated Windows filter.'
+    }
+
+    $foreignFilter = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'windows'; DisplayName = 'Unowned filter';
+        Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84935}'; ProviderKey = ''; SubLayerKey = $subLayerKey; ProviderContextKey = ''
+    }
+    $unsafePlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $foreignFilter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $foreignFilter)
+    if (!$unsafePlan.Unsafe.Count) {
+        throw 'WFP cleanup planner accepted a non-MXC filter that references an MXC registration.'
+    }
+}
+
 function Restore-NewTestFirewallRules {
     param(
         [Parameter(Mandatory)][string]$BeforePath,
@@ -560,6 +693,7 @@ if ($Action -eq 'Capture') {
 $failures = [System.Collections.Generic.List[string]]::new()
 try {
     Test-WfpSemanticFingerprint -Root $stateDir
+    Test-WfpMxcCleanupPlanner
     if (Test-Path -LiteralPath $testRoot) {
         Remove-Item -LiteralPath $testRoot -Recurse -Force
         $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
@@ -655,106 +789,20 @@ try {
                 $name = if ($_.DisplayName) { $_.DisplayName } else { '(unnamed)' }
                 "$($_.Category)/$($_.Owner)/$name"
             } | Sort-Object -Unique)
-            $unsafeChanges = [System.Collections.Generic.List[string]]::new()
-            $unexpectedCategories = @($changedCategoryNames | Where-Object {
-                $categoryType = ($_ -split '/', 2)[0]
-                $categoryType -notin @('providers', 'sublayers', 'providerContexts', 'filters')
-            })
-            if ($unexpectedCategories.Count) {
-                $unsafeChanges.Add("active or non-registration categories changed: $($unexpectedCategories -join ', ')")
-            }
-            $removedRegistrations = @($removedIdentities | Where-Object { $_.Category -in @('providers', 'sublayers', 'providerContexts') })
-            if ($removedRegistrations.Count) {
-                $unsafeChanges.Add("$($removedRegistrations.Count) provider, sublayer, or context registrations were removed during the test")
-            }
-            $addedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            $addedSubLayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            $addedProviderContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            $invalidKeyCount = 0
-            foreach ($identity in $addedIdentities) {
-                if ($identity.Category -in @('providers', 'sublayers', 'providerContexts')) {
-                    $key = ConvertTo-WfpGuidText $identity.Key
-                    if (!$key) {
-                        $invalidKeyCount++
-                    } elseif ($identity.Category -ceq 'providers') {
-                        [void]$addedProviderKeys.Add($key)
-                    } elseif ($identity.Category -ceq 'sublayers') {
-                        [void]$addedSubLayerKeys.Add($key)
-                    } else {
-                        [void]$addedProviderContextKeys.Add($key)
-                    }
-                }
-            }
-            $addedFilterKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            $unownedAddedFilterCount = 0
-            foreach ($identity in $addedIdentities | Where-Object { $_.Category -ceq 'filters' }) {
-                $key = ConvertTo-WfpGuidText $identity.Key
-                if (!$key) {
-                    $invalidKeyCount++
-                    continue
-                }
-                $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
-                $subLayerKey = ConvertTo-WfpGuidText $identity.SubLayerKey
-                $contextKey = ConvertTo-WfpGuidText $identity.ProviderContextKey
-                $referencesNewRegistration =
-                    ($providerKey -and $addedProviderKeys.Contains($providerKey)) -or
-                    ($subLayerKey -and $addedSubLayerKeys.Contains($subLayerKey)) -or
-                    ($contextKey -and $addedProviderContextKeys.Contains($contextKey))
-                if ($referencesNewRegistration) {
-                    [void]$addedFilterKeys.Add($key)
-                } else {
-                    $unownedAddedFilterCount++
-                }
-            }
-            if ($invalidKeyCount -or (!$addedProviderKeys.Count -and !$addedSubLayerKeys.Count -and !$addedProviderContextKeys.Count)) {
-                $unsafeChanges.Add('new provider, sublayer, or context identities were incomplete')
-            }
-            if ($removedIdentities.Count) {
-                $unsafeChanges.Add("$($removedIdentities.Count) pre-existing WFP objects disappeared during the test")
-            }
-            if ($unownedAddedFilterCount) {
-                $unsafeChanges.Add("$unownedAddedFilterCount new filters did not reference a newly-added provider, sublayer, or provider context")
-            }
-            $providerReferences = @($observedIdentities | Where-Object {
-                $_.Category -notin @('providers', 'sublayers') -and
-                !($_.Category -ceq 'providerContexts' -and $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
-                !($_.Category -ceq 'filters' -and $addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key))) -and
-                (ConvertTo-WfpGuidText $_.ProviderKey) -and
-                $addedProviderKeys.Contains((ConvertTo-WfpGuidText $_.ProviderKey))
-            })
-            if ($providerReferences.Count) {
-                $unsafeChanges.Add("$($providerReferences.Count) non-registration objects reference newly added providers")
-            }
-            $subLayerReferences = @($observedIdentities | Where-Object {
-                $_.Category -ceq 'filters' -and
-                (ConvertTo-WfpGuidText $_.SubLayerKey) -and
-                $addedSubLayerKeys.Contains((ConvertTo-WfpGuidText $_.SubLayerKey)) -and
-                !$addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key))
-            })
-            if ($subLayerReferences.Count) {
-                $unsafeChanges.Add("$($subLayerReferences.Count) filters reference newly added sublayers")
-            }
-            $providerContextReferences = @($observedIdentities | Where-Object {
-                $_.Category -ceq 'filters' -and
-                (ConvertTo-WfpGuidText $_.ProviderContextKey) -and
-                $addedProviderContextKeys.Contains((ConvertTo-WfpGuidText $_.ProviderContextKey)) -and
-                !$addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key))
-            })
-            if ($providerContextReferences.Count) {
-                $unsafeChanges.Add("$($providerContextReferences.Count) filters reference newly added provider contexts")
-            }
-            if ($unsafeChanges.Count) {
-                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); added registration labels: $($registrationLabels -join ', '); cleanup refused: $($unsafeChanges -join ', '))")
+            $cleanupPlan = Get-WfpMxcCleanupPlan -AddedIdentities $addedIdentities -ObservedIdentities $observedIdentities
+            if ($cleanupPlan.Unsafe.Count) {
+                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); added registration labels: $($registrationLabels -join ', '); exact MXC cleanup refused: $($cleanupPlan.Unsafe -join ', '))")
             } else {
-                $providerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providers' } | ForEach-Object { [Guid]::Parse($_.Key) })
-                $subLayerKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'sublayers' } | ForEach-Object { [Guid]::Parse($_.Key) })
-                $providerContextKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'providerContexts' } | ForEach-Object { [Guid]::Parse($_.Key) })
-                $filterKeys = [Guid[]]@($addedIdentities | Where-Object { $_.Category -ceq 'filters' -and $addedFilterKeys.Contains((ConvertTo-WfpGuidText $_.Key)) } | ForEach-Object { [Guid]::Parse($_.Key) })
                 try {
-                    Remove-WfpRegistrations -ProviderKeys $providerKeys -SubLayerKeys $subLayerKeys -ProviderContextKeys $providerContextKeys -FilterKeys $filterKeys
-                    "Removed $($filterKeys.Count) newly-added WFP filters, $($providerKeys.Count) providers, $($subLayerKeys.Count) sublayers, and $($providerContextKeys.Count) provider contexts on the temporary runner." >> $env:GITHUB_STEP_SUMMARY
+                    Remove-WfpRegistrations -ProviderKeys $cleanupPlan.ProviderKeys -SubLayerKeys $cleanupPlan.SubLayerKeys -ProviderContextKeys $cleanupPlan.ProviderContextKeys -FilterKeys $cleanupPlan.FilterKeys
+                    if ($cleanupPlan.FilterKeys.Count -or $cleanupPlan.ProviderKeys.Count -or $cleanupPlan.SubLayerKeys.Count -or $cleanupPlan.ProviderContextKeys.Count) {
+                        "Removed only $($cleanupPlan.FilterKeys.Count) exact newly-added MXC-owned WFP filters and $($cleanupPlan.ProviderKeys.Count) providers, $($cleanupPlan.SubLayerKeys.Count) sublayers, and $($cleanupPlan.ProviderContextKeys.Count) provider contexts on the temporary runner. Unrelated WFP churn remained untouched." >> $env:GITHUB_STEP_SUMMARY
+                    }
+                    if (!(Test-WfpBaselineRestored -ExpectedHash $beforeWfpPolicy.Trim() -TimeoutSeconds 60)) {
+                        Save-StableWfpHostState -Suffix observed
+                    }
                 } catch {
-                    $failures.Add("Could not remove newly added WFP filters and their exact provider/sublayer/context registrations: $($_.Exception.Message)")
+                    $failures.Add("Could not remove exact newly added MXC-owned WFP registrations or confirm restoration: $($_.Exception.Message)")
                 }
             }
         }

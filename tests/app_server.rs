@@ -393,20 +393,39 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
             _ => {}
         }
     };
-    assert!(
-        exec_command_selected,
-        "the process command reached Runtime; observed phases={observed_phases:?}; completed={completed}"
-    );
-    assert!(approval_requested, "untrusted approval must reach the host");
-    assert_eq!(
-        completed["params"]["result"]["status"], "completed",
-        "the process result must return through the retained chat session: {completed}"
-    );
     drop(stdin);
     let output = child.wait_with_output();
     reader.join().unwrap();
     stop_provider.send(()).unwrap();
     let requests = provider_thread.join().unwrap();
+    let advertised_tools_by_request: Vec<Vec<String>> = requests
+        .iter()
+        .map(|request| {
+            request
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool.pointer("/function/name")?.as_str())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    assert!(
+        exec_command_selected,
+        "the process command reached Runtime; observed phases={observed_phases:?}; completed={completed}; advertised tools per request={advertised_tools_by_request:?}"
+    );
+    assert!(
+        approval_requested,
+        "untrusted approval must reach the host; completed={completed}; advertised tools per request={advertised_tools_by_request:?}"
+    );
+    assert_eq!(
+        completed["params"]["result"]["status"], "completed",
+        "the process result must return through the retained chat session: {completed}; advertised tools per request={advertised_tools_by_request:?}"
+    );
     assert!(output.status.success());
     assert!(
         output.stderr.is_empty(),
