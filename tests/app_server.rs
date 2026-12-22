@@ -99,6 +99,30 @@ fn persistent_server_rejects_reinitialization_without_dropping_the_session() {
 }
 
 #[test]
+fn persistent_server_rejects_malformed_thread_ids_as_protocol_errors() {
+    let input = concat!(
+        "{\"version\":1,\"request_id\":1,\"method\":\"initialize\",\"required_capabilities\":[\"rejentt.task-execution.v1\"]}\n",
+        "{\"request_id\":2,\"method\":\"turn/start\",\"params\":{\"threadId\":\"not-a-uuid\",\"message\":\"run\"}}\n",
+    );
+    let output = exchange(input.as_bytes(), true);
+    let replies: Vec<Value> = output
+        .split(|&byte| byte == b'\n')
+        .filter(|frame| !frame.is_empty())
+        .map(|frame| serde_json::from_slice(frame).unwrap())
+        .collect();
+
+    assert_eq!(replies.len(), 2);
+    assert_eq!(
+        replies[1],
+        json!({
+            "request_id":2,
+            "status":"error",
+            "code":"invalid_request"
+        })
+    );
+}
+
+#[test]
 fn typed_client_checks_a_real_one_shot_initialize_exchange() {
     let mut request = Initialize {
         request_id: 42,

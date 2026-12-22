@@ -140,7 +140,7 @@ struct ThreadStartRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TurnStartParams {
-    thread_id: Uuid,
+    thread_id: String,
     message: String,
 }
 
@@ -155,7 +155,7 @@ struct TurnStartRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TurnInterruptParams {
-    thread_id: Uuid,
+    thread_id: String,
 }
 
 #[derive(Deserialize)]
@@ -387,16 +387,20 @@ impl Server<'_> {
         if request.method != "turn/start" {
             return self.write_error(Some(request.request_id), "invalid_request");
         }
+        let thread_id = match Uuid::parse_str(&request.params.thread_id) {
+            Ok(thread_id) => thread_id,
+            Err(_) => return self.write_error(Some(request.request_id), "invalid_request"),
+        };
         if self.active.is_some() {
             return self.write_error(Some(request.request_id), "turn_already_running");
         }
-        let Some(thread) = self.threads.remove(&request.params.thread_id) else {
+        let Some(thread) = self.threads.remove(&thread_id) else {
             return self.write_error(Some(request.request_id), "thread_not_found");
         };
         let access = match self.access.turn_access() {
             Ok(access) => access,
             Err(error) => {
-                self.threads.insert(request.params.thread_id, thread);
+                self.threads.insert(thread_id, thread);
                 return self.write_error(Some(request.request_id), &error.kind().to_string());
             }
         };
@@ -406,7 +410,6 @@ impl Server<'_> {
         let active_route = thread.route.clone();
         let worker_thread = Arc::new(Mutex::new(Some(thread)));
         let thread_for_worker = Arc::clone(&worker_thread);
-        let thread_id = request.params.thread_id;
         let request_id = request.request_id;
         let message = request.params.message;
         let approval_events = worker_events.clone();
@@ -515,10 +518,14 @@ impl Server<'_> {
         if request.method != "turn/interrupt" {
             return self.write_error(Some(request.request_id), "invalid_request");
         }
+        let thread_id = match Uuid::parse_str(&request.params.thread_id) {
+            Ok(thread_id) => thread_id,
+            Err(_) => return self.write_error(Some(request.request_id), "invalid_request"),
+        };
         let Some(active) = self.active.as_ref() else {
             return self.write_error(Some(request.request_id), "no_active_turn");
         };
-        if active.thread_id != request.params.thread_id {
+        if active.thread_id != thread_id {
             return self.write_error(Some(request.request_id), "thread_not_found");
         }
         active.cancellation.request();
