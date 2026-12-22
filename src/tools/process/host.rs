@@ -52,6 +52,7 @@ pub(crate) struct ProcessSessionLaunch<'a> {
     pub registry: &'a super::ProcessSessionRegistry,
     pub owner: super::ProcessSessionOwner,
     pub yield_time: Duration,
+    pub max_output_tokens: Option<usize>,
     pub cleanup_barrier: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub finalizer: Option<super::ProcessSessionFinalizer>,
     pub sandbox_evidence: Option<rejentt_sandbox::SandboxIsolationEvidence>,
@@ -103,6 +104,7 @@ pub struct HostProcessRequest {
     working_directory: Option<PathBuf>,
     timeout_ms: Option<u64>,
     yield_time_ms: u64,
+    max_output_tokens: Option<usize>,
     tty: bool,
 }
 
@@ -147,7 +149,8 @@ impl HostProcessRequest {
             },
             working_directory: Some(PathBuf::from(working_directory)),
             timeout_ms: None,
-            yield_time_ms: 1_000,
+            yield_time_ms: 10_000,
+            max_output_tokens: None,
             tty: false,
         })
     }
@@ -182,7 +185,8 @@ impl HostProcessRequest {
             },
             working_directory: working_directory.map(PathBuf::from),
             timeout_ms: None,
-            yield_time_ms: 1_000,
+            yield_time_ms: 10_000,
+            max_output_tokens: None,
             tty: false,
         })
     }
@@ -214,7 +218,8 @@ impl HostProcessRequest {
             },
             working_directory: working_directory.map(PathBuf::from),
             timeout_ms: None,
-            yield_time_ms: 1_000,
+            yield_time_ms: 10_000,
+            max_output_tokens: None,
             tty: false,
         })
     }
@@ -236,6 +241,11 @@ impl HostProcessRequest {
         self
     }
 
+    pub(crate) fn with_max_output_tokens(mut self, max_output_tokens: Option<usize>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) const fn timeout_ms(&self) -> Option<u64> {
         self.timeout_ms
@@ -243,6 +253,10 @@ impl HostProcessRequest {
 
     pub(crate) const fn yield_time_ms(&self) -> u64 {
         self.yield_time_ms
+    }
+
+    pub(crate) const fn max_output_tokens(&self) -> Option<usize> {
+        self.max_output_tokens
     }
 
     fn wall_limit(&self) -> Option<Duration> {
@@ -2266,7 +2280,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                 input: None,
                 close_stdin: false,
                 yield_time: Some(session.yield_time),
-                max_output_tokens: None,
+                max_output_tokens: session.max_output_tokens,
                 initial_exec: true,
                 empty_poll: false,
             },
@@ -3004,6 +3018,7 @@ mod tests {
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
+            max_output_tokens: None,
             cleanup_barrier: None,
             finalizer: None,
             sandbox_evidence: None,
@@ -3073,6 +3088,7 @@ mod tests {
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
+            max_output_tokens: None,
             cleanup_barrier: None,
             finalizer: None,
             sandbox_evidence: None,
@@ -3606,6 +3622,7 @@ mod tests {
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
+            max_output_tokens: None,
             cleanup_barrier: None,
             finalizer: None,
             sandbox_evidence: None,
@@ -4402,6 +4419,7 @@ mod tests {
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
+            max_output_tokens: None,
             cleanup_barrier: None,
             finalizer: None,
             sandbox_evidence: None,

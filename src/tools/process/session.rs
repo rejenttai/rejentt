@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 64;
-const DEFAULT_YIELD_TIME: Duration = Duration::from_secs(1);
+const DEFAULT_YIELD_TIME: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 const MIN_YIELD_TIME: Duration = Duration::from_millis(250);
 const MAX_YIELD_TIME: Duration = Duration::from_secs(30);
 const MIN_EMPTY_POLL_TIME: Duration = Duration::from_secs(5);
@@ -156,7 +157,7 @@ impl ProcessSessionRegistry {
             finalizer,
             sandbox_evidence: Mutex::new(sandbox_evidence),
             handle,
-            state: Mutex::new(SessionOutput::default()),
+            state: Mutex::new(SessionOutput::new(output_limit)),
             poll_lock: Mutex::new(()),
             _guard: Mutex::new(guard),
             changed: Condvar::new(),
@@ -257,43 +258,36 @@ impl ProcessSessionRegistry {
         let wait = requested_wait.clamp(min_wait, max_wait);
         let deadline = Instant::now() + wait;
         let mut output_delivery = ProcessOutputDelivery::new(process.run_id, Some(observer));
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut response_bytes = 0;
+        let mut collected = StreamOutputBuffer::new(process.output_limit);
         loop {
             let mut state = process
                 .state
                 .lock()
                 .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
-            while let Some((stream, bytes)) = state.pending.pop_front() {
-                state.pending_bytes = state.pending_bytes.saturating_sub(bytes.len());
-                let retained = process
-                    .output_limit
-                    .saturating_sub(response_bytes)
-                    .min(bytes.len());
-                match stream {
-                    ProcessOutputStream::Stdout => stdout.extend_from_slice(&bytes[..retained]),
-                    ProcessOutputStream::Stderr => stderr.extend_from_slice(&bytes[..retained]),
-                }
-                response_bytes += retained;
-                state.truncated |= retained < bytes.len();
-                if !matches!(
-                    output_delivery.deliver(stream, &bytes),
+            let pending = std::mem::replace(
+                &mut state.pending,
+                StreamOutputBuffer::new(process.output_limit),
+            );
+            if !pending.deliver_to(|stream, bytes| {
+                matches!(
+                    output_delivery.deliver(stream, bytes),
                     Ok(ControlFlow::Continue(()))
-                ) {
-                    state.forced_outcome = Some(ProcessOutcome::Cancelled);
-                    process.handle.request_terminate();
-                }
+                )
+            }) {
+                state.forced_outcome = Some(ProcessOutcome::Cancelled);
+                process.handle.request_terminate();
             }
+            collected.push_buffer(pending);
 
             let completed = state.streams_closed == 2 && process.handle.has_exited();
             if completed || Instant::now() >= deadline {
                 let mut result =
-                    process.snapshot(&state, stdout, stderr, output_delivery.observer_panicked());
+                    process.snapshot(&state, collected, output_delivery.observer_panicked());
                 drop(state);
-                if let Some(max_output_tokens) = max_output_tokens {
-                    apply_output_token_budget(&mut result, max_output_tokens);
-                }
+                apply_output_token_budget(
+                    &mut result,
+                    max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                );
                 if completed {
                     if let Ok(mut sessions) = self.sessions.lock() {
                         if sessions
@@ -466,53 +460,187 @@ impl std::fmt::Debug for ManagedProcess {
     }
 }
 
-#[derive(Default)]
 struct SessionOutput {
-    pending: VecDeque<(ProcessOutputStream, Vec<u8>)>,
-    pending_bytes: usize,
-    truncated: bool,
+    pending: StreamOutputBuffer,
     streams_closed: usize,
     forced_outcome: Option<ProcessOutcome>,
     diagnostic: Option<String>,
 }
 
-const RETAINED_OUTPUT_CHUNKS_PER_PROCESS: usize = 50_000;
+#[derive(Clone, Debug)]
+struct StreamOutputBuffer {
+    limit: usize,
+    head: Vec<TaggedOutputByte>,
+    tail: VecDeque<TaggedOutputByte>,
+    head_bytes: usize,
+    tail_bytes: usize,
+    omitted_bytes: usize,
+}
 
-// Match the pinned exec server's bounded output history: evict old bytes and chunks while the
-// child keeps running, and let callers observe truncation in the returned process result.
-fn retain_process_output(
-    state: &mut SessionOutput,
-    output_limit: usize,
+#[derive(Clone, Copy, Debug)]
+struct TaggedOutputByte {
     stream: ProcessOutputStream,
-    bytes: &[u8],
-) {
-    if !bytes.is_empty() {
-        state.pending_bytes = state.pending_bytes.saturating_add(bytes.len());
-        state.pending.push_back((stream, bytes.to_vec()));
+    byte: u8,
+}
+
+impl StreamOutputBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_bytes: 0,
+            tail_bytes: 0,
+            omitted_bytes: 0,
+        }
     }
-    while state.pending_bytes > output_limit
-        || state.pending.len() > RETAINED_OUTPUT_CHUNKS_PER_PROCESS
-    {
-        let Some(front_len) = state.pending.front().map(|(_, bytes)| bytes.len()) else {
-            break;
-        };
-        let excess_bytes = state.pending_bytes.saturating_sub(output_limit);
-        let discard_all = excess_bytes == 0;
-        let discarded = if discard_all {
-            front_len
+
+    fn head_limit(&self) -> usize {
+        self.limit / 2
+    }
+
+    fn tail_limit(&self) -> usize {
+        self.limit.saturating_sub(self.head_limit())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.head_bytes.saturating_add(self.tail_bytes)
+    }
+
+    fn deliver_to(&self, mut deliver: impl FnMut(ProcessOutputStream, &[u8]) -> bool) -> bool {
+        let mut current_stream = None;
+        let mut current_bytes = Vec::new();
+        for tagged in self.head.iter().chain(self.tail.iter()) {
+            if current_stream.is_some_and(|stream| stream != tagged.stream)
+                || current_bytes.len() == rejentt_sandbox::MAX_PROCESS_OUTPUT_CHUNK_BYTES
+            {
+                if !deliver(current_stream.expect("stream is present"), &current_bytes) {
+                    return false;
+                }
+                current_bytes.clear();
+            }
+            current_stream = Some(tagged.stream);
+            current_bytes.push(tagged.byte);
+        }
+        current_stream.is_none_or(|stream| deliver(stream, &current_bytes))
+    }
+
+    fn push_chunk(&mut self, stream: ProcessOutputStream, bytes: &[u8]) {
+        let remaining_head = self.head_limit().saturating_sub(self.head_bytes);
+        let head_len = remaining_head.min(bytes.len());
+        self.push_bytes_to_head(stream, &bytes[..head_len]);
+        self.push_bytes_to_tail(stream, &bytes[head_len..]);
+    }
+
+    fn push_buffer(&mut self, buffer: Self) {
+        self.omitted_bytes = self.omitted_bytes.saturating_add(buffer.omitted_bytes);
+        for tagged in buffer.head.iter().chain(buffer.tail.iter()) {
+            self.push_tagged(*tagged);
+        }
+    }
+
+    fn push_bytes_to_head(&mut self, stream: ProcessOutputStream, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.head.extend(
+            bytes
+                .iter()
+                .copied()
+                .map(|byte| TaggedOutputByte { stream, byte }),
+        );
+        self.head_bytes = self.head_bytes.saturating_add(bytes.len());
+    }
+
+    fn push_bytes_to_tail(&mut self, stream: ProcessOutputStream, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let excess = bytes
+            .len()
+            .saturating_sub(self.tail_limit().saturating_sub(self.tail_bytes));
+        self.omitted_bytes = self.omitted_bytes.saturating_add(excess);
+        let mut discard = excess;
+        while discard > 0 {
+            let Some(_) = self.tail.pop_front() else {
+                bytes = &bytes[discard.min(bytes.len())..];
+                break;
+            };
+            self.tail_bytes = self.tail_bytes.saturating_sub(1);
+            discard = discard.saturating_sub(1);
+        }
+        if self.tail.len() < self.tail_limit() && !bytes.is_empty() {
+            self.tail.extend(
+                bytes
+                    .iter()
+                    .copied()
+                    .map(|byte| TaggedOutputByte { stream, byte }),
+            );
+            self.tail_bytes = self.tail_bytes.saturating_add(bytes.len());
+        }
+    }
+
+    fn push_tagged(&mut self, tagged: TaggedOutputByte) {
+        if self.head_bytes < self.head_limit() {
+            self.head.push(tagged);
+            self.head_bytes += 1;
+        } else if self.tail_limit() == 0 {
+            self.omitted_bytes = self.omitted_bytes.saturating_add(1);
         } else {
-            excess_bytes.min(front_len)
-        };
-        if discard_all || discarded == front_len {
-            state.pending.pop_front();
-        } else {
-            if let Some((_, oldest)) = state.pending.front_mut() {
-                oldest.drain(..discarded);
+            if self.tail_bytes == self.tail_limit() {
+                self.tail.pop_front();
+                self.omitted_bytes = self.omitted_bytes.saturating_add(1);
+            } else {
+                self.tail_bytes += 1;
+            }
+            self.tail.push_back(tagged);
+        }
+    }
+
+    fn stream_bytes(&self, stream: ProcessOutputStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for tagged in self.head.iter().chain(self.tail.iter()) {
+            if tagged.stream == stream {
+                bytes.push(tagged.byte);
             }
         }
-        state.pending_bytes = state.pending_bytes.saturating_sub(discarded);
-        state.truncated = true;
+        bytes
     }
+
+    fn combined_with_omission_marker(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.retained_bytes().saturating_add(64));
+        for tagged in &self.head {
+            bytes.push(tagged.byte);
+        }
+        if self.omitted_bytes > 0 {
+            bytes.push(b'\n');
+            bytes.extend_from_slice(
+                format!("... {} bytes omitted ...", self.omitted_bytes).as_bytes(),
+            );
+            bytes.push(b'\n');
+        }
+        for tagged in &self.tail {
+            bytes.push(tagged.byte);
+        }
+        bytes
+    }
+}
+
+impl SessionOutput {
+    fn new(output_limit: usize) -> Self {
+        Self {
+            pending: StreamOutputBuffer::new(output_limit),
+            streams_closed: 0,
+            forced_outcome: None,
+            diagnostic: None,
+        }
+    }
+}
+
+// Match Codex's bounded head/tail history while preserving which stream each retained byte came
+// from. Output beyond the budget is omitted from the middle, not from the stable prefix.
+fn retain_process_output(state: &mut SessionOutput, stream: ProcessOutputStream, bytes: &[u8]) {
+    state.pending.push_chunk(stream, bytes);
 }
 
 fn collect_output(
@@ -528,7 +656,7 @@ fn collect_output(
                 return;
             }
         };
-        retain_process_output(&mut state, process.output_limit, stream, &bytes);
+        retain_process_output(&mut state, stream, &bytes);
         process.changed.notify_all();
     }
     if let Ok(mut state) = process.state.lock() {
@@ -539,11 +667,11 @@ fn collect_output(
 
 fn apply_output_token_budget(result: &mut ProcessResult, max_tokens: usize) {
     let max_bytes = max_tokens.saturating_mul(4);
-    let (stdout, stdout_truncated) = truncate_output_middle(&result.stdout, max_bytes);
-    let (stderr, stderr_truncated) = truncate_output_middle(&result.stderr, max_bytes);
-    result.stdout = stdout;
-    result.stderr = stderr;
-    result.truncated |= stdout_truncated || stderr_truncated;
+    if let Some(output) = result.combined_output.as_mut() {
+        let (truncated_output, truncated) = truncate_output_middle(output, max_bytes);
+        *output = truncated_output;
+        result.truncated |= truncated;
+    }
 }
 
 fn truncate_output_middle(text: &str, max_bytes: usize) -> (String, bool) {
@@ -648,8 +776,7 @@ impl ManagedProcess {
     fn snapshot(
         &self,
         state: &SessionOutput,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
+        output: StreamOutputBuffer,
         observer_panicked: bool,
     ) -> ProcessResult {
         let completed = state.streams_closed == 2 && self.handle.has_exited();
@@ -662,6 +789,11 @@ impl ManagedProcess {
         } else {
             ProcessOutcome::Running
         };
+        let stdout = output.stream_bytes(ProcessOutputStream::Stdout);
+        let stderr = output.stream_bytes(ProcessOutputStream::Stderr);
+        let combined_output =
+            String::from_utf8_lossy(&output.combined_with_omission_marker()).into_owned();
+        let output_truncated = output.omitted_bytes > 0;
         let mut result = if outcome == ProcessOutcome::Running {
             ProcessResult::running(
                 self.process_id,
@@ -670,18 +802,21 @@ impl ManagedProcess {
                 String::from_utf8_lossy(&stderr).into_owned(),
                 self.output_limit,
                 self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                state.truncated,
+                output_truncated,
             )
         } else {
             let mut result = ProcessResult::empty_for_profile(outcome, self.profile);
             result.stdout = String::from_utf8_lossy(&stdout).into_owned();
             result.stderr = String::from_utf8_lossy(&stderr).into_owned();
-            result.output_bytes = stdout.len().saturating_add(stderr.len());
+            result.output_bytes = output.retained_bytes();
             result.output_limit = self.output_limit;
             result.elapsed_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            result.truncated = state.truncated;
+            result.truncated = output_truncated;
             result
         };
+        result.combined_output = Some(combined_output);
+        result.output_bytes = output.retained_bytes();
+        result.truncated |= output_truncated;
         result.run_id = self.run_id;
         result.session_id = (outcome == ProcessOutcome::Running).then_some(self.process_id);
         result.cleanup_confirmed = completed && self.confirm_cleanup();
@@ -705,7 +840,7 @@ mod tests {
     use super::{
         apply_output_token_budget, retain_process_output, truncate_output_middle, ManagedProcess,
         ProcessSessionInsert, ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
-        SessionOutput, MAX_SESSIONS, RETAINED_OUTPUT_CHUNKS_PER_PROCESS,
+        SessionOutput, StreamOutputBuffer, MAX_SESSIONS,
     };
     use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
     use rejentt_pty::spawn_from_std_child_blocking;
@@ -716,15 +851,16 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn output_token_budget_matches_codex_head_tail_policy_per_stream() {
+    fn output_token_budget_matches_codex_head_tail_policy_for_combined_stream() {
         let mut result = crate::ProcessResult::empty(ProcessOutcome::Exited(0));
-        result.stdout = "0123456789".into();
-        result.stderr = "abcdefghij".into();
+        result.combined_output = Some("0123456789abcdefghij".into());
 
         apply_output_token_budget(&mut result, 2);
 
-        assert_eq!(result.stdout, "0123…1 tokens truncated…6789");
-        assert_eq!(result.stderr, "abcd…1 tokens truncated…ghij");
+        assert_eq!(
+            result.combined_output.as_deref(),
+            Some("0123…3 tokens truncated…ghij")
+        );
         assert!(result.truncated);
     }
 
@@ -737,45 +873,98 @@ mod tests {
     }
 
     #[test]
-    fn default_session_output_limit_retains_recent_output_without_terminating() {
-        let mut state = SessionOutput::default();
+    fn session_output_limit_preserves_head_and_tail_without_terminating() {
+        let mut state = SessionOutput::new(4);
 
         retain_process_output(
             &mut state,
-            4,
             rejentt_sandbox::ProcessOutputStream::Stdout,
             b"abcdefgh",
         );
 
         assert!(state.forced_outcome.is_none());
-        assert!(state.truncated);
-        assert_eq!(state.pending_bytes, 4);
+        assert_eq!(state.pending.retained_bytes(), 4);
+        assert_eq!(state.pending.omitted_bytes, 4);
         assert_eq!(
-            state.pending,
-            [(
-                rejentt_sandbox::ProcessOutputStream::Stdout,
-                b"efgh".to_vec()
-            )]
+            String::from_utf8_lossy(&state.pending.combined_with_omission_marker()),
+            "ab\n... 4 bytes omitted ...\ngh"
         );
     }
 
     #[test]
-    fn session_output_history_caps_tiny_chunks_without_terminating() {
-        let mut state = SessionOutput::default();
+    fn bounded_combined_stream_preserves_order_and_stream_labels() {
+        use rejentt_sandbox::ProcessOutputStream::{Stderr, Stdout};
 
-        for _ in 0..=RETAINED_OUTPUT_CHUNKS_PER_PROCESS {
+        let mut output = StreamOutputBuffer::new(4);
+        output.push_chunk(Stdout, b"ab");
+        output.push_chunk(Stderr, b"cd");
+        output.push_chunk(Stdout, b"ef");
+
+        assert_eq!(output.stream_bytes(Stdout), b"abef");
+        assert!(output.stream_bytes(Stderr).is_empty());
+        assert_eq!(output.omitted_bytes, 2);
+        assert_eq!(
+            output.combined_with_omission_marker(),
+            b"ab\n... 2 bytes omitted ...\nef"
+        );
+    }
+
+    #[test]
+    fn draining_and_resuming_output_keeps_the_same_head_tail_summary() {
+        use rejentt_sandbox::ProcessOutputStream::Stdout;
+
+        let mut collected = StreamOutputBuffer::new(4);
+        let mut first_poll = StreamOutputBuffer::new(4);
+        first_poll.push_chunk(Stdout, b"ab");
+        collected.push_buffer(first_poll);
+        let mut resumed_poll = StreamOutputBuffer::new(4);
+        resumed_poll.push_chunk(Stdout, b"cdef");
+        collected.push_buffer(resumed_poll);
+
+        assert_eq!(
+            collected.combined_with_omission_marker(),
+            b"ab\n... 2 bytes omitted ...\nef"
+        );
+        assert_eq!(collected.retained_bytes(), 4);
+    }
+
+    #[test]
+    fn small_chunks_do_not_hit_a_non_codex_chunk_count_ceiling() {
+        let mut state = SessionOutput::new(usize::MAX);
+
+        for _ in 0..=50_000 {
             retain_process_output(
                 &mut state,
-                usize::MAX,
                 rejentt_sandbox::ProcessOutputStream::Stdout,
                 b"x",
             );
         }
 
         assert!(state.forced_outcome.is_none());
-        assert!(state.truncated);
-        assert_eq!(state.pending.len(), RETAINED_OUTPUT_CHUNKS_PER_PROCESS);
-        assert_eq!(state.pending_bytes, RETAINED_OUTPUT_CHUNKS_PER_PROCESS);
+        assert_eq!(state.pending.omitted_bytes, 0);
+        assert_eq!(state.pending.retained_bytes(), 50_001);
+    }
+
+    #[test]
+    fn combined_output_budget_covers_stdout_and_stderr_together() {
+        let mut output = StreamOutputBuffer::new(64);
+        output.push_chunk(rejentt_sandbox::ProcessOutputStream::Stdout, b"stdout:");
+        output.push_chunk(rejentt_sandbox::ProcessOutputStream::Stderr, b"stderr:");
+        let mut result = crate::ProcessResult::empty(ProcessOutcome::Exited(0));
+        result.stdout = "stdout:".into();
+        result.stderr = "stderr:".into();
+        result.combined_output =
+            Some(String::from_utf8_lossy(&output.combined_with_omission_marker()).into_owned());
+
+        apply_output_token_budget(&mut result, 2);
+
+        assert_eq!(result.stdout, "stdout:");
+        assert_eq!(result.stderr, "stderr:");
+        assert_eq!(
+            result.combined_output.as_deref(),
+            Some("stdo…2 tokens truncated…err:")
+        );
+        assert!(result.truncated);
     }
 
     #[test]
@@ -1000,7 +1189,7 @@ mod tests {
             finalizer: None,
             sandbox_evidence: Mutex::new(None),
             handle: Arc::clone(&resident_handle),
-            state: Mutex::new(super::SessionOutput::default()),
+            state: Mutex::new(super::SessionOutput::new(1_024)),
             poll_lock: Mutex::new(()),
             _guard: Mutex::new(None),
             changed: Condvar::new(),

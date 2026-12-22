@@ -373,6 +373,7 @@ mod tests {
             profile: crate::ProcessExecutionProfile::OfflineCargoTest,
             stdout: String::new(),
             stderr: String::new(),
+            combined_output: None,
             truncated: false,
             diagnostic: None,
             cleanup_confirmed: true,

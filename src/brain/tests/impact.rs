@@ -477,6 +477,7 @@ fn process_result(outcome: ProcessOutcome, succeeded: bool) -> ProcessResult {
             "running 1 test\ntest api_smoke ... FAILED\n".to_owned()
         },
         stderr: String::new(),
+        combined_output: None,
         truncated: false,
         diagnostic: None,
         cleanup_confirmed: true,

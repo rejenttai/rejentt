@@ -150,6 +150,7 @@ pub(crate) fn action_from_call(
                         "workdir",
                         "timeout_ms",
                         "yield_time_ms",
+                        "max_output_tokens",
                         "tty",
                     ],
                     &["cmd"],
@@ -163,6 +164,7 @@ pub(crate) fn action_from_call(
                         "workdir",
                         "timeout_ms",
                         "yield_time_ms",
+                        "max_output_tokens",
                         "tty",
                     ],
                     &["executable", "argv"],
@@ -211,7 +213,18 @@ pub(crate) fn action_from_call(
                         ))
                 })
                 .transpose()?
-                .unwrap_or(1_000);
+                .unwrap_or(10_000);
+            let max_output_tokens = arguments
+                .get("max_output_tokens")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .ok_or(ModelError::InvalidArguments(
+                            "max_output_tokens must be a non-negative integer",
+                        ))
+                })
+                .transpose()?;
             let request = if command_form {
                 let shell = arguments
                     .get("shell")
@@ -252,6 +265,7 @@ pub(crate) fn action_from_call(
             .map_err(ModelError::InvalidArguments)?
             .with_timeout_ms(timeout_ms)
             .with_yield_time_ms(yield_time_ms)
+            .with_max_output_tokens(max_output_tokens)
             .with_tty(tty);
             Ok(WorkspaceAction::ExecCommand { request })
         }
@@ -290,16 +304,15 @@ pub(crate) fn action_from_call(
                         ))
                 })
                 .transpose()?
-                .unwrap_or(1_000);
+                .unwrap_or(250);
             let max_output_tokens = arguments
                 .get("max_output_tokens")
                 .map(|value| {
                     value
                         .as_u64()
                         .and_then(|value| usize::try_from(value).ok())
-                        .filter(|value| *value > 0)
                         .ok_or(ModelError::InvalidArguments(
-                            "max_output_tokens must be a positive integer",
+                            "max_output_tokens must be a non-negative integer",
                         ))
                 })
                 .transpose()?;

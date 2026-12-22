@@ -68,6 +68,7 @@ fn process_result(
         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
         stdout: stdout.to_owned(),
         stderr: stderr.to_owned(),
+        combined_output: None,
         truncated: false,
         diagnostic: None,
         cleanup_confirmed: true,

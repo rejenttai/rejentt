@@ -89,6 +89,11 @@ pub struct ProcessResult {
     pub profile: ProcessExecutionProfile,
     pub stdout: String,
     pub stderr: String,
+    /// Ordered, bounded output captured from a resumable process session. This is the
+    /// model-facing Codex-shaped stream; the separate stream fields remain available to
+    /// trusted Rejentt callers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combined_output: Option<String>,
     pub truncated: bool,
     pub diagnostic: Option<String>,
     /// Whether this profile's cleanup boundary is verified. For Full Access this covers only
@@ -142,6 +147,7 @@ impl ProcessResult {
             profile: ProcessExecutionProfile::OfflineCargoTest,
             stdout: String::new(),
             stderr: String::new(),
+            combined_output: None,
             truncated: false,
             diagnostic: None,
             cleanup_confirmed: true,
@@ -189,6 +195,7 @@ impl ProcessResult {
         result.session_id = Some(session_id);
         result.stdout = stdout;
         result.stderr = stderr;
+        result.combined_output = None;
         result.output_bytes = result.stdout.len().saturating_add(result.stderr.len());
         result.output_limit = output_limit;
         result.elapsed_ms = elapsed_ms;

@@ -599,6 +599,50 @@ mod full_access_exec_command_contract_tests {
     }
 
     #[test]
+    fn exec_and_stdin_defaults_match_codex_yield_and_output_budget_contracts() {
+        let exec = action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x"}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse default exec request");
+        let WorkspaceAction::ExecCommand { request } = exec else {
+            panic!("expected exec_command action");
+        };
+        assert_eq!(request.yield_time_ms(), 10_000);
+        assert_eq!(request.max_output_tokens(), None);
+
+        let custom = action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x", "yield_time_ms":500, "max_output_tokens":0}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse explicit output budget");
+        let WorkspaceAction::ExecCommand { request } = custom else {
+            panic!("expected exec_command action");
+        };
+        assert_eq!(request.yield_time_ms(), 500);
+        assert_eq!(request.max_output_tokens(), Some(0));
+
+        let stdin = action_from_call(
+            "write_stdin",
+            &json!({"session_id":1, "chars":""}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse default stdin poll");
+        let WorkspaceAction::WriteStdin {
+            yield_time_ms,
+            max_output_tokens,
+            ..
+        } = stdin
+        else {
+            panic!("expected write_stdin action");
+        };
+        assert_eq!(yield_time_ms, 250);
+        assert_eq!(max_output_tokens, None);
+    }
+
+    #[test]
     fn exec_command_rejects_non_integer_timeout_ms() {
         for timeout_ms in [json!(-1), json!(1.5), json!("250"), json!(null)] {
             assert!(action_from_call(

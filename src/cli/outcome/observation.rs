@@ -124,11 +124,15 @@ fn write_process_observation(
             result.diagnostic
         )?;
     }
-    writeln!(
-        output,
-        "stdout: {:?}\nstderr: {:?}",
-        result.stdout, result.stderr
-    )
+    if let Some(combined_output) = result.combined_output.as_ref() {
+        writeln!(output, "output: {combined_output:?}")
+    } else {
+        writeln!(
+            output,
+            "stdout: {:?}\nstderr: {:?}",
+            result.stdout, result.stderr
+        )
+    }
 }
 
 pub(in crate::cli) fn write_observation(
@@ -360,6 +364,7 @@ mod tests {
                         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                         stdout: String::new(),
                         stderr: String::new(),
+                        combined_output: None,
                         truncated: false,
                         diagnostic: Some("test filter executed no tests".to_owned()),
                         cleanup_confirmed: true,
@@ -514,6 +519,28 @@ mod tests {
             write_observation(&mut output, 3, &observation).unwrap();
             assert_eq!(String::from_utf8(output).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn yielded_process_output_is_rendered_in_codex_stream_order() {
+        let mut result = ProcessResult::empty(ProcessOutcome::Running);
+        result.profile = crate::ProcessExecutionProfile::SandboxedExecCommandV1;
+        result.stdout = "stdout".to_owned();
+        result.stderr = "stderr".to_owned();
+        result.combined_output = Some("stderrstdout".to_owned());
+
+        let mut output = Vec::new();
+        write_observation(
+            &mut output,
+            1,
+            &WorkspaceObservation::ProcessFinished { result },
+        )
+        .expect("render yielded process output");
+
+        let rendered = String::from_utf8(output).expect("observation is UTF-8");
+        assert!(rendered.ends_with("output: \"stderrstdout\"\n"));
+        assert!(!rendered.contains("stdout: \""));
+        assert!(!rendered.contains("stderr: \""));
     }
 
     #[test]

@@ -41,6 +41,7 @@ fn process_failure_correction_reflection_receives_the_typed_bounded_result() {
             profile: crate::ProcessExecutionProfile::OfflineCargoTest,
             stdout: "running 1 test\n".to_owned(),
             stderr: "test focused_test ... FAILED\n".to_owned(),
+            combined_output: None,
             truncated: false,
             diagnostic: None,
             cleanup_confirmed: true,
