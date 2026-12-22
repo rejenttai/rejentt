@@ -202,6 +202,10 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires native MXC; full Windows qualification runs this exact fixture"
+)]
 fn task_execution_uses_the_host_selected_native_sandbox() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
@@ -358,13 +362,15 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
 
     let mut approval_requested = false;
     let mut exec_command_selected = false;
+    let mut observed_phases = Vec::new();
     let completed = loop {
         let message = next_message(&line_receiver, &mut child);
-        if message["method"] == "turn/event"
-            && message["params"]["event"]["phase"]["type"] == "action_selected"
-            && message["params"]["event"]["phase"]["operation"] == "exec_command"
-        {
-            exec_command_selected = true;
+        if message["method"] == "turn/event" {
+            let phase = message["params"]["event"]["phase"].clone();
+            if phase["type"] == "action_selected" && phase["operation"] == "exec_command" {
+                exec_command_selected = true;
+            }
+            observed_phases.push(phase);
         }
         match message["method"].as_str() {
             Some("approval/requested") => {
@@ -387,7 +393,10 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
             _ => {}
         }
     };
-    assert!(exec_command_selected, "the process command reached Runtime");
+    assert!(
+        exec_command_selected,
+        "the process command reached Runtime; observed phases={observed_phases:?}; completed={completed}"
+    );
     assert!(approval_requested, "untrusted approval must reach the host");
     assert_eq!(
         completed["params"]["result"]["status"], "completed",
