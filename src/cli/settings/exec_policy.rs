@@ -238,14 +238,20 @@ fn same_native_path(left: &Path, right: &Path) -> bool {
 }
 
 fn project_rule_directories(root: &Path, workspace: &Path) -> io::Result<Vec<PathBuf>> {
-    let relative = workspace.strip_prefix(root).map_err(|_| {
+    // `trusted_project_root` compares canonical paths. Resolve the workspace
+    // again here before deriving relative rule directories so aliases such as
+    // macOS `/var` -> `/private/var` cannot make the trusted root appear to be
+    // outside the workspace.
+    let workspace = fs::canonicalize(workspace)?;
+    let root = fs::canonicalize(root)?;
+    let relative = workspace.strip_prefix(&root).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "trusted project root is outside the task workspace",
         )
     })?;
     let mut directories = vec![root.join(".codex").join(RULES_DIRECTORY)];
-    let mut current = root.to_path_buf();
+    let mut current = root;
     for component in relative.components() {
         current.push(component);
         directories.push(current.join(".codex").join(RULES_DIRECTORY));
@@ -451,6 +457,32 @@ mod tests {
         );
 
         let policy = load_exec_policy_rules_for_workspace(&config, Some(&workspace)).unwrap();
+        let result = policy.check_with_options(
+            &["trusted-project-tool".to_owned()],
+            &|_| rejentt_execpolicy::Decision::Prompt,
+            &rejentt_execpolicy::MatchOptions::default(),
+        );
+        assert_eq!(result.decision, rejentt_execpolicy::Decision::Allow);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_workspace_alias_keeps_trusted_project_rules_within_scope() {
+        use std::os::unix::fs::symlink;
+
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let workspace = root.path().join("workspace");
+        let alias = root.path().join("workspace-alias");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        symlink(&workspace, &alias).unwrap();
+        write_private_config(&config, &project_trust_entry(&workspace, "trusted"));
+        write_project_rule(
+            &workspace,
+            "prefix_rule(pattern = [\"trusted-project-tool\"], decision = \"allow\")\n",
+        );
+
+        let policy = load_exec_policy_rules_for_workspace(&config, Some(&alias)).unwrap();
         let result = policy.check_with_options(
             &["trusted-project-tool".to_owned()],
             &|_| rejentt_execpolicy::Decision::Prompt,
