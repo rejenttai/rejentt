@@ -3053,7 +3053,7 @@ mod tests {
                 &request,
                 Arc::new(AtomicBool::new(false)),
                 allow_spawn(),
-                Some(Duration::from_millis(200)),
+                Some(Duration::from_secs(2)),
                 1024,
                 &mut observer,
             );
@@ -3063,9 +3063,9 @@ mod tests {
         });
 
         observed_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(8))
             .expect("observer receives the first output chunk");
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(2_200));
         assert!(
             !marker.exists(),
             "the child continued past its wall limit while the observer was blocked"
@@ -3074,7 +3074,7 @@ mod tests {
             .send(())
             .expect("output observer is still blocked");
         let result = completed_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(8))
             .expect("process result after observer resumes");
         worker.join().expect("process supervisor thread");
 

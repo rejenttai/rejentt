@@ -58,6 +58,23 @@ name = "option-ext"
 version = "=0.2.0"
 allow = ["MPL-2.0"]
 
+# Codex-compatible command rule parser dependencies; licenses are allowlisted
+# only for the exact packages and versions locked by this change.
+[[licenses.exceptions]]
+name = "Inflector"
+version = "=0.11.4"
+allow = ["BSD-2-Clause"]
+
+[[licenses.exceptions]]
+name = "clipboard-win"
+version = "=5.5.0"
+allow = ["BSL-1.0"]
+
+[[licenses.exceptions]]
+name = "error-code"
+version = "=3.4.0"
+allow = ["BSL-1.0"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
