@@ -24,6 +24,12 @@ The main source areas are `codex-rs/sandboxing`,
 platform policy files, and `codex-rs/core/src/unified_exec` for process and
 session contracts.
 
+The requested OpenCode comparison uses the pinned [model request preparation](https://github.com/anomalyco/opencode/blob/42a9d6469963350eb9ffc5994b06d4e76bff5e26/packages/core/src/session/model-request.ts), [shell permission scanner](https://github.com/anomalyco/opencode/blob/42a9d6469963350eb9ffc5994b06d4e76bff5e26/packages/core/src/shell/permissions.ts), [permission policy](https://github.com/anomalyco/opencode/blob/42a9d6469963350eb9ffc5994b06d4e76bff5e26/packages/core/src/permission/policy.ts), and [shell tool](https://github.com/anomalyco/opencode/blob/42a9d6469963350eb9ffc5994b06d4e76bff5e26/packages/core/src/tool/plugin/shell.ts).
+Those paths prepare model requests, scan commands and file targets, and apply
+application-level permission rules. They do not define the native OS sandbox
+backend targeted here, so they are recorded as an adjacent authorization and
+request-contract comparison rather than an implementation source.
+
 | Source area | Rejentt integration | Dependency and license duty |
 | --- | --- | --- |
 | Linux Bubblewrap selection and launcher | Existing `rejentt-sandbox` resolver, filesystem/network policy, descriptor-pinned workspace and cwd, and bundled helper launch | Pinned Bubblewrap source is bundled with its required LGPL source and notices. Helper digest validation is part of packaging and launch. |

@@ -230,13 +230,21 @@ impl ProcessSessionRegistry {
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
 
-        let stdin_write_queued = input.filter(|input| !input.is_empty()).map(|input| {
-            process
-                .handle
-                .writer_sender()
-                .try_send(input.to_vec())
-                .is_ok()
-        });
+        let (stdin_write_queued, stdin_write_rejection) =
+            match input.filter(|input| !input.is_empty()) {
+                Some(input) => match process.handle.writer_sender().try_send(input.to_vec()) {
+                    Ok(()) => (Some(true), None),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => (
+                        Some(false),
+                        Some("stdin input was not queued because the transport is backpressured; poll the session and retry"),
+                    ),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => (
+                        Some(false),
+                        Some("stdin input was not queued because the process stdin writer is closed"),
+                    ),
+                },
+                None => (None, None),
+            };
         if close_stdin {
             process.handle.close_stdin();
         }
@@ -284,11 +292,10 @@ impl ProcessSessionRegistry {
                 let mut result =
                     process.snapshot(&state, collected, output_delivery.observer_panicked());
                 result.stdin_write_queued = stdin_write_queued;
-                if stdin_write_queued == Some(false) {
-                    let backpressure = "stdin input was not queued because the process transport is backpressured or closed; retry after polling the session";
+                if let Some(rejection) = stdin_write_rejection {
                     result.diagnostic = Some(match result.diagnostic.take() {
-                        Some(previous) => format!("{previous}; {backpressure}"),
-                        None => backpressure.to_owned(),
+                        Some(previous) => format!("{previous}; {rejection}"),
+                        None => rejection.to_owned(),
                     });
                 }
                 drop(state);
@@ -1179,10 +1186,9 @@ mod tests {
             assert_eq!(result.outcome, ProcessOutcome::Running);
             assert_eq!(result.stdin_write_queued, Some(false));
             assert_eq!(result.session_id, Some(process_id));
-            assert!(result
-                .diagnostic
-                .as_deref()
-                .is_some_and(|diagnostic| diagnostic.contains("input was not queued")));
+            assert!(result.diagnostic.as_deref().is_some_and(
+                |diagnostic| diagnostic.contains("backpressured; poll the session and retry")
+            ));
         }
 
         assert!(registry.terminate(process_id, owner, ProcessOutcome::Cancelled));

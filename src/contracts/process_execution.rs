@@ -84,7 +84,7 @@ pub struct ProcessResult {
     pub session_id: Option<i32>,
     /// For `write_stdin`, whether the input was accepted by the process-session transport queue.
     /// `None` means this result did not carry an input write. This does not claim the child
-    /// consumed the bytes; a false value means the caller may retry after draining the session.
+    /// consumed the bytes; inspect the diagnostic before retrying a false result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_write_queued: Option<bool>,
     pub outcome: ProcessOutcome,
