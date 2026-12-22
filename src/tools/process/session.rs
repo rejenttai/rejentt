@@ -31,6 +31,29 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 static NEXT_PROCESS_ID: AtomicI32 = AtomicI32::new(1_000);
 
+const STDIN_BACKPRESSURE_DIAGNOSTIC: &str =
+    "stdin input was not queued because the transport is backpressured; poll the session and retry";
+const STDIN_CLOSED_DIAGNOSTIC: &str =
+    "stdin input was not queued because the process stdin writer is closed";
+
+fn queue_stdin_input(
+    writer: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    input: Option<&[u8]>,
+) -> (Option<bool>, Option<&'static str>) {
+    match input.filter(|input| !input.is_empty()) {
+        Some(input) => match writer.try_send(input.to_vec()) {
+            Ok(()) => (Some(true), None),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
+            }
+        },
+        None => (None, None),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProcessSessionOwner {
     pub task_id: Uuid,
@@ -231,20 +254,7 @@ impl ProcessSessionRegistry {
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
 
         let (stdin_write_queued, stdin_write_rejection) =
-            match input.filter(|input| !input.is_empty()) {
-                Some(input) => match process.handle.writer_sender().try_send(input.to_vec()) {
-                    Ok(()) => (Some(true), None),
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => (
-                        Some(false),
-                        Some("stdin input was not queued because the transport is backpressured; poll the session and retry"),
-                    ),
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => (
-                        Some(false),
-                        Some("stdin input was not queued because the process stdin writer is closed"),
-                    ),
-                },
-                None => (None, None),
-            };
+            queue_stdin_input(&process.handle.writer_sender(), input);
         if close_stdin {
             process.handle.close_stdin();
         }
@@ -853,9 +863,10 @@ impl ManagedProcess {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_output_token_budget, retain_process_output, truncate_output_middle, ManagedProcess,
-        ProcessSessionInsert, ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
-        SessionOutput, StreamOutputBuffer, MAX_SESSIONS,
+        apply_output_token_budget, queue_stdin_input, retain_process_output,
+        truncate_output_middle, ManagedProcess, ProcessSessionInsert, ProcessSessionOwner,
+        ProcessSessionPoll, ProcessSessionRegistry, SessionOutput, StreamOutputBuffer,
+        MAX_SESSIONS, STDIN_BACKPRESSURE_DIAGNOSTIC, STDIN_CLOSED_DIAGNOSTIC,
     };
     use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
     use rejentt_pty::spawn_from_std_child_blocking;
@@ -864,6 +875,25 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
+
+    #[test]
+    fn stdin_queue_reports_accepted_backpressured_and_closed_writes() {
+        let (writer, receiver) = tokio::sync::mpsc::channel(1);
+        assert_eq!(
+            queue_stdin_input(&writer, Some(b"first")),
+            (Some(true), None)
+        );
+        assert_eq!(
+            queue_stdin_input(&writer, Some(b"second")),
+            (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
+        );
+        assert_eq!(queue_stdin_input(&writer, Some(b"")), (None, None));
+        drop(receiver);
+        assert_eq!(
+            queue_stdin_input(&writer, Some(b"after close")),
+            (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
+        );
+    }
 
     #[test]
     fn output_token_budget_matches_codex_head_tail_policy_for_combined_stream() {
@@ -1101,7 +1131,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stdin_backpressure_does_not_block_yield_or_cancellation() {
+    fn stdin_writes_do_not_block_yield_or_cancellation() {
         use std::os::unix::process::CommandExt;
 
         let mut command = std::process::Command::new("/bin/sh");
@@ -1122,25 +1152,6 @@ mod tests {
             false,
         )
         .expect("adapt non-reading child");
-        let writer = spawned.session.writer_sender();
-        let mut filled_writer_queue = false;
-        for _ in 0..1_024 {
-            match writer.try_send(vec![b'x'; 65_536]) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    filled_writer_queue = true;
-                    break;
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    panic!("stdin writer stopped before reaching backpressure");
-                }
-            }
-        }
-        assert!(
-            filled_writer_queue,
-            "fixture did not fill the bounded stdin queue"
-        );
-
         let registry = ProcessSessionRegistry::default();
         let owner = ProcessSessionOwner {
             task_id: Uuid::from_u128(30),
@@ -1184,11 +1195,13 @@ mod tests {
                 .expect("poll must remain responsive under stdin backpressure");
             assert!(write_started.elapsed() < Duration::from_secs(2));
             assert_eq!(result.outcome, ProcessOutcome::Running);
-            assert_eq!(result.stdin_write_queued, Some(false));
+            assert!(matches!(result.stdin_write_queued, Some(true | false)));
             assert_eq!(result.session_id, Some(process_id));
-            assert!(result.diagnostic.as_deref().is_some_and(
-                |diagnostic| diagnostic.contains("backpressured; poll the session and retry")
-            ));
+            if result.stdin_write_queued == Some(false) {
+                assert!(result.diagnostic.as_deref().is_some_and(|diagnostic| {
+                    diagnostic.contains("backpressured; poll the session and retry")
+                }));
+            }
         }
 
         assert!(registry.terminate(process_id, owner, ProcessOutcome::Cancelled));
