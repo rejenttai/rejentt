@@ -315,18 +315,35 @@ impl ProcessSessionRegistry {
                 &mut state.pending,
                 StreamOutputBuffer::new(process.output_limit),
             );
-            if !pending.deliver_to(|stream, bytes| {
+            // The per-session poll lock still serializes observer delivery, but
+            // the collector and lifetime watchdog must not wait for a frontend
+            // callback before draining pipes or requesting native termination.
+            drop(state);
+            let delivered = pending.deliver_to(|stream, bytes| {
                 matches!(
                     output_delivery.deliver(stream, bytes),
                     Ok(ControlFlow::Continue(()))
                 )
-            }) {
-                state.forced_outcome = Some(ProcessOutcome::Cancelled);
-                process.handle.request_terminate();
-            }
+            });
             collected.push_buffer(pending);
+            if !delivered {
+                process.request_termination(ProcessOutcome::Cancelled);
+            }
 
+            let state = process
+                .state
+                .lock()
+                .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
             let completed = state.streams_closed == 2 && process.handle.has_exited();
+            // A completed process may have produced more output while the
+            // observer was blocked. Drain that final bounded buffer before
+            // removing the session; a live session can keep it for its next poll.
+            if completed
+                && (state.pending.retained_bytes() != 0 || state.pending.omitted_bytes != 0)
+            {
+                drop(state);
+                continue;
+            }
             if completed || Instant::now() >= deadline {
                 let mut result =
                     process.snapshot(&state, collected, output_delivery.observer_panicked());
@@ -1428,6 +1445,163 @@ mod tests {
             resident_handle.has_exited(),
             "resident test child was terminated"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_observer_cannot_block_timeout_or_lose_terminal_output() {
+        use std::ops::ControlFlow;
+        use std::os::unix::process::CommandExt;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        for (command, timeout, expected) in [
+            (
+                "printf first; IFS= read -r next; printf tail; IFS= read -r next",
+                Some(Duration::from_secs(2)),
+                ProcessOutcome::TimedOut,
+            ),
+            (
+                "printf first; IFS= read -r next; printf tail; IFS= read -r next",
+                None,
+                ProcessOutcome::Cancelled,
+            ),
+            (
+                "printf first; IFS= read -r next; printf tail",
+                None,
+                ProcessOutcome::Exited(0),
+            ),
+        ] {
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn observer fixture");
+            let process_group = -(child.id() as i32);
+            let spawned = spawn_from_std_child_blocking(
+                child,
+                // SAFETY: signal only the process group created for this test child.
+                Box::new(move || unsafe {
+                    libc::kill(process_group, libc::SIGKILL);
+                }),
+                false,
+            )
+            .expect("adapt observer fixture");
+            let registry = Arc::new(ProcessSessionRegistry::default());
+            let owner = ProcessSessionOwner {
+                task_id: Uuid::from_u128(210),
+                turn_id: Uuid::from_u128(211),
+                generation: 212,
+            };
+            let process_id = registry
+                .insert(
+                    spawned,
+                    ProcessSessionInsert {
+                        owner,
+                        profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                        run_id: Uuid::from_u128(213),
+                        output_limit: 1_024,
+                        timeout,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cleanup_probe: Arc::new(|| true),
+                        finalizer: None,
+                        sandbox_evidence: None,
+                        guard: None,
+                    },
+                )
+                .expect("register observer fixture");
+            let process = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&process_id)
+                .unwrap()
+                .clone();
+            let (observed_tx, observed_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let polling_registry = Arc::clone(&registry);
+            let worker = std::thread::spawn(move || {
+                let mut first = true;
+                let mut observer = |_run_id, _sequence, _stream, _bytes: &[u8]| {
+                    if first {
+                        first = false;
+                        observed_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    ControlFlow::Continue(())
+                };
+                polling_registry.poll(
+                    ProcessSessionPoll {
+                        process_id,
+                        owner,
+                        input: None,
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_secs(10)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut observer,
+                )
+            });
+            observed_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("first output reaches observer");
+            // The callback remains blocked while the controlled child emits its
+            // final bytes. The timeout case then waits for more input, while the
+            // natural completion case exits immediately.
+            process
+                .stdin_writer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .try_send(b"go\n".to_vec())
+                .expect("send fixture input");
+            if expected == ProcessOutcome::Cancelled {
+                let tail_deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < tail_deadline
+                    && !process
+                        .state
+                        .try_lock()
+                        .is_ok_and(|state| state.pending.retained_bytes() >= 4)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                process.cancellation.store(true, Ordering::SeqCst);
+            }
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut collected_while_blocked = false;
+            while Instant::now() < deadline {
+                if process.handle.has_exited()
+                    && process
+                        .state
+                        .try_lock()
+                        .is_ok_and(|state| state.streams_closed == 2)
+                {
+                    collected_while_blocked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Always release the fixture before asserting, including a regression
+            // where the old state mutex prevented collectors or the watchdog.
+            resume_tx.send(()).unwrap();
+            let result = worker
+                .join()
+                .expect("join poll")
+                .expect("collect process result");
+            assert!(
+                collected_while_blocked,
+                "child and output collectors must finish while observer is blocked"
+            );
+            assert_eq!(result.outcome, expected, "{result:?}");
+            assert_eq!(result.stdout, "firsttail", "{result:?}");
+            assert!(result.cleanup_confirmed, "{result:?}");
+        }
     }
 
     #[cfg(unix)]
