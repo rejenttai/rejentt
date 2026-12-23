@@ -601,6 +601,19 @@ jobs:
         id: host-state
         timeout-minutes: 5
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+      - name: Exercise persistent App Server through native MXC on Windows
+        timeout-minutes: 10
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server task_execution_uses_the_host_selected_native_sandbox -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Native Windows App Server fixture did not run exactly once and pass.'
+          }
       - name: Verify native MXC through the integrated x64 exec path
         timeout-minutes: 100
         env:
@@ -614,19 +627,6 @@ jobs:
           if ($testExit -ne 0) { exit $testExit }
           if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Native Windows MXC fixture did not run exactly once and pass.'
-          }
-      - name: Exercise persistent App Server through native MXC on Windows
-        timeout-minutes: 10
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-        shell: pwsh
-        run: |
-          $output = cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server task_execution_uses_the_host_selected_native_sandbox -- --ignored --exact --show-output
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Native Windows App Server fixture did not run exactly once and pass.'
           }
       - name: Verify native MXC cleanup and unchanged host state
         if: always() && steps.host-state.outcome == 'success'
