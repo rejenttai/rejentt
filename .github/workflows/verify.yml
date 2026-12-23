@@ -557,6 +557,7 @@ jobs:
             throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
           }
       - name: Build the pinned Codex Windows reference for full qualification
+        id: codex-reference
         if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 120
         shell: pwsh
@@ -631,6 +632,19 @@ jobs:
           if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Native Windows MXC fixture did not run exactly once and pass.'
           }
+      - name: Clean exact pinned Codex Windows sandbox state
+        id: codex-cleanup
+        if: always() && steps.host-state.outcome == 'success' && steps.codex-reference.outcome == 'success'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $output = & $env:REJENTT_CODEX_REFERENCE_BINARY sandbox uninstall 2>&1
+          $cleanupExit = $LASTEXITCODE
+          $output
+          if ($cleanupExit -ne 0) {
+            throw "Pinned Codex sandbox uninstall failed (exit: $cleanupExit)."
+          }
+          'Pinned Codex native sandbox state removed with the pinned `codex sandbox uninstall` command.' >> $env:GITHUB_STEP_SUMMARY
       - name: Clean exact temporary native Windows sandbox state
         id: native-cleanup
         if: always() && steps.host-state.outcome == 'success'
