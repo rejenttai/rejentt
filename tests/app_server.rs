@@ -296,20 +296,50 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
         (requests, paths)
     });
 
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rejentt-app-server"));
+    command
+        .args([
+            "--sandbox-mode",
+            "read-only",
+            "--network-policy",
+            "restricted",
+            "--approval-policy",
+            "untrusted",
+        ])
+        .current_dir(&workspace)
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config_home);
+    // Keep an isolated config while supplying the minimum native Windows
+    // process environment. SystemRoot and the standard per-user/temp paths
+    // are part of the platform execution contract, not model credentials.
+    #[cfg(windows)]
+    for name in [
+        "SystemRoot",
+        "WINDIR",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "COMSPEC",
+        "PATHEXT",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Windows resolves the Rejentt config from APPDATA rather than XDG. Keep
+        // the fixture isolated from the runner user's real profile and config.
+        let local_app_data = home.join("AppData/Local");
+        std::fs::create_dir_all(&local_app_data).unwrap();
+        command
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &config_home)
+            .env("LOCALAPPDATA", &local_app_data);
+    }
     let mut child = KillOnDrop(Some(
-        Command::new(env!("CARGO_BIN_EXE_rejentt-app-server"))
-            .args([
-                "--sandbox-mode",
-                "read-only",
-                "--network-policy",
-                "restricted",
-                "--approval-policy",
-                "untrusted",
-            ])
-            .current_dir(&workspace)
-            .env_clear()
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &config_home)
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
