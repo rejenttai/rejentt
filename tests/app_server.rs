@@ -342,7 +342,14 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
         // the fixture isolated from the runner user's real profile and config.
         let local_app_data = home.join("AppData/Local");
         std::fs::create_dir_all(&local_app_data).unwrap();
+        // MXC's launcher requires the host system drive as well as
+        // LOCALAPPDATA. env_clear() otherwise drops SystemDrive before the
+        // App Server reaches the native backend, failing before payload spawn.
+        let system_drive = std::env::var_os("SystemDrive")
+            .filter(|value| !value.is_empty())
+            .expect("the native Windows host must provide SystemDrive");
         command
+            .env("SystemDrive", system_drive)
             .env("USERPROFILE", &home)
             .env("APPDATA", &config_home)
             .env("LOCALAPPDATA", &local_app_data);
