@@ -1,7 +1,7 @@
 //! Bubblewrap selection for the Linux backend.
 //!
 //! The executable lookup and replacement checks are adapted from OpenAI Codex
-//! `codex-rs/sandboxing/src/bwrap.rs` at commit
+//! `codex-rs/sandboxing/src/bwrap.rs` and `codex-rs/linux-sandbox/src/bundled_bwrap.rs` at commit
 //! `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). This Rejentt port
 //! keeps the fixed profile, selects trusted system helpers first, and can launch the separately
 //! packaged Codex-derived helper from a sealed memfd after checking its build-time SHA-256 pin.
@@ -135,19 +135,54 @@ fn open_bundled_bubblewrap() -> io::Result<Option<(File, PathBuf)>> {
 }
 
 fn seal_bundled_bubblewrap(source: &File, path: &Path) -> io::Result<File> {
-    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
-
     let expected = expected_bubblewrap_sha256().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "bundled Bubblewrap has no build-time SHA-256 pin",
         )
     })?;
+    let mut limit = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit64 writes the process's existing limit to a valid pointer.
+    let limit = (unsafe { libc::getrlimit64(libc::RLIMIT_FSIZE, &mut limit) } == 0)
+        .then_some(limit.rlim_cur);
+    seal_bundled_bubblewrap_with_limit(source, path, expected, limit)
+}
+
+fn seal_bundled_bubblewrap_with_limit(
+    source: &File,
+    path: &Path,
+    expected: [u8; 32],
+    file_size_limit: Option<u64>,
+) -> io::Result<File> {
+    use rustix::fs::{fcntl_add_seals, memfd_create, Access, AtFlags, MemfdFlags, SealFlags, CWD};
+
     let size = source.metadata()?.len();
     if size > MAX_BUNDLED_BWRAP_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bundled Bubblewrap exceeds 8 MiB",
+        ));
+    }
+
+    let source_path = format!("/proc/self/fd/{}", source.as_raw_fd());
+    // Like pinned Codex, check effective execute permission on the exact source
+    // inode before copying it into an executable memfd.
+    rustix::fs::accessat(CWD, &source_path, Access::EXEC_OK, AtFlags::EACCESS)?;
+    let mut bounded_source = File::open(&source_path)?.take(size);
+
+    // Pinned Codex authenticates the source before reporting an insufficient
+    // file-size limit; otherwise copying it could terminate the host via SIGXFSZ.
+    if file_size_limit.is_none_or(|limit| size > limit) {
+        verify_bubblewrap_digest(&mut bounded_source, expected, path)?;
+        if bounded_source.limit() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bundled Bubblewrap exceeds the permitted file-size limit",
         ));
     }
 
@@ -158,8 +193,6 @@ fn seal_bundled_bubblewrap(source: &File, path: &Path) -> io::Result<File> {
     }
     .map_err(io::Error::from)?;
     let mut image = File::from(image_fd);
-    let source_path = format!("/proc/self/fd/{}", source.as_raw_fd());
-    let mut bounded_source = File::open(source_path)?.take(size);
     let copied = io::copy(&mut bounded_source, &mut image)?;
     if copied != size {
         return Err(io::Error::new(
@@ -204,6 +237,14 @@ fn expected_bubblewrap_sha256() -> Option<[u8; 32]> {
 
 fn verify_bubblewrap_sha256(file: &mut File, expected: [u8; 32], path: &Path) -> io::Result<()> {
     file.rewind()?;
+    verify_bubblewrap_digest(file, expected, path)
+}
+
+fn verify_bubblewrap_digest(
+    file: &mut impl Read,
+    expected: [u8; 32],
+    path: &Path,
+) -> io::Result<()> {
     let mut hasher = Sha256::new();
     let mut buffer = [0; 8192];
     loop {
@@ -542,6 +583,45 @@ mod tests {
             &workspace.join("bin/bwrap"),
             Some(read_only)
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_helper_requires_effective_execute_permission() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("rejentt-bwrap-noexec-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rejentt-bwrap");
+        let bytes = b"verified helper bytes";
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let expected = Sha256::digest(bytes).into();
+
+        let error =
+            super::seal_bundled_bubblewrap_with_limit(&file, &path, expected, Some(0)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_helper_reports_low_file_size_limit_only_after_digest_verification() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("rejentt-bwrap-fsize-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rejentt-bwrap");
+        let bytes = b"verified helper bytes";
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let expected = Sha256::digest(bytes).into();
+
+        let error =
+            super::seal_bundled_bubblewrap_with_limit(&file, &path, expected, Some(0)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        let error =
+            super::seal_bundled_bubblewrap_with_limit(&file, &path, [0; 32], Some(0)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         fs::remove_dir_all(root).unwrap();
     }
 
