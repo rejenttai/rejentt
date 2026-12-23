@@ -468,6 +468,13 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
         "untrusted approval must reach the host; completed={completed}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
         output.status
     );
+    if completed["params"]["result"]["status"] != "completed" {
+        eprintln!(
+            "Native App Server failure evidence: completed={completed}; observed phases={observed_phases:?}; observed events={observed_events:?}; provider paths={provider_paths:?}; provider request count={}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
+            requests.len(),
+            output.status
+        );
+    }
     assert_eq!(
         completed["params"]["result"]["status"], "completed",
         "the process result must return through the retained chat session: {completed}; observed phases={observed_phases:?}; observed events={observed_events:?}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",

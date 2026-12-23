@@ -11,9 +11,10 @@ use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::{protocol, wire};
@@ -101,6 +102,7 @@ enum ServerEvent {
         task_id: Uuid,
         turn_id: Uuid,
         summary: String,
+        cancellation: LocalReadCancellation,
         reply: Sender<bool>,
     },
     TurnFinished {
@@ -281,19 +283,18 @@ impl Server<'_> {
                     task_id,
                     turn_id,
                     summary,
+                    cancellation,
                     reply,
                 } => {
-                    self.pending_approvals.insert(approval_id.clone(), reply);
-                    self.write_json(json!({
-                        "method": "approval/requested",
-                        "params": {
-                            "requestId": request_id,
-                            "approvalId": approval_id,
-                            "taskId": task_id.to_string(),
-                            "turnId": turn_id.to_string(),
-                            "action": summary,
-                        }
-                    }))?;
+                    self.register_approval(
+                        request_id,
+                        approval_id,
+                        task_id,
+                        turn_id,
+                        summary,
+                        cancellation,
+                        reply,
+                    )?;
                 }
                 ServerEvent::TurnFinished {
                     request_id,
@@ -413,6 +414,7 @@ impl Server<'_> {
         let request_id = request.request_id;
         let message = request.params.message;
         let approval_events = worker_events.clone();
+        let approval_cancellation = worker_cancellation.clone();
         let worker = match thread::Builder::new()
             .name("rejentt-app-server-turn".into())
             .spawn(move || {
@@ -441,10 +443,11 @@ impl Server<'_> {
                             task_id,
                             turn_id,
                             summary,
+                            cancellation: approval_cancellation.clone(),
                             reply,
                         })
                         .map_err(|_| ())?;
-                    decision.recv().map_err(|_| ())
+                    wait_for_approval(decision, &approval_cancellation)
                 };
                 let mut deliver = |envelope: StreamEnvelope| {
                     worker_events
@@ -549,6 +552,39 @@ impl Server<'_> {
         self.write_json(json!({"request_id":request.request_id,"accepted":true}))
     }
 
+    fn register_approval(
+        &mut self,
+        request_id: u32,
+        approval_id: String,
+        task_id: Uuid,
+        turn_id: Uuid,
+        summary: String,
+        cancellation: LocalReadCancellation,
+        reply: Sender<bool>,
+    ) -> io::Result<()> {
+        if self.shutting_down
+            || cancellation.requested()
+            || self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.cancellation.requested())
+        {
+            let _ = reply.send(false);
+            return Ok(());
+        }
+        self.pending_approvals.insert(approval_id.clone(), reply);
+        self.write_json(json!({
+            "method": "approval/requested",
+            "params": {
+                "requestId": request_id,
+                "approvalId": approval_id,
+                "taskId": task_id.to_string(),
+                "turnId": turn_id.to_string(),
+                "action": summary,
+            }
+        }))
+    }
+
     fn finish_turn(
         &mut self,
         request_id: u32,
@@ -618,6 +654,91 @@ impl Server<'_> {
 
     fn write_json(&mut self, value: Value) -> io::Result<()> {
         wire::write_reply(&mut self.output, &value)
+    }
+}
+
+fn wait_for_approval(
+    decision: Receiver<bool>,
+    cancellation: &LocalReadCancellation,
+) -> Result<bool, ()> {
+    loop {
+        if cancellation.requested() {
+            return Err(());
+        }
+        match decision.recv_timeout(Duration::from_millis(25)) {
+            Ok(_) if cancellation.requested() => return Err(()),
+            Ok(approved) => return Ok(approved),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wait_for_approval, HostAccess, Server};
+    use rejentt::cli::{LocalReadCancellation, TuiApprovalMode, TuiNetworkScope, TuiSandboxScope};
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::mpsc;
+    use std::thread;
+    use uuid::Uuid;
+
+    #[test]
+    fn cancelled_approval_wait_finishes_without_a_host_reply() {
+        let cancellation = LocalReadCancellation::default();
+        let worker_cancellation = cancellation.clone();
+        let (started, ready) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (reply, decision) = mpsc::channel();
+            started.send(()).expect("signal approval wait start");
+            let result = wait_for_approval(decision, &worker_cancellation);
+            drop(reply);
+            result
+        });
+        ready.recv().expect("approval wait started");
+        thread::sleep(std::time::Duration::from_millis(40));
+        cancellation.request();
+        assert_eq!(worker.join().expect("join approval wait"), Err(()));
+    }
+
+    #[test]
+    fn late_approval_after_interrupt_is_denied_without_publication() {
+        let (events, _receiver) = mpsc::channel();
+        let mut output = Cursor::new(Vec::new());
+        let mut server = Server {
+            events,
+            output: &mut output,
+            workspace: std::env::temp_dir(),
+            access: HostAccess {
+                sandbox: TuiSandboxScope::ReadOnly,
+                network: TuiNetworkScope::Restricted,
+                approval: TuiApprovalMode::Untrusted,
+            },
+            protocol: None,
+            threads: HashMap::new(),
+            active: None,
+            pending_approvals: HashMap::new(),
+            shutting_down: false,
+        };
+        let cancellation = LocalReadCancellation::default();
+        cancellation.request();
+        let (reply, decision) = mpsc::channel();
+        server
+            .register_approval(
+                7,
+                "late-approval".into(),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2),
+                "write file".into(),
+                cancellation,
+                reply,
+            )
+            .expect("discard a late approval");
+        assert!(!decision.recv().expect("worker receives denial"));
+        assert!(server.pending_approvals.is_empty());
+        drop(server);
+        assert!(output.get_ref().is_empty());
     }
 }
 

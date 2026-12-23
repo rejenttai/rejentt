@@ -77,21 +77,22 @@ pub fn capture_workspace_protections(
     }
     let root = directory_at(root, c".")?;
     root_stamp.check_same_object(&linux_exec_stamp(&root)?)?;
-    let mut pending = vec![(root, PathBuf::new(), root_stamp)];
+    let mut pending = vec![(PathBuf::new(), root_stamp)];
     let mut scanned_directories = Vec::new();
     let mut protected = Vec::new();
     let mut protects_workspace_metadata = false;
     let mut hardlinks: HashMap<(u64, u64), (u64, Vec<LinuxExecReadOnlyPath>)> = HashMap::new();
 
-    while let Some((directory, relative_directory, directory_stamp)) = pending.pop() {
+    while let Some((relative_directory, directory_stamp)) = pending.pop() {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "workspace protection scan was cancelled",
             ));
         }
+        let directory = open_workspace_directory(&root, &relative_directory)?;
         directory_stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
-        scanned_directories.push((directory.try_clone()?, directory_stamp));
+        scanned_directories.push((relative_directory.clone(), directory_stamp));
         let scan = directory_at(&directory, c".")?;
         let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
         let mut entries = RawDir::new(&scan, &mut buffer);
@@ -164,14 +165,15 @@ pub fn capture_workspace_protections(
             if kind == FileType::Directory {
                 let child = directory_at(&source_fd, c".")?;
                 stamp.check_same_object(&linux_exec_stamp(&child)?)?;
-                pending.push((child, relative_path, stamp));
+                pending.push((relative_path, stamp));
             }
         }
         directory_stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
     }
 
-    for (directory, stamp) in &scanned_directories {
-        stamp.check_same_object(&linux_exec_stamp(directory)?)?;
+    for (relative_path, stamp) in &scanned_directories {
+        let directory = open_workspace_directory(&root, relative_path)?;
+        stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
     }
     for ((device, inode), (link_count, aliases)) in &hardlinks {
         for alias in aliases {
@@ -261,6 +263,22 @@ fn directory_at(directory: &File, path: &CStr) -> io::Result<File> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?))
+}
+
+fn open_workspace_directory(root: &File, relative_path: &Path) -> io::Result<File> {
+    let mut directory = directory_at(root, c".")?;
+    for component in relative_path.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid_workspace_entry(
+                "workspace directory path is not a normal relative path",
+            ));
+        };
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+            invalid_workspace_entry("workspace directory name contains a null byte")
+        })?;
+        directory = directory_at(&directory, &name)?;
+    }
+    Ok(directory)
 }
 
 fn pin_entry(
@@ -589,8 +607,9 @@ fn duplicate_fd_at_or_above(fd: RawFd, minimum: RawFd) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_linux_exec_command_with_path, validate_workspace_relative_path, LinuxExecCommandSpec,
-        LinuxExecFilesystemAccess, LinuxExecNetworkAccess,
+        build_linux_exec_command_with_path, capture_workspace_protections,
+        validate_workspace_relative_path, LinuxExecCommandSpec, LinuxExecFilesystemAccess,
+        LinuxExecNetworkAccess,
     };
     use std::fs::{self, File};
     use std::path::Path;
@@ -620,6 +639,62 @@ mod tests {
             .to_string()
             .contains("crosses a nested mount boundary"));
         fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_protection_scan_keeps_descriptor_use_bounded() {
+        const ROOT_ENV: &str = "REJENTT_LINUX_SCAN_LOW_NOFILE_ROOT";
+        if let Some(root) = std::env::var_os(ROOT_ENV) {
+            let root = File::open(root).expect("open low-descriptor workspace");
+            let (protected, protects_metadata) =
+                capture_workspace_protections(&root, &std::sync::atomic::AtomicBool::new(false))
+                    .expect("scan a wide workspace within a small fd budget");
+            assert!(protected.is_empty());
+            assert!(!protects_metadata);
+            return;
+        }
+
+        let temporary =
+            std::env::temp_dir().join(format!("rejentt-linux-exec-low-nofile-{}", Uuid::new_v4()));
+        fs::create_dir(&temporary).unwrap();
+        for index in 0..256 {
+            fs::create_dir(temporary.join(format!("directory-{index}"))).unwrap();
+        }
+
+        let mut command = std::process::Command::new(
+            std::env::current_exe().expect("locate the unit test binary"),
+        );
+        command
+            .arg("--exact")
+            .arg("linux_exec::tests::workspace_protection_scan_keeps_descriptor_use_bounded")
+            .arg("--nocapture")
+            .env(ROOT_ENV, &temporary);
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_cur = limit.rlim_max.min(48);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let result = command.output().expect("run low-descriptor child test");
+        let _ = fs::remove_dir_all(&temporary);
+        assert!(
+            result.status.success(),
+            "low-descriptor workspace scan failed: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]

@@ -170,7 +170,6 @@ impl ProcessSessionRegistry {
                 ));
             }
         };
-        sessions.retain(|_, process| !process.cleanup_confirmed.load(Ordering::Acquire));
         if sessions.len() >= MAX_SESSIONS {
             return Err(terminate_unregistered_process(
                 Arc::clone(&handle),
@@ -1429,5 +1428,113 @@ mod tests {
             resident_handle.has_exited(),
             "resident test child was terminated"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_session_result_is_retained_until_a_caller_collects_it() {
+        fn spawn_process(command: &str) -> rejentt_pty::SpawnedProcess {
+            let mut child = std::process::Command::new("/bin/sh");
+            child
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            spawn_from_std_child_blocking(
+                child.spawn().expect("spawn test process"),
+                Box::new(|| {}),
+                false,
+            )
+            .expect("adapt test child")
+        }
+
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(201),
+            turn_id: Uuid::from_u128(202),
+            generation: 203,
+        };
+        let process_id = registry
+            .insert(
+                spawn_process("printf retained-result"),
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(204),
+                    output_limit: 1_024,
+                    timeout: Some(Duration::from_secs(5)),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register completed process");
+
+        let process = registry
+            .sessions
+            .lock()
+            .expect("lock session registry")
+            .get(&process_id)
+            .cloned()
+            .expect("completed session remains registered");
+        let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !process.cleanup_confirmed.load(Ordering::Acquire)
+            && std::time::Instant::now() < cleanup_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            process.cleanup_confirmed.load(Ordering::Acquire),
+            "the process watcher should confirm cleanup before the first poll"
+        );
+
+        {
+            let mut sessions = registry.sessions.lock().expect("lock session registry");
+            for alias in 0..MAX_SESSIONS - 1 {
+                sessions.insert(10_000 + alias as i32, Arc::clone(&process));
+            }
+            assert_eq!(sessions.len(), MAX_SESSIONS);
+        }
+
+        let rejected = registry.insert(
+            spawn_process("exit 0"),
+            ProcessSessionInsert {
+                owner,
+                profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                run_id: Uuid::from_u128(205),
+                output_limit: 1_024,
+                timeout: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cleanup_probe: Arc::new(|| true),
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            },
+        );
+        assert!(
+            matches!(rejected, Err(error) if error.outcome == ProcessOutcome::HostExecutionUnavailable && error.cleanup_confirmed),
+            "an unread completed result still consumes its session slot: {rejected:?}"
+        );
+
+        let result = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_millis(250)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("collect the retained completed result");
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_eq!(result.stdout, "retained-result", "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
     }
 }
