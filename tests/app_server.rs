@@ -207,13 +207,16 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
     ignore = "requires native MXC; full Windows qualification runs this exact fixture"
 )]
 fn task_execution_uses_the_host_selected_native_sandbox() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
-    let config_home = root.path().join("config-home");
-    let home = root.path().join("home");
-    std::fs::create_dir(&workspace).unwrap();
+    let temporary_root = tempfile::tempdir().unwrap();
+    let root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| temporary_root.path().to_path_buf());
+    let workspace = root.join("app-server-workspace");
+    let config_home = root.join("config");
+    let home = root.join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(config_home.join("rejentt")).unwrap();
-    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         config_home.join("rejentt/config.toml"),
         "provider = \"ollama\"\nmodel = \"qwen3\"\n",
@@ -237,6 +240,12 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
             }
             match provider.accept() {
                 Ok((mut stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .expect("accepted provider streams should use blocking reads");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("bound provider fixture reads");
                     let (path, request) = read_provider_request(&mut stream).unwrap();
                     paths.push(path.clone());
                     if path == "/api/tags" {

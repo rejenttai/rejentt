@@ -760,8 +760,7 @@ try {
     Test-WfpSemanticFingerprint -Root $stateDir
     Test-WfpMxcCleanupPlanner
     if (Test-Path -LiteralPath $testRoot) {
-        Remove-Item -LiteralPath $testRoot -Recurse -Force
-        $failures.Add('Native MXC test left its isolated fixture directory behind; CI removed the residue.')
+        $failures.Add('The isolated native MXC fixture directory remains after packaged sandbox cleanup; preserving it for diagnosis and retry.')
     }
     try {
         Save-WindowsHostState -Suffix observed

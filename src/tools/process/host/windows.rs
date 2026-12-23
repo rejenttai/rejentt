@@ -2083,14 +2083,12 @@ mod tests {
         let temporary = tempfile::tempdir().expect("native Windows sandbox fixture");
         let configured_test_root =
             std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT").map(std::path::PathBuf::from);
-        if configured_test_root
-            .as_ref()
-            .is_some_and(|path| path.exists())
-        {
-            panic!("refusing to reuse native Windows sandbox fixture directory");
+        let fixture_root = configured_test_root.unwrap_or_else(|| temporary.path().to_path_buf());
+        let test_root = fixture_root.join("native-mxc");
+        if test_root.exists() {
+            panic!("refusing to reuse native Windows MXC fixture directory");
         }
-        let test_root = configured_test_root.unwrap_or_else(|| temporary.path().to_path_buf());
-        let config_home = test_root.join("config");
+        let config_home = fixture_root.join("config");
         std::fs::create_dir_all(&config_home).expect("create isolated Rejentt config root");
         let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
@@ -2935,6 +2933,32 @@ mod tests {
         }
         std::fs::remove_dir_all(&test_root).expect("remove native Windows sandbox fixture");
         cases.expect("native Windows sandbox boundaries");
+    }
+
+    #[test]
+    #[ignore = "requires cleanup of temporary native Windows sandbox state"]
+    fn clean_up_native_windows_sandbox_test_state() {
+        if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
+            panic!("native Windows sandbox cleanup requires REJENTT_REAL_SANDBOX=1");
+        }
+        let fixture_root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
+            .map(std::path::PathBuf::from)
+            .expect("authorized CI cleanup needs its isolated fixture root");
+        let rejentt_home = fixture_root.join("config").join("rejentt");
+        rejentt_sandbox::clean_up_windows_sandbox(
+            Some(&rejentt_home),
+            |message| eprintln!("native Windows sandbox cleanup: {message}"),
+            || Ok(()),
+        )
+        .expect("remove exact packaged Rejentt sandbox state");
+        if fixture_root.exists() {
+            std::fs::remove_dir_all(&fixture_root)
+                .expect("remove the isolated native Windows fixture directory");
+        }
+        assert!(
+            !fixture_root.exists(),
+            "temporary native Windows fixture directory remains after cleanup"
+        );
     }
 
     #[test]
