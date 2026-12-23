@@ -22,6 +22,73 @@ The current exact-head run and its actual job outcomes are linked from the
 generic build does not prove native confinement. Only tests that actually run
 and pass count as evidence.
 
+## Observed qualification at `f9970b0`
+
+The [ordinary Verify run](https://github.com/rejenttai/rejentt/actions/runs/51337849759)
+and [full-platform run](https://github.com/rejenttai/rejentt/actions/runs/51341443793)
+passed on `f9970b013dd2d661dc8249569907305b9ed8a61f` (2026-12-23).
+Audit, MSRV, Coverage, CodeQL and Ubuntu install rehearsal also passed.
+These are observations of that revision, not qualification of a later head.
+
+| Platform / scenario | Observed result |
+| --- | --- |
+| Ubuntu 22.04 | [Native](https://github.com/rejenttai/rejentt/actions/runs/51341443793/job/158613571328) filesystem, network, process session, App Server and installed package passed. Same-host pinned Codex matched read-only/workspace-write effects, 16 TCP/UDP IPv4/IPv6 loopback scenarios and direct-command stdin/stdout/stderr. |
+| macOS 15 | [Native](https://github.com/rejenttai/rejentt/actions/runs/51341443793/job/158613571396) Seatbelt filesystem, network, process session, App Server and installed package passed. The same matched-reference filesystem, 16 network, and direct-command I/O scenarios passed. |
+| Windows Server | [Native](https://github.com/rejenttai/rejentt/actions/runs/51341443793/job/158613571265) unelevated process session, Full Access lifecycle, native TUI pseudoconsole and portable ZIP checks passed. This is not Windows 11 MXC evidence. |
+| Windows 11 ARM64 (x64 emulation) | [Native](https://github.com/rejenttai/rejentt/actions/runs/51341443793/job/158613465701) MXC, App Server and host-state cleanup passed; the pinned comparison included UDP and yielded process stdin/stdout/stderr. The earlier failed cleanup and App Server runs remain historical failures, not passes. |
+| Lifecycle review regressions | Linux CI passed cancelled approval wait, late approval after interrupt, completed-result retention and bounded-descriptor scan. The [Codex review](https://github.com/rejenttai/rejentt/pull/1023#issuecomment-8006723471) reported no major findings at this head; this is not independent human approval. |
+
+### Local binary and startup baseline
+
+Both revisions built on the same Linux x86_64 cloud host with Rust 1.89.0,
+`cargo build --release --locked --features app-server,tui` and the four
+explicit binary targets below. The base was
+`ed4338470bea1c79133647486bababdd6172684e`; the candidate was the exact
+`f9970b0` revision above. Default release profile, unstripped bytes:
+
+| Binary | Base bytes | Candidate bytes | Change |
+| --- | ---: | ---: | ---: |
+| rejentt | 21,032,088 | 35,114,880 | +66.96% |
+| rejentt-tui | 17,636,984 | 31,969,664 | +81.26% |
+| rejentt-app-server | 625,328 | 31,086,136 | +4,871.17% |
+| rejentt-sandbox-runner | 854,744 | 849,944 | -0.56% |
+
+The base App Server was a one-shot handshake probe; the candidate implements
+persistent task execution using the existing Runtime. Its footprint is not an
+equal-feature regression comparison. CLI/TUI grew with the integrated process
+and command-policy implementation; the renderer-free Linux normal/build
+Cargo graph grew from 145 to 324 distinct formatted package entries. The
+pinned Starlark parser and its dependencies account for part of that increase.
+No parser or policy component was removed simply to improve this statistic.
+
+Warm-cache startup was measured with alternating revisions, five warm-ups
+and 50 subprocess invocations per revision; peak RSS was measured with
+10 per-revision invocations using `wait4` from a small native launcher:
+
+| Operation | Base median / p95 (ms) | Candidate median / p95 (ms) | Median peak RSS (KiB) base → candidate |
+| --- | ---: | ---: | ---: |
+| CLI `--version` | 0.843 / 1.141 | 1.073 / 1.388 | 2,806 → 5,620 |
+| App Server initialize and EOF | 0.713 / 0.838 | 1.163 / 1.345 | 1,348 → 6,708 |
+
+This measures short startup/handshake only, not resident interactive or
+sandboxed execution overhead. The cloud host did not have libcap development
+files; these local binary builds did not qualify the separate bundled
+Bubblewrap helper. The complete installed-package tests are the hosted runs
+above. Core-01 bundled-helper compatibility, equivalent process-launch and
+steady-state resource measurements, and final combined package footprint
+still require evidence. No host security setting was changed.
+
+Source provenance checks at this revision found the upstream Bubblewrap
+COPYING and seven retained C/header build inputs byte-identical to the pinned
+upstream tree; the Windows vendored Apache license and pinned Microsoft MXC
+MIT license also match their upstream sources. The portable bundle checks
+exercise source/notice inclusion, but these checks are not legal clearance or
+proof of a reproducible standalone helper source build. The isolated OpenTUI
+example's new `opentui-sys` 0.9.18 exception is separate from the native
+sandbox license requirements and remains a license-policy reconciliation item;
+passing the audit under that exception does not resolve it. Do not weaken
+coverage or broaden the exception to claim acceptance.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,
