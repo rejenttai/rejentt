@@ -49,6 +49,7 @@ FILES = {
     "notices/bubblewrap/COPYING": MIB,
     "notices/bubblewrap/UPSTREAM.md": 16 * 1024,
     "notices/bubblewrap/Cargo.toml": 16 * 1024,
+    "notices/bubblewrap/Cargo.lock": 16 * 1024,
     "notices/bubblewrap/build.rs": 16 * 1024,
     "notices/bubblewrap/src/main.rs": 16 * 1024,
     "notices/bubblewrap/vendor/bubblewrap/bubblewrap.c": MIB,

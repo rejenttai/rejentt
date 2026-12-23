@@ -41,6 +41,7 @@ FILES = {
     "notices/bubblewrap/COPYING": b"fixture",
     "notices/bubblewrap/UPSTREAM.md": b"fixture",
     "notices/bubblewrap/Cargo.toml": b"fixture",
+    "notices/bubblewrap/Cargo.lock": b"fixture",
     "notices/bubblewrap/build.rs": b"fixture",
     "notices/bubblewrap/src/main.rs": b"fixture",
     "notices/bubblewrap/vendor/bubblewrap/bubblewrap.c": b"fixture",
@@ -120,6 +121,7 @@ class LocalLinuxBundleTest(unittest.TestCase):
         for mode, options, expected in (
             ("missing", {"missing": "bin/rejentt-tui"}, "required bundle members are missing"),
             ("missing notice", {"missing": "NOTICE"}, "required bundle members are missing"),
+            ("missing helper lock", {"missing": "notices/bubblewrap/Cargo.lock"}, "required bundle members are missing"),
             ("duplicate", {"extra": tarfile.TarInfo("VERSION")}, "duplicate bundle member"),
             ("unknown", {"extra": tarfile.TarInfo("other.txt")}, "unexpected bundle member"),
         ):

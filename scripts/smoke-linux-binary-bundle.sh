@@ -6,7 +6,7 @@ if [[ "$(uname -s)" != Linux || $# != 1 ]]; then
   printf 'Usage on Linux: bash %s <directory of trusted built CLI/TUI/helper binaries>\n' "$0" >&2
   exit 2
 fi
-for tool in git python3 gzip tar chmod sha256sum; do
+for tool in git cargo python3 gzip tar chmod sha256sum; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'Missing build host tool: %s\n' "$tool" >&2
     exit 1
@@ -73,6 +73,9 @@ for source in bubblewrap.c bind-mount.c bind-mount.h network.c network.h utils.c
   source_git show "$revision:crates/rejentt-bwrap/vendor/bubblewrap/$source" \
     > "$bundle/notices/bubblewrap/vendor/bubblewrap/$source"
 done
+source_git show "$revision:Cargo.lock" > "$work/workspace.Cargo.lock"
+"$python3_path" "$checkout/scripts/prepare-bubblewrap-source.py" \
+  "$work/workspace.Cargo.lock" "$bundle/notices/bubblewrap"
 printf '%s\n' "$bwrap_digest" > "$bundle/BWRAP_SHA256"
 env -i HOME="$work/home" PATH="$work/runtime-path" \
   "$bin/rejentt" --version </dev/null > "$bundle/VERSION"
@@ -82,7 +85,8 @@ chmod 0755 "$bundle/bin/rejentt" "$bundle/bin/rejentt-tui" \
 chmod 0644 "$bundle/LICENSE" "$bundle/NOTICE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/BWRAP_SHA256" \
   "$bundle/notices/models-dev/LICENSE" "$bundle/notices/models-dev/metadata.json" \
   "$bundle/notices/crossterm/LICENSE" "$bundle/notices/bubblewrap/UPSTREAM.md" \
-  "$bundle/notices/bubblewrap/Cargo.toml" "$bundle/notices/bubblewrap/build.rs" \
+  "$bundle/notices/bubblewrap/Cargo.toml" "$bundle/notices/bubblewrap/Cargo.lock" \
+  "$bundle/notices/bubblewrap/build.rs" \
   "$bundle/notices/bubblewrap/src/main.rs" "$bundle/notices/bubblewrap/COPYING" \
   "$bundle/notices/bubblewrap/vendor/bubblewrap/"*.c \
   "$bundle/notices/bubblewrap/vendor/bubblewrap/"*.h
@@ -117,7 +121,8 @@ else
 fi
 for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt-bwrap LICENSE NOTICE \
   BWRAP_SHA256 notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE \
-  notices/bubblewrap/UPSTREAM.md notices/bubblewrap/Cargo.toml notices/bubblewrap/build.rs \
+  notices/bubblewrap/UPSTREAM.md notices/bubblewrap/Cargo.toml notices/bubblewrap/Cargo.lock \
+  notices/bubblewrap/build.rs \
   notices/bubblewrap/src/main.rs notices/bubblewrap/COPYING \
   notices/bubblewrap/vendor/bubblewrap/bubblewrap.c notices/bubblewrap/vendor/bubblewrap/bind-mount.c \
   notices/bubblewrap/vendor/bubblewrap/bind-mount.h notices/bubblewrap/vendor/bubblewrap/network.c \
@@ -130,6 +135,16 @@ test -x "$extracted/bin/rejentt-sandbox-runner"
 test -x "$extracted/bin/rejentt-bwrap"
 "$extracted/bin/rejentt-bwrap" --version > "$work/extracted-bwrap-version"
 cmp "$work/bwrap-version" "$work/extracted-bwrap-version"
+# Prove the shipped source is independently buildable, outside the source
+# checkout and with its own lock. Do not claim byte-identical rebuilds.
+(
+  cd "$work"
+  cargo build --release --offline --locked --target-dir "$work/rebuilt-bwrap" \
+    --manifest-path "$extracted/notices/bubblewrap/Cargo.toml"
+)
+"$work/rebuilt-bwrap/release/rejentt-bwrap" --version > "$work/rebuilt-bwrap-version"
+cmp "$work/bwrap-version" "$work/rebuilt-bwrap-version"
+printf '%s\n' 'Standalone locked Bubblewrap source rebuild and version verified'
 check_bundle_target "$extracted/bin"
 if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
   mkdir "$work/quickstart-home" "$work/quickstart-workspace"

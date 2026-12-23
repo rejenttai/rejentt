@@ -12,6 +12,7 @@ on:
       - crates/rejentt-sandbox/src/bubblewrap_runtime.rs
       - scripts/install-local-linux.sh
       - scripts/smoke-linux-binary-bundle.sh
+      - scripts/prepare-bubblewrap-source.py
       - scripts/smoke-installed-prefix.py
       - scripts/verify-local-linux-bundle.py
       - src/cli/task_history.rs

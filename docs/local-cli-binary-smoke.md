@@ -9,8 +9,13 @@ Rust/Cargo, Python 3, and standard Linux tools including gzip, GNU tar,
 chmod, and sha256sum. The bundle retains the project's Apache-2.0 license, the
 Codex attribution in `NOTICE`, and the
 MIT notices for the embedded models.dev catalog and Crossterm, along with
-recorded provenance for the catalog. This is not an installer, a signed artifact, or proof the
-binaries run on another Linux distribution.
+recorded provenance for the catalog. The Bubblewrap helper source is distributed with its standalone workspace
+version and dependency lock pruned from the committed product lock. The smoke
+rebuilds it offline from the extracted source and verifies its version; this
+is not a claim of byte-identical rebuilds. The build host requires libcap
+headers and pkg-config, not the installed user's environment. This is not an
+installer, a signed artifact, or proof the binaries run on another Linux
+distribution.
 
 From a trusted Rejentt checkout, run this block as a unit. Set
 `CARGO_NET_OFFLINE=true` before running it if the locked dependencies are
@@ -32,11 +37,15 @@ already cached.
   bash scripts/build-source-archive.sh "$revision" > "$work/source.tar.gz"
   env -u TAR_OPTIONS -u GZIP tar -xzf "$work/source.tar.gz" -C "$work"
   cd "$work/rejentt-$revision"
-  cargo build --release --locked --features tui --target-dir "$work/build" \
-    --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner
+  cargo build --release --locked -p rejentt-bwrap --bin rejentt-bwrap \
+    --target-dir "$work/build"
+  bwrap_digest="$(sha256sum "$work/build/release/rejentt-bwrap" | cut -d' ' -f1)"
+  REJENTT_BWRAP_SHA256="$bwrap_digest" \
+    cargo build --release --locked --features tui --target-dir "$work/build" \
+      --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner
 
-  GITHUB_SHA="$revision" bash "$checkout/scripts/smoke-linux-binary-bundle.sh" \
-    "$work/build/release"
+  REJENTT_BWRAP_SHA256="$bwrap_digest" GITHUB_SHA="$revision" \
+    bash "$checkout/scripts/smoke-linux-binary-bundle.sh" "$work/build/release"
 )
 ```
 
@@ -53,7 +62,7 @@ header are normalized. This does not demonstrate reproducible binary builds.
 
 The build and the packaging helper report separate temporary directories and
 retain them for inspection. The [helper](../scripts/smoke-linux-binary-bundle.sh)
-can also take three already-built trusted binaries in a single directory.
+can also take four already-built trusted binaries in a single directory.
 Use binaries built from that checkout; the recorded checkout is not a proof
 of binary origin. Bundled license and catalog notices come from that
 commit, not from uncommitted worktree edits. It first checks
