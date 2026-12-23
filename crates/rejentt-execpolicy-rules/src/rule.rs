@@ -226,6 +226,41 @@ pub fn normalize_network_rule_host(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
+// Adapted from Codex network-proxy/src/domain_matcher.rs (validated_pattern,
+// normalize_host). Saved execpolicy selectors are already exact hosts;
+// the parser intentionally handles ports and IPv6 brackets before this step.
+// Validate the compiled selector, not the original rule text. This is not
+// the destination matcher and grants no network authority.
+pub(crate) fn validate_network_proxy_host(pattern: &str) -> Result<()> {
+    let raw = pattern.trim();
+    if raw.contains(['{', '}', '\\', '/'])
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains(['*', '?'])
+    {
+        return Err(Error::InvalidRule(format!(
+            "unsupported network proxy domain pattern syntax: {pattern}"
+        )));
+    }
+    if raw.contains(['[', ']']) {
+        return Err(Error::InvalidRule(format!(
+            "unsupported brackets in compiled network proxy domain pattern: {pattern}"
+        )));
+    }
+    // Like the upstream proxy matcher, strip a port only for a single
+    // colon. Unbracketed IPv6 must retain all its colons.
+    let host = if raw.bytes().filter(|byte| *byte == b':').count() == 1 {
+        raw.split(':').next().unwrap_or_default()
+    } else {
+        raw
+    };
+    if host.trim_end_matches('.').is_empty() {
+        return Err(Error::InvalidRule(
+            "network proxy domain pattern is empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub trait Rule: Any + Debug + Send + Sync {
     fn program(&self) -> &str;
 

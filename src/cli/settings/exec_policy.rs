@@ -36,6 +36,9 @@ pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
     }
     let policy = parser.build();
     if !policy.network_rules().is_empty() {
+        policy
+            .validate_compiled_network_domains()
+            .map_err(io::Error::other)?;
         return Err(io::Error::other(
             "network rules in command policy files are not supported by the current network authorization contract",
         ));
@@ -404,6 +407,21 @@ mod tests {
         );
         let error = load_exec_policy_rules_for_workspace(&config, None).unwrap_err();
         assert!(error.to_string().contains("network authorization contract"));
+    }
+
+    #[test]
+    fn malformed_network_selectors_fail_before_unavailable_network_contract() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        write_rule(
+            &config,
+            "network.rules",
+            r#"network_rule(host = "bad{host", protocol = "https", decision = "deny")"#,
+        );
+        let error = load_exec_policy_rules_for_workspace(&config, None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported network proxy domain pattern syntax"));
     }
 
     #[cfg(unix)]

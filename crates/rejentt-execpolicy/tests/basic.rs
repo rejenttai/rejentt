@@ -110,6 +110,55 @@ network_rule(host = "prompt-only.example.com", protocol = "https", decision = "p
 }
 
 #[test]
+fn compiled_network_domains_validate_effective_proxy_selectors() -> Result<()> {
+    let mut parser = PolicyParser::new();
+    parser.parse(
+        "network.rules",
+        r#"
+network_rule(host = "EXAMPLE.COM.:443", protocol = "https", decision = "allow")
+network_rule(host = "[::1]:80", protocol = "http", decision = "deny")
+network_rule(host = "fe80::1%25eth0", protocol = "socks5_tcp", decision = "deny")
+network_rule(host = "bad{host", protocol = "https", decision = "allow")
+network_rule(host = "bad{host", protocol = "https", decision = "prompt")
+    "#,
+    )?;
+    let policy = parser.build();
+    assert!(policy.validate_compiled_network_domains().is_err());
+
+    let mut parser = PolicyParser::new();
+    parser.parse(
+        "network.rules",
+        r#"
+network_rule(host = "EXAMPLE.COM.:443", protocol = "https", decision = "allow")
+network_rule(host = "[::1]:80", protocol = "http", decision = "deny")
+network_rule(host = "fe80::1%25eth0", protocol = "socks5_tcp", decision = "deny")
+    "#,
+    )?;
+    assert!(parser.build().validate_compiled_network_domains().is_ok());
+    Ok(())
+}
+
+#[test]
+fn compiled_network_domains_reject_malformed_proxy_selectors() -> Result<()> {
+    for host in ["bad{host", "bad}host", "bad[host", ":443"] {
+        for decision in ["allow", "deny"] {
+            let mut parser = PolicyParser::new();
+            parser.parse(
+                "network.rules",
+                &format!(
+                    r#"network_rule(host = "{host}", protocol = "https", decision = "{decision}")"#
+                ),
+            )?;
+            assert!(
+                parser.build().validate_compiled_network_domains().is_err(),
+                "{decision} selector {host} must not compile for proxy"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn network_rule_rejects_wildcard_hosts() {
     let mut parser = PolicyParser::new();
     let err = parser
