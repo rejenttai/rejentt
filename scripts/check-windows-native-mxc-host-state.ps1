@@ -853,9 +853,19 @@ try {
                 $name = if ($_.DisplayName) { $_.DisplayName } else { '(unnamed)' }
                 "$($_.Category)/$($_.Owner)/$name"
             } | Sort-Object -Unique)
+            $registrationDetails = @(
+                (@($addedIdentities) + @($removedIdentities)) | Where-Object {
+                    $_.Category -in @('providers', 'sublayers', 'providerContexts')
+                } | Select-Object -First 12 | ForEach-Object {
+                    $key = ConvertTo-WfpGuidText $_.Key
+                    $providerKey = ConvertTo-WfpGuidText $_.ProviderKey
+                    $subLayerKey = ConvertTo-WfpGuidText $_.SubLayerKey
+                    "$($_.Category)/$($_.Owner)/$($_.DisplayName)/key=$key/provider=$providerKey/sublayer=$subLayerKey"
+                }
+            )
             $cleanupPlan = Get-WfpMxcCleanupPlan -AddedIdentities $addedIdentities -ObservedIdentities $observedIdentities -BaselineIdentities $beforeIdentities -RemovedIdentities $removedIdentities
             if ($cleanupPlan.Unsafe.Count) {
-                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); added registration labels: $($registrationLabels -join ', '); exact MXC cleanup refused: $($cleanupPlan.Unsafe -join ', '))")
+                $failures.Add("WFP state could not be safely restored after native MXC verification (object count $beforeCount/$observedCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($observedWfpPolicy.Trim().Substring(0,12)); changed categories: $($categoryChanges -join ', '); sanitized ownership buckets: $($identityChanges -join ', '); added registration labels: $($registrationLabels -join ', '); registration GUID details: $($registrationDetails -join ', '); exact MXC cleanup refused: $($cleanupPlan.Unsafe -join ', '))")
             } else {
                 try {
                     Remove-WfpRegistrations -ProviderKeys $cleanupPlan.ProviderKeys -SubLayerKeys $cleanupPlan.SubLayerKeys -ProviderContextKeys $cleanupPlan.ProviderContextKeys -FilterKeys $cleanupPlan.FilterKeys

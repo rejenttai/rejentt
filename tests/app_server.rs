@@ -470,7 +470,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
     );
     assert_eq!(
         completed["params"]["result"]["status"], "completed",
-        "the process result must return through the retained chat session: {completed}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
+        "the process result must return through the retained chat session: {completed}; observed phases={observed_phases:?}; observed events={observed_events:?}; provider paths={provider_paths:?}; advertised tools per request={advertised_tools_by_request:?}; app-server exit={:?}; stderr={stderr}",
         output.status
     );
     assert!(output.status.success());
