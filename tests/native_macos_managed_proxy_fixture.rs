@@ -510,8 +510,11 @@ fn check_reference_listener(listener: &TcpListener, connected: bool) -> Result {
     if connected {
         listener.accept()?;
     }
-    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
-    Ok(())
+    match listener.accept() {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err("unexpected extra connection at reference listener".into()),
+    }
 }
 
 #[test]
@@ -519,9 +522,21 @@ fn macos_reference_listener_effect_matches_outcome() -> Result {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     check_reference_listener(&listener, false)?;
+    assert!(check_reference_listener(&listener, true).is_err());
     let client = connect(listener.local_addr()?)?;
     check_reference_listener(&listener, true)?;
     drop(client);
+    let client = connect(listener.local_addr()?)?;
+    assert!(check_reference_listener(&listener, false).is_err());
+    drop(client);
+    check_reference_listener(&listener, false)?;
+    let clients = [
+        connect(listener.local_addr()?)?,
+        connect(listener.local_addr()?)?,
+    ];
+    assert!(check_reference_listener(&listener, true).is_err());
+    drop(clients);
+    check_reference_listener(&listener, false)?;
     Ok(())
 }
 
@@ -607,17 +622,22 @@ fn reference_same_port_mode(
     let output = fs::read_to_string(log_path)?;
     println!("Pinned Codex native mode={mode}:\n{output}");
     result?;
-    assert!(
-        output.contains("test result: ok. 1 passed; 0 failed; 0 ignored"),
-        "pinned test did not execute exactly once"
-    );
+    if output
+        .matches("test result: ok. 1 passed; 0 failed; 0 ignored")
+        .count()
+        != 2
+    {
+        return Err("pinned parent and nested child did not each execute exactly once".into());
+    }
     for (index, name) in ["HTTP_PORT", "SOCKS_PORT"].iter().enumerate() {
         let prefix = format!("{REFERENCE_MARKER} {name} canonical=connected alternate=");
         let records: Vec<_> = output
             .lines()
             .filter_map(|line| line.strip_prefix(&prefix))
             .collect();
-        assert_eq!(records.len(), 1, "missing or duplicated reference marker");
+        if records.len() != 1 {
+            return Err("missing or duplicated reference marker".into());
+        }
         let connected = match records[0] {
             "connected" => true,
             "denied" => false,
