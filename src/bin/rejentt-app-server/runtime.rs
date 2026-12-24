@@ -19,6 +19,9 @@ use uuid::Uuid;
 
 use super::{protocol, wire};
 
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+mod network_approval_qualification;
+
 #[derive(Clone, Copy)]
 struct HostAccess {
     sandbox: TuiSandboxScope,
@@ -107,6 +110,8 @@ struct ActiveTurn {
     route: SessionModelRoute,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    network_approval_context: Option<network_approval_qualification::TurnContext>,
 }
 
 enum ServerEvent {
@@ -133,6 +138,26 @@ struct ApprovalRequest {
     summary: String,
     cancellation: LocalReadCancellation,
     reply: Sender<bool>,
+}
+
+// Preserve the existing WorkspaceAction channel and map. The separate typed
+// request can occupy it only in the explicit, binary-unit-test qualification.
+enum PendingApproval {
+    Workspace(Sender<bool>),
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    Network(network_approval_qualification::Pending),
+}
+
+impl PendingApproval {
+    fn deny(self) {
+        match self {
+            Self::Workspace(reply) => {
+                let _ = reply.send(false);
+            }
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            Self::Network(pending) => pending.deny(),
+        }
+    }
 }
 
 struct TurnFailure {
@@ -313,7 +338,7 @@ struct Server<'output> {
     protocol: Option<FrontendProtocol>,
     threads: HashMap<Uuid, HostedThread>,
     active: Option<ActiveTurn>,
-    pending_approvals: HashMap<String, Sender<bool>>,
+    pending_approvals: HashMap<String, PendingApproval>,
     shutting_down: bool,
 }
 
@@ -408,6 +433,8 @@ impl Server<'_> {
             "turn/start" => self.start_turn(bytes),
             "turn/interrupt" => self.interrupt_turn(bytes),
             "approval/respond" => self.respond_to_approval(bytes),
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            "network_approval/respond" => self.respond_to_network_approval(bytes),
             "thread/backgroundTerminals/list" => self.list_background(bytes),
             "thread/backgroundTerminals/terminate" => self.terminate_background(bytes),
             "thread/backgroundTerminals/clean" => self.clean_background(bytes),
@@ -613,6 +640,8 @@ impl Server<'_> {
             route: active_route,
             cancellation,
             worker,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            network_approval_context: None,
         });
         self.write_json(json!({
             "request_id": request_id,
@@ -650,8 +679,17 @@ impl Server<'_> {
         if request.method != "approval/respond" {
             return self.write_error(Some(request.request_id), "invalid_request");
         }
-        let Some(reply) = self.pending_approvals.remove(&request.params.approval_id) else {
+        // A WorkspaceAction reply must never consume a typed network request.
+        if !matches!(
+            self.pending_approvals.get(&request.params.approval_id),
+            Some(PendingApproval::Workspace(_))
+        ) {
             return self.write_error(Some(request.request_id), "approval_not_found");
+        }
+        let Some(PendingApproval::Workspace(reply)) =
+            self.pending_approvals.remove(&request.params.approval_id)
+        else {
+            unreachable!("workspace approval checked above");
         };
         if reply.send(request.params.approved).is_err() {
             return self.write_error(Some(request.request_id), "approval_expired");
@@ -679,7 +717,8 @@ impl Server<'_> {
             let _ = reply.send(false);
             return Ok(());
         }
-        self.pending_approvals.insert(approval_id.clone(), reply);
+        self.pending_approvals
+            .insert(approval_id.clone(), PendingApproval::Workspace(reply));
         self.write_json(json!({
             "method": "approval/requested",
             "params": {
@@ -709,6 +748,8 @@ impl Server<'_> {
             ));
         }
         let active = self.active.take().expect("active turn checked above");
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        self.discard_network_approvals();
         let _ = active.worker.join();
         let route = active.route;
         let settlements = chat.0.take_background_settlements();
@@ -909,8 +950,8 @@ impl Server<'_> {
     }
 
     fn deny_pending_approvals(&mut self) {
-        for (_, reply) in self.pending_approvals.drain() {
-            let _ = reply.send(false);
+        for (_, pending) in self.pending_approvals.drain() {
+            pending.deny();
         }
     }
 
