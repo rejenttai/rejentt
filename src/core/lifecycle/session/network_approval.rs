@@ -1177,6 +1177,152 @@ print("MANAGED_ATTEMPT_DENIAL_OK")
         );
         assert!(!session.process_sessions.has_unsettled());
     }
+    // Separate from the deterministic native denial test. This exact opt-in
+    // qualification requires direct public GitHub source access on the native
+    // runner. No static allow, alternate host, resolver/dial substitution, TLS
+    // bypass, or successful skip on unavailable egress.
+    #[test]
+    #[ignore = "strict actual native Linux positive owner approval to pinned public source; unavailable egress must fail"]
+    fn real_linux_managed_tasksession_approved_pinned_public_source_is_one_shot() {
+        let (session, authority, _policy, workspace, _owner) = fixture();
+        let mut registration = session
+            .register_qualified_network_approval(&authority)
+            .unwrap();
+        let session_id = authority.session_id;
+        let task_id = authority.task_id;
+        let turn_id = authority.turn_id;
+        let generation = authority.generation;
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let reviewer = std::thread::spawn(move || {
+            let mut requests = std::collections::HashSet::new();
+            let mut run_id = None;
+            let mut attempts = 0;
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while Instant::now() < deadline && !worker_done.load(Ordering::SeqCst) {
+                match registration.requests.try_recv() {
+                    Ok(prompt) => {
+                        let view = prompt.view();
+                        let identity = view.identity;
+                        assert_eq!(identity.session_id, session_id);
+                        assert_eq!(
+                            (identity.current_task, identity.current_turn),
+                            (task_id, turn_id)
+                        );
+                        assert_eq!(
+                            (identity.origin_task, identity.origin_turn),
+                            (task_id, turn_id)
+                        );
+                        assert_eq!(view.host, "raw.githubusercontent.com");
+                        assert_eq!(view.protocol, NetworkApprovalProtocol::HttpsConnect);
+                        assert_eq!(view.port, 443);
+                        assert!(requests.insert(identity.request_id), "duplicate request ID");
+                        assert_eq!(
+                            view.execution_id,
+                            format!("{task_id}:{turn_id}:{generation}:{}", identity.run_id)
+                        );
+                        assert_eq!(*run_id.get_or_insert(identity.run_id), identity.run_id);
+                        assert!(attempts < 3, "unexpected additional network approval");
+                        // Only the second exact CONNECT is authorized; no
+                        // persisted grant, wider domain access or replay.
+                        respond(prompt, attempts == 1).unwrap();
+                        attempts += 1;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            (attempts, run_id)
+        });
+
+        // Pinned Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962,
+        // codex-rs/network-proxy/src/reasons.rs, Git blob
+        // 67f570f128144c3963331d635202e81a812523c2. Verify the actual
+        // public bytes, never print them or send workspace/user/provider data.
+        // Native full-platform qualification uses Ubuntu system trust roots.
+        let payload = r#"
+import hashlib,http.client,os,socket,ssl,urllib.parse
+
+HOST="raw.githubusercontent.com"
+PATH="/openai/codex/68d847b07bcc38a7ca8cbf623f74bb0abefcf962/codex-rs/network-proxy/src/reasons.rs"
+EXPECTED_SIZE=595
+EXPECTED_SHA256="b0d802dac728ae99ac87f9f98b27a69473d1ad6b2599be4638c73a7ba5c1931a"
+proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+assert proxy.scheme=="http" and proxy.hostname=="127.0.0.1" and proxy.port is not None
+assert proxy.username is None and proxy.password is None
+
+def first_header(stream):
+    data=bytearray()
+    while not data.endswith(b"\r\n\r\n"):
+        assert len(data)<8192, "oversized CONNECT response"
+        part=stream.recv(1)
+        assert part, "missing CONNECT response"
+        data.extend(part)
+    return data.split(b"\r\n",1)[0].split()[1]
+
+def fetch_once(approved):
+    with socket.create_connection((proxy.hostname,proxy.port),timeout=5) as stream:
+        stream.sendall(f"CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\n\r\n".encode("ascii"))
+        status=first_header(stream)
+        if not approved:
+            assert status==b"403", f"unapproved CONNECT unexpectedly returned {status!r}"
+            return
+        assert status==b"200", f"approved CONNECT failed: {status!r}"
+        # Explicit stock trust roots and hostname verification. Do not consume
+        # caller proxy settings, client credentials, or SSL key-log settings.
+        tls_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls_context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+        assert tls_context.check_hostname and tls_context.verify_mode==ssl.CERT_REQUIRED
+        with tls_context.wrap_socket(stream,server_hostname=HOST) as tls:
+            tls.sendall(f"GET {PATH} HTTP/1.1\r\nHost: {HOST}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".encode("ascii"))
+            response=http.client.HTTPResponse(tls)
+            response.begin()
+            assert response.status==200, f"pinned source GET returned {response.status}; no redirect/fallback"
+            content=response.read(EXPECTED_SIZE+1)
+            assert len(content)==EXPECTED_SIZE, "pinned source size mismatch"
+            assert hashlib.sha256(content).hexdigest()==EXPECTED_SHA256, "pinned source digest mismatch"
+            response.close()
+
+fetch_once(False)
+fetch_once(True)
+fetch_once(False)
+print("MANAGED_PINNED_SOURCE_ONE_SHOT_OK")
+"#;
+        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+            "/usr/bin/python3".into(),
+            vec!["-c".into(), format!("exec({payload:?})")],
+            Some(workspace.path().display().to_string()),
+        )
+        .unwrap()
+        .with_timeout_ms(Some(25_000))
+        .with_yield_time_ms(30_000);
+        session
+            .authorize_qualified_exec_command_once(
+                task_id,
+                turn_id,
+                request.clone(),
+                Duration::from_secs(40),
+                &authority,
+            )
+            .unwrap();
+        let result = session.run_exec_command(task_id, turn_id, &request);
+        done.store(true, Ordering::SeqCst);
+        let (attempts, reviewed_run) = reviewer.join().unwrap();
+        let result = result.unwrap();
+        assert_eq!(
+            result.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "{result:?}"
+        );
+        assert!(result.stdout.contains("MANAGED_PINNED_SOURCE_ONE_SHOT_OK"));
+        assert_eq!(
+            attempts, 3,
+            "denial, approval and denial must be separate exact host reviews"
+        );
+        assert_eq!(reviewed_run, Some(result.run_id));
+        assert!(result.cleanup_confirmed && !result.recovery_hold);
+        assert!(!session.process_sessions.has_unsettled());
+    }
+
     #[tokio::test]
     async fn qualified_attempt_approval_retained_origin_requires_exact_current_host_turn() {
         let (mut session, first, initial_policy, _workspace, owner) = fixture();
