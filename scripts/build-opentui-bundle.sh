@@ -21,6 +21,12 @@ esac
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$1"
 profile="$2"
+# Only explicit combined Linux debug qualification may exercise the controlled
+# linked evaluator. Never select this feature for a distributed binary.
+if [[ "${REJENTT_QUALIFY_LINKED_APPROVAL:-0}" == 1 && ( "$platform" != linux-x64 || "$profile" != debug ) ]]; then
+  echo 'Linked approval qualification requires a Linux debug bundle.' >&2
+  exit 2
+fi
 if [[ -e "$out" || -L "$out" ]]; then
   echo 'Choose a new output directory.' >&2
   exit 2
@@ -63,6 +69,12 @@ if [[ "$profile" == debug ]]; then
   cargo test --locked --manifest-path "$manifest" --features runtime-host
   if [[ "${REJENTT_CLIPPY_OPENTUI:-0}" == 1 ]]; then
     cargo clippy --locked --manifest-path "$manifest" --all-targets --features runtime-host -- -D warnings
+  fi
+  if [[ "${REJENTT_QUALIFY_LINKED_APPROVAL:-0}" == 1 ]]; then
+    # Reuse the same verified native stage, but isolate all linked fixture
+    # artifacts from the ordinary target used to package the executable.
+    CARGO_TARGET_DIR="$stage/linked-approval-target" \
+      bash "$root/scripts/verify-linked-opentui-approval.sh"
   fi
 fi
 if [[ -z "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then

@@ -59,6 +59,8 @@ def main():
                      "--features", "runtime-host")
     if not no_video_packages <= shell or any(removed_graph(n) or stock_native(n) for n in shell):
         raise SystemExit("The TUI companion must use only the local no-video OpenTUI graph, without Ratatui")
+    if "rejentt-network-proxy" in shell:
+        raise SystemExit("The ordinary native renderer must not link the explicit qualification proxy graph")
     if (os.name == "nt") != ("crossterm" in shell):
         raise SystemExit("Only the Windows companion may link the Crossterm keyboard decoder")
     print("CLI is renderer-free; companion uses local no-video OpenTUI and only Windows uses the input decoder.")

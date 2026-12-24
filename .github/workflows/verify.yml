@@ -432,8 +432,13 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 45
         shell: bash
+        env:
+          REJENTT_QUALIFY_LINKED_APPROVAL: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
         run: |
           set -euo pipefail
+          if [[ "$REJENTT_QUALIFY_LINKED_APPROVAL" == 1 ]]; then
+            rustup toolchain install 1.94.1 --profile minimal
+          fi
           cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
           export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
           export REJENTT_CLIPPY_OPENTUI=1
