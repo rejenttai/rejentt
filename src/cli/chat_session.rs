@@ -35,8 +35,21 @@ pub struct ChatSessionList {
     pub skipped: usize,
 }
 
+/// Metadata for a live host-owned process. No command or input is exposed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChatBackgroundProcess {
+    pub process_id: i32,
+    pub origin_task_id: Uuid,
+    pub origin_turn_id: Uuid,
+    pub profile: crate::ProcessExecutionProfile,
+    pub exited: bool,
+    pub cleanup_confirmed: bool,
+    pub interaction_allowed: bool,
+}
+
 pub struct ChatSession {
     session: TaskSession,
+    background_settlements: Vec<crate::ProcessResult>,
     path: PathBuf,
     // One writer for the entire open/resume lifetime; never share a live chat
     // across independent host processes.
@@ -113,6 +126,116 @@ impl ChatSession {
 
     pub fn session(&self) -> &TaskSession {
         &self.session
+    }
+
+    /// Only the trusted retained host can list native process handles bound
+    /// to this live chat. No authority or handle is restored from disk.
+    pub fn background_processes(&self) -> io::Result<Vec<ChatBackgroundProcess>> {
+        self.session
+            .retained_background_entries()
+            .map_err(io::Error::other)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| ChatBackgroundProcess {
+                        process_id: entry.process_id,
+                        origin_task_id: entry.owner.task_id,
+                        origin_turn_id: entry.owner.turn_id,
+                        profile: entry.profile,
+                        exited: entry.exited,
+                        cleanup_confirmed: entry.cleanup_confirmed,
+                        interaction_allowed: entry.interaction_allowed,
+                    })
+                    .collect()
+            })
+    }
+
+    /// True only for unconfirmed cleanup or historical recovery, not for
+    /// an authorized live background process still under the selected policy.
+    pub fn background_cleanup_pending(&self) -> bool {
+        self.session.retained_process_cleanup_pending()
+    }
+
+    /// Explicit host close under the existing runtime cleanup contract.
+    /// The trusted local caller receives actual bounded terminal evidence.
+    pub fn close_background_processes(
+        &mut self,
+        process_id: Option<i32>,
+    ) -> io::Result<Vec<crate::ProcessResult>> {
+        if process_id.is_some_and(|id| id <= 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid background process ID",
+            ));
+        }
+        if self.session.list_tasks().iter().any(|task| {
+            task.turns()
+                .iter()
+                .any(|turn| turn.state() == TurnState::Running)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "background controls require a quiescent retained host",
+            ));
+        }
+        self.session
+            .close_retained_background(process_id)
+            .map_err(io::Error::other)
+    }
+
+    /// Retained host only: collect actual results from implicit transition
+    /// cleanup. Never send old command output to a changed model connection.
+    pub fn take_background_settlements(&mut self) -> Vec<crate::ProcessResult> {
+        std::mem::take(&mut self.background_settlements)
+    }
+
+    pub(super) fn prepare_background_policy(
+        &mut self,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        allow: bool,
+    ) -> io::Result<()> {
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before starting another task",
+            ));
+        }
+        self.background_settlements = self
+            .session
+            .prepare_retained_background_access(policy, allow)
+            .map_err(io::Error::other)?;
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_background_for_transition(&mut self) -> io::Result<()> {
+        // A retained host must collect any previous transition's real terminal
+        // results first. Do not overwrite or silently discard evidence.
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before another transition",
+            ));
+        }
+        self.background_settlements = self
+            .session
+            .close_retained_background(None)
+            .map_err(io::Error::other)?;
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        // At an idle preflight failure the history is already quiescent.
+        // Commit verified cleanup before clearing its durable marker.
+        if !self.background_settlements.is_empty()
+            && !self.session.list_tasks().iter().any(|task| {
+                task.turns()
+                    .iter()
+                    .any(|turn| turn.state() == TurnState::Running)
+            })
+        {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Save quiescent lifecycle state atomically. The private file is
@@ -324,6 +447,7 @@ impl ChatSession {
         }
         let chat = Self {
             session,
+            background_settlements: Vec::new(),
             path,
             _lock: lock,
         };
@@ -344,6 +468,7 @@ impl ChatSession {
         }
         Ok(Self {
             session,
+            background_settlements: Vec::new(),
             path,
             _lock: lock,
         })

@@ -275,6 +275,7 @@ where
             route,
             plan_mode,
             report_process_settlement,
+            allow_background,
             cancelled,
             report,
             on_admission,
@@ -292,24 +293,41 @@ where
         let source = model_source
             .as_mut()
             .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
-        chat.verify_connection(source)?;
-        // Existing frontend protocol is not yet opted into session-background
-        // lifetime. Drain incompatible live handles before admitting a task.
-        let closed = chat
-            .session_mut()
-            .prepare_retained_background_access(execution_policy, false)
-            .map_err(io::Error::other)?;
-        if closed
-            .iter()
-            .any(|result| !result.cleanup_confirmed || result.recovery_hold)
-        {
-            return Err(io::Error::other(super::super::ChatProcessCleanupPending));
+        if let Err(cause) = chat.verify_connection(source) {
+            chat.close_background_for_transition()?;
+            return Err(cause);
         }
-        let model_goal = if plan_mode {
-            format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.\n\nUser request:\n{goal}")
+        chat.prepare_background_policy(execution_policy, allow_background && !plan_mode)?;
+        let mut model_goal = if plan_mode {
+            format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.
+
+User request:
+{goal}")
         } else {
             goal.clone()
         };
+        // Reference command_sessions_state: expose only actual current-session
+        // IDs/status, not old raw output or original approval grants.
+        let background = chat.background_processes()?;
+        if !background.is_empty() {
+            let mut state = String::from("Live session process state (host-owned IDs; use write_stdin to poll or request input):
+");
+            for process in background.into_iter().take(64) {
+                use std::fmt::Write as _;
+                let status = if process.exited {
+                    "Exited; result awaiting collection"
+                } else {
+                    "Running"
+                };
+                writeln!(&mut state, "{}: {status}", process.process_id)
+                    .map_err(io::Error::other)?;
+            }
+            model_goal = format!(
+                "{state}
+User request:
+{model_goal}"
+            );
+        }
         let context = super::super::chat_context::prepare(chat.session(), route, &model_goal)?;
         pending_chat_context = Some(super::PendingChatContext {
             context,

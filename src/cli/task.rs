@@ -147,6 +147,7 @@ pub(super) struct RetainedChat<'a> {
     pub(super) route: &'a crate::frontend::session_model::SessionModelRoute,
     pub(super) plan_mode: bool,
     pub(super) report_process_settlement: bool,
+    pub(super) allow_background: bool,
     pub(super) cancelled: &'a dyn Fn() -> bool,
     pub(super) report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
     pub(super) on_admission: &'a OnChatAdmission<'a>,

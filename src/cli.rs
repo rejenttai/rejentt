@@ -6,8 +6,8 @@ mod chat_context;
 pub use self::chat_context::ChatContextReport;
 mod chat_session;
 pub use self::chat_session::{
-    ChatConnectionRefused, ChatProcessCleanupPending, ChatSession, ChatSessionList,
-    ChatSessionSummary,
+    ChatBackgroundProcess, ChatConnectionRefused, ChatProcessCleanupPending, ChatSession,
+    ChatSessionList, ChatSessionSummary,
 };
 mod checkpoint_files;
 mod config;

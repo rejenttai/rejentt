@@ -1162,21 +1162,34 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
         .task_workspace_root(first_task.id())
         .is_ok_and(|root| std::ptr::eq(root, workspace.0.as_ref()))
     {
+        chat.close_background_for_transition()?;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "chat workspace capture does not match",
         ));
     }
-    let reasoning = reasoning.value_for(route)?;
-    check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)?;
+    let reasoning = match reasoning.value_for(route) {
+        Ok(reasoning) => reasoning,
+        Err(cause) => {
+            chat.close_background_for_transition()?;
+            return Err(cause);
+        }
+    };
+    if let Err(cause) =
+        check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)
+    {
+        chat.close_background_for_transition()?;
+        return Err(cause);
+    }
     let approval = match (access.effective_approval(), approval) {
         (TuiApprovalMode::Never, _) => None,
         (TuiApprovalMode::OnRequest, approval) => approval,
         (mode, None) if mode.needs_approval_channel() => {
+            chat.close_background_for_transition()?;
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the selected approval policy requires approval-channel support",
-            ))
+            ));
         }
         (_, approval) => approval,
     };
@@ -1211,7 +1224,13 @@ fn run_chat_session_message_events_internal<'approval>(
     reasoning: Option<bool>,
     plan_mode: bool,
 ) -> io::Result<ChatMessageTurn> {
-    let profile_source = prepare_session_route_source(route, allow_catalog)?;
+    let profile_source = match prepare_session_route_source(route, allow_catalog) {
+        Ok(source) => source,
+        Err(cause) => {
+            chat.close_background_for_transition()?;
+            return Err(cause);
+        }
+    };
     let frontend_answers = stream_answers && profile_source.is_none();
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
@@ -1258,6 +1277,9 @@ fn run_chat_session_message_events_internal<'approval>(
             route,
             plan_mode,
             report_process_settlement: stream_answers,
+            // Only the native host implements explicit close, mode and
+            // connection transition controls. Legacy AppServer stays opt-out.
+            allow_background: stream_answers && access.mode == TuiWorkMode::Build,
             cancelled: &|| cancellation.requested(),
             report: &context_report,
             on_admission: &|admitted, source| {
@@ -1289,6 +1311,13 @@ fn run_chat_session_message_events_internal<'approval>(
     let turn = match complete_frontend_result(execution, answer.into_inner()) {
         Ok(turn) => turn,
         Err(cause) => {
+            let background_cleanup = if admitted.get() {
+                chat.close_background_for_transition()
+            } else {
+                Ok(())
+            };
+            // Even if cleanup evidence is uncertain, finish recording the
+            // actual admitted task failure and keep the durable marker.
             if let Err(recovery) = chat.finalize_failed_submission(previous_count, first_submission)
             {
                 return Err(io::Error::new(
@@ -1296,6 +1325,7 @@ fn run_chat_session_message_events_internal<'approval>(
                     format!("{cause}; chat recovery failed: {}", recovery.kind()),
                 ));
             }
+            background_cleanup?;
             return Err(cause);
         }
     };
