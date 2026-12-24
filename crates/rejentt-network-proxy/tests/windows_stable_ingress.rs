@@ -248,6 +248,91 @@ async fn restricted_tokens_select_stable_routes_and_cleanup() -> anyhow::Result<
     Ok(())
 }
 
+// Exercise the same native SID attribution path without a local-binding grant.
+// This test uses the current user's restricted child token; the offline account
+// and native firewall boundary must be qualified separately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_only_restricted_token_uses_exact_scoped_ingress_and_revokes() -> anyhow::Result<()>
+{
+    const ENVIRONMENT_ID: &str = "client-only-environment";
+    let (origin_port, origin_task) = start_http_origin().await?;
+    let (decider, requests) = recording_decider();
+    let proxy = build_proxy_with_binding(
+        requested_addrs()?,
+        "127.0.0.1",
+        /*enable_socks5*/ true,
+        Some(decider),
+        /*allow_local_binding*/ false,
+    )
+    .await?;
+    let handle = proxy.run().await?;
+    let prepared = proxy.prepare_for_optional_environment(HashMap::new(), Some(ENVIRONMENT_ID))?;
+    let sid = proxy
+        .network_proxy_restricting_sid(Some(ENVIRONMENT_ID))
+        .context("client-only scope requires a registered route SID")?;
+    let addrs = local_addrs(&proxy)?;
+    assert!(addrs.0.ip().is_loopback() && addrs.1.ip().is_loopback());
+    let mut expected_ports = vec![addrs.0.port(), addrs.1.port()];
+    expected_ports.sort_unstable();
+    expected_ports.dedup();
+    assert_eq!(expected_ports.len(), 2);
+    assert_eq!(
+        prepared.sandbox_context.portable.loopback_ports,
+        expected_ports
+    );
+    assert!(!prepared.sandbox_context.portable.allow_local_binding);
+    assert_eq!(
+        prepared.env.get("HTTP_PROXY"),
+        Some(&format!("http://{}", addrs.0))
+    );
+    assert_eq!(
+        prepared.env.get("ALL_PROXY"),
+        Some(&format!("socks5h://{}", addrs.1))
+    );
+
+    run_restricted_child(
+        &sid,
+        addrs,
+        origin_port,
+        Some(("127.0.0.1", DECIDER_DENIED_HOST)),
+        /*expect_socks*/ true,
+    )
+    .await?;
+    assert_recorded_requests(
+        &requests,
+        ENVIRONMENT_ID,
+        DECIDER_DENIED_HOST,
+        origin_port,
+        &[NetworkProtocol::Http, NetworkProtocol::Socks5Tcp],
+    );
+
+    // An unrelated restriction token cannot select this policy even while it
+    // is registered. The same real token must stop working after shutdown.
+    run_restricted_child(
+        "S-1-5-21-10-20-30-41",
+        addrs,
+        origin_port,
+        None,
+        /*expect_socks*/ false,
+    )
+    .await?;
+    handle.shutdown().await?;
+    assert_eq!(
+        proxy.network_proxy_restricting_sid(Some(ENVIRONMENT_ID)),
+        None
+    );
+    run_restricted_child(&sid, addrs, origin_port, None, /*expect_socks*/ false).await?;
+    assert_recorded_requests(
+        &requests,
+        ENVIRONMENT_ID,
+        DECIDER_DENIED_HOST,
+        origin_port,
+        &[NetworkProtocol::Http, NetworkProtocol::Socks5Tcp],
+    );
+    origin_task.abort();
+    Ok(())
+}
+
 #[test]
 fn restricted_child_exercises_http_and_socks() -> anyhow::Result<()> {
     let Ok(mode) = std::env::var(CHILD_MODE_ENV) else {
@@ -298,6 +383,23 @@ async fn build_proxy(
     enable_socks5: bool,
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
 ) -> anyhow::Result<NetworkProxy> {
+    build_proxy_with_binding(
+        requested_addrs,
+        allowed_domain,
+        enable_socks5,
+        policy_decider,
+        /*allow_local_binding*/ true,
+    )
+    .await
+}
+
+async fn build_proxy_with_binding(
+    requested_addrs: (SocketAddr, SocketAddr),
+    allowed_domain: &str,
+    enable_socks5: bool,
+    policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+    allow_local_binding: bool,
+) -> anyhow::Result<NetworkProxy> {
     let (http_addr, socks_addr) = requested_addrs;
     let mut config = NetworkProxyConfig {
         enabled: true,
@@ -305,7 +407,8 @@ async fn build_proxy(
         socks_url: format!("socks5://{socks_addr}"),
         enable_socks5,
         enable_socks5_udp: false,
-        allow_local_binding: Some(true),
+        allow_local_binding: Some(allow_local_binding),
+        allow_upstream_proxy: allow_local_binding,
         mode: NetworkMode::Full,
         ..NetworkProxyConfig::default()
     };
