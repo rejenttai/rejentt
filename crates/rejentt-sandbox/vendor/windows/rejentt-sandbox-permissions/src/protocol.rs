@@ -93,19 +93,18 @@ impl SandboxPolicy {
                 if let Ok(cwd) = AbsolutePathBuf::from_absolute_path(cwd) {
                     roots.push(cwd);
                 }
-                if cfg!(unix) && !exclude_slash_tmp {
-                    if let Ok(path) = AbsolutePathBuf::from_absolute_path("/tmp") {
-                        if path.as_path().is_dir() {
-                            roots.push(path);
-                        }
-                    }
+                if cfg!(unix)
+                    && !exclude_slash_tmp
+                    && let Ok(path) = AbsolutePathBuf::from_absolute_path("/tmp")
+                    && path.as_path().is_dir()
+                {
+                    roots.push(path);
                 }
-                if !exclude_tmpdir_env_var {
-                    if let Some(tmpdir) = std::env::var_os("TMPDIR").filter(|p| !p.is_empty()) {
-                        if let Ok(path) = AbsolutePathBuf::from_absolute_path(tmpdir) {
-                            roots.push(path);
-                        }
-                    }
+                if !exclude_tmpdir_env_var
+                    && let Some(tmpdir) = std::env::var_os("TMPDIR").filter(|p| !p.is_empty())
+                    && let Ok(path) = AbsolutePathBuf::from_absolute_path(tmpdir)
+                {
+                    roots.push(path);
                 }
                 let cwd_root = AbsolutePathBuf::from_absolute_path(cwd).ok();
                 roots

@@ -53,14 +53,6 @@ pub use protected_targets::resolve_denied_path;
 pub use windows_glob::WindowsDenyReadGlobScan;
 pub use windows_glob::windows_deny_read_glob_scan;
 
-/// Selects local enforcement, a remote response, or a lossless transport template.
-#[derive(Clone, Copy)]
-pub(crate) enum LegacySandboxPolicyProjection<'a> {
-    Cwd(&'a Path),
-    RemoteResponse(&'a Path),
-    Template,
-}
-
 const PROTECTED_METADATA_GIT_PATH_NAME: &str = ".git";
 const PROTECTED_METADATA_AGENTS_PATH_NAME: &str = ".agents";
 const PROTECTED_METADATA_CODEX_PATH_NAME: &str = ".codex";
@@ -2278,17 +2270,9 @@ impl FileSystemSandboxPolicy {
         network_policy: NetworkSandboxPolicy,
         cwd: &Path,
     ) -> io::Result<SandboxPolicy> {
-        self.to_legacy_sandbox_policy_with_projection(
-            network_policy,
-            LegacySandboxPolicyProjection::Cwd(cwd),
-        )
-    }
-
-    pub(crate) fn to_legacy_sandbox_policy_with_projection(
-        &self,
-        network_policy: NetworkSandboxPolicy,
-        projection: LegacySandboxPolicyProjection<'_>,
-    ) -> io::Result<SandboxPolicy> {
+        // Only the local Cwd projection is used by Rejentt's native caller.
+        // The pinned Codex remote/template projection has no consumer here;
+        // do not keep an unused alternate authorization projection.
         Ok(match self.kind {
             FileSystemSandboxKind::ExternalSandbox => SandboxPolicy::ExternalSandbox {
                 network_access: if network_policy.is_enabled() {
@@ -2307,13 +2291,7 @@ impl FileSystemSandboxPolicy {
                 }
             }
             FileSystemSandboxKind::Restricted => {
-                let cwd = match projection {
-                    LegacySandboxPolicyProjection::Cwd(cwd)
-                    | LegacySandboxPolicyProjection::RemoteResponse(cwd) => Some(cwd),
-                    LegacySandboxPolicyProjection::Template => None,
-                };
-                let cwd_absolute =
-                    cwd.and_then(|cwd| AbsolutePathBuf::from_absolute_path(cwd).ok());
+                let cwd_absolute = AbsolutePathBuf::from_absolute_path(cwd).ok();
                 let has_full_disk_write_access = self.has_full_disk_write_access();
                 let mut workspace_root_writable = false;
                 let mut writable_roots = Vec::new();
@@ -2375,28 +2353,17 @@ impl FileSystemSandboxPolicy {
                     });
                 }
 
-                // A compatibility response for a remote workspace must not use
-                // the local fallback, which resolves aliases on the wrong host.
-                if workspace_root_writable
-                    || (matches!(projection, LegacySandboxPolicyProjection::RemoteResponse(_))
-                        && !writable_roots.is_empty())
-                {
+                if workspace_root_writable {
                     SandboxPolicy::WorkspaceWrite {
-                        writable_roots: match projection {
-                            LegacySandboxPolicyProjection::Cwd(_)
-                            | LegacySandboxPolicyProjection::RemoteResponse(_) => {
-                                dedup_absolute_paths(
-                                    writable_roots,
-                                    /*normalize_effective_paths*/ false,
-                                )
-                            }
-                            LegacySandboxPolicyProjection::Template => writable_roots,
-                        },
+                        writable_roots: dedup_absolute_paths(
+                            writable_roots,
+                            /*normalize_effective_paths*/ false,
+                        ),
                         network_access: network_policy.is_enabled(),
                         exclude_tmpdir_env_var: !tmpdir_writable,
                         exclude_slash_tmp: !slash_tmp_writable,
                     }
-                } else if cwd.is_some_and(|cwd| self.has_legacy_write_intent(cwd)) {
+                } else if self.has_legacy_write_intent(cwd) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "permissions profile requests filesystem writes outside the workspace root, which is not supported until the runtime enforces FileSystemSandboxPolicy directly",
