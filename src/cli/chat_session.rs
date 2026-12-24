@@ -254,6 +254,38 @@ impl ChatSession {
         Ok(())
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn prepare_qualified_background_policy(
+        &mut self,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        allow: bool,
+        config_path: &Path,
+    ) -> io::Result<()> {
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before starting another task",
+            ));
+        }
+        let controller = match self
+            .session
+            .load_qualified_background_controller(policy, config_path)
+        {
+            Ok(controller) => controller,
+            Err(cause) => {
+                self.close_background_for_transition()?;
+                return Err(io::Error::other(cause));
+            }
+        };
+        self.background_settlements = self
+            .session
+            .prepare_qualified_retained_background_access(policy, allow, controller)
+            .map_err(io::Error::other)?;
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
+    }
+
     pub(super) fn close_background_for_transition(&mut self) -> io::Result<()> {
         // A retained host must collect any previous transition's real terminal
         // results first. Do not overwrite or silently discard evidence.
@@ -1260,6 +1292,195 @@ mod tests {
         let (next, _) = chat.begin_submission("Try another read").unwrap();
         assert_ne!(next, task);
         assert_eq!(chat.thread_id(), id);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_managed_background_preflight_closes_changed_controller_and_holds_unknown() {
+        use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        for unknown in [false, true] {
+            let workspace = TempDir::with_prefix("managed-bg-chat-workspace-");
+            let state = TempDir::with_prefix("managed-bg-chat-state-");
+            let owner = TempDir::with_prefix("managed-bg-chat-owner-");
+            std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config = owner.path().join("config.toml");
+            std::fs::write(
+                &config,
+                "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'allow' }\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut chat =
+                ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+            let policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..TaskExecutionPolicy::default()
+            };
+            chat.prepare_qualified_background_policy(policy, true, &config)
+                .unwrap();
+            let (first, turn) = chat.begin_submission("controlled background").unwrap();
+            chat.session()
+                .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
+                .unwrap();
+            let cleanup = Arc::new(AtomicBool::new(!unknown));
+            let id = chat.session().insert_controlled_managed_background_process(
+                first,
+                turn,
+                Arc::clone(&cleanup),
+            );
+            assert!(chat
+                .session()
+                .retain_completed_turn_processes(first, turn)
+                .unwrap());
+            finish(&mut chat, first, turn);
+            chat.save().unwrap();
+            assert_eq!(chat.background_processes().unwrap().len(), 1);
+            let mut encoded = Vec::new();
+            chat.session().export_chat_checkpoint(&mut encoded).unwrap();
+            assert!(!String::from_utf8_lossy(&encoded).contains("1.1.1.1"));
+            let restored = TaskSession::restore_chat_checkpoint(
+                std::io::Cursor::new(encoded),
+                workspace.path(),
+            )
+            .unwrap();
+            assert!(restored.retained_background_entries().unwrap().is_empty());
+            assert!(restored.retained_process_cleanup_pending());
+            // Same controller and build preserves live handle. Changed traffic policy closes before admission.
+            chat.prepare_qualified_background_policy(policy, true, &config)
+                .unwrap();
+            assert_eq!(chat.background_processes().unwrap()[0].process_id, id);
+            std::fs::write(
+                &config,
+                "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'deny' }\n",
+            )
+            .unwrap();
+            let transition = chat.prepare_qualified_background_policy(policy, true, &config);
+            let settlements = chat.take_background_settlements();
+            assert_eq!(settlements.len(), 1);
+            if unknown {
+                assert!(transition.is_err());
+                assert_eq!(
+                    settlements[0].outcome,
+                    crate::ProcessOutcome::OutcomeUnknown
+                );
+                assert!(!settlements[0].cleanup_confirmed && settlements[0].recovery_hold);
+                assert!(chat
+                    .begin_submission("must refuse pending cleanup")
+                    .is_err());
+                // Release the controlled cleanup latch before dropping the fixture.
+                cleanup.store(true, Ordering::SeqCst);
+                let _ = chat.session_mut().close_retained_background(None);
+            } else {
+                transition.unwrap();
+                assert!(settlements[0].cleanup_confirmed && !settlements[0].recovery_hold);
+                assert_eq!(settlements[0].outcome, crate::ProcessOutcome::Cancelled);
+                assert!(chat.background_processes().unwrap().is_empty());
+                assert!(chat.begin_submission("new controller admitted").is_ok());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_managed_background_mode_changes_and_explicit_host_stop_drain_route() {
+        use crate::tools::permission_policy::{ApprovalPolicy, SandboxMode, TaskExecutionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{atomic::AtomicBool, Arc};
+        for transition in ["plan", "approval", "full", "stop"] {
+            let workspace = TempDir::with_prefix("managed-bg-mode-workspace-");
+            let state = TempDir::with_prefix("managed-bg-mode-state-");
+            let owner = TempDir::with_prefix("managed-bg-mode-owner-");
+            std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config = owner.path().join("config.toml");
+            std::fs::write(
+                &config,
+                "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'allow' }\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut chat =
+                ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+            let policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..TaskExecutionPolicy::default()
+            };
+            chat.prepare_qualified_background_policy(policy, true, &config)
+                .unwrap();
+            let (task, turn) = chat.begin_submission("controlled background").unwrap();
+            chat.session()
+                .set_task_qualified_network_policy_from_owner_settings(task, policy, &config)
+                .unwrap();
+            let id = chat.session().insert_controlled_managed_background_process(
+                task,
+                turn,
+                Arc::new(AtomicBool::new(true)),
+            );
+            assert!(chat
+                .session()
+                .retain_completed_turn_processes(task, turn)
+                .unwrap());
+            finish(&mut chat, task, turn);
+            chat.save().unwrap();
+            let closed = match transition {
+                "plan" => {
+                    chat.prepare_qualified_background_policy(
+                        TaskExecutionPolicy {
+                            sandbox: SandboxMode::ReadOnly,
+                            ..policy
+                        },
+                        false,
+                        &config,
+                    )
+                    .unwrap();
+                    chat.take_background_settlements()
+                }
+                "approval" => {
+                    chat.prepare_qualified_background_policy(
+                        TaskExecutionPolicy {
+                            approval: ApprovalPolicy::UnlessTrusted,
+                            ..policy
+                        },
+                        true,
+                        &config,
+                    )
+                    .unwrap();
+                    chat.take_background_settlements()
+                }
+                "full" => {
+                    chat.prepare_background_policy(
+                        TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+                        true,
+                    )
+                    .unwrap();
+                    chat.take_background_settlements()
+                }
+                "stop" => chat.close_background_processes(Some(id)).unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(closed.len(), 1, "{transition}");
+            assert_eq!(
+                closed[0].outcome,
+                crate::ProcessOutcome::Cancelled,
+                "{transition}"
+            );
+            assert!(
+                closed[0].cleanup_confirmed && !closed[0].recovery_hold,
+                "{transition}"
+            );
+            assert!(
+                chat.background_processes().unwrap().is_empty(),
+                "{transition}"
+            );
+            assert!(
+                chat.begin_submission("after verified drain").is_ok(),
+                "{transition}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -24,6 +24,9 @@ Current source adaptations remove Codex telemetry initialization and emission,
 replace the Codex protocol types used by this crate with local sandbox contracts,
 and remove direct dependencies on Codex process and CLI crates. The PTY and
 permission utilities are locally named packages adapted from the pinned source.
+The Rejentt PTY adaptation additionally disarms the exact owned terminator only
+after the leader exit and host-confirmed complete cleanup, avoiding a retired
+process-group signal when buffered results are later collected and dropped.
 Product helper names, provisioning names, Windows account/group/service names,
 registry keys, named pipes, and stable WFP GUIDs use a separate Rejentt identity
 namespace. Workspace-write profiles also protect `.rejentt` while retaining the
