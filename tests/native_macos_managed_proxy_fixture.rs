@@ -141,7 +141,7 @@ fn alternate_ipv4_canaries(ports: [u16; 2]) -> Result<(Ipv4Addr, Vec<TcpListener
         };
         // SAFETY: this non-null address belongs to the live
         // interface list, retained by _interfaces.
-        let Some(address) = (unsafe { interface_ipv4(address) }?) else {
+        let Some(address) = unsafe { interface_ipv4(address) }? else {
             continue;
         };
         if address != Ipv4Addr::LOCALHOST
