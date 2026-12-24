@@ -441,12 +441,40 @@ fn native_macos_managed_http_socks_policy_and_isolation() {
 async fn qualify(first: (File, File), second: (File, File)) -> Result {
     let read = qualify_mode(first, ExecFilesystemAccess::ReadOnly).await;
     let write = qualify_mode(second, ExecFilesystemAccess::WorkspaceWrite).await;
+    combine_native_mode_results(read, write)
+}
+
+fn combine_native_mode_results(read: Result, write: Result) -> Result {
     match (read, write) {
         (Ok(()), Ok(())) => Ok(()),
         (read, write) => {
             Err(format!("native qualification: ReadOnly={read:?}; WorkspaceWrite={write:?}").into())
         }
     }
+}
+
+#[test]
+fn macos_fixture_aggregates_both_mode_failures() {
+    assert!(combine_native_mode_results(Ok(()), Ok(())).is_ok());
+    for (read, write, expected) in [
+        (Err("read discrepancy".into()), Ok(()), "read discrepancy"),
+        (Ok(()), Err("write discrepancy".into()), "write discrepancy"),
+    ] {
+        let error = combine_native_mode_results(read, write)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    let error = combine_native_mode_results(
+        Err("read discrepancy".into()),
+        Err("write discrepancy".into()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("ReadOnly=Err"), "{error}");
+    assert!(error.contains("WorkspaceWrite=Err"), "{error}");
+    assert!(error.contains("read discrepancy"), "{error}");
+    assert!(error.contains("write discrepancy"), "{error}");
 }
 
 fn compile_macos_fixture_policy() -> Result<NetworkProxyConfig> {
@@ -736,10 +764,14 @@ async fn qualify_mode(
             unexpected.push(format!("same-port UDP listener {}", socket.local_addr()?));
         }
     }
-    assert!(
-        unexpected.is_empty(),
-        "native Seatbelt listener/transport discrepancy: {unexpected:?}"
-    );
+    if !unexpected.is_empty() {
+        // Retain the strict native failure after cleanup and observed effects,
+        // while allowing the caller to independently exercise the other mode.
+        return Err(format!(
+            "native Seatbelt listener/transport discrepancy: {unexpected:?}; child={outcome:?}"
+        )
+        .into());
+    }
     outcome?;
     origin_result?;
     for host in ["localhost", "192.0.2.1", "requires-review.invalid"] {
