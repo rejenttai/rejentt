@@ -77,8 +77,28 @@ impl HostAccess {
     }
 }
 
+// A dropped channel item owns the same host lifecycle, not an orphaned
+// background process. The guard follows the actual chat into the worker.
+struct HostOwnedChat(Box<ChatSession>, bool);
+impl HostOwnedChat {
+    fn close(&mut self) -> io::Result<()> {
+        if !self.1 {
+            self.0.recover_after_host_failure()?;
+            self.1 = true;
+        }
+        Ok(())
+    }
+}
+impl Drop for HostOwnedChat {
+    fn drop(&mut self) {
+        if self.close().is_err() {
+            eprintln!("App Server background cleanup is not verified");
+        }
+    }
+}
+
 struct HostedThread {
-    chat: ChatSession,
+    chat: HostOwnedChat,
     route: SessionModelRoute,
 }
 
@@ -96,21 +116,23 @@ enum ServerEvent {
         thread_id: Uuid,
         envelope: StreamEnvelope,
     },
-    Approval {
-        request_id: u32,
-        approval_id: String,
-        task_id: Uuid,
-        turn_id: Uuid,
-        summary: String,
-        cancellation: LocalReadCancellation,
-        reply: Sender<bool>,
-    },
+    Approval(ApprovalRequest),
     TurnFinished {
         request_id: u32,
         thread_id: Uuid,
-        chat: ChatSession,
+        chat: HostOwnedChat,
         result: Result<FinishedTurn, io::ErrorKind>,
     },
+}
+
+struct ApprovalRequest {
+    request_id: u32,
+    approval_id: String,
+    task_id: Uuid,
+    turn_id: Uuid,
+    summary: String,
+    cancellation: LocalReadCancellation,
+    reply: Sender<bool>,
 }
 
 struct FinishedTurn {
@@ -181,6 +203,29 @@ struct ApprovalRespondRequest {
     request_id: u32,
     method: String,
     params: ApprovalRespondParams,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackgroundListParams {
+    thread_id: String,
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackgroundTerminateParams {
+    thread_id: String,
+    process_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackgroundRequest<T> {
+    request_id: u32,
+    method: String,
+    params: T,
 }
 
 pub(super) fn entry(args: impl Iterator<Item = String>) -> ExitCode {
@@ -277,25 +322,7 @@ impl Server<'_> {
                         }
                     }))?;
                 }
-                ServerEvent::Approval {
-                    request_id,
-                    approval_id,
-                    task_id,
-                    turn_id,
-                    summary,
-                    cancellation,
-                    reply,
-                } => {
-                    self.register_approval(
-                        request_id,
-                        approval_id,
-                        task_id,
-                        turn_id,
-                        summary,
-                        cancellation,
-                        reply,
-                    )?;
-                }
+                ServerEvent::Approval(approval) => self.register_approval(approval)?,
                 ServerEvent::TurnFinished {
                     request_id,
                     thread_id,
@@ -304,12 +331,12 @@ impl Server<'_> {
                 } => {
                     self.finish_turn(request_id, thread_id, chat, result)?;
                     if self.shutting_down {
-                        return Ok(());
+                        return self.close_threads();
                     }
                 }
             }
             if self.shutting_down && self.active.is_none() {
-                return Ok(());
+                return self.close_threads();
             }
         }
         Ok(())
@@ -338,11 +365,25 @@ impl Server<'_> {
         {
             return self.write_error(Some(header.request_id), "task_execution_not_negotiated");
         }
+        let background_method = header.method.starts_with("thread/backgroundTerminals/");
+        if background_method
+            && !self
+                .protocol
+                .is_some_and(|protocol| protocol.supports_background_terminals())
+        {
+            return self.write_error(
+                Some(header.request_id),
+                "background_terminals_not_negotiated",
+            );
+        }
         match header.method.as_str() {
             "thread/start" => self.start_thread(bytes),
             "turn/start" => self.start_turn(bytes),
             "turn/interrupt" => self.interrupt_turn(bytes),
             "approval/respond" => self.respond_to_approval(bytes),
+            "thread/backgroundTerminals/list" => self.list_background(bytes),
+            "thread/backgroundTerminals/terminate" => self.terminate_background(bytes),
+            "thread/backgroundTerminals/clean" => self.clean_background(bytes),
             _ => self.write_error(Some(header.request_id), "method_not_supported"),
         }
     }
@@ -374,7 +415,13 @@ impl Server<'_> {
         };
         let thread_id = chat.thread_id();
         let title = chat.title();
-        self.threads.insert(thread_id, HostedThread { chat, route });
+        self.threads.insert(
+            thread_id,
+            HostedThread {
+                chat: HostOwnedChat(Box::new(chat), false),
+                route,
+            },
+        );
         self.write_json(json!({
             "request_id": request.request_id,
             "thread": {"id": thread_id.to_string(), "title": title}
@@ -395,6 +442,23 @@ impl Server<'_> {
         if self.active.is_some() {
             return self.write_error(Some(request.request_id), "turn_already_running");
         }
+        // The current App Server shares one workspace and task worker. Do
+        // not cross into another session's workspace mutation fence while an
+        // earlier session still owns a native lifetime or unresolved cleanup.
+        if self.threads.iter().any(|(id, other)| {
+            *id != thread_id
+                && (other.chat.0.background_cleanup_pending()
+                    || other
+                        .chat
+                        .0
+                        .background_processes()
+                        .map_or(true, |p| !p.is_empty()))
+        }) {
+            return self.write_error(
+                Some(request.request_id),
+                "background_thread_has_live_processes",
+            );
+        }
         let Some(thread) = self.threads.remove(&thread_id) else {
             return self.write_error(Some(request.request_id), "thread_not_found");
         };
@@ -413,6 +477,9 @@ impl Server<'_> {
         let thread_for_worker = Arc::clone(&worker_thread);
         let request_id = request.request_id;
         let message = request.params.message;
+        let background = self
+            .protocol
+            .is_some_and(|protocol| protocol.supports_background_terminals());
         let approval_events = worker_events.clone();
         let approval_cancellation = worker_cancellation.clone();
         let worker = match thread::Builder::new()
@@ -437,7 +504,7 @@ impl Server<'_> {
                     let approval_id = Uuid::new_v4().to_string();
                     let (reply, decision) = mpsc::channel();
                     approval_events
-                        .send(ServerEvent::Approval {
+                        .send(ServerEvent::Approval(ApprovalRequest {
                             request_id,
                             approval_id,
                             task_id,
@@ -445,7 +512,7 @@ impl Server<'_> {
                             summary,
                             cancellation: approval_cancellation.clone(),
                             reply,
-                        })
+                        }))
                         .map_err(|_| ())?;
                     wait_for_approval(decision, &approval_cancellation)
                 };
@@ -461,8 +528,13 @@ impl Server<'_> {
                         })
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cli::run_chat_session_access_message_events(
-                        &mut chat,
+                    let run = if background {
+                        cli::run_chat_session_background_message_events
+                    } else {
+                        cli::run_chat_session_access_message_events
+                    };
+                    run(
+                        &mut chat.0,
                         &route,
                         &message,
                         access,
@@ -471,7 +543,11 @@ impl Server<'_> {
                         &mut deliver,
                     )
                 }))
-                .map_err(|_| io::ErrorKind::Other)
+                .map_err(|_| {
+                    // Panic recovery never treats a lost worker as native cleanup.
+                    let _ = chat.0.recover_after_host_failure();
+                    io::ErrorKind::Other
+                })
                 .and_then(|result| {
                     result
                         .map(|turn| FinishedTurn {
@@ -552,16 +628,16 @@ impl Server<'_> {
         self.write_json(json!({"request_id":request.request_id,"accepted":true}))
     }
 
-    fn register_approval(
-        &mut self,
-        request_id: u32,
-        approval_id: String,
-        task_id: Uuid,
-        turn_id: Uuid,
-        summary: String,
-        cancellation: LocalReadCancellation,
-        reply: Sender<bool>,
-    ) -> io::Result<()> {
+    fn register_approval(&mut self, approval: ApprovalRequest) -> io::Result<()> {
+        let ApprovalRequest {
+            request_id,
+            approval_id,
+            task_id,
+            turn_id,
+            summary,
+            cancellation,
+            reply,
+        } = approval;
         if self.shutting_down
             || cancellation.requested()
             || self
@@ -589,7 +665,7 @@ impl Server<'_> {
         &mut self,
         request_id: u32,
         thread_id: Uuid,
-        chat: ChatSession,
+        mut chat: HostOwnedChat,
         result: Result<FinishedTurn, io::ErrorKind>,
     ) -> io::Result<()> {
         if self
@@ -604,18 +680,24 @@ impl Server<'_> {
         let active = self.active.take().expect("active turn checked above");
         let _ = active.worker.join();
         let route = active.route;
+        let settlements = chat.0.take_background_settlements();
+        let cleanup_pending = chat.0.background_cleanup_pending();
         self.threads.insert(thread_id, HostedThread { chat, route });
         let result = match result {
-            Ok(result) if !result.save_failed && !result.event_delivery_failed => json!({
-                "status": if result.exit_code == 0 { "completed" } else { "failed" },
-                "exitCode": result.exit_code,
-                "finalMessage": result.final_message.map(|message| json!({
-                    "taskId": message.task_id.to_string(),
-                    "turnId": message.turn_id.to_string(),
-                    "text": message.text,
-                    "truncated": message.truncated,
-                })),
-            }),
+            Ok(result)
+                if !result.save_failed && !result.event_delivery_failed && !cleanup_pending =>
+            {
+                json!({
+                    "status": if result.exit_code == 0 { "completed" } else { "failed" },
+                    "exitCode": result.exit_code,
+                    "finalMessage": result.final_message.map(|message| json!({
+                        "taskId": message.task_id.to_string(),
+                        "turnId": message.turn_id.to_string(),
+                        "text": message.text,
+                        "truncated": message.truncated,
+                    })),
+                })
+            }
             Ok(result) => json!({
                 "status": "failed",
                 "exitCode": result.exit_code,
@@ -624,6 +706,17 @@ impl Server<'_> {
             }),
             Err(kind) => json!({"status":"failed","errorKind":kind.to_string()}),
         };
+        let mut result = result;
+        if self
+            .protocol
+            .is_some_and(|protocol| protocol.supports_background_terminals())
+        {
+            result["backgroundSettlements"] = json!(settlements
+                .iter()
+                .map(settlement_metadata)
+                .collect::<Vec<_>>());
+            result["backgroundCleanupPending"] = json!(cleanup_pending);
+        }
         self.write_json(json!({
             "method": "turn/completed",
             "params": {
@@ -632,6 +725,144 @@ impl Server<'_> {
                 "result": result,
             }
         }))
+    }
+
+    fn idle_thread(&mut self, thread_id: &str) -> Result<&mut HostedThread, &'static str> {
+        let thread_id = Uuid::parse_str(thread_id).map_err(|_| "invalid_request")?;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.thread_id == thread_id)
+        {
+            return Err("turn_already_running");
+        }
+        self.threads.get_mut(&thread_id).ok_or("thread_not_found")
+    }
+
+    fn list_background(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let Ok(request) = serde_json::from_slice::<BackgroundRequest<BackgroundListParams>>(bytes)
+        else {
+            return self.write_error(None, "invalid_request");
+        };
+        if request.method != "thread/backgroundTerminals/list" {
+            return self.write_error(Some(request.request_id), "invalid_request");
+        }
+        let cursor = match request
+            .params
+            .cursor
+            .as_deref()
+            .map(str::parse::<i32>)
+            .transpose()
+        {
+            Ok(cursor) => cursor,
+            Err(_) => return self.write_error(Some(request.request_id), "invalid_request"),
+        };
+        let chat = match self.idle_thread(&request.params.thread_id) {
+            Ok(thread) => &thread.chat.0,
+            Err(code) => return self.write_error(Some(request.request_id), code),
+        };
+        let mut entries = match chat.background_processes() {
+            Ok(entries) => entries,
+            Err(error) => {
+                return self.write_error(Some(request.request_id), &error.kind().to_string())
+            }
+        };
+        let cleanup_pending = chat.background_cleanup_pending();
+        entries.sort_by_key(|entry| entry.process_id);
+        if let Some(cursor) = cursor {
+            entries.retain(|entry| entry.process_id > cursor);
+        }
+        let limit = request
+            .params
+            .limit
+            .map(|limit| limit.max(1) as usize)
+            .unwrap_or(entries.len());
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_cursor = more
+            .then(|| entries.last().map(|entry| entry.process_id.to_string()))
+            .flatten();
+        let data: Vec<_> = entries.iter().map(|p| json!({
+            "itemId": p.run_id.to_string(), "processId": p.process_id.to_string(),
+            "originTaskId": p.origin_task_id, "originTurnId": p.origin_turn_id,
+            "profile": p.profile, "exited": p.exited, "cleanupConfirmed": p.cleanup_confirmed,
+            "interactionAllowed": p.interaction_allowed,
+            "osPid": null, "cpuPercent": null, "rssKb": null,
+        })).collect();
+        self.write_json(json!({"request_id":request.request_id,"data":data,"nextCursor":next_cursor,"cleanupPending":cleanup_pending}))
+    }
+
+    fn terminate_background(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let Ok(request) =
+            serde_json::from_slice::<BackgroundRequest<BackgroundTerminateParams>>(bytes)
+        else {
+            return self.write_error(None, "invalid_request");
+        };
+        if request.method != "thread/backgroundTerminals/terminate" {
+            return self.write_error(Some(request.request_id), "invalid_request");
+        }
+        let process_id = match request.params.process_id.parse::<i32>() {
+            Ok(id) if id > 0 => id,
+            _ => return self.write_error(Some(request.request_id), "invalid_request"),
+        };
+        self.close_background(
+            request.request_id,
+            &request.params.thread_id,
+            Some(process_id),
+        )
+    }
+
+    fn clean_background(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let Ok(request) = serde_json::from_slice::<BackgroundRequest<TurnInterruptParams>>(bytes)
+        else {
+            return self.write_error(None, "invalid_request");
+        };
+        if request.method != "thread/backgroundTerminals/clean" {
+            return self.write_error(Some(request.request_id), "invalid_request");
+        }
+        self.close_background(request.request_id, &request.params.thread_id, None)
+    }
+
+    fn close_background(
+        &mut self,
+        request_id: u32,
+        thread_id: &str,
+        process_id: Option<i32>,
+    ) -> io::Result<()> {
+        let chat = match self.idle_thread(thread_id) {
+            Ok(thread) => &mut thread.chat.0,
+            Err(code) => return self.write_error(Some(request_id), code),
+        };
+        let results = match chat.close_background_processes(process_id) {
+            Ok(results) => results,
+            Err(error) => return self.write_error(Some(request_id), &error.kind().to_string()),
+        };
+        let cleanup_pending = chat.background_cleanup_pending();
+        let save_failed = chat.save().is_err();
+        let settled = results.iter().map(settlement_metadata).collect::<Vec<_>>();
+        let terminated = results.iter().any(|result| {
+            result.cleanup_confirmed && matches!(result.outcome, rejentt::ProcessOutcome::Cancelled)
+        });
+        let mut response = json!({"request_id": request_id, "settlements": settled, "cleanupPending": cleanup_pending, "saveFailed": save_failed});
+        if process_id.is_some() {
+            response["terminated"] = json!(terminated);
+        }
+        if cleanup_pending || save_failed {
+            response["status"] = json!("error");
+        }
+        self.write_json(response)
+    }
+
+    fn close_threads(&mut self) -> io::Result<()> {
+        let mut failed = false;
+        for (_, mut thread) in self.threads.drain() {
+            failed |= thread.chat.close().is_err();
+        }
+        if failed {
+            Err(io::Error::other("background cleanup is not verified"))
+        } else {
+            Ok(())
+        }
     }
 
     fn deny_pending_approvals(&mut self) {
@@ -657,6 +888,12 @@ impl Server<'_> {
     }
 }
 
+fn settlement_metadata(result: &rejentt::ProcessResult) -> Value {
+    json!({"itemId":result.run_id.to_string(), "outcome":result.outcome, "profile":result.profile,
+        "cleanupConfirmed":result.cleanup_confirmed, "recoveryHold":result.recovery_hold,
+        "outputBytes":result.output_bytes,"truncated":result.truncated})
+}
+
 fn wait_for_approval(
     decision: Receiver<bool>,
     cancellation: &LocalReadCancellation,
@@ -674,9 +911,19 @@ fn wait_for_approval(
     }
 }
 
+impl Drop for Server<'_> {
+    fn drop(&mut self) {
+        self.disconnect();
+        if let Some(active) = self.active.take() {
+            let _ = active.worker.join();
+        }
+        let _ = self.close_threads();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{wait_for_approval, HostAccess, Server};
+    use super::{wait_for_approval, ApprovalRequest, HostAccess, Server};
     use rejentt::cli::{LocalReadCancellation, TuiApprovalMode, TuiNetworkScope, TuiSandboxScope};
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -725,28 +972,19 @@ mod tests {
         cancellation.request();
         let (reply, decision) = mpsc::channel();
         server
-            .register_approval(
-                7,
-                "late-approval".into(),
-                Uuid::from_u128(1),
-                Uuid::from_u128(2),
-                "write file".into(),
+            .register_approval(ApprovalRequest {
+                request_id: 7,
+                approval_id: "late-approval".into(),
+                task_id: Uuid::from_u128(1),
+                turn_id: Uuid::from_u128(2),
+                summary: "write file".into(),
                 cancellation,
                 reply,
-            )
+            })
             .expect("discard a late approval");
         assert!(!decision.recv().expect("worker receives denial"));
         assert!(server.pending_approvals.is_empty());
         drop(server);
         assert!(output.get_ref().is_empty());
-    }
-}
-
-impl Drop for Server<'_> {
-    fn drop(&mut self) {
-        self.disconnect();
-        if let Some(active) = self.active.take() {
-            let _ = active.worker.join();
-        }
     }
 }

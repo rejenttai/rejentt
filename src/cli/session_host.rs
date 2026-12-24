@@ -1087,6 +1087,7 @@ pub fn run_chat_session_message_events(
         false,
         None,
         false,
+        false,
     )
 }
 
@@ -1103,6 +1104,52 @@ pub fn run_chat_session_access_message_events<'approval>(
     cancellation: &LocalReadCancellation,
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    run_chat_session_access_internal(
+        chat,
+        route,
+        goal,
+        access,
+        cancellation,
+        approval,
+        deliver,
+        false,
+    )
+}
+
+/// Negotiated trusted App Server host with explicit background cleanup controls.
+/// A capability does not change the host-selected sandbox or approval policy.
+pub fn run_chat_session_background_message_events<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    run_chat_session_access_internal(
+        chat,
+        route,
+        goal,
+        access,
+        cancellation,
+        approval,
+        deliver,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chat_session_access_internal<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    allow_background: bool,
 ) -> io::Result<ChatMessageTurn> {
     if access.effective_sandbox() == TuiSandboxScope::DangerFullAccess {
         return Err(io::Error::new(
@@ -1130,6 +1177,9 @@ pub fn run_chat_session_access_message_events<'approval>(
         false,
         None,
         false,
+        allow_background
+            && access.mode == TuiWorkMode::Build
+            && access.effective_sandbox() == TuiSandboxScope::Workspace,
     )
 }
 
@@ -1206,6 +1256,7 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
         true,
         reasoning,
         access.mode == TuiWorkMode::Plan,
+        access.mode == TuiWorkMode::Build,
     )
 }
 
@@ -1223,6 +1274,7 @@ fn run_chat_session_message_events_internal<'approval>(
     stream_answers: bool,
     reasoning: Option<bool>,
     plan_mode: bool,
+    allow_background: bool,
 ) -> io::Result<ChatMessageTurn> {
     let profile_source = match prepare_session_route_source(route, allow_catalog) {
         Ok(source) => source,
@@ -1276,10 +1328,9 @@ fn run_chat_session_message_events_internal<'approval>(
             chat,
             route,
             plan_mode,
-            report_process_settlement: stream_answers,
-            // Only the native host implements explicit close, mode and
-            // connection transition controls. Legacy AppServer stays opt-out.
-            allow_background: stream_answers && access.mode == TuiWorkMode::Build,
+            report_process_settlement: stream_answers || allow_background,
+            // Only hosts implementing explicit lifecycle controls opt in.
+            allow_background,
             cancelled: &|| cancellation.requested(),
             report: &context_report,
             on_admission: &|admitted, source| {

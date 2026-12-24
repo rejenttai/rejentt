@@ -33,6 +33,32 @@ turn, retains the thread's chat context across completed turns, denies pending
 approvals on disconnect, and waits for cancellation and process cleanup before
 exiting.
 
+A trusted client may also negotiate `rejentt.background-terminals.v1` together
+with task execution. With host-selected workspace-write access, eligible native
+processes can then remain attached to the same live thread after a successful
+turn, across compatible access and model-connection selections. Every new
+input uses the current host authorization and original process identity. No
+additional grant, Full Access bypass, or process handle is restored from disk.
+Without this capability or with read-only access, process settlement retains
+its existing turn-completion behavior.
+
+The background methods follow the pinned Codex lifecycle method names:
+`thread/backgroundTerminals/list` (numeric string cursor, limit and next cursor),
+`thread/backgroundTerminals/terminate` (exact thread/process ID), and
+`thread/backgroundTerminals/clean` (all retained processes in that thread).
+The Product protocol returns actual run IDs, origin task/turn, profile and
+cleanup-state metadata, not command lines, current working directories or raw
+old output. Use the ordinary model tool `write_stdin` to collect retained
+output under current authorization. Explicit termination returns actual cleanup
+and bounded outcome metadata; unknown IDs are not reported as terminated.
+The server refuses controls on the active turn, and refuses admission to a
+different thread while another thread holds retained process lifetimes or
+unresolved cleanup in its shared workspace. This conservative boundary is
+not a claim of Codex's fully concurrent thread behavior. Disconnect or a lost
+worker drains actual process lifetimes before the marker is cleared; unknown
+cleanup remains held for recovery. The `turn/completed` result also reports
+actual background settlement metadata and any pending cleanup when negotiated.
+
 `exec_command`, `write_stdin`, PTY, input/output, yield/resume, timeout,
 cancellation, resources, and cleanup remain the existing shared process
 contract. The App Server does not implement these operations itself; the model

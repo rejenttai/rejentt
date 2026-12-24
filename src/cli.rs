@@ -43,8 +43,9 @@ mod session_host;
 mod tui_reasoning;
 pub use self::session_host::{
     prepare_tui_full_access_authorization, run_chat_session_access_message_events,
-    run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
-    run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
+    run_chat_session_background_message_events, run_chat_session_message_events,
+    run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
+    run_tui_session_message_events, run_tui_session_message_turn,
     run_tui_session_streaming_message_events, run_tui_session_turn,
     run_tui_work_mode_message_events, session_approval_default, tui_full_access_supported,
     ChatMessageTurn, FinalMessage, LocalReadCancellation, LocalReadWorkspace, MessageTurn,

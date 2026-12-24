@@ -564,6 +564,7 @@ impl ProcessSessionRegistry {
             .filter(|process| process.retained_background.load(Ordering::Acquire))
             .map(|process| BackgroundProcessState {
                 process_id: process.process_id,
+                run_id: process.run_id,
                 owner: process.owner,
                 profile: process.profile,
                 exited: process.handle.has_exited(),
@@ -726,6 +727,7 @@ fn terminate_unregistered_process(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BackgroundProcessState {
     pub process_id: i32,
+    pub run_id: Uuid,
     pub owner: ProcessSessionOwner,
     pub profile: ProcessExecutionProfile,
     pub exited: bool,

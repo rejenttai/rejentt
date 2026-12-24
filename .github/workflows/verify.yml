@@ -734,17 +734,19 @@ jobs:
       - name: Exercise persistent App Server through native MXC on Windows
         id: app-server
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 20
         env:
           REJENTT_REAL_SANDBOX: '1'
         shell: pwsh
         run: |
-          $output = cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server task_execution_uses_the_host_selected_native_sandbox -- --ignored --exact --show-output
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Native Windows App Server fixture did not run exactly once and pass.'
+          foreach ($fixture in @('task_execution_uses_the_host_selected_native_sandbox', 'background_terminals_use_the_same_native_sandbox_across_turns')) {
+            $output = cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server $fixture -- --ignored --exact --show-output
+            $testExit = $LASTEXITCODE
+            $output
+            if ($testExit -ne 0) { exit $testExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Native Windows App Server fixture $fixture did not run exactly once and pass."
+            }
           }
       - name: Observe WFP state after App Server execution
         if: always() && steps.host-state.outcome == 'success'

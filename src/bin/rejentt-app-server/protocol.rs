@@ -1,5 +1,7 @@
 use super::initialization::{InitializeRequest, Rejection};
-use rejentt::frontend::{FrontendProtocol, TASK_EXECUTION_CAPABILITY};
+use rejentt::frontend::{
+    FrontendProtocol, BACKGROUND_TERMINALS_CAPABILITY, TASK_EXECUTION_CAPABILITY,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -58,10 +60,12 @@ pub(super) fn initialize(bytes: &[u8]) -> Initialization {
             protocol: None,
         };
     }
-    // Task execution is the only stateful wire capability. It selects a
+    // These stateful wire capabilities select a
     // method surface; every permission and native sandbox choice stays host-owned.
     const VERSION_FIRST: bool = true;
-    let negotiated = match request.select::<VERSION_FIRST>(&[TASK_EXECUTION_CAPABILITY]) {
+    let negotiated = match request
+        .select::<VERSION_FIRST>(&[TASK_EXECUTION_CAPABILITY, BACKGROUND_TERMINALS_CAPABILITY])
+    {
         Ok(negotiated) => negotiated,
         Err(Rejection::UnsupportedVersion) => {
             return Initialization {
@@ -85,6 +89,11 @@ pub(super) fn initialize(bytes: &[u8]) -> Initialization {
                     .supports_task_execution()
                     .then_some(TASK_EXECUTION_CAPABILITY)
                     .into_iter()
+                    .chain(
+                        negotiated
+                            .supports_background_terminals()
+                            .then_some(BACKGROUND_TERMINALS_CAPABILITY),
+                    )
                     .collect(),
             },
         },

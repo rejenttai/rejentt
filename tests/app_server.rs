@@ -52,6 +52,46 @@ fn task_execution_is_advertised_only_when_requested() {
 }
 
 #[test]
+fn background_terminals_require_explicit_task_capability_negotiation() {
+    let required_alone = br#"{"version":1,"request_id":1,"method":"initialize","required_capabilities":["rejentt.background-terminals.v1"]}
+"#;
+    assert_eq!(
+        reply(required_alone)["code"],
+        "unsupported_required_capability"
+    );
+    let optional_alone = br#"{"version":1,"request_id":1,"method":"initialize","optional_capabilities":["rejentt.background-terminals.v1"]}
+"#;
+    assert_eq!(reply(optional_alone)["capabilities"], json!([]));
+    let both = br#"{"version":1,"request_id":1,"method":"initialize","required_capabilities":["rejentt.task-execution.v1","rejentt.background-terminals.v1"]}
+"#;
+    assert_eq!(
+        reply(both)["capabilities"],
+        json!([
+            "rejentt.task-execution.v1",
+            "rejentt.background-terminals.v1"
+        ])
+    );
+    let request = br#"{"request_id":2,"method":"thread/backgroundTerminals/list","params":{"threadId":"00000000-0000-0000-0000-000000000001"}}
+"#;
+    let task_only = br#"{"version":1,"request_id":1,"method":"initialize","required_capabilities":["rejentt.task-execution.v1"]}
+"#;
+    for (init, code) in [
+        (task_only.as_slice(), "background_terminals_not_negotiated"),
+        (both.as_slice(), "thread_not_found"),
+    ] {
+        let input = [init, request.as_slice()].concat();
+        let output = exchange(&input, true);
+        let replies: Vec<Value> = output
+            .split(|byte| *byte == b'\n')
+            .filter(|frame| !frame.is_empty())
+            .map(|frame| serde_json::from_slice(frame).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[1]["code"], code);
+    }
+}
+
+#[test]
 fn invalid_versions_methods_and_required_capabilities_fail_without_echo() {
     for (input, code) in [
         ("{\"version\":2,\"request_id\":7,\"method\":\"initialize\"}\n", "unsupported_version"),
@@ -207,10 +247,32 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
     ignore = "requires native MXC; full Windows qualification runs this exact fixture"
 )]
 fn task_execution_uses_the_host_selected_native_sandbox() {
+    verify_native_sandbox(false);
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires native MXC; full Windows qualification runs this exact fixture"
+)]
+fn background_terminals_use_the_same_native_sandbox_across_turns() {
+    verify_native_sandbox(true);
+}
+
+fn verify_native_sandbox(background: bool) {
+    static FIXTURE_PORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _port = FIXTURE_PORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temporary_root = tempfile::tempdir().unwrap();
     let root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| temporary_root.path().to_path_buf());
+    let root = if background {
+        root.join("background-app-server")
+    } else {
+        root
+    };
     let workspace = root.join("app-server-workspace");
     let config_home = root.join("config");
     let home = root.join("home");
@@ -231,7 +293,8 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
         let mut requests = Vec::new();
         let mut paths = Vec::new();
         let mut task_requests = 0;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut retained_id = None;
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match stop_receiver.try_recv() {
                 Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
@@ -264,15 +327,39 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
                         request.get("tools").and_then(Value::as_array).is_some()
                     }) {
                         task_requests += 1;
-                        let (name, arguments) = if task_requests == 1 {
-                            ("exec_command", process_action(&provider_workspace))
-                        } else if task_requests == 2 {
-                            ("write_stdin", write_stdin_action(requests.last().unwrap()))
-                        } else {
-                            (
+                        let (name, arguments) = match (background, task_requests) {
+                            (_, 1) | (true, 5) => {
+                                ("exec_command", process_action(&provider_workspace))
+                            }
+                            (true, 2) => {
+                                retained_id = find_session_id(requests.last().unwrap());
+                                assert!(
+                                    retained_id.is_some(),
+                                    "actual yielded background ID must reach Runtime"
+                                );
+                                ("complete_task", json!({"result":"background retained"}))
+                            }
+                            (true, 3) => {
+                                let id = retained_id.expect("actual prior turn session ID");
+                                assert!(
+                                    contains_text(
+                                        requests.last().unwrap(),
+                                        &format!("{id}: Running")
+                                    ),
+                                    "retained process projection missing"
+                                );
+                                (
+                                    "write_stdin",
+                                    json!({"session_id":id,"chars":"app-server-input\n","yield_time_ms":1000,"max_output_tokens":1000}),
+                                )
+                            }
+                            (false, 2) => {
+                                ("write_stdin", write_stdin_action(requests.last().unwrap()))
+                            }
+                            _ => (
                                 "complete_task",
                                 json!({"result":"sandboxed process checked"}),
-                            )
+                            ),
                         };
                         json!({
                             "message": {
@@ -309,7 +396,11 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
     command
         .args([
             "--sandbox-mode",
-            "read-only",
+            if background {
+                "workspace-write"
+            } else {
+                "read-only"
+            },
             "--network-policy",
             "restricted",
             "--approval-policy",
@@ -384,7 +475,7 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
             "request_id": 1,
             "method": "initialize",
             "version": 1,
-            "required_capabilities": ["rejentt.task-execution.v1"]
+            "required_capabilities": if background { vec!["rejentt.task-execution.v1","rejentt.background-terminals.v1"] } else { vec!["rejentt.task-execution.v1"] }
         }),
     );
     assert_eq!(next_message(&line_receiver, &mut child)["status"], "ok");
@@ -443,6 +534,123 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
             _ => {}
         }
     };
+    let completed = if background {
+        assert_eq!(
+            completed["params"]["result"]["status"], "completed",
+            "first background turn: {completed}; observed phases={observed_phases:?}; observed events={observed_events:?}"
+        );
+        write_frame(
+            &mut stdin,
+            json!({"request_id":5,"method":"thread/backgroundTerminals/list","params":{"threadId":thread_id,"limit":1}}),
+        );
+        let list = next_message(&line_receiver, &mut child);
+        assert_eq!(
+            list["data"].as_array().unwrap().len(),
+            1,
+            "actual retained process list: {list}"
+        );
+        assert_eq!(list["data"][0]["exited"], false);
+        let process_id = list["data"][0]["processId"].as_str().unwrap().to_owned();
+        write_frame(
+            &mut stdin,
+            json!({"request_id":6,"method":"thread/backgroundTerminals/list","params":{"threadId":thread_id,"cursor":process_id}}),
+        );
+        assert_eq!(next_message(&line_receiver, &mut child)["data"], json!([]));
+        write_frame(
+            &mut stdin,
+            json!({"request_id":7,"method":"turn/start","params":{"threadId":thread_id,"message":"Collect the retained process."}}),
+        );
+        let mut fresh_approval = false;
+        let second = loop {
+            let message = next_message(&line_receiver, &mut child);
+            match message["method"].as_str() {
+                Some("approval/requested") => {
+                    assert!(!fresh_approval);
+                    assert!(message["params"]["action"]
+                        .as_str()
+                        .unwrap()
+                        .contains("app-server-input"));
+                    fresh_approval = true;
+                    write_frame(
+                        &mut stdin,
+                        json!({"request_id":8,"method":"approval/respond","params":{"approvalId":message["params"]["approvalId"],"approved":true}}),
+                    );
+                    assert_eq!(next_message(&line_receiver, &mut child)["accepted"], true);
+                }
+                Some("turn/completed") => break message,
+                _ => {}
+            }
+        };
+        assert!(
+            fresh_approval,
+            "retained process input was freshly authorized"
+        );
+        write_frame(
+            &mut stdin,
+            json!({"request_id":9,"method":"thread/backgroundTerminals/list","params":{"threadId":thread_id}}),
+        );
+        assert_eq!(next_message(&line_receiver, &mut child)["data"], json!([]));
+        write_frame(
+            &mut stdin,
+            json!({"request_id":10,"method":"thread/backgroundTerminals/terminate","params":{"threadId":thread_id,"processId":process_id}}),
+        );
+        assert_eq!(
+            next_message(&line_receiver, &mut child)["terminated"],
+            false
+        );
+        write_frame(
+            &mut stdin,
+            json!({"request_id":11,"method":"turn/start","params":{"threadId":thread_id,"message":"Start another process to terminate."}}),
+        );
+        loop {
+            let message = next_message(&line_receiver, &mut child);
+            match message["method"].as_str() {
+                Some("approval/requested") => {
+                    write_frame(
+                        &mut stdin,
+                        json!({"request_id":12,"method":"approval/respond","params":{"approvalId":message["params"]["approvalId"],"approved":true}}),
+                    );
+                    assert_eq!(next_message(&line_receiver, &mut child)["accepted"], true);
+                }
+                Some("turn/completed") => {
+                    assert_eq!(
+                        message["params"]["result"]["status"], "completed",
+                        "second background process: {message}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        write_frame(
+            &mut stdin,
+            json!({"request_id":13,"method":"thread/backgroundTerminals/list","params":{"threadId":thread_id}}),
+        );
+        let list = next_message(&line_receiver, &mut child);
+        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+        write_frame(
+            &mut stdin,
+            json!({"request_id":14,"method":"thread/backgroundTerminals/terminate","params":{"threadId":thread_id,"processId":list["data"][0]["processId"]}}),
+        );
+        let terminated = next_message(&line_receiver, &mut child);
+        assert_eq!(
+            terminated["terminated"], true,
+            "actual native cleanup: {terminated}"
+        );
+        assert_eq!(terminated["settlements"][0]["cleanupConfirmed"], true);
+        assert_eq!(terminated["cleanupPending"], false);
+        write_frame(
+            &mut stdin,
+            json!({"request_id":15,"method":"thread/backgroundTerminals/clean","params":{"threadId":thread_id}}),
+        );
+        assert_eq!(
+            next_message(&line_receiver, &mut child)["cleanupPending"],
+            false
+        );
+        second
+    } else {
+        completed
+    };
     drop(stdin);
     let output = child.wait_with_output();
     reader.join().unwrap();
@@ -498,6 +706,14 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
         "the process result returned to Runtime; requests={}, completed={completed}",
         requests.len()
     );
+    if background {
+        assert!(
+            requests
+                .iter()
+                .any(|request| contains_text(request, "app-server-native-app-server-input")),
+            "actual retained native output missing"
+        );
+    }
     assert!(
         requests
             .iter()

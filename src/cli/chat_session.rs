@@ -39,6 +39,7 @@ pub struct ChatSessionList {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatBackgroundProcess {
     pub process_id: i32,
+    pub run_id: Uuid,
     pub origin_task_id: Uuid,
     pub origin_turn_id: Uuid,
     pub profile: crate::ProcessExecutionProfile,
@@ -139,6 +140,7 @@ impl ChatSession {
                     .into_iter()
                     .map(|entry| ChatBackgroundProcess {
                         process_id: entry.process_id,
+                        run_id: entry.run_id,
                         origin_task_id: entry.owner.task_id,
                         origin_turn_id: entry.owner.turn_id,
                         profile: entry.profile,
@@ -181,6 +183,34 @@ impl ChatSession {
         self.session
             .close_retained_background(process_id)
             .map_err(io::Error::other)
+    }
+
+    /// Trusted host shutdown or panic recovery. Settle both retained earlier
+    /// process lifetimes and any actual current admitted task, then persist
+    /// only verified cleanup. No process authority can be restored from disk.
+    pub fn recover_after_host_failure(&mut self) -> io::Result<()> {
+        let cleanup = self.session.close_retained_background(None).map(|results| {
+            self.background_settlements.extend(results);
+        });
+        let tasks = self.session.list_tasks();
+        let active = tasks.last().is_some_and(|task| {
+            task.state() == TaskState::Running
+                || task
+                    .turns()
+                    .iter()
+                    .any(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
+        });
+        let count = tasks.len();
+        if active {
+            self.finalize_failed_submission(count.saturating_sub(1), false)?;
+        } else {
+            self.save()?;
+        }
+        cleanup.map_err(io::Error::other)?;
+        if self.background_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
     }
 
     /// Retained host only: collect actual results from implicit transition
@@ -812,6 +842,71 @@ mod tests {
         let (next, _) = chat.begin_submission("Try another read").unwrap();
         assert_ne!(next, task);
         assert_eq!(chat.thread_id(), id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_host_recovers_retained_and_current_native_processes_before_clearing_marker() {
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        let workspace = TempDir::with_prefix("rejentt-chat-lost-host-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-lost-host-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+        chat.prepare_background_policy(policy, true).unwrap();
+        let (first, first_turn) = chat.begin_submission("Background fixture").unwrap();
+        let launch = |chat: &mut ChatSession, task, turn, filename: &str| {
+            let session = chat.session_mut();
+            session.set_task_execution_policy(task, policy).unwrap();
+            let request = crate::tools::process::HostProcessRequest::new_shell(
+                format!("sleep 2; printf late > {filename}"),
+                None,
+                Some("/bin/sh".into()),
+                Some(false),
+            )
+            .unwrap()
+            .with_yield_time_ms(100);
+            // This local recovery fixture explicitly selects the actual
+            // Full Access native host profile, which has no managed grant.
+            let result = session.run_exec_command(task, turn, &request).unwrap();
+            assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+        };
+        launch(&mut chat, first, first_turn, "first-late.txt");
+        assert!(chat
+            .session()
+            .retain_completed_turn_processes(first, first_turn)
+            .unwrap());
+        finish(&mut chat, first, first_turn);
+        chat.save().unwrap();
+        assert_eq!(chat.background_processes().unwrap().len(), 1);
+        let (second, second_turn) = chat
+            .begin_submission("Current interrupted fixture")
+            .unwrap();
+        launch(&mut chat, second, second_turn, "second-late.txt");
+        assert!(process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        chat.recover_after_host_failure().unwrap();
+        let earlier = chat.take_background_settlements();
+        assert_eq!(earlier.len(), 1);
+        assert!(earlier[0].cleanup_confirmed);
+        assert_eq!(earlier[0].outcome, crate::ProcessOutcome::Cancelled);
+        assert_eq!(
+            chat.session().get_task(first).unwrap().state(),
+            TaskState::Succeeded
+        );
+        assert_eq!(
+            chat.session().get_task(second).unwrap().state(),
+            TaskState::Failed
+        );
+        assert!(!chat.background_cleanup_pending());
+        assert!(chat.background_processes().unwrap().is_empty());
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        assert!(!workspace.path().join("first-late.txt").exists());
+        assert!(!workspace.path().join("second-late.txt").exists());
+        drop(chat);
+        let mut restored = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(restored.begin_submission("New authorized task").is_ok());
     }
 
     #[test]
