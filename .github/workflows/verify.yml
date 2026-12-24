@@ -271,6 +271,12 @@ jobs:
           cp "$shared_binary" "$fixture_dir/shared-fixture"
           sha256sum "$fixture_dir/shared-fixture"
           # Controlled exact per-attempt authorization tests must execute and pass before native proof.
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::exact_identity_responds_once_and_wrong_identity_denies --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::expiry_cancellation_disconnect_and_drop_are_fail_closed --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::bounded_sink_never_waits_or_grants_when_full_or_disconnected --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::typed_response_cannot_replay_a_prior_attempt_for_same_destination --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::typed_host_queue_saturation_denies_and_does_not_block_proxy_worker --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_uses_the_cli_terminal_owner_and_exact_one_shot_reply --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_deduplicates_only_inflight_exact_execution --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_revokes_on_turn_close_and_route_stop --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_withdrawal_and_policy_generation_fail_closed --exact --nocapture
