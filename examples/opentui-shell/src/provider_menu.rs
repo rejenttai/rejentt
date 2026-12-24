@@ -49,6 +49,20 @@ fn dialog_width(preferred: u16, cols: u16) -> u16 {
     preferred.min(cols.saturating_sub(2)).max(1)
 }
 
+#[cfg(test)]
+fn qualified_network_preview_fits(preview: &str, cols: u16, rows: u16) -> bool {
+    let width = dialog_width(DIALOG_WIDTH, cols);
+    let inset = DIALOG_INSET.min(width.saturating_sub(1) / 2);
+    let inner = usize::from(width.saturating_sub(2 + 2 * inset));
+    let height = rows.saturating_sub(2).clamp(1, 16);
+    // Border and vertical insets occupy four rows; heading and input two.
+    // No wrapping is needed for these exact ASCII lines, including UUIDs.
+    cols >= 60
+        && rows >= 18
+        && preview.lines().count() + 6 <= usize::from(height)
+        && preview.lines().all(|line| line.len() <= inner)
+}
+
 // The native widget wraps on words. Count non-ASCII scalars conservatively
 // here to reserve room without expanding a short notice into an empty panel.
 fn wrapped_info_rows(text: &str, columns: u16) -> u16 {
@@ -896,6 +910,8 @@ pub(crate) enum MenuAction {
     SetFollowUp(FollowUpBehavior),
     SetMode(TuiWorkMode),
     ApproveBuild(bool),
+    #[cfg(test)]
+    ApproveQualifiedNetwork(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
     SetApprovalMode(TuiApprovalMode),
@@ -962,6 +978,8 @@ pub(crate) struct ProviderMenu {
     key_hints: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
+    #[cfg(test)]
+    qualified_network_challenge: Option<String>,
     browse_view: BrowseView,
     active_model: Option<SessionModelRoute>,
     follow_up: FollowUpBehavior,
@@ -1089,6 +1107,8 @@ impl ProviderMenu {
             key_hints,
             browser,
             page: Page::Closed,
+            #[cfg(test)]
+            qualified_network_challenge: None,
             browse_view: BrowseView::Commands,
             active_model: None,
             follow_up: FollowUpBehavior::default(),
@@ -1207,6 +1227,10 @@ impl ProviderMenu {
 
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
+        #[cfg(test)]
+        {
+            self.qualified_network_challenge = None;
+        }
         self.follow_up_submenu = false;
         self.history.clear();
         self.panel.visible(false);
@@ -1221,6 +1245,10 @@ impl ProviderMenu {
 
     fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
         self.page = Page::Browse;
+        #[cfg(test)]
+        {
+            self.qualified_network_challenge = None;
+        }
         self.browse_view = view;
         self.header.direction(FlexDirection::ColumnReverse);
         self.follow_up_submenu = false;
@@ -1241,6 +1269,10 @@ impl ProviderMenu {
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
         self.page = page;
+        #[cfg(test)]
+        {
+            self.qualified_network_challenge = None;
+        }
         self.header.column();
         self.follow_up_submenu = false;
         self.heading.set_text(title).visible(true);
@@ -1718,6 +1750,53 @@ impl ProviderMenu {
         true
     }
 
+    /// Controlled typed network prompt in the existing exclusive approval
+    /// menu. Every material field must fit; never truncate or scroll past
+    /// an unseen destination or request identity and then approve it.
+    #[cfg(test)]
+    pub(crate) fn open_qualified_network_approval(
+        &mut self,
+        app: &App,
+        view: &crate::qualified_network_approval::NetworkApprovalView,
+    ) -> bool {
+        use crate::qualified_network_approval::NetworkApprovalProtocol;
+        if view.host.is_empty()
+            || !view.host.is_ascii()
+            || view.host.bytes().any(|b| b.is_ascii_control())
+            || view.execution_id.is_empty()
+            || !view.execution_id.is_ascii()
+            || view.execution_id.bytes().any(|b| b.is_ascii_control())
+            || view.port == 0
+        {
+            return false;
+        }
+        let protocol = match view.protocol {
+            NetworkApprovalProtocol::Http => "HTTP",
+            NetworkApprovalProtocol::HttpsConnect => "HTTPS CONNECT",
+            NetworkApprovalProtocol::Socks5Tcp => "SOCKS5 TCP",
+        };
+        let id = view.identity;
+        let preview = format!(
+            "{protocol} {}:{}\nSession: {}\nTask: {}\nTurn: {}\nOrigin task: {}\nOrigin turn: {}\nRun: {}\nRequest: {}\nExecution: {}\nOne attempt only; policy unchanged.",
+            view.host, view.port, id.session_id, id.current_task, id.current_turn,
+            id.origin_task, id.origin_turn, id.run_id, id.request_id, view.execution_id,
+        );
+        let (cols, rows) = app.size();
+        if !qualified_network_preview_fits(&preview, cols, rows) {
+            return false;
+        }
+        self.history.clear();
+        self.show_form(
+            app,
+            Page::BuildApproval,
+            "Approve one network attempt?",
+            &preview,
+            "Type approve + request ID · Esc denies",
+        );
+        self.qualified_network_challenge = Some(format!("approve {}", id.request_id));
+        true
+    }
+
     pub(crate) fn open_settings(
         &mut self,
         app: &App,
@@ -1952,6 +2031,13 @@ impl ProviderMenu {
             Page::ReasoningWait => MenuAction::Stay,
             Page::BuildApproval => {
                 let (cols, rows) = app.size();
+                #[cfg(test)]
+                if let Some(challenge) = self.qualified_network_challenge.as_ref() {
+                    return MenuAction::ApproveQualifiedNetwork(
+                        qualified_network_preview_fits(&self.details.text(), cols, rows)
+                            && self.input.value() == *challenge,
+                    );
+                }
                 MenuAction::ApproveBuild(
                     cols >= 36 && rows >= 14 && self.input.value() == "approve",
                 )

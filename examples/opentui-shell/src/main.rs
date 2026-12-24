@@ -22,8 +22,15 @@ mod event_viewer;
 mod local_read_view;
 #[allow(dead_code)]
 mod motion;
+// The isolated companion is a separate Cargo package, so the product
+// library's cfg(test) approval producer is not linked. Reuse the exact
+// neutral contract source only for controlled renderer tests; no native
+// controller, public fixture constructor or production capability is exposed.
 #[cfg(feature = "runtime-host")]
 mod provider_menu;
+#[cfg(all(test, feature = "runtime-host"))]
+#[path = "../../../src/contracts/network_approval.rs"]
+mod qualified_network_approval;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
 #[cfg(all(feature = "runtime-host", windows))]

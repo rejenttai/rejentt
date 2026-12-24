@@ -71,6 +71,54 @@ enum Update {
         expires_at: Instant,
         response: SyncSender<bool>,
     },
+    #[cfg(test)]
+    QualifiedNetworkApproval(crate::qualified_network_approval::PendingNetworkApproval),
+}
+
+enum PendingApproval {
+    Action(Instant, SyncSender<bool>),
+    #[cfg(test)]
+    QualifiedNetwork(crate::qualified_network_approval::PendingNetworkApproval),
+}
+
+impl PendingApproval {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Action(deadline, _) => *deadline,
+            #[cfg(test)]
+            Self::QualifiedNetwork(pending) => pending.view().deadline,
+        }
+    }
+
+    fn deny(self) {
+        match self {
+            Self::Action(_, response) => {
+                let _ = response.try_send(false);
+            }
+            #[cfg(test)]
+            Self::QualifiedNetwork(pending) => {
+                let identity = pending.view().identity;
+                let _ = pending.respond(identity, false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn qualified_network_current(
+    running: &Running,
+    pending: &crate::qualified_network_approval::PendingNetworkApproval,
+) -> bool {
+    let identity = pending.view().identity;
+    // Controlled host scope is bound separately from the held request.
+    // The actual Core-origin event transport is not linked by this test.
+    running.projection.qualified_network_session == Some(identity.session_id)
+        && running.projection.task.as_deref() == Some(identity.current_task.to_string().as_str())
+        && running.projection.turn.as_deref() == Some(identity.current_turn.to_string().as_str())
+        && running.projection.terminal.is_none()
+        && running.pending_finish.is_none()
+        && !running.cancellation.requested()
+        && pending.is_live()
 }
 
 struct Running {
@@ -96,6 +144,8 @@ struct Running {
 struct Projection {
     task: Option<String>,
     turn: Option<String>,
+    #[cfg(test)]
+    qualified_network_session: Option<uuid::Uuid>,
     terminal: Option<(String, TaskInvocationOutcome)>,
     last_decision: Option<u64>,
     progress: Option<(u64, u8)>,
@@ -379,7 +429,7 @@ pub(crate) struct Chat {
     shown_reasoning: Option<TuiReasoning>,
     reasoning_pending: Option<ReasoningPending>,
     weak_self: Weak<RefCell<Self>>,
-    approval: Option<(Instant, SyncSender<bool>)>,
+    approval: Option<PendingApproval>,
     full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
@@ -824,12 +874,36 @@ impl Chat {
                 self.request_reasoning(app, Some(choice));
             }
             MenuAction::ApproveBuild(allowed) => {
-                if let Some((deadline, response)) = self.approval.take() {
-                    let active = self
-                        .running
-                        .as_ref()
-                        .is_some_and(|run| !run.cancellation.requested());
-                    let _ = response.try_send(allowed && active && Instant::now() < deadline);
+                if let Some(approval) = self.approval.take() {
+                    match approval {
+                        PendingApproval::Action(deadline, response) => {
+                            let active = self
+                                .running
+                                .as_ref()
+                                .is_some_and(|run| !run.cancellation.requested());
+                            let _ =
+                                response.try_send(allowed && active && Instant::now() < deadline);
+                        }
+                        #[cfg(test)]
+                        other => other.deny(),
+                    }
+                }
+                self.close_menu(app);
+            }
+            #[cfg(test)]
+            MenuAction::ApproveQualifiedNetwork(allowed) => {
+                if let Some(approval) = self.approval.take() {
+                    match approval {
+                        PendingApproval::QualifiedNetwork(pending) => {
+                            let active = self
+                                .running
+                                .as_ref()
+                                .is_some_and(|run| qualified_network_current(run, &pending));
+                            let identity = pending.view().identity;
+                            let _ = pending.respond(identity, allowed && active);
+                        }
+                        other => other.deny(),
+                    }
                 }
                 self.close_menu(app);
             }
@@ -849,8 +923,8 @@ impl Chat {
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
-        if let Some((_, response)) = self.approval.take() {
-            let _ = response.try_send(false);
+        if let Some(approval) = self.approval.take() {
+            approval.deny();
         }
     }
 
@@ -1326,11 +1400,19 @@ impl Chat {
     }
 
     fn drain(&mut self, app: &App) {
-        if self
-            .approval
-            .as_ref()
-            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
-        {
+        if self.approval.as_ref().is_some_and(|approval| {
+            if Instant::now() >= approval.deadline() {
+                return true;
+            }
+            #[cfg(test)]
+            if let PendingApproval::QualifiedNetwork(pending) = approval {
+                return self
+                    .running
+                    .as_ref()
+                    .is_none_or(|running| !qualified_network_current(running, pending));
+            }
+            false
+        }) {
             self.close_menu(app);
         }
         for _ in 0..EVENTS_PER_TICK {
@@ -1481,9 +1563,25 @@ impl Chat {
                         && !self.menu.is_open();
                     if valid && self.menu.open_build_approval(app, &preview) {
                         self.slash.close(app);
-                        self.approval = Some((expires_at, response));
+                        self.approval = Some(PendingApproval::Action(expires_at, response));
                     } else {
                         let _ = response.try_send(false);
+                    }
+                }
+                #[cfg(test)]
+                Ok(Update::QualifiedNetworkApproval(pending)) => {
+                    let valid = qualified_network_current(running, &pending)
+                        && self.approval.is_none()
+                        && !self.menu.is_open();
+                    if valid
+                        && self
+                            .menu
+                            .open_qualified_network_approval(app, pending.view())
+                    {
+                        self.slash.close(app);
+                        self.approval = Some(PendingApproval::QualifiedNetwork(pending));
+                    } else {
+                        PendingApproval::QualifiedNetwork(pending).deny();
                     }
                 }
                 Ok(Update::BackgroundSettlements(presentations)) => {
@@ -2095,6 +2193,357 @@ mod tests {
             checkpoint_warning: false,
         });
         cancellation
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod qualified_network_presentation {
+        use super::*;
+        use crate::qualified_network_approval::{
+            NetworkApprovalIdentity, NetworkApprovalProtocol, NetworkApprovalView,
+            PendingNetworkApproval,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+
+        fn identity() -> NetworkApprovalIdentity {
+            NetworkApprovalIdentity {
+                session_id: Uuid::from_u128(1),
+                current_task: Uuid::from_u128(2),
+                current_turn: Uuid::from_u128(3),
+                origin_task: Uuid::from_u128(4),
+                origin_turn: Uuid::from_u128(5),
+                run_id: Uuid::from_u128(6),
+                request_id: Uuid::new_v4(),
+            }
+        }
+
+        fn controlled_attempt(
+            identity: NetworkApprovalIdentity,
+            host: &str,
+            deadline: Instant,
+            live: Arc<AtomicBool>,
+        ) -> (PendingNetworkApproval, oneshot::Receiver<bool>) {
+            controlled_attempt_with_protocol(
+                identity,
+                host,
+                NetworkApprovalProtocol::HttpsConnect,
+                deadline,
+                live,
+            )
+        }
+
+        fn controlled_attempt_with_protocol(
+            identity: NetworkApprovalIdentity,
+            host: &str,
+            protocol: NetworkApprovalProtocol,
+            deadline: Instant,
+            live: Arc<AtomicBool>,
+        ) -> (PendingNetworkApproval, oneshot::Receiver<bool>) {
+            let (reply, response) = oneshot::channel();
+            let pending = PendingNetworkApproval::from_trusted_attempt(
+                NetworkApprovalView {
+                    identity,
+                    execution_id: "controlled-run".into(),
+                    host: host.into(),
+                    protocol,
+                    port: 443,
+                    deadline,
+                },
+                reply,
+                move || live.load(Ordering::SeqCst),
+            );
+            (pending, response)
+        }
+
+        fn controlled_host(
+            app: &App,
+            chat: &Rc<RefCell<Chat>>,
+            identity: NetworkApprovalIdentity,
+        ) -> (SyncSender<Update>, LocalReadCancellation) {
+            let mut chat = chat.borrow_mut();
+            let cancellation = idle_worker(app, &mut chat);
+            let (tx, rx) = mpsc::sync_channel(4);
+            let running = chat.running.as_mut().unwrap();
+            running.rx = rx;
+            // Independently bound fixture host scope, not copied from an
+            // incoming request event. No Core producer is linked in this test.
+            running.projection.qualified_network_session = Some(identity.session_id);
+            running.projection.task = Some(identity.current_task.to_string());
+            running.projection.turn = Some(identity.current_turn.to_string());
+            (tx, cancellation)
+        }
+
+        fn send_attempt(
+            app: &App,
+            chat: &Rc<RefCell<Chat>>,
+            tx: &SyncSender<Update>,
+            pending: PendingNetworkApproval,
+        ) {
+            assert!(
+                tx.try_send(Update::QualifiedNetworkApproval(pending))
+                    .is_ok(),
+                "controlled host queue"
+            );
+            chat.borrow_mut().drain(app);
+        }
+
+        fn deny_or_disconnected(reply: &mut oneshot::Receiver<bool>) {
+            assert!(matches!(
+                reply.try_recv(),
+                Ok(false) | Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+
+        #[test]
+        fn exact_typed_network_dialog_shows_full_scope_and_uses_existing_one_shot_interaction() {
+            let (app, chat) = test_chat(24);
+            let id = identity();
+            let (tx, _) = controlled_host(&app, &chat, id);
+            let (pending, mut response) = controlled_attempt(
+                id,
+                "example.invalid",
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(true)),
+            );
+            send_attempt(&app, &chat, &tx, pending);
+            assert!(chat.borrow().menu.is_open());
+            let frame = app.render().text();
+            assert!(
+                frame.contains("HTTPS CONNECT example.invalid:443"),
+                "{frame}"
+            );
+            for exact in [
+                id.session_id,
+                id.current_task,
+                id.current_turn,
+                id.origin_task,
+                id.origin_turn,
+                id.run_id,
+                id.request_id,
+            ] {
+                assert!(
+                    frame.contains(&exact.to_string()),
+                    "unseen identity {exact}: {frame}"
+                );
+            }
+            assert!(frame.contains("controlled-run"), "{frame}");
+            assert!(
+                frame.contains("One attempt only; policy unchanged."),
+                "{frame}"
+            );
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let competing = NetworkApprovalIdentity {
+                request_id: Uuid::new_v4(),
+                ..id
+            };
+            let (pending, mut refused) = controlled_attempt(
+                competing,
+                "example.invalid",
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(true)),
+            );
+            send_attempt(&app, &chat, &tx, pending);
+            deny_or_disconnected(&mut refused);
+            assert!(app.render().text().contains(&id.request_id.to_string()));
+            app.type_text(&format!("approve {}", id.request_id));
+            app.press("enter");
+            assert!(matches!(response.try_recv(), Ok(true)));
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(!chat.borrow().menu.is_open());
+
+            // Same destination and same host turn still require a fresh request.
+            let next = NetworkApprovalIdentity {
+                request_id: Uuid::new_v4(),
+                ..id
+            };
+            let (pending, mut reply) = controlled_attempt(
+                next,
+                "example.invalid",
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(true)),
+            );
+            send_attempt(&app, &chat, &tx, pending);
+            app.type_text(&format!("approve {}", id.request_id));
+            app.press("enter");
+            deny_or_disconnected(&mut reply);
+            for (protocol, label) in [
+                (NetworkApprovalProtocol::Http, "HTTP example.invalid:443"),
+                (
+                    NetworkApprovalProtocol::Socks5Tcp,
+                    "SOCKS5 TCP example.invalid:443",
+                ),
+            ] {
+                let next = NetworkApprovalIdentity {
+                    request_id: Uuid::new_v4(),
+                    ..id
+                };
+                let (pending, mut reply) = controlled_attempt_with_protocol(
+                    next,
+                    "example.invalid",
+                    protocol,
+                    Instant::now() + Duration::from_secs(5),
+                    Arc::new(AtomicBool::new(true)),
+                );
+                send_attempt(&app, &chat, &tx, pending);
+                assert!(app.render().text().contains(label));
+                app.press("esc");
+                deny_or_disconnected(&mut reply);
+            }
+        }
+
+        #[test]
+        fn typed_network_approval_refuses_stale_scope_unseen_content_and_busy_action_slot() {
+            let (app, chat) = test_chat(24);
+            let id = identity();
+            let (tx, _) = controlled_host(&app, &chat, id);
+            for wrong in [
+                NetworkApprovalIdentity {
+                    session_id: Uuid::new_v4(),
+                    ..id
+                },
+                NetworkApprovalIdentity {
+                    current_task: Uuid::new_v4(),
+                    ..id
+                },
+                NetworkApprovalIdentity {
+                    current_turn: Uuid::new_v4(),
+                    ..id
+                },
+            ] {
+                let (pending, mut reply) = controlled_attempt(
+                    wrong,
+                    "example.invalid",
+                    Instant::now() + Duration::from_secs(5),
+                    Arc::new(AtomicBool::new(true)),
+                );
+                send_attempt(&app, &chat, &tx, pending);
+                deny_or_disconnected(&mut reply);
+                assert!(!chat.borrow().menu.is_open());
+            }
+            for host in [
+                "bad\u{202e}.invalid".to_owned(),
+                format!("{}.invalid", "a".repeat(128)),
+            ] {
+                let (pending, mut reply) = controlled_attempt(
+                    id,
+                    &host,
+                    Instant::now() + Duration::from_secs(5),
+                    Arc::new(AtomicBool::new(true)),
+                );
+                send_attempt(&app, &chat, &tx, pending);
+                deny_or_disconnected(&mut reply);
+                assert!(!chat.borrow().menu.is_open());
+            }
+            let (response, ordinary_reply) = mpsc::sync_channel(1);
+            assert!(tx
+                .try_send(Update::Approval {
+                    task_id: id.current_task.to_string(),
+                    turn_id: id.current_turn.to_string(),
+                    preview: "Create fixture.txt".into(),
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                    response,
+                })
+                .is_ok());
+            chat.borrow_mut().drain(&app);
+            let (pending, mut reply) = controlled_attempt(
+                id,
+                "example.invalid",
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(true)),
+            );
+            send_attempt(&app, &chat, &tx, pending);
+            deny_or_disconnected(&mut reply);
+            assert!(app.render().text().contains("Create fixture.txt"));
+            app.type_text("approve");
+            app.press("enter");
+            assert_eq!(ordinary_reply.try_recv(), Ok(true));
+        }
+
+        #[test]
+        fn typed_network_approval_denies_cancel_expiry_revocation_dismissal_resize_and_disconnect()
+        {
+            #[derive(Clone, Copy)]
+            enum Refusal {
+                Cancel,
+                Expire,
+                ExpireAfterOpen,
+                ChangedTurn,
+                Revoke,
+                Dismiss,
+                Resize,
+                Disconnect,
+            }
+            for refusal in [
+                Refusal::Cancel,
+                Refusal::Expire,
+                Refusal::ExpireAfterOpen,
+                Refusal::ChangedTurn,
+                Refusal::Revoke,
+                Refusal::Dismiss,
+                Refusal::Resize,
+                Refusal::Disconnect,
+            ] {
+                let (app, chat) = test_chat(24);
+                let id = identity();
+                let (tx, cancellation) = controlled_host(&app, &chat, id);
+                let live = Arc::new(AtomicBool::new(true));
+                let deadline = match refusal {
+                    Refusal::Expire => Instant::now() - Duration::from_millis(1),
+                    Refusal::ExpireAfterOpen => Instant::now() + Duration::from_secs(1),
+                    _ => Instant::now() + Duration::from_secs(5),
+                };
+                let (pending, mut reply) =
+                    controlled_attempt(id, "example.invalid", deadline, Arc::clone(&live));
+                send_attempt(&app, &chat, &tx, pending);
+                match refusal {
+                    Refusal::Cancel => {
+                        cancellation.request();
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                    }
+                    Refusal::Expire => {}
+                    Refusal::ExpireAfterOpen => {
+                        assert!(chat.borrow().menu.is_open());
+                        std::thread::sleep(Duration::from_millis(1100));
+                        chat.borrow_mut().drain(&app);
+                    }
+                    Refusal::ChangedTurn => {
+                        chat.borrow_mut().running.as_mut().unwrap().projection.turn =
+                            Some(Uuid::new_v4().to_string());
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                    }
+                    Refusal::Revoke => {
+                        live.store(false, Ordering::SeqCst);
+                        chat.borrow_mut().drain(&app);
+                    }
+                    Refusal::Dismiss => app.press("esc"),
+                    Refusal::Resize => {
+                        app.resize(40, 14);
+                        // Entering the correct challenge cannot approve an
+                        // intent that no longer fits after screen resize.
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                    }
+                    Refusal::Disconnect => {
+                        drop(tx);
+                        chat.borrow_mut().drain(&app);
+                        deny_or_disconnected(&mut reply);
+                        assert!(!chat.borrow().menu.is_open());
+                        continue;
+                    }
+                }
+                deny_or_disconnected(&mut reply);
+                assert!(!chat.borrow().menu.is_open());
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
