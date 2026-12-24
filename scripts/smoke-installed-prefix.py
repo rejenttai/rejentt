@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+from verify_clean_task_state import capture_roots, verify as verify_clean_task_state
+
 
 def digest(path):
     checksum = hashlib.sha256()
@@ -95,11 +97,14 @@ def verify(cli, tui, version_file, sandbox_runner=None, bubblewrap=None):
                 raise RuntimeError(f"installed executable not found in isolated PATH: {name}")
             installed[name] = target
 
+        original_roots = capture_roots(home, cwd)
         for name, expected in expected_versions.items():
             found = shutil.which(name + suffix, path=env["PATH"])
             result = run(found, ["--version"], cwd, env)
             if result.returncode or result.stderr or result.stdout.strip() != expected:
                 raise RuntimeError(f"unexpected version from the installed {name}")
+        if capture_roots(home, cwd) != original_roots or list(cwd.iterdir()) or list(home.iterdir()):
+            raise RuntimeError("version smoke wrote to the isolated workspace or user settings")
         # Exercise the copyable Quickstart command through the Linux user PATH.
         # Keep the existing direct executable launch on other hosts.
         command = installed["rejentt"]
@@ -121,8 +126,7 @@ def verify(cli, tui, version_file, sandbox_runner=None, bubblewrap=None):
             and "Turn outcome: success: Hello from Rejentt" not in task.stdout.splitlines()
         ):
             raise RuntimeError("installed CLI did not return the documented Quickstart result")
-        if list(cwd.iterdir()) or list(home.iterdir()):
-            raise RuntimeError("smoke wrote to the isolated workspace or user settings")
+        verify_clean_task_state(home, cwd, original_roots)
         for name, target in installed.items():
             target.unlink()
             if shutil.which(name + suffix, path=env["PATH"]) is not None:
