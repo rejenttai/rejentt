@@ -922,20 +922,34 @@ mod tests {
                     text.contains("HTTPS CONNECT example.invalid:443"),
                     "missing exact destination"
                 );
-                for (field, exact) in [
-                    ("session", identity.session_id),
-                    ("current task", identity.current_task),
-                    ("current turn", identity.current_turn),
-                    ("origin task", identity.origin_task),
-                    ("origin turn", identity.origin_turn),
-                    ("run", identity.run_id),
-                    ("request", identity.request_id),
-                ] {
-                    assert!(
-                        text.contains(&exact.to_string()),
-                        "missing exact {field} identity"
-                    );
-                }
+                assert!(
+                    text.contains(&identity.session_id.to_string()),
+                    "missing exact session identity"
+                );
+                assert!(
+                    text.contains(&identity.current_task.to_string()),
+                    "missing exact current task identity"
+                );
+                assert!(
+                    text.contains(&identity.current_turn.to_string()),
+                    "missing exact current turn identity"
+                );
+                assert!(
+                    text.contains(&identity.origin_task.to_string()),
+                    "missing exact origin task identity"
+                );
+                assert!(
+                    text.contains(&identity.origin_turn.to_string()),
+                    "missing exact origin turn identity"
+                );
+                assert!(
+                    text.contains(&identity.run_id.to_string()),
+                    "missing exact run identity"
+                );
+                assert!(
+                    text.contains(&identity.request_id.to_string()),
+                    "missing exact request identity"
+                );
                 assert!(text.contains("does not change the network policy"));
                 match answer {
                     TerminalAnswer::Approve => assert!(response.unwrap()),
