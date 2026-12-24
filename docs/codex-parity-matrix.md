@@ -243,6 +243,76 @@ Earlier qualification receipts are retained historically; the stricter
 read-only evidence requirement must run on the next exact head across the
 applicable native hosts.
 
+## Managed transport, compiler and coordinated renderer checkpoint
+
+The shared source-builder MSRV is now Rust 1.94.1 (existing editions
+unchanged). The pinned managed-proxy dependency closure requires this exact
+floor through `aws-smithy-types` 1.9.0. The original isolated proxy graph
+contained 388 resolved packages. It now uses the source-derived Rama alpha.4
+Hickory/Jiff security backports, with exact upstream registry provenance and
+policy-checked package-specific licenses. No general license exception,
+LGPL exception, advisory suppression or higher compiler was used.
+
+- On exact Product revision `3acdafe2285d91db6e1470b31b24a5e8b08d8209`,
+  [Audit](https://github.com/rejenttai/rejentt/actions/runs/51645233499)
+  passed the workspace and explicit proxy advisory, license, bans and sources
+  checks plus the original Rama registry identity check. The isolated
+  renderer audit still failed on the prior OpenTUI 0.9.18 LGPL metadata.
+  That failure remains open until coordinated renderer integration, not an exemption.
+- The exact preceding revision `20a25615c8e5cd26628dfa91f7c85025fb01c3cb`
+  [Verify](https://github.com/rejenttai/rejentt/actions/runs/51641939849)
+  completed Ubuntu, ordinary Windows and native Windows 11 successfully.
+  App Server and integrated native fixtures ran once and passed. Idle WFP
+  objects were 1,257; all four added phase checkpoints and the after-integrated
+  snapshot remained at the identical temporary MXC-only delta of one provider
+  and two sublayers. The final strict host-state restoration gate passed.
+  Earlier mixed foreign WFP drift remains unexplained; do not generalize this
+  result to later heads.
+- General explicit Linux transport is still qualification-only. The trusted
+  mounted runner and one private listener fixture require exact namespace,
+  image and descriptor evidence; the local native attempt failed before
+  payload at NETLINK_ROUTE. The dormant macOS narrow loopback-port policy and
+  Windows exact preprovisioned identity fixture do not establish actual
+  managed-proxy egress. The Windows admission fixture passed its separate
+  native step on `3acdafe`; integrated native verification was still pending.
+- Local follow-up tree `976bbde8c671241a9e87cdeb6d4f61ff0b3fff90` builds
+  the actual source-derived host-side bridge with scoped attribution,
+  pinned listening-socket ownership, bounded explicit connections and
+  cancellation/drain. Rust 1.94.1 proxy tests passed 398/398 plus 3/3
+  dependency-backport tests, including four actual controlled HTTP/SOCKS
+  allow/deny, attribution, foreign handoff, cached callback, UDP refusal and
+  live relay cleanup tests. Stable 1.101.0 strict Clippy passed. The boxed
+  internal denial-response correction preserves the actual Rama wire response.
+  The local permissions package passed 66/66 tests and stable strict Clippy
+  after removing two demonstrably unused private projections. Windows-only
+  test binaries were not run on Linux. The complete shared Runtime still
+  rejects saved network rules; the bridge is not a production grant or a
+  native cross-namespace proxy proof.
+- Existing renderer Draft [#1024](https://github.com/rejenttai/rejentt/pull/1024)
+  on `46f61adbcaf6ffe56449fbd833c384e1865f635a` passed its six ordinary
+  workflows and [no-video native qualification](https://github.com/rejenttai/rejentt/actions/runs/51641130292)
+  on Linux, Windows and macOS. macOS actually exercised the native archive,
+  no-video probe, renderer/checkpoint tests and packaged PTY restoration on
+  attempt 2; the initial cancellation is not a pass. The source-built native
+  archive was 31,987,080 bytes on aarch64 macOS. This number measures the
+  archive, not installed product footprint.
+  An exact local combined tree resolves the shared manifests, lock and audit
+  rules while preserving the renderer graph. Its root locked Rust1.94.1
+  all-feature/all-target check passed. Complete combined native, standalone
+  package/license and release performance measurements are still pending.
+- Session-level background process ownership is being integrated through
+  the existing host-owned task authority. Retain original process ownership
+  and require a fresh bounded host authorization for interactions in later
+  compatible Build turns. Plan, lowered access, incompatible policy or
+  connection changes require actual cleanup/drain before switching.
+  Unconfirmed cleanup must retain the original result/evidence and block
+  incompatible admission. Frontend activation and complete native multi-session
+  evidence remain open.
+
+The earlier measurements remain historical for their exact trees and
+toolchain; a fresh same-host release comparison of the integrated renderer,
+runtime, transport, startup/RSS and execution overhead is still required.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,
