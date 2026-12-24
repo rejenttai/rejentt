@@ -70,12 +70,15 @@ if [[ -n "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
   map="$stage/renderer.map"
   archive=libopentui.a
   if [[ "$platform" == linux-x64 ]]; then
-    map_argument="-Wl,-Map,$map"
+    # The existing attribution parser requires the GNU ld retained ranges.
+    # Rust 1.94 can default to LLD, whose map has a different layout. Link
+    # the exact packaged renderer with BFD, not a separate evidence binary.
+    cargo rustc --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile" \
+      --bin rejentt-opentui-shell -- -C linker-features=-lld -C link-arg=-fuse-ld=bfd -C "link-arg=-Wl,-Map,$map"
   else
-    map_argument="-Wl,-map,$map"
+    cargo rustc --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile" \
+      --bin rejentt-opentui-shell -- -C "link-arg=-Wl,-map,$map"
   fi
-  cargo rustc --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile" \
-    --bin rejentt-opentui-shell -- -C "link-arg=$map_argument"
 fi
 python3 "$root/scripts/qualify-opentui-no-video.py" \
   --inspect-binary "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell"
