@@ -587,11 +587,7 @@ impl TaskSession {
                     task_id,
                     TaskPermissionSnapshot {
                         policy,
-                        #[cfg(all(
-                            test,
-                            target_os = "linux",
-                            feature = "explicit-proxy-host-fixture"
-                        ))]
+                        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
                         managed_network,
                         generation: 1,
                         task_cancellation: Arc::new(AtomicBool::new(false)),
