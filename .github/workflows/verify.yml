@@ -253,6 +253,15 @@ jobs:
           cp "$managed_binary" "$fixture_dir/managed-fixture"
           sha256sum "$fixture_dir/managed-fixture"
           bash scripts/verify-native-test.sh "$fixture_dir/managed-fixture" native_managed_http_socks_routes_enforce_policy_and_attribution --ignored --exact --nocapture
+          # Exercise the same feature-only transport through the existing
+          # shared host supervisor and its real authorization/cleanup paths.
+          cargo test --locked --features explicit-proxy-host-fixture --lib --no-run --message-format=json > "$RUNNER_TEMP/shared-managed-route.jsonl"
+          shared_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths={r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="rejentt" and "lib" in r.get("target",{}).get("kind",[]) and r.get("profile",{}).get("test") and r.get("executable")}; assert len(paths)==1, paths; print(paths.pop())' "$RUNNER_TEMP/shared-managed-route.jsonl")
+          cp "$shared_binary" "$fixture_dir/shared-fixture"
+          sha256sum "$fixture_dir/shared-fixture"
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_host_route_uses_authorized_spawn_and_cleanup --ignored --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_rejecting_spawn_gate_revokes_route --ignored --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_session_retains_route_through_yield_and_drains --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
@@ -610,8 +619,12 @@ jobs:
     # Windows 11 ARM64 GitHub-hosted VM for pull requests and full qualification.
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.full_platforms)
     runs-on: windows-11-arm
-    timeout-minutes: 180
+    # Keep the job-level timeout from interrupting the strict per-phase cleanup.
+    timeout-minutes: 360
     steps:
+      - name: Record native qualification start time
+        shell: pwsh
+        run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -802,6 +815,248 @@ jobs:
         run: |
           if ($env:APP_SERVER_OUTCOME -ne 'success') {
             throw "Native Windows App Server fixture did not pass (outcome: $env:APP_SERVER_OUTCOME)."
+          }
+      # The offline managed-transport probe has its own fresh captured baseline.
+      # Never provision or clean its account while the MXC fixture's state is
+      # unsettled. Reuse this isolated native runner, not a second host.
+      - name: Build the offline managed proxy qualification fixture
+        id: managed-proxy-build
+        if: always() && steps.host-state-verify.outcome == 'success' && steps.native-cleanup.outcome == 'success'
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc -p rejentt-windows-sandbox --bin rejentt-windows-sandbox-setup --bin rejentt-command-runner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-network-proxy --features windows-host-fixture --test windows_stable_ingress --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = 'target\x86_64-pc-windows-msvc\debug'
+          foreach ($name in @('rejentt-windows-sandbox-setup.exe', 'rejentt-command-runner.exe')) {
+            $source = Join-Path $target $name
+            $destination = Join-Path (Join-Path $target 'deps') $name
+            Copy-Item -LiteralPath $source -Destination $destination
+            if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
+              throw "Managed proxy qualification helper hash mismatch: $name"
+            }
+          }
+      - name: Capture fresh Windows host state for the managed proxy fixture
+        id: managed-proxy-capture
+        if: always() && steps.managed-proxy-build.outcome == 'success'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:REJENTT_NATIVE_JOB_START
+          # Leave 70 minutes for Capture, test, cleanup, Verify and overhead.
+          # Refuse a new provisioning attempt instead of risking host cleanup.
+          if ($elapsed -lt 0 -or $elapsed -gt (290 * 60)) { throw 'Not enough native runner time remains for managed proxy qualification and cleanup.' }
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Qualify native Windows offline managed proxy effects
+        id: managed-proxy-test
+        if: always() && steps.managed-proxy-capture.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_WINDOWS_MANAGED_PROXY_FIXTURE: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-network-proxy --features windows-host-fixture --test windows_stable_ingress offline_managed_proxy::offline_account_client_only_native_capability -- --ignored --exact --nocapture
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Native offline managed proxy fixture did not execute exactly once and pass.'
+          }
+      - name: Clean only the owned offline managed proxy fixture state
+        id: managed-proxy-cleanup
+        if: always() && steps.managed-proxy-capture.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_WINDOWS_MANAGED_PROXY_FIXTURE: '1'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Refusing managed proxy fixture cleanup outside the disposable CI runner.'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
+          if ($env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT -cne $root) {
+            throw 'Managed proxy fixture root does not match the captured authorization.'
+          }
+          $marker = Join-Path (Join-Path $root 'managed-proxy-native') '.owned-provisioning-attempt'
+          if (Test-Path -LiteralPath $root) {
+            $items = @((Get-Item -LiteralPath $root -Force)) + @(Get-ChildItem -LiteralPath $root -Recurse -Force)
+            if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+              throw 'Refusing managed proxy fixture cleanup through a reparse point.'
+            }
+          }
+          if (Test-Path -LiteralPath $marker) {
+            $expected = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("rejentt-managed-proxy-fixture-v1`n"))
+            $actual = [Convert]::ToBase64String([IO.File]::ReadAllBytes($marker))
+            if ($actual -cne $expected) { throw 'Invalid managed proxy provisioning ownership marker.' }
+            $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::clean_up_native_windows_sandbox_test_state -- --ignored --exact --show-output
+            $cleanupExit = $LASTEXITCODE
+            $output
+            if ($cleanupExit -ne 0) { exit $cleanupExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw 'Managed proxy native cleanup did not execute exactly once and pass.'
+            }
+          } elseif (Test-Path -LiteralPath $root) {
+            # Capture established this root did not exist. A refused preflight
+            # owns only its disposable files, not any host account/WFP state.
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
+          if (Test-Path -LiteralPath $root) { throw 'Managed proxy fixture root remains after cleanup.' }
+      - name: Verify unchanged Windows host state after the managed proxy fixture
+        id: managed-proxy-host-verify
+        if: always() && steps.managed-proxy-capture.outcome == 'success'
+        timeout-minutes: 20
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
+      - name: Require actual offline managed proxy native and cleanup evidence
+        if: always()
+        shell: pwsh
+        env:
+          TEST_OUTCOME: ${{ steps.managed-proxy-test.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.managed-proxy-cleanup.outcome }}
+          HOST_OUTCOME: ${{ steps.managed-proxy-host-verify.outcome }}
+        run: |
+          if ($env:TEST_OUTCOME -ne 'success' -or $env:CLEANUP_OUTCOME -ne 'success' -or $env:HOST_OUTCOME -ne 'success') {
+            throw "Native offline managed proxy qualification incomplete (test=$env:TEST_OUTCOME, cleanup=$env:CLEANUP_OUTCOME, host=$env:HOST_OUTCOME)."
+          }
+      - name: Build exact pinned Core managed proxy reference overlay
+        id: managed-reference-build
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.full_platforms && steps.codex-reference.outcome == 'success' && steps.managed-proxy-cleanup.outcome == 'success' && steps.managed-proxy-host-verify.outcome == 'success'
+        timeout-minutes: 100
+        shell: pwsh
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          $reference = Join-Path $env:RUNNER_TEMP 'codex-native-reference'
+          if ((git -C $reference rev-parse HEAD).Trim() -ne $env:CODEX_REFERENCE_COMMIT -or (git -C $reference status --porcelain --untracked-files=all)) {
+            throw 'Pinned Core reference checkout is not the exact clean source.'
+          }
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'tests/fixtures/codex_reference/windows-managed-proxy.patch'
+          git -C $reference apply --check $patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $reference apply $patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $changes = @(git -C $reference status --porcelain --untracked-files=all)
+          if ($changes.Count -ne 2 -or !($changes -contains ' M codex-rs/core/tests/windows_sandbox.rs') -or !($changes -contains '?? codex-rs/core/tests/windows_sandbox/managed_proxy_reference.rs')) {
+            throw 'Reference overlay modified paths outside the intended test files.'
+          }
+          "Pinned managed reference commit $env:CODEX_REFERENCE_COMMIT; test overlay SHA256 $((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash)." >> $env:GITHUB_STEP_SUMMARY
+          $env:RUSTUP_HOME = (rustup show home).Trim()
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
+          Set-Location (Join-Path $reference 'codex-rs')
+          cargo build --locked --target x86_64-pc-windows-msvc -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox managed_proxy_reference::reference_file_cleanup_retains_marker_for_refused_paths -- --exact --nocapture
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Pinned reference ownership cleanup regression did not execute exactly once and pass.'
+          }
+      - name: Capture fresh Windows host state for pinned managed reference
+        id: managed-reference-capture
+        if: always() && steps.managed-reference-build.outcome == 'success'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:REJENTT_NATIVE_JOB_START
+          if ($elapsed -lt 0 -or $elapsed -gt (290 * 60)) { throw 'Not enough native runner time remains for pinned reference qualification and cleanup.' }
+          if (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'codex-managed-reference-native')) {
+            throw 'Refusing to reuse a pinned managed reference fixture directory.'
+          }
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare pinned Core elevated managed proxy native effects
+        id: managed-reference-test
+        if: always() && steps.managed-reference-capture.outcome == 'success'
+        timeout-minutes: 20
+        shell: pwsh
+        env:
+          CODEX_MANAGED_REFERENCE_FIXTURE: '1'
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          $env:RUSTUP_HOME = (rustup show home).Trim()
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
+          Set-Location (Join-Path $env:RUNNER_TEMP 'codex-native-reference\codex-rs')
+          $output = cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox managed_proxy_reference::pinned_core_elevated_managed_proxy_capability -- --ignored --exact --nocapture
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Pinned Core elevated managed reference did not execute exactly once and pass.'
+          }
+      - name: Clean only the owned pinned managed reference fixture state
+        id: managed-reference-cleanup
+        if: always() && steps.managed-reference-capture.outcome == 'success'
+        timeout-minutes: 20
+        shell: pwsh
+        env:
+          CODEX_MANAGED_REFERENCE_FIXTURE: '1'
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Refusing pinned managed reference cleanup outside disposable CI.'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'codex-managed-reference-native'
+          $marker = Join-Path $root '.owned-provisioning-attempt'
+          if (Test-Path -LiteralPath $root) {
+            $items = @((Get-Item -LiteralPath $root -Force)) + @(Get-ChildItem -LiteralPath $root -Recurse -Force)
+            if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+              throw 'Refusing pinned reference fixture cleanup through a reparse point.'
+            }
+          }
+          if (Test-Path -LiteralPath $marker) {
+            $expected = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("codex-managed-reference-fixture-v1`n"))
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($marker)) -cne $expected) {
+              throw 'Invalid pinned managed reference provisioning ownership marker.'
+            }
+            $env:RUSTUP_HOME = (rustup show home).Trim()
+            $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
+            Set-Location (Join-Path $env:RUNNER_TEMP 'codex-native-reference\codex-rs')
+            $output = cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox managed_proxy_reference::clean_up_owned_reference_fixture -- --ignored --exact --nocapture
+            $cleanupExit = $LASTEXITCODE
+            $output
+            if ($cleanupExit -ne 0) { exit $cleanupExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw 'Pinned managed reference native cleanup did not execute exactly once and pass.'
+            }
+          } elseif (Test-Path -LiteralPath $root) {
+            # Preflight refused without owning an account. The fresh directory
+            # is disposable; never invoke native account cleanup in this case.
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
+          if (Test-Path -LiteralPath $root) { throw 'Pinned managed reference fixture remains after cleanup.' }
+      - name: Verify unchanged host state after pinned managed reference
+        id: managed-reference-host-verify
+        if: always() && steps.managed-reference-capture.outcome == 'success'
+        timeout-minutes: 20
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
+      - name: Require matched pinned Core managed proxy native and cleanup evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        shell: pwsh
+        env:
+          TEST_OUTCOME: ${{ steps.managed-reference-test.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.managed-reference-cleanup.outcome }}
+          HOST_OUTCOME: ${{ steps.managed-reference-host-verify.outcome }}
+        run: |
+          if ($env:TEST_OUTCOME -ne 'success' -or $env:CLEANUP_OUTCOME -ne 'success' -or $env:HOST_OUTCOME -ne 'success') {
+            throw "Pinned Core managed proxy qualification incomplete (test=$env:TEST_OUTCOME, cleanup=$env:CLEANUP_OUTCOME, host=$env:HOST_OUTCOME)."
           }
   verify:
     # Manual runs must not publish the PR's required/advisory check name.
