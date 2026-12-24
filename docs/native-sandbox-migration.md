@@ -65,18 +65,19 @@ and a 64-session cap. Resumable output uses a 1 MiB stable head/tail byte cap
 and one combined model-facing token budget. The separate stream fields remain
 available to trusted Rejentt callers. There is no arbitrary chunk-count cap.
 
-Retained CLI/TUI chat and App Server process authority is currently scoped to
-the initiating task, turn and permission generation. A terminal retained turn
-collects completed process results and terminates an uncollected running
-process rather than letting an old grant execute into the next turn; uncertain
-cleanup blocks further submission in that live chat. Premature completion
-does not become a successful outcome merely because a process was stopped.
-This deliberately preserves task-scoped authorization, not full background
-process parity: the pinned Codex process manager stores session-owned
-background processes and permits later interactions through a fresh
-authorization path. Session-level background process ownership and recovery
-in Rejentt remain a separate acceptance gap; do not infer them from
-same-turn yield/resume and cleanup tests.
+Retained CLI/TUI chat and App Server use session-owned background processes
+through the existing Runtime/TaskSession registry for compatible Build access.
+The initiating task, turn, permission generation and executed profile remain
+immutable; a later turn requires fresh host-selected authority for the bounded
+interaction. No checkpoint recreates a process handle or grant. Plan,
+read-only or caller-owned external sandbox, changed/incompatible host policy
+or workspace, and connection changes do not inherit a wider grant; the host
+must close and collect the old processes before incompatible admission.
+Uncertain cleanup retains the original evidence and blocks new incompatible
+work. Completed results remain available until collected within the existing
+bounded registry. This is the session-wide ownership contract, not a grant
+that persists unconditionally across tasks. The controlled managed-network
+background path remains qualification-only.
 
 Linux can select a compatible system or bundled Bubblewrap helper; the
 ordinary sandbox does not require systemd or cgroups. macOS uses the native
@@ -121,8 +122,11 @@ output/yield, cancellation, resource defaults, and approval/escalation need
 their own equivalent tests before being described as matched Codex behavior.
 The App Server process path has a matched-host Linux exercise through the real
 stdio protocol, host approval relay, retained process session, stdin resume,
-and native Bubblewrap. macOS and Windows App Server exact-head runs remain
-required. External-sandbox claims are limited to scenarios with a real
+and native Bubblewrap. Native Windows App Server execution and background
+cross-turn fixtures also passed on a disposable Windows 11 CI runner with
+strict host-state checks; record the tested revision below. Exact-head and
+matched comparisons are not interchangeable. macOS App Server qualification
+remains required. External-sandbox claims are limited to scenarios with a real
 caller-owned outer boundary. A green check that omitted any applicable native
 fixture leaves that acceptance item open.
 
@@ -172,8 +176,9 @@ the complete host-owned HTTP/SOCKS bridge on loopback, with fully drained HTTP
 request headers and bounded response shutdown. It verifies policy/attribution
 and host transport cleanup without claiming native namespace isolation.
 
-The proxy transport is an optional Linux dependency of this qualification
-feature only; the ordinary product link and policy selector remain unchanged.
+The adapted proxy is an optional dependency of the explicit qualification
+feature; the ordinary product link excludes it and the production policy
+selector does not activate managed routes.
 A managed fixture pass does not establish actual TaskSession/frontend
 authorization, policy attachment or other native platform parity.
 
@@ -184,9 +189,11 @@ The pinned source, Codex `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`
 and `codex-rs/sandboxing/src/seatbelt.rs::build_seatbelt_network_policy`,
 uses narrow `(allow network-outbound (remote ip "localhost:<port>"))`
 rules with the local TLS trust service. It does not describe a TCP-only or
-IPv4-only rule. The staged Rejentt profile keeps this exact rule, default deny,
-and existing protected paths without granting general local bind, inbound,
-Unix sockets or network access. No Runtime permission selects it.
+IPv4-only rule. The staged Rejentt profile starts from these port rules and
+adds a TCP4 restriction, default deny and existing protected paths without granting
+general local bind, inbound, Unix sockets or network access. The native
+qualification below tests whether those restrictions actually hold; no
+production Runtime permission selects this staged route.
 
 The qualification-only `macos-host-fixture` proxy feature reuses the existing
 execution-scoped host relay and exact listener plan; macOS does not have the
@@ -213,9 +220,9 @@ The strict test compiles saved network rules through the shared evaluator and
 controller policy, then drives actual HTTP and SOCKS allowed/denied traffic
 through the scoped relay, verifies denial attribution, exact startup marker, read-only and
 workspace-write protected metadata/hardlinks, and process-group/relay cleanup.
-It deliberately places live IPv6 TCP and IPv4/IPv6 UDP canaries at the exact
-granted port numbers and attempts direct origin/ingress/TEST-NET access and
-local binding. Only explicit OS denial and no canary effects count as
+It deliberately places live alternate IPv4 and IPv6 TCP and IPv4/IPv6 UDP
+canaries at the exact granted port numbers and attempts direct origin,
+ingress, TEST-NET access and local binding. Only explicit OS denial and no canary effects count as
 success. A failure is a genuine native discrepancy or setup limitation to
 investigate; these tests must not be skipped or relaxed to enable the route.
 Linux compilation is not native macOS evidence. Production managed routing
@@ -239,3 +246,31 @@ undiscovered pending record in an older custom configuration root is not proven
 clean. Full Access is unconfined and does not promise tamper resistance. Native
 platform and matched reference qualification of this lifetime path remains
 required; successful local lifecycle/wire regressions alone do not prove it.
+
+### Observed qualification checkpoint (2026-12-25)
+
+These are measured observations, not final acceptance. The original product
+Drafts remain unmerged; the coordinated temporary branch includes the no-video
+OpenTUI candidate. The PR Verify run for head
+`4bf2b3b2619100782316d6aeccebdf587867f1ba` checked out synthetic merge
+`553942f4464e54a9ecf131bd923b8856f87bf8cb`, not a standalone head checkout.
+The matched manual run checked out
+`e5c5f0c65f40c8262182e7957d98d1306cd80993`.
+
+| Area | Observed evidence | Outstanding |
+| --- | --- | --- |
+| Linux and session ownership | [PR Linux job](https://github.com/rejenttai/rejentt/actions/runs/51685974629/job/159772696263): actual native sandbox and App Server retained background tests passed; overall job failed the Python workflow-planner fixture. | Re-run corrected planner on final head; complete matched native and timing evidence. |
+| Windows | [PR Windows 11 job](https://github.com/rejenttai/rejentt/actions/runs/51685974629/job/159772630234): actual App Server native and cross-turn background, integrated MXC, strict managed offline transport and host-state cleanup passed. | Final manual exact-head, supported backend and matched comparison coverage. |
+| Windows matched reference | [Historical combined run](https://github.com/rejenttai/rejentt/actions/runs/51678349768/job/159747391795): candidate strict managed fixture passed, pinned Core elevated reference did not satisfy the same stricter isolation test; reference transport-only and cleanup/host checks passed. | Repeat and record as a source behavior difference, not a passed strict reference or a reason to weaken the candidate. |
+| macOS | [Exact coordinated native job](https://github.com/rejenttai/rejentt/actions/runs/51686079314/job/159772942568): ordinary Seatbelt filesystem/network, process session, Darwin address-record regression and actual pinned reference observation passed. Reference and candidate both connected to canonical and alternate local IPv4 listeners at granted ports in both modes; strict canonical-only isolation failed. | Keep staged managed route unavailable; further supported native enforcement or explicit acceptance of the capability limitation is required. This is not a failure of all macOS sandbox functionality. |
+| Dependency and standalone package | [Exact combined Audit](https://github.com/rejenttai/rejentt/actions/runs/51686139305) and [installation/paired performance](https://github.com/rejenttai/rejentt/actions/runs/51686202406) passed. Stock isolated audit still rejects its OpenTUI license metadata; no waiver. | Final coordinated exact-head checks, native package proof and independent license/architecture review. |
+
+The measured paired Linux x86_64 release builds used the same host and
+50 alternating warm PTY samples with zero provider calls. Stock to coordinated
+candidate: CLI 21,454,664 to 37,652,216 bytes; TUI 29,684,640 to 42,336,880
+bytes; startup median 23.964 to 25.1335 ms; draft echo median 17.337 to
+17.347 ms; ready-state aggregate RSS 10,829,824 to 13,512,704 bytes. The
+candidate archive was 21,598,691 bytes. Combined runtime and renderer changes
+are not a renderer-only size comparison. Resource and native wrapper overhead
+qualification is still required; do not infer final platform parity from these
+observations.
