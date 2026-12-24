@@ -15,7 +15,11 @@ fn linked_core_reviewer_delivers_only_the_exact_one_shot() {
         let view = request.view();
         let identity = view.identity;
         assert_eq!(
-            (identity.session_id, identity.current_task, identity.current_turn),
+            (
+                identity.session_id,
+                identity.current_task,
+                identity.current_turn
+            ),
             host.context()
         );
         assert_eq!(

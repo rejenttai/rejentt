@@ -1,5 +1,7 @@
 //! Shared qualification-only immutable policy; native execution remains test gated.
-use rejentt_network_proxy::{compile_saved_domain_policy, NetworkProxyConfig, NetworkProxyConstraints, Platform};
+use rejentt_network_proxy::{
+    compile_saved_domain_policy, NetworkProxyConfig, NetworkProxyConstraints, Platform,
+};
 use std::{io, sync::Arc, time::Instant};
 use tokio::sync::watch;
 
@@ -85,4 +87,3 @@ impl ManagedPolicySnapshot {
         })
     }
 }
-

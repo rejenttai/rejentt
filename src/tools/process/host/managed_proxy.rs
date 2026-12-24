@@ -399,8 +399,8 @@ async fn run_worker(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use rejentt_network_proxy::{NetworkProxyConfig, NetworkProxyConstraints};
     use super::*;
+    use rejentt_network_proxy::{NetworkProxyConfig, NetworkProxyConstraints};
     pub(crate) fn snapshot() -> ManagedPolicySnapshot {
         let mut parser = rejentt_execpolicy::PolicyParser::new();
         parser

@@ -107,8 +107,12 @@ impl OwnedNetworkApproval {
                     host: &view.host,
                     protocol: match view.protocol {
                         linked::NetworkApprovalProtocol::Http => NetworkApprovalProtocol::Http,
-                        linked::NetworkApprovalProtocol::HttpsConnect => NetworkApprovalProtocol::HttpsConnect,
-                        linked::NetworkApprovalProtocol::Socks5Tcp => NetworkApprovalProtocol::Socks5Tcp,
+                        linked::NetworkApprovalProtocol::HttpsConnect => {
+                            NetworkApprovalProtocol::HttpsConnect
+                        }
+                        linked::NetworkApprovalProtocol::Socks5Tcp => {
+                            NetworkApprovalProtocol::Socks5Tcp
+                        }
                     },
                     port: view.port,
                     // Core checked the execution attribution before delivering
@@ -129,7 +133,9 @@ impl OwnedNetworkApproval {
     fn respond(self, identity: NetworkApprovalIdentity, approved: bool) -> Result<(), ()> {
         match self {
             Self::Detached(request) => request.respond(identity, approved).map_err(|_| ()),
-            Self::Linked(request) => request.respond(to_linked_identity(identity), approved).map_err(|_| ()),
+            Self::Linked(request) => request
+                .respond(to_linked_identity(identity), approved)
+                .map_err(|_| ()),
         }
     }
 }
@@ -517,8 +523,11 @@ mod tests {
             assert!(server.pending_approvals.is_empty());
             send(&mut server, response(context, identity, true)).unwrap();
             drop(server);
-            let rows: Vec<serde_json::Value> = std::str::from_utf8(&output).unwrap().lines()
-                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let rows: Vec<serde_json::Value> = std::str::from_utf8(&output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
             assert_eq!(rows[0]["method"], "network_approval/requested");
             assert_eq!(rows[0]["params"]["host"], "example.invalid");
             assert_eq!(rows[0]["params"]["sessionId"], session_id.to_string());
@@ -532,7 +541,12 @@ mod tests {
         for disconnect in [false, true] {
             let mut host = linked::ControlledApprovalProbe::start().unwrap();
             let (session_id, current_task, current_turn) = host.context();
-            let context = TurnContext { start_request_id: 17, session_id, current_task, current_turn };
+            let context = TurnContext {
+                start_request_id: 17,
+                session_id,
+                current_task,
+                current_turn,
+            };
             let mut output = Vec::new();
             let mut server = server(&mut output, context);
             let request = host.take_pending().unwrap();

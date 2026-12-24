@@ -267,7 +267,11 @@ impl<'a> ActionPermissionGate<'a> {
                 action: workspace_action_name(action),
             });
         }
-        #[cfg(all(not(test), target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(
+            not(test),
+            target_os = "linux",
+            feature = "explicit-proxy-host-fixture"
+        ))]
         if session.task_qualified_managed_network_active(task_id) {
             return Err(GoalTurnError::PermissionUnavailable {
                 action: workspace_action_name(action),

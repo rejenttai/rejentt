@@ -446,8 +446,9 @@ impl TaskSession {
         chars: &str,
         yield_time_ms: u64,
         max_output_tokens: Option<usize>,
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-        authority: Option<&QualifiedExecAuthority>,
+        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))] authority: Option<
+            &QualifiedExecAuthority,
+        >,
     ) -> Result<(), &'static str> {
         #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         if self

@@ -897,7 +897,11 @@ impl TaskSession {
         let sandbox_bypass = grant.sandbox_bypass;
         // Metadata/approval qualification in a linked frontend must not make
         // native managed execution reachable outside the existing unit fixture.
-        #[cfg(all(not(test), target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(
+            not(test),
+            target_os = "linux",
+            feature = "explicit-proxy-host-fixture"
+        ))]
         if snapshot.managed_network.is_some() {
             return Err("native managed execution remains unavailable in this qualification build");
         }

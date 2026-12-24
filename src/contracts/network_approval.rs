@@ -35,7 +35,8 @@ pub struct NetworkApprovalView {
 
 impl std::fmt::Debug for NetworkApprovalView {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("NetworkApprovalView")
+        formatter
+            .debug_struct("NetworkApprovalView")
             .field("identity", &self.identity)
             .field("host", &self.host)
             .field("protocol", &self.protocol)
