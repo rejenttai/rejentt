@@ -5,6 +5,8 @@
 //! request and reaches the host only through TaskSession's task-bound process authorization.
 
 mod command_safety;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+mod managed_proxy;
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -909,6 +911,36 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     observer: &mut dyn ProcessOutputObserver,
     session: Option<ProcessSessionLaunch<'_>>,
 ) -> ProcessResult {
+    run_linux_sandboxed_exec_command(
+        request,
+        workspace,
+        policy,
+        cancelled,
+        spawn_gate,
+        observer,
+        session,
+        #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    all(test, feature = "explicit-proxy-host-fixture"),
+    allow(clippy::too_many_arguments)
+)] // Qualification supplies an additional host-owned capability, never a request field.
+fn run_linux_sandboxed_exec_command(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: Option<ProcessSessionLaunch<'_>>,
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))] managed: Option<
+        managed_proxy::ManagedPolicySnapshot,
+    >,
+) -> ProcessResult {
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
 
@@ -1016,34 +1048,86 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         .get_args()
         .map(OsStr::to_os_string)
         .collect::<Vec<_>>();
-    let command =
-        match rejentt_sandbox::build_linux_exec_command(rejentt_sandbox::LinuxExecCommandSpec {
-            executable: inner_command.get_program().to_os_string(),
-            arguments,
-            workspace_fd: workspace_descriptor,
-            working_directory_fd: cwd_descriptor,
-            status_fd: status_writer,
-            working_directory: relative_cwd,
-            read_only_paths,
-            filesystem,
-            network,
-        }) {
-            Ok(command) => command,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-                ) =>
-            {
+    let spec = rejentt_sandbox::LinuxExecCommandSpec {
+        executable: inner_command.get_program().to_os_string(),
+        arguments,
+        workspace_fd: workspace_descriptor,
+        working_directory_fd: cwd_descriptor,
+        status_fd: status_writer,
+        working_directory: relative_cwd,
+        read_only_paths,
+        filesystem,
+        network,
+    };
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+    let mut route = match managed {
+        Some(snapshot) if network == LinuxExecNetworkAccess::Restricted => {
+            match managed_proxy::ManagedRoute::start(
+                snapshot,
+                managed_proxy::ManagedScope::from_launch(session.as_ref()),
+                Arc::clone(&cancelled),
+                wall_limit.and_then(|duration| Instant::now().checked_add(duration)),
+            ) {
+                Ok(route) => Some(route),
+                Err(failure) => {
+                    let mut result = if cancelled.load(Ordering::SeqCst) {
+                        empty_sandbox_result(ProcessOutcome::Cancelled)
+                    } else {
+                        setup_failed(failure.error.to_string())
+                    };
+                    result.cleanup_confirmed = failure.cleanup_confirmed;
+                    result.recovery_hold = !failure.cleanup_confirmed;
+                    return result;
+                }
+            }
+        }
+        Some(_) => return empty_sandbox_result(ProcessOutcome::Denied),
+        None => None,
+    };
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+    let built = match route.as_mut() {
+        Some(route) => route.build(spec),
+        None => rejentt_sandbox::build_linux_exec_command(spec),
+    };
+    #[cfg(not(all(test, feature = "explicit-proxy-host-fixture")))]
+    let built = rejentt_sandbox::build_linux_exec_command(spec);
+    let command = match built {
+        Ok(command) => command,
+        Err(error) => {
+            #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+            if let Some(route) = route.as_ref() {
+                let mut result = setup_failed(error.to_string());
+                result.cleanup_confirmed = route.control.wait_cleanup();
+                result.recovery_hold = !result.cleanup_confirmed;
+                return result;
+            }
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) {
                 let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
                 result.diagnostic = Some(error.to_string());
                 return result;
             }
-            Err(error) => return setup_failed(error.to_string()),
-        };
+            return setup_failed(error.to_string());
+        }
+    };
     let status_monitor = match BubblewrapStatusMonitor::start(status_reader) {
         Ok(monitor) => monitor,
-        Err(error) => return setup_failed(error.to_string()),
+        Err(error) => {
+            drop(command);
+            let result = setup_failed(error.to_string());
+            #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+            let result = if let Some(route) = route.as_ref() {
+                let mut result = result;
+                result.cleanup_confirmed = route.control.wait_cleanup();
+                result.recovery_hold = !result.cleanup_confirmed;
+                result
+            } else {
+                result
+            };
+            return result;
+        }
     };
     let nested_process_group = status_monitor.nested_process_group();
     let status_handle = status_monitor.status_handle();
@@ -1061,8 +1145,23 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         .stderr(Stdio::piped());
     let terminal = match prepare_native_output(&mut command, request.tty, session.is_some()) {
         Ok(terminal) => terminal,
-        Err(error) => return setup_failed(error.to_string()),
+        Err(error) => {
+            drop(command);
+            let result = setup_failed(error.to_string());
+            #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+            let result = if let Some(route) = route.as_ref() {
+                let mut result = result;
+                result.cleanup_confirmed = route.control.wait_cleanup();
+                result.recovery_hold = !result.cleanup_confirmed;
+                result
+            } else {
+                result
+            };
+            return result;
+        }
     };
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+    let route_control = route.as_ref().map(|route| Arc::clone(&route.control));
     let mut regular_status_monitor = Some(status_monitor);
     let session = match session {
         Some(mut launch) => {
@@ -1094,6 +1193,23 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                     apply_bubblewrap_startup_diagnostic(result, status);
                 }
             }));
+            #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+            if let Some(route) = route.take() {
+                let control = Arc::clone(&route.control);
+                let existing = launch.cleanup_barrier.take();
+                launch.cleanup_barrier = Some(Arc::new(move || {
+                    control.stop_and_confirm() && existing.as_ref().is_none_or(|barrier| barrier())
+                }));
+                let control = Arc::clone(&route.control);
+                let existing = launch.finalizer.take();
+                launch.finalizer = Some(Arc::new(move |result| {
+                    if let Some(finalizer) = &existing {
+                        finalizer(result);
+                    }
+                    control.classify_terminal_result(result);
+                }));
+                launch.guard = Some(Box::new((launch.guard.take(), route)));
+            }
             launch.guard = Some(Box::new((launch.guard.take(), status_monitor)));
             Some(launch)
         }
@@ -1110,6 +1226,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         started,
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_stop: route_control.clone(),
         nested_process_group: Some(nested_process_group),
         session,
     });
@@ -1123,6 +1241,18 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     );
     if let Some(status) = bubblewrap_status {
         apply_bubblewrap_startup_diagnostic(&mut result, status);
+    }
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+    if let Some(control) = route_control {
+        if result.outcome != ProcessOutcome::Running {
+            if !control.wait_cleanup() {
+                result.cleanup_confirmed = false;
+                result.recovery_hold = true;
+                result.outcome = ProcessOutcome::OutcomeUnknown;
+            } else {
+                control.classify_terminal_result(&mut result);
+            }
+        }
     }
     result
 }
@@ -1654,6 +1784,8 @@ fn run_sandboxed_exec_command_with_session_hook(
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: None,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_stop: None,
         session,
     });
     drop(status_writer);
@@ -2073,6 +2205,8 @@ fn run_with_profile_and_observer(
         run_id,
         profile,
         nested_process_group: None,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_stop: None,
         session,
     })
 }
@@ -2090,6 +2224,8 @@ struct PreparedHostProcess<'a> {
     run_id: uuid::Uuid,
     profile: crate::ProcessExecutionProfile,
     nested_process_group: Option<NestedProcessGroup>,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    managed_stop: Option<Arc<managed_proxy::RouteControl>>,
     session: Option<ProcessSessionLaunch<'a>>,
 }
 
@@ -2172,6 +2308,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         run_id,
         profile,
         nested_process_group,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_stop,
         session,
     } = prepared;
 
@@ -2212,7 +2350,13 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     }
     if let Some(session) = session {
         let nested_for_termination = nested_process_group.clone();
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        let managed_for_termination = managed_stop.clone();
         let terminator = Box::new(move || {
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if let Some(control) = &managed_for_termination {
+                control.stop();
+            }
             let _ = signal_process_group(process_group, libc::SIGKILL);
             if let Some(nested_process_group) = &nested_for_termination {
                 nested_process_group.terminate();
@@ -2226,6 +2370,10 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         let spawned = match spawn_result {
             Ok(spawned) => spawned,
             Err(error) => {
+                #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+                if let Some(control) = &managed_stop {
+                    control.stop();
+                }
                 return host_result_for_profile(
                     HostResultDetails {
                         outcome: ProcessOutcome::OutcomeUnknown,
@@ -2338,6 +2486,10 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     let (mut stdout, mut stderr) = match take_native_output(&mut child, terminal) {
         Ok(output) => output,
         Err(error) => {
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if let Some(control) = &managed_stop {
+                control.stop();
+            }
             return finish_without_readers(
                 &mut child,
                 process_group,
@@ -2366,6 +2518,10 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     ) {
         Ok(watchdog) => watchdog,
         Err(_) => {
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if let Some(control) = &managed_stop {
+                control.stop();
+            }
             return finish_without_readers(
                 &mut child,
                 process_group,
@@ -2460,6 +2616,10 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     let watchdog_outcome = watchdog.stop();
     if terminal_outcome.is_none() {
         terminal_outcome = watchdog_outcome;
+    }
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    if let Some(control) = &managed_stop {
+        control.stop();
     }
     let (status, process_group_cleaned) = terminate_process_group(
         process_group,
@@ -4429,6 +4589,134 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside).unwrap(),
             "outside remains private"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    #[ignore = "requires native rootless Bubblewrap namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_linux_managed_shared_host_route_uses_authorized_spawn_and_cleanup() {
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+        };
+        use std::sync::{atomic::AtomicBool, Arc};
+        let temporary = crate::test_support::TempDir::with_prefix("rejentt-managed-shared-host-");
+        let workspace = capture_workspace_root_at(temporary.path()).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/python3".into(),
+            vec!["-c".into(), "import os; assert os.environ['HTTP_PROXY'].startswith('http://127.0.0.1:'); assert os.environ['ALL_PROXY'].startswith('socks5h://127.0.0.1:'); assert not any('attribution' in k.lower() for k in os.environ); print('MANAGED_SHARED_HOST_OK')".into()],
+            temporary.path().display().to_string(),
+        ).unwrap();
+        let result = super::run_linux_sandboxed_exec_command(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ReadOnly,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut crate::tools::process::discard_process_output,
+            None,
+            Some(super::managed_proxy::tests::snapshot()),
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert!(
+            result.cleanup_confirmed && !result.recovery_hold,
+            "{result:?}"
+        );
+        assert_eq!(result.stdout.trim(), "MANAGED_SHARED_HOST_OK");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    #[ignore = "requires native rootless Bubblewrap namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_linux_managed_shared_session_retains_route_through_yield_and_drains() {
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+        };
+        use crate::tools::process::{
+            discard_process_output, ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
+        };
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+        use uuid::Uuid;
+        let temporary =
+            crate::test_support::TempDir::with_prefix("rejentt-managed-shared-session-");
+        let workspace = capture_workspace_root_at(temporary.path()).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/python3".into(),
+            vec!["-c".into(), "import os; assert os.environ['HTTP_PROXY'].startswith('http://127.0.0.1:'); assert os.environ['ALL_PROXY'].startswith('socks5h://127.0.0.1:'); assert not any('attribution' in k.lower() for k in os.environ); print('MANAGED_SESSION:' + input(), flush=True)".into()],
+            temporary.path().display().to_string(),
+        ).unwrap().with_yield_time_ms(250);
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let registry = ProcessSessionRegistry::default();
+        let launch = super::ProcessSessionLaunch {
+            registry: &registry,
+            owner,
+            yield_time: Duration::from_millis(250),
+            max_output_tokens: None,
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: None,
+        };
+        let result = super::run_linux_sandboxed_exec_command(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ReadOnly,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+            Some(launch),
+            Some(super::managed_proxy::tests::snapshot()),
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        let process_id = result.session_id.expect("native managed process session");
+        let completed = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(b"resume\n"),
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(5)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut discard_process_output,
+            )
+            .expect("resume native managed session");
+        assert_eq!(
+            completed.outcome,
+            ProcessOutcome::Exited(0),
+            "{completed:?}"
+        );
+        assert!(
+            completed.cleanup_confirmed && !completed.recovery_hold,
+            "{completed:?}"
+        );
+        assert!(
+            completed.stdout.contains("MANAGED_SESSION:resume"),
+            "{completed:?}"
         );
     }
 
