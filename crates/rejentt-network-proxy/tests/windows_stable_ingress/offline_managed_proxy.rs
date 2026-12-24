@@ -98,8 +98,8 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
     let mut ports = vec![addrs.0.port(), addrs.1.port()];
     ports.sort_unstable();
     ports.dedup();
-    assert_eq!(ports.len(), 2);
-    assert_eq!(prepared.sandbox_context.portable.loopback_ports, ports);
+    pretty_assertions::assert_eq!(ports.len(), 2);
+    pretty_assertions::assert_eq!(prepared.sandbox_context.portable.loopback_ports, ports);
     assert!(!prepared.sandbox_context.portable.allow_local_binding);
     let settings = WindowsSandboxProvisioningSettings {
         proxy_ports: ports,
@@ -226,8 +226,8 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
     let second_handle = second.run().await?;
     let second_prepared =
         second.prepare_for_optional_environment(sandbox_env(), Some(second_scope))?;
-    assert_eq!(local_addrs(&second)?, addrs);
-    assert_eq!(
+    pretty_assertions::assert_eq!(local_addrs(&second)?, addrs);
+    pretty_assertions::assert_eq!(
         second_prepared.sandbox_context.portable.loopback_ports,
         settings.proxy_ports
     );
@@ -244,8 +244,8 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
         );
     }
     handle.shutdown().await?;
-    assert_eq!(proxy.network_proxy_restricting_sid(Some(scope)), None);
-    assert_eq!(
+    pretty_assertions::assert_eq!(proxy.network_proxy_restricting_sid(Some(scope)), None);
+    pretty_assertions::assert_eq!(
         second.network_proxy_restricting_sid(Some(second_scope)),
         Some(second_sid.clone())
     );
@@ -265,7 +265,7 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
     )
     .await?;
     second_handle.shutdown().await?;
-    assert_eq!(
+    pretty_assertions::assert_eq!(
         second.network_proxy_restricting_sid(Some(second_scope)),
         None
     );
@@ -517,11 +517,11 @@ fn offline_child_payload() -> anyhow::Result<()> {
             && (body == b"OK" || body == b"2\r\nOK\r\n0\r\n\r\n"),
         "native HTTP application bytes mismatch"
     );
-    assert_eq!(
+    pretty_assertions::assert_eq!(
         http_status(http, &format!("{DECIDER_DENIED_HOST}:{origin}"))?,
         403
     );
-    assert_eq!(
+    pretty_assertions::assert_eq!(
         socks_status(socks, "127.0.0.1", origin)?,
         SocksOutcome::Connected
     );
