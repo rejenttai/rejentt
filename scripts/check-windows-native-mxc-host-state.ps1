@@ -1,7 +1,9 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Capture', 'Verify')]
-    [string]$Action
+    [ValidateSet('Capture', 'Verify', 'Checkpoint')]
+    [string]$Action,
+    [ValidateSet('IdleControl', 'AfterAppServer', 'AfterIntegrated')]
+    [string]$Phase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -737,6 +739,70 @@ public static class RejenttWfpCleanup
 '@
     }
     [RejenttWfpCleanup]::Remove($SubLayerKeys, $ProviderContextKeys, $ProviderKeys, $FilterKeys)
+}
+
+function Write-WfpDiagnosticCheckpoint {
+    param([Parameter(Mandatory)][string]$Phase)
+
+    # Diagnostic only: neither this point-in-time sample nor a diagnostic
+    # error participates in the stable baseline, cleanup plan or final gate.
+    if ($env:GITHUB_ACTIONS -cne 'true' -or !(Test-Path -LiteralPath $stateDir -PathType Container)) {
+        throw 'WFP checkpoint requires the captured disposable CI state directory.'
+    }
+    $beforeHash = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw).Trim()
+    $baseline = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
+    $samplePath = Join-Path $stateDir ("diagnostic-" + [Guid]::NewGuid().ToString('N') + '.xml')
+    try {
+        netsh wfp show state "file=$samplePath" | Out-Null
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $samplePath -PathType Leaf)) {
+            throw 'Could not record point-in-time WFP checkpoint.'
+        }
+        $sample = Get-WfpPolicyFingerprint -Path $samplePath
+        # Count semantic identity multiplicity separately from handle IDs.
+        # Only category/owner buckets and hash prefixes are logged, never XML,
+        # object identifiers, account names or raw registrations.
+        $beforeCounts = @{}
+        $sampleCounts = @{}
+        foreach ($identity in $baseline) {
+            $key = "$($identity.Category)|$($identity.Owner)|$($identity.Fingerprint)"
+            $beforeCounts[$key] = [int]$beforeCounts[$key] + 1
+        }
+        foreach ($identity in $sample.Identities) {
+            $key = "$($identity.Category)|$($identity.Owner)|$($identity.Fingerprint)"
+            $sampleCounts[$key] = [int]$sampleCounts[$key] + 1
+        }
+        $buckets = @{}
+        foreach ($key in @(@($beforeCounts.Keys) + @($sampleCounts.Keys) | Sort-Object -Unique)) {
+            $delta = [int]$sampleCounts[$key] - [int]$beforeCounts[$key]
+            if ($delta -ne 0) {
+                $category, $owner, $fingerprint = $key.Split('|')
+                $direction = if ($delta -gt 0) { 'added' } else { 'removed' }
+                $bucket = "$direction/$category/$owner"
+                $buckets[$bucket] = [int]$buckets[$bucket] + [Math]::Abs($delta)
+            }
+        }
+        $changes = @($buckets.Keys | Sort-Object | ForEach-Object { "$_=$($buckets[$_])" })
+        $message = "WFP diagnostic $Phase (point-in-time, not stability or cleanup evidence): objects=$($sample.ObjectCount), fingerprint=$($sample.Hash.Substring(0,12)), baseline=$($beforeHash.Substring(0,12)), deltas=$($changes -join ', ')"
+        Write-Output $message
+        $message >> $env:GITHUB_STEP_SUMMARY
+    } finally {
+        if (Test-Path -LiteralPath $samplePath) {
+            Remove-Item -LiteralPath $samplePath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($Action -eq 'Checkpoint') {
+    if (!$Phase) { throw 'WFP diagnostic checkpoint requires a phase.' }
+    try {
+        Write-WfpDiagnosticCheckpoint -Phase $Phase
+    } catch {
+        # An unavailable diagnostic never relaxes the original Verify gate.
+        $message = "WFP diagnostic $Phase INCONCLUSIVE: point-in-time sample unavailable."
+        Write-Warning $message
+        if ($env:GITHUB_STEP_SUMMARY) { $message >> $env:GITHUB_STEP_SUMMARY }
+    }
+    exit 0
 }
 
 if ($Action -eq 'Capture') {

@@ -100,8 +100,15 @@ or duplicate that migration here.
   were observed. The cleanup planner declined ambiguous deletion. The unchanged-head
   retry does not erase the failure or establish its cause. A future recurrence
   requires isolating the idle host inventory and reference/lifecycle phases, not
-  weakening the final semantic fingerprint. Ordinary Verify omitted the full
-  macOS and pinned reference qualification.
+  weakening the final semantic fingerprint. [The same WFP failure recurred on
+  `a5e1ece`](https://github.com/rejenttai/rejentt/actions/runs/51625374607/job/159571212367),
+  despite both native execution fixtures and temporary cleanup passing. The
+  diagnostic-only checkpoint steps observe one idle interval and post-App-Server
+  and post-integrated execution points on the disposable runner; they report
+  sanitized semantic multiset deltas and cannot change the baseline or final
+  gate. Local PowerShell syntax and synthetic multiset/baseline/temporary-file
+  tests passed; real Windows checkpoint output is still required. Ordinary
+  Verify omitted the full macOS and pinned reference qualification.
 - [Ubuntu install rehearsal](https://github.com/rejenttai/rejentt/actions/runs/51431969616)
   on `e2b626f` verified the installed bundle, locked standalone Bubblewrap source
   rebuild and version. The previous same-host comparisons forced Rejentt's bundled

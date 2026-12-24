@@ -602,6 +602,15 @@ jobs:
         id: host-state
         timeout-minutes: 5
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+      - name: Observe idle WFP state before native MXC execution
+        if: steps.host-state.outcome == 'success'
+        # Diagnostic only; the original host-state Verify remains mandatory.
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          Start-Sleep -Seconds 60
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase IdleControl
       - name: Exercise persistent App Server through native MXC on Windows
         id: app-server
         continue-on-error: true
@@ -617,6 +626,12 @@ jobs:
           if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Native Windows App Server fixture did not run exactly once and pass.'
           }
+      - name: Observe WFP state after App Server execution
+        if: always() && steps.host-state.outcome == 'success'
+        # Diagnostic only; the original host-state Verify remains mandatory.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterAppServer
       - name: Verify native MXC through the integrated x64 exec path
         id: native-mxc
         timeout-minutes: 100
@@ -632,6 +647,12 @@ jobs:
           if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Native Windows MXC fixture did not run exactly once and pass.'
           }
+      - name: Observe WFP state after integrated native execution
+        if: always() && steps.host-state.outcome == 'success'
+        # Diagnostic only; the original host-state Verify remains mandatory.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterIntegrated
       - name: Clean exact pinned Codex Windows sandbox state
         id: codex-cleanup
         if: always() && steps.host-state.outcome == 'success' && steps.codex-reference.outcome == 'success'
