@@ -165,6 +165,8 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
+          # Controlled host-relay lifecycle only; this does not establish Seatbelt or peer denial.
+          bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --features macos-host-fixture --lib -- proxy::explicit_bridge::tests::macos_qualification_allocates_scoped_host_relays_and_drains --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
       - name: Test Linux sandbox crate
