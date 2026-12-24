@@ -467,6 +467,13 @@ def smoke_background_lifetime(binary, workspace, env):
                 time.sleep(0.15)
                 os.write(fd, b"\r")
                 time.sleep(0.2)
+                # Explicit Untrusted/Ask requests each ordinary effect; this
+                # is separate from the Full Access sandbox selection.
+                menu("/permissions", b"Search permissions")
+                os.write(fd, b"\x1b[A")
+                time.sleep(0.15)
+                os.write(fd, b"\r")
+                time.sleep(0.2)
                 menu("/sandbox", b"Search sandbox scopes")
                 # The disclosed Full Access choice is the last row. Wait for
                 # the native warning to be rendered before selecting it.
