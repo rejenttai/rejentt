@@ -20,24 +20,33 @@ impl LinuxSpawnParent {
         let (stop, hold_parent) = mpsc::channel::<()>();
         let worker = thread::Builder::new()
             .name("rejentt-native-spawn-parent".into())
-            .spawn(move || match command.spawn() {
-                Ok(child) => match result.send(Ok(child)) {
-                    Ok(()) => {
-                        // On Linux PDEATHSIG follows the creating *thread*.
-                        // Do not return from it until the actual process owner
-                        // confirms cleanup or drops its outstanding authority.
-                        let _ = hold_parent.recv();
+            .spawn(move || {
+                let spawned = command.spawn();
+                // The command owns pre-exec descriptors, including the native
+                // status writer. Release them after exec, before keeping this
+                // thread alive for parent-death protection. Otherwise EOF on
+                // the status pipe would wait for the same cleanup proof that
+                // depends on that EOF.
+                drop(command);
+                match spawned {
+                    Ok(child) => match result.send(Ok(child)) {
+                        Ok(()) => {
+                            // On Linux PDEATHSIG follows the creating *thread*.
+                            // Do not return from it until the actual process owner
+                            // confirms cleanup or drops its outstanding authority.
+                            let _ = hold_parent.recv();
+                        }
+                        Err(mpsc::SendError(Ok(mut child))) => {
+                            // The host lost the launch result before registering
+                            // the child. Reap our own child, not merely its handle.
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        Err(mpsc::SendError(Err(_))) => unreachable!(),
+                    },
+                    Err(error) => {
+                        let _ = result.send(Err(error));
                     }
-                    Err(mpsc::SendError(Ok(mut child))) => {
-                        // The host lost the launch result before registering
-                        // the child. Reap our own child, not merely its handle.
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    Err(mpsc::SendError(Err(_))) => unreachable!(),
-                },
-                Err(error) => {
-                    let _ = result.send(Err(error));
                 }
             })?;
         let parent = Self {
@@ -65,7 +74,8 @@ impl Drop for LinuxSpawnParent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
 
@@ -120,6 +130,39 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"accepted:cross-turn input");
         drop(parent);
+    }
+
+    #[test]
+    fn native_spawn_parent_closes_command_owned_status_writer_before_cleanup() {
+        let (mut reader, writer) = std::io::pipe().expect("private status pipe");
+        let mut command = parent_death_command();
+        // Match linux_exec's ownership: the pre-exec closure captures the host
+        // status writer. The real monitor cannot prove cleanup until EOF.
+        // SAFETY: the child reports a fixed byte using an async-signal-safe write.
+        unsafe {
+            command.pre_exec(move || {
+                let status = b"s";
+                if libc::write(writer.as_raw_fd(), status.as_ptr().cast(), status.len()) != 1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let (mut child, parent) = LinuxSpawnParent::spawn(command).unwrap();
+        child.stdin.take().unwrap().write_all(b"done\n").unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+        let (send, receive) = mpsc::channel();
+        let monitor = thread::spawn(move || {
+            let mut status = Vec::new();
+            reader.read_to_end(&mut status).unwrap();
+            send.send(status).unwrap();
+        });
+        // EOF is required while the real parent owner still lives. Dropping
+        // it before this check would mask the cleanup dependency cycle.
+        let status = receive.recv_timeout(std::time::Duration::from_secs(2));
+        drop(parent);
+        monitor.join().unwrap();
+        assert_eq!(status.expect("command retained native status writer"), b"s");
     }
 
     #[test]
