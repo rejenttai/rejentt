@@ -374,6 +374,21 @@ impl<'a> ActionPermissionGate<'a> {
                     }
                 }
             }
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if let Some(authority) = self.qualified_authority.as_ref() {
+                session
+                    .authorize_qualified_background_interaction_once(
+                        task_id,
+                        turn_id,
+                        *session_id,
+                        chars,
+                        *yield_time_ms,
+                        *max_output_tokens,
+                        authority,
+                    )
+                    .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
+                return Ok(None);
+            }
             session
                 .authorize_background_interaction_once(
                     task_id,
@@ -1718,15 +1733,252 @@ network_rule(host = "127.0.0.1", protocol = "http", decision = "deny")"#,
 
     #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     #[test]
+    fn qualified_managed_background_retains_identity_and_requires_fresh_exact_current_approval() {
+        use crate::core::task::{TaskState, TurnOutcome, TurnState};
+        use crate::tools::permission_policy::ApprovalPolicy;
+        use std::sync::atomic::AtomicBool;
+        let workspace = crate::test_support::TempDir::with_prefix("managed-bg-workspace-");
+        let owner = crate::test_support::TempDir::with_prefix("managed-bg-owner-");
+        let (mut session, first, first_turn, mut policy, config) =
+            managed_task_fixture(workspace.path(), owner.path());
+        policy.approval = ApprovalPolicy::UnlessTrusted;
+        session.close_processes_on_retained_turn_end();
+        let controller = session
+            .load_qualified_background_controller(policy, &config)
+            .unwrap();
+        assert!(session
+            .prepare_qualified_retained_background_access(policy, true, controller)
+            .unwrap()
+            .is_empty());
+        session
+            .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
+            .unwrap();
+        let id = session.insert_controlled_managed_background_process(
+            first,
+            first_turn,
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert!(session
+            .retain_completed_turn_processes(first, first_turn)
+            .unwrap());
+        session
+            .complete_turn(
+                first,
+                first_turn,
+                TurnOutcome::Success {
+                    result: "retained".into(),
+                },
+            )
+            .unwrap();
+        session
+            .get_task_mut(first)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        // Rebuild from the same private config; fingerprint equality preserves original Arc/route.
+        let controller = session
+            .load_qualified_background_controller(policy, &config)
+            .unwrap();
+        assert!(session
+            .prepare_qualified_retained_background_access(policy, true, controller)
+            .unwrap()
+            .is_empty());
+        let next = session.create_task("collect managed background").id();
+        let task = session.get_task_mut(next).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let next_turn = task.create_turn().unwrap();
+        task.transition_turn(next_turn, TurnState::Running).unwrap();
+        assert!(session.set_task_execution_policy(next, policy).is_err());
+        session
+            .set_task_qualified_network_policy_from_owner_settings(next, policy, &config)
+            .unwrap();
+        assert!(session.background_interaction_available(next, next_turn, id));
+        assert!(!session.process_session_is_authorized(next, next_turn, id));
+        assert_eq!(
+            session
+                .write_stdin(next, next_turn, id, "unapproved\n", 1000, None)
+                .unwrap()
+                .outcome,
+            crate::ProcessOutcome::Denied
+        );
+        assert!(session
+            .authorize_background_interaction_once(next, next_turn, id, "unapproved\n", 1000, None)
+            .is_err());
+        let collect = WorkspaceAction::WriteStdin {
+            session_id: id,
+            chars: String::new(),
+            yield_time_ms: 100,
+            max_output_tokens: None,
+        };
+        let calls = std::cell::Cell::new(0);
+        let mut approve = |task, turn, action: &WorkspaceAction| {
+            assert_eq!((task, turn), (next, next_turn));
+            assert!(matches!(action,WorkspaceAction::WriteStdin{chars,..} if chars=="approved\n"));
+            calls.set(calls.get() + 1);
+            Ok(true)
+        };
+        let mut gate =
+            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approve))
+                .with_qualified_exec_policy(&session, next, next_turn)
+                .unwrap();
+        gate.authorize_for_dispatch(&session, next, next_turn, &collect, None)
+            .unwrap();
+        assert_eq!(
+            calls.get(),
+            0,
+            "collecting already-authorized output must not prompt"
+        );
+        assert_eq!(
+            session
+                .write_stdin(next, next_turn, id, "", 100, None)
+                .unwrap()
+                .outcome,
+            crate::ProcessOutcome::Running
+        );
+        let action = WorkspaceAction::WriteStdin {
+            session_id: id,
+            chars: "approved\n".into(),
+            yield_time_ms: 1000,
+            max_output_tokens: None,
+        };
+        gate.authorize_for_dispatch(&session, next, next_turn, &action, None)
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            session
+                .write_stdin(next, next_turn, id, "changed\n", 1000, None)
+                .unwrap()
+                .outcome,
+            crate::ProcessOutcome::Denied
+        );
+        assert_eq!(
+            session
+                .write_stdin(next, next_turn, id, "approved\n", 1000, None)
+                .unwrap()
+                .outcome,
+            crate::ProcessOutcome::Denied
+        );
+        gate.authorize_for_dispatch(&session, next, next_turn, &action, None)
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+        let terminal = session
+            .write_stdin(next, next_turn, id, "approved\n", 1000, None)
+            .unwrap();
+        assert_eq!(
+            terminal.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "{terminal:?}"
+        );
+        assert!(terminal.stdout.contains("accepted:approved"));
+        assert!(terminal.cleanup_confirmed && !terminal.recovery_hold);
+        assert!(session.retained_background_entries().unwrap().is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_managed_background_reload_between_preflight_and_task_install_revokes_origin() {
+        use crate::core::task::{TaskState, TurnOutcome, TurnState};
+        use std::sync::atomic::AtomicBool;
+        let workspace = crate::test_support::TempDir::with_prefix("managed-bg-race-workspace-");
+        let owner = crate::test_support::TempDir::with_prefix("managed-bg-race-owner-");
+        let (mut session, first, first_turn, policy, config) =
+            managed_task_fixture(workspace.path(), owner.path());
+        session.close_processes_on_retained_turn_end();
+        let controller = session
+            .load_qualified_background_controller(policy, &config)
+            .unwrap();
+        session
+            .prepare_qualified_retained_background_access(policy, true, controller)
+            .unwrap();
+        session
+            .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
+            .unwrap();
+        let origin = session.task_cancellation_flag(first).unwrap();
+        let id = session.insert_controlled_managed_background_process(
+            first,
+            first_turn,
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert!(session
+            .retain_completed_turn_processes(first, first_turn)
+            .unwrap());
+        session
+            .complete_turn(
+                first,
+                first_turn,
+                TurnOutcome::Success {
+                    result: "retained".into(),
+                },
+            )
+            .unwrap();
+        session
+            .get_task_mut(first)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        let controller = session
+            .load_qualified_background_controller(policy, &config)
+            .unwrap();
+        assert!(session
+            .prepare_qualified_retained_background_access(policy, true, controller)
+            .unwrap()
+            .is_empty());
+        let next = session.create_task("new current task").id();
+        let task = session.get_task_mut(next).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let next_turn = task.create_turn().unwrap();
+        task.transition_turn(next_turn, TurnState::Running).unwrap();
+        // Owner source changed after preflight but before current model authority.
+        std::fs::write(
+            &config,
+            "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'deny' }\n",
+        )
+        .unwrap();
+        assert!(session
+            .set_task_qualified_network_policy_from_owner_settings(next, policy, &config)
+            .is_err());
+        assert!(origin.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!session.background_interaction_available(next, next_turn, id));
+        let closed = session.close_retained_background(None).unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].outcome, crate::ProcessOutcome::Cancelled);
+        assert!(closed[0].cleanup_confirmed && !closed[0].recovery_hold);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
     #[ignore = "strict actual native Linux qualification through TaskSession; unavailable hosts must fail"]
     fn real_linux_managed_tasksession_loads_owner_policy_and_enforces_route() {
+        run_native_managed_tasksession_route(false);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    #[ignore = "strict actual native Linux managed route retained across turns; unavailable hosts must fail"]
+    fn real_linux_managed_tasksession_retains_route_across_build_turns() {
+        run_native_managed_tasksession_route(true);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    fn run_native_managed_tasksession_route(cross_turn: bool) {
+        use crate::core::task::{TaskState, TurnOutcome, TurnState};
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, TcpListener};
         use std::time::{Duration, Instant};
         let workspace = crate::test_support::TempDir::with_prefix("managed-task-native-workspace-");
         let owner = crate::test_support::TempDir::with_prefix("managed-task-native-owner-");
-        let (session, task_id, turn_id, policy, config) =
+        let (mut session, mut task_id, mut turn_id, policy, config) =
             managed_task_fixture(workspace.path(), owner.path());
+        if cross_turn {
+            session.close_processes_on_retained_turn_end();
+            let controller = session
+                .load_qualified_background_controller(policy, &config)
+                .unwrap();
+            assert!(session
+                .prepare_qualified_retained_background_access(policy, true, controller)
+                .unwrap()
+                .is_empty());
+        }
         let _rules = session
             .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
             .unwrap();
@@ -1822,6 +2074,51 @@ print("MANAGED_TASKSESSION_OK")
             panic!("expected running native managed session: {started:?}");
         }
         let process_id = started.session_id.unwrap();
+        if cross_turn {
+            assert!(session
+                .retain_completed_turn_processes(task_id, turn_id)
+                .unwrap());
+            session
+                .complete_turn(
+                    task_id,
+                    turn_id,
+                    TurnOutcome::Success {
+                        result: "retained".into(),
+                    },
+                )
+                .unwrap();
+            session
+                .get_task_mut(task_id)
+                .unwrap()
+                .transition(TaskState::Succeeded)
+                .unwrap();
+            let controller = session
+                .load_qualified_background_controller(policy, &config)
+                .unwrap();
+            assert!(session
+                .prepare_qualified_retained_background_access(policy, true, controller)
+                .unwrap()
+                .is_empty());
+            task_id = session.create_task("next native managed build").id();
+            let task = session.get_task_mut(task_id).unwrap();
+            task.transition(TaskState::Running).unwrap();
+            turn_id = task.create_turn().unwrap();
+            task.transition_turn(turn_id, TurnState::Running).unwrap();
+            session
+                .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
+                .unwrap();
+            assert!(session.background_interaction_available(task_id, turn_id, process_id));
+            assert_eq!(
+                session
+                    .write_stdin(task_id, turn_id, process_id, "unapproved\n", 100, None)
+                    .unwrap()
+                    .outcome,
+                crate::ProcessOutcome::Denied
+            );
+            gate = ActionPermissionGate::with_execution_policy(policy, false, None)
+                .with_qualified_exec_policy(&session, task_id, turn_id)
+                .unwrap();
+        }
         let action = WorkspaceAction::WriteStdin {
             session_id: process_id,
             chars: "continue\n".into(),

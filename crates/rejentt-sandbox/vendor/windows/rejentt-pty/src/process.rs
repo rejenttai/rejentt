@@ -251,6 +251,20 @@ impl ProcessHandle {
         }
     }
 
+    /// Rejentt adaptation: disarm a retired process-group terminator after the host has proved
+    /// complete native cleanup. Caller owns the cleanup proof; leader exit
+    /// alone is not sufficient because descendants may still be running.
+    /// A subsequent handle drop must not signal a possibly reused group.
+    pub fn disarm_termination_after_confirmed_cleanup(&self) -> bool {
+        if !self.has_exited() {
+            return false;
+        }
+        self.killer.lock().is_ok_and(|mut killer| {
+            killer.take();
+            true
+        })
+    }
+
     pub fn signal(&self, signal: ProcessSignal) -> io::Result<()> {
         let Ok(mut killer_opt) = self.killer.lock() else {
             return Ok(());

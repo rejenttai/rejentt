@@ -885,6 +885,8 @@ impl TaskSession {
             close_processes_on_turn_end: false,
             recovered_process_cleanup_pending: false,
             background_policy: None,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            background_managed_network: None,
             background_interaction: Default::default(),
             #[cfg(test)]
             test_process_results: Default::default(),

@@ -51,6 +51,9 @@ pub struct TaskSession {
     pub(super) recovered_process_cleanup_pending: bool,
     /// Host-selected live session background policy, never serialized.
     pub(super) background_policy: Option<crate::tools::permission_policy::TaskExecutionPolicy>,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(super) background_managed_network:
+        Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
     pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
@@ -141,6 +144,8 @@ impl TaskSession {
             close_processes_on_turn_end: false,
             recovered_process_cleanup_pending: false,
             background_policy: None,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            background_managed_network: None,
             background_interaction: Mutex::new(None),
             #[cfg(test)]
             test_process_results: Default::default(),
@@ -325,40 +330,88 @@ impl TaskSession {
         }
         let result = (|| {
             policy.validate()?;
-            // Never transfer a background process from a different policy authority.
-            if !self.retained_background_entries()?.is_empty() {
-                return Err(
-                    "close retained background processes before setting a managed controller",
-                );
-            }
             let workspace = self
                 .task_workspace_root(task_id)
                 .map_err(|_| "task workspace unavailable")?;
-            let (rules, controller) = crate::cli::load_qualified_network_policy(
-                config_path,
-                Some(workspace.path()),
-                policy,
-                rejentt_network_proxy::Platform::native(),
-            )
-            .map_err(|_| "qualified network controller unavailable")?;
-            let snapshot = controller
-                .map(|config| {
-                    crate::tools::process::ManagedPolicySnapshot::compile(
-                        &rules,
-                        config,
-                        rejentt_network_proxy::NetworkProxyConstraints::default(),
-                    )
-                })
-                .transpose()
-                .map_err(|_| "qualified managed network snapshot unavailable")?
-                .map(Arc::new);
+            let (rules, mut snapshot) =
+                Self::load_qualified_owner_policy(workspace.path(), policy, config_path)?;
+            if self.background_policy.is_some() {
+                if self.background_managed_network != snapshot {
+                    return Err(
+                        "prepare the retained background controller before selecting another task",
+                    );
+                }
+                // Reuse the exact live session identity after semantic equality.
+                snapshot = self.background_managed_network.clone();
+            } else if !self.retained_background_entries()?.is_empty() {
+                return Err("close incompatible retained background processes before setting a managed controller");
+            }
             self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
             Ok(rules)
         })();
         if result.is_err() {
             self.invalidate_qualified_network_authority(task_id)?;
+            // A config change between background admission preflight and
+            // task installation must not leave the old route running.
+            // The existing retained registry preserves terminal effects;
+            // the next host preflight drains them before another admission.
+            if self.background_managed_network.is_some() {
+                for entry in self.retained_background_entries()? {
+                    if entry.owner.task_id != task_id {
+                        self.invalidate_qualified_network_authority(entry.owner.task_id)?;
+                    }
+                }
+            }
         }
         result
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    fn load_qualified_owner_policy(
+        workspace_path: &std::path::Path,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        config_path: &std::path::Path,
+    ) -> Result<
+        (
+            rejentt_execpolicy::Policy,
+            Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
+        ),
+        &'static str,
+    > {
+        policy.validate()?;
+        let (rules, controller) = crate::cli::load_qualified_network_policy(
+            config_path,
+            Some(workspace_path),
+            policy,
+            rejentt_network_proxy::Platform::native(),
+        )
+        .map_err(|_| "qualified network controller unavailable")?;
+        let snapshot = controller
+            .map(|config| {
+                crate::tools::process::ManagedPolicySnapshot::compile(
+                    &rules,
+                    config,
+                    rejentt_network_proxy::NetworkProxyConstraints::default(),
+                )
+            })
+            .transpose()
+            .map_err(|_| "qualified managed network snapshot unavailable")?
+            .map(Arc::new);
+        Ok((rules, snapshot))
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn load_qualified_background_controller(
+        &self,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        config_path: &std::path::Path,
+    ) -> Result<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>, &'static str> {
+        let workspace = self
+            .workspace_root
+            .as_ref()
+            .ok_or("session workspace unavailable")?;
+        Self::load_qualified_owner_policy(workspace.path(), policy, config_path)
+            .map(|(_, snapshot)| snapshot)
     }
 
     #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -381,8 +434,9 @@ impl TaskSession {
         });
         drop(snapshots);
         if active {
+            self.process_sessions
+                .cancel_task_preserving_results(task_id)?;
             self.revoke_offline_cargo_tests(task_id)?;
-            self.process_sessions.cancel_task(task_id);
         }
         Ok(())
     }
@@ -446,6 +500,23 @@ impl TaskSession {
                 .and_then(|snapshot| snapshot.managed_network.clone())
         });
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if self.background_policy.is_some() && self.background_managed_network != managed_network {
+            return Err("managed background controller differs from current task");
+        }
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if (self.recovered_process_cleanup_pending
+            || snapshots
+                .values()
+                .any(|snapshot| snapshot.host_process_recovery_hold))
+            && (self.background_managed_network.is_some()
+                || managed_network.is_some()
+                || snapshots.values().any(|snapshot| {
+                    snapshot.managed_network.is_some() && snapshot.host_process_recovery_hold
+                }))
+        {
+            return Err("managed background cleanup is unconfirmed");
+        }
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         if managed_network.is_some()
             && (policy.network != crate::tools::permission_policy::NetworkPolicy::Restricted
                 || !matches!(
@@ -456,6 +527,11 @@ impl TaskSession {
         {
             return Err("managed network policy requires restricted native sandbox");
         }
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        let preserve_process_results = managed_network.is_some()
+            || snapshots
+                .get(&task_id)
+                .is_some_and(|snapshot| snapshot.managed_network.is_some());
         let changed = snapshots
             .get(&task_id)
             .is_none_or(|snapshot| snapshot.policy != policy);
@@ -500,8 +576,20 @@ impl TaskSession {
         }
         drop(snapshots);
         if changed {
-            self.revoke_offline_cargo_tests(task_id)?;
-            self.process_sessions.cancel_task(task_id);
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if preserve_process_results {
+                self.process_sessions
+                    .cancel_task_preserving_results(task_id)?;
+                self.revoke_offline_cargo_tests(task_id)?;
+            } else {
+                self.revoke_offline_cargo_tests(task_id)?;
+                self.process_sessions.cancel_task(task_id);
+            }
+            #[cfg(not(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture")))]
+            {
+                self.revoke_offline_cargo_tests(task_id)?;
+                self.process_sessions.cancel_task(task_id);
+            }
         }
         Ok(())
     }

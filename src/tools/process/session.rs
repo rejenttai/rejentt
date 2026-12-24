@@ -608,6 +608,24 @@ impl ProcessSessionRegistry {
             .map_or(true, |sessions| !sessions.is_empty())
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    /// Revocation is not settlement. Preserve the exact live handle, bounded
+    /// output and cleanup guard until the retained owner collects evidence.
+    pub(crate) fn cancel_task_preserving_results(&self, task_id: Uuid) -> Result<(), &'static str> {
+        let processes: Vec<_> = self
+            .sessions
+            .lock()
+            .map_err(|_| "process registry unavailable")?
+            .values()
+            .filter(|process| process.owner.task_id == task_id)
+            .cloned()
+            .collect();
+        for process in processes {
+            process.request_termination(ProcessOutcome::Cancelled);
+        }
+        Ok(())
+    }
+
     pub(crate) fn cancel_task(&self, task_id: Uuid) {
         let sessions = self.sessions.lock().map(|mut sessions| {
             let ids = sessions
@@ -1067,6 +1085,12 @@ impl ManagedProcess {
         {
             return false;
         }
+        // Full native cleanup was proved above. Retire the terminator before
+        // publishing completion, so final handle drop cannot signal a reused
+        // group. If disarming fails, keep the existing recovery contract.
+        if !self.handle.disarm_termination_after_confirmed_cleanup() {
+            return false;
+        }
         self.cleanup_confirmed.store(true, Ordering::Release);
         self.release_guard();
         true
@@ -1086,11 +1110,32 @@ impl ManagedProcess {
     }
 
     fn request_termination(&self, outcome: ProcessOutcome) {
+        let natural_exit_observed = || {
+            self.handle.has_exited()
+                && matches!(
+                    outcome,
+                    ProcessOutcome::Cancelled | ProcessOutcome::TimedOut
+                )
+        };
+        if self.cleanup_confirmed.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut state) = self.state.lock() {
-            state.forced_outcome.get_or_insert(outcome);
+            // Cancellation/timeout arriving after an observed natural exit
+            // cannot rewrite its status. But until full cleanup is proved,
+            // the exact owned terminator must still revoke the route and
+            // stop descendants that may hold the output pipes open.
+            if self.cleanup_confirmed.load(Ordering::Acquire) {
+                return;
+            }
+            if !natural_exit_observed() {
+                state.forced_outcome.get_or_insert(outcome);
+            }
             self.changed.notify_all();
         }
-        self.handle.request_terminate();
+        if !self.cleanup_confirmed.load(Ordering::Acquire) {
+            self.handle.request_terminate();
+        }
     }
 
     fn snapshot(
@@ -2158,7 +2203,10 @@ mod tests {
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
-        assert!(both_queued, "both polls must have obtained the same session before waiting for its interaction lock");
+        assert!(
+            both_queued,
+            "both polls must have obtained the same session before waiting for its interaction lock"
+        );
         assert_eq!(results.iter().filter(|result| matches!(result, Ok(result) if result.outcome == ProcessOutcome::Exited(0) && result.stdout == "retained" && result.cleanup_confirmed)).count(), 1, "{results:?}");
         assert_eq!(
             results
@@ -2169,6 +2217,261 @@ mod tests {
             "{results:?}"
         );
         assert!(!registry.contains(process_id, owner));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn managed_revocation_after_natural_exit_preserves_status_output_and_revokes_pending_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Instant;
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for pending_cleanup in [false, true] {
+            let registry = ProcessSessionRegistry::default();
+            let owner = ProcessSessionOwner {
+                task_id: Uuid::new_v4(),
+                turn_id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let killer_calls = Arc::new(AtomicUsize::new(0));
+            let killer = Arc::clone(&killer_calls);
+            let child = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "IFS= read -r line; printf 'retained-natural:%s' \"$line\"; exit 23",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let spawned = spawn_from_std_child_blocking(
+                child,
+                Box::new(move || {
+                    killer.fetch_add(1, Ordering::SeqCst);
+                }),
+                false,
+            )
+            .unwrap();
+            let cancellation = Arc::new(AtomicBool::new(false));
+            let cleanup_started = Arc::new(AtomicBool::new(false));
+            let entered = Arc::clone(&cleanup_started);
+            let cleanup_ready = Arc::new(AtomicBool::new(!pending_cleanup));
+            let _release_on_failure = Release(Arc::clone(&cleanup_ready));
+            let ready = Arc::clone(&cleanup_ready);
+            let id = registry
+                .insert(
+                    spawned,
+                    ProcessSessionInsert {
+                        owner,
+                        profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                        run_id: Uuid::new_v4(),
+                        output_limit: 1024,
+                        timeout: None,
+                        cancelled: Arc::clone(&cancellation),
+                        cleanup_probe: Arc::new(move || {
+                            entered.store(true, Ordering::SeqCst);
+                            while !ready.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            true
+                        }),
+                        finalizer: None,
+                        sandbox_evidence: None,
+                        guard: None,
+                    },
+                )
+                .unwrap();
+            assert!(registry
+                .retain_turn(owner, ProcessExecutionProfile::SandboxedExecCommandV1)
+                .unwrap());
+            let process = registry.sessions.lock().unwrap().get(&id).unwrap().clone();
+            // Host fixture input releases the natural exit; no registry poll
+            // has drained its buffered terminal output.
+            process
+                .handle
+                .writer_sender()
+                .blocking_send(b"done\n".to_vec())
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !cleanup_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(cleanup_started.load(Ordering::SeqCst) && process.handle.has_exited());
+            if !pending_cleanup {
+                while !process.cleanup_confirmed.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(process.cleanup_confirmed.load(Ordering::Acquire));
+            } else {
+                assert!(!process.cleanup_confirmed.load(Ordering::Acquire));
+            }
+            // Actual late owner revocation, and deterministic watchdog-timeout
+            // ordering after the real process exit was already observed.
+            cancellation.store(true, Ordering::SeqCst);
+            registry
+                .cancel_task_preserving_results(owner.task_id)
+                .unwrap();
+            process.request_termination(ProcessOutcome::TimedOut);
+            assert!(process.state.lock().unwrap().forced_outcome.is_none());
+            assert_eq!(
+                killer_calls.load(Ordering::SeqCst),
+                usize::from(pending_cleanup)
+            );
+            cleanup_ready.store(true, Ordering::SeqCst);
+            let results = registry.settle_background(Some(id)).unwrap();
+            assert_eq!(results.len(), 1);
+            let result = &results[0].1;
+            assert_eq!(result.outcome, ProcessOutcome::Exited(23), "{result:?}");
+            assert_eq!(result.stdout, "retained-natural:done");
+            assert!(result.cleanup_confirmed && !result.recovery_hold);
+            assert!(!registry.has_unsettled());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&process) > 1 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                Arc::strong_count(&process),
+                1,
+                "watchdog/collectors have released the owned handle"
+            );
+            drop(process);
+            assert_eq!(
+                killer_calls.load(Ordering::SeqCst),
+                usize::from(pending_cleanup),
+                "pending cleanup revokes exactly once; retired terminator must never be invoked, including handle drop"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn managed_revocation_stops_real_descendant_holding_eof_after_leader_exit() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
+        use std::thread;
+        use std::time::Instant;
+
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'retained-descendant'; /bin/sleep 30 & exit 23",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = -(child.id() as i32);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signalled = Arc::new(AtomicI32::new(-1));
+        let killer_calls = Arc::clone(&calls);
+        let signal_result = Arc::clone(&signalled);
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || {
+                killer_calls.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: the process group was created for this exact
+                // fixture; its still-live descendant holds both pipes open.
+                signal_result.store(
+                    unsafe { libc::kill(group, libc::SIGKILL) },
+                    Ordering::SeqCst,
+                );
+            }),
+            false,
+        )
+        .unwrap();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let handle = Arc::new(spawned.session);
+        let probe = Arc::clone(&signalled);
+        // Use the real process handle, collector and registry revocation.
+        // Start the watchdog only after revocation to isolate this ordering
+        // from its elapsed-time fallback and avoid scheduler-dependent races.
+        // The controlled cleanup probe is not native sandbox proof.
+        let process = Arc::new(super::ManagedProcess {
+            retained_background: AtomicBool::new(true),
+            process_id: 1000,
+            owner,
+            profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+            run_id: Uuid::new_v4(),
+            output_limit: 1024,
+            started: Instant::now(),
+            deadline: None,
+            cancellation: Arc::new(AtomicBool::new(false)),
+            cleanup_probe: Arc::new(move || probe.load(Ordering::SeqCst) == 0),
+            cleanup_confirmed: AtomicBool::new(false),
+            finalizer: None,
+            sandbox_evidence: std::sync::Mutex::new(None),
+            stdin_writer: std::sync::Mutex::new(Some(handle.writer_sender())),
+            handle,
+            state: std::sync::Mutex::new(SessionOutput::new(1024)),
+            poll_lock: std::sync::Mutex::new(()),
+            _guard: std::sync::Mutex::new(None),
+            changed: std::sync::Condvar::new(),
+        });
+        let stdout = Arc::clone(&process);
+        let stderr = Arc::clone(&process);
+        let output_thread = thread::spawn(move || {
+            super::collect_output(
+                spawned.stdout_rx,
+                rejentt_sandbox::ProcessOutputStream::Stdout,
+                stdout,
+            )
+        });
+        let error_thread = thread::spawn(move || {
+            super::collect_output(
+                spawned.stderr_rx,
+                rejentt_sandbox::ProcessOutputStream::Stderr,
+                stderr,
+            )
+        });
+        let registry = ProcessSessionRegistry::default();
+        registry
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(process.process_id, Arc::clone(&process));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !process.handle.has_exited() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(process.handle.exit_code(), Some(23));
+        assert!(process.state.lock().unwrap().streams_closed < 2);
+        assert!(!process.cleanup_confirmed.load(Ordering::Acquire));
+        registry
+            .cancel_task_preserving_results(owner.task_id)
+            .unwrap();
+        // Actual owner revocation must issue the owned group's signal now,
+        // before the watchdog runs or the descendant naturally exits.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(signalled.load(Ordering::SeqCst), 0);
+        assert!(process.state.lock().unwrap().forced_outcome.is_none());
+        output_thread.join().unwrap();
+        error_thread.join().unwrap();
+        super::watch_process(Arc::clone(&process));
+        let results = registry
+            .settle_background(Some(process.process_id))
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        let result = &results[0].1;
+        assert_eq!(result.outcome, ProcessOutcome::Exited(23), "{result:?}");
+        assert_eq!(result.stdout, "retained-descendant");
+        assert!(result.cleanup_confirmed && !result.recovery_hold);
+        assert!(!registry.has_unsettled());
+        drop(process);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(unix)]
