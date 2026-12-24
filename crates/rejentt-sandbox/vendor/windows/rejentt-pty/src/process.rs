@@ -601,28 +601,30 @@ pub fn spawn_from_std_child(
     }))
 }
 
+/// The process-owned driver runtime must progress even when a synchronous
+/// caller is blocking its own Tokio event loop during polling or cleanup.
+fn blocking_process_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Codex process session runtime must be available")
+    })
+}
+
 /// Synchronous adapter for applications whose process supervisor is synchronous.
 ///
-/// The internal Tokio runtime is process-wide and remains alive for the lifetime
-/// of the returned handle. If the caller already runs inside Tokio, the current
-/// runtime is used instead.
+/// Enter the existing process-owned runtime to schedule driver work, without
+/// blocking on a nested runtime. Asynchronous callers retain the separate
+/// `spawn_from_std_child` entrypoint and their own runtime ownership.
 pub fn spawn_from_std_child_blocking(
     child: std::process::Child,
     terminator: Box<dyn FnMut() + Send + Sync>,
     tty: bool,
 ) -> io::Result<SpawnedProcess> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return spawn_from_std_child(child, terminator, tty);
-    }
-
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    let runtime = RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("Codex process session runtime must be available")
-    });
-    runtime.block_on(async { spawn_from_std_child(child, terminator, tty) })
+    let _driver = blocking_process_runtime().enter();
+    spawn_from_std_child(child, terminator, tty)
 }
 
 /// Attach the Codex process-session transport to a child connected to a private Unix PTY.
@@ -717,18 +719,8 @@ pub fn spawn_from_std_child_with_pty_blocking(
     master: std::fs::File,
     terminator: Box<dyn FnMut() + Send + Sync>,
 ) -> io::Result<SpawnedProcess> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return spawn_from_std_child_with_pty(child, master, terminator);
-    }
-
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    let runtime = RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("Codex PTY process-session runtime must be available")
-    });
-    runtime.block_on(async { spawn_from_std_child_with_pty(child, master, terminator) })
+    let _driver = blocking_process_runtime().enter();
+    spawn_from_std_child_with_pty(child, master, terminator)
 }
 
 fn forward_blocking_output(mut reader: impl Read, output_tx: broadcast::Sender<Vec<u8>>) {
