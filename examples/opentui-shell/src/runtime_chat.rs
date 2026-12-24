@@ -82,14 +82,6 @@ enum PendingApproval {
 }
 
 impl PendingApproval {
-    fn deadline(&self) -> Instant {
-        match self {
-            Self::Action(deadline, _) => *deadline,
-            #[cfg(test)]
-            Self::QualifiedNetwork(pending) => pending.view().deadline,
-        }
-    }
-
     fn deny(self) {
         match self {
             Self::Action(_, response) => {
@@ -1400,19 +1392,21 @@ impl Chat {
     }
 
     fn drain(&mut self, app: &App) {
-        if self.approval.as_ref().is_some_and(|approval| {
-            if Instant::now() >= approval.deadline() {
-                return true;
-            }
-            #[cfg(test)]
-            if let PendingApproval::QualifiedNetwork(pending) = approval {
-                return self
-                    .running
-                    .as_ref()
-                    .is_none_or(|running| !qualified_network_current(running, pending));
-            }
-            false
-        }) {
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|approval| match approval {
+                PendingApproval::Action(deadline, _) => Instant::now() >= *deadline,
+                #[cfg(test)]
+                PendingApproval::QualifiedNetwork(pending) => {
+                    Instant::now() >= pending.view().deadline
+                        || self
+                            .running
+                            .as_ref()
+                            .is_none_or(|running| !qualified_network_current(running, pending))
+                }
+            })
+        {
             self.close_menu(app);
         }
         for _ in 0..EVENTS_PER_TICK {
