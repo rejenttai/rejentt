@@ -759,17 +759,8 @@ jobs:
           }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
-      - name: Observe idle WFP state before native MXC execution
-        if: steps.host-state.outcome == 'success'
-        # Diagnostic only; the original host-state Verify remains mandatory.
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: pwsh
-        run: |
-          Start-Sleep -Seconds 60
-          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase IdleControl
       - name: Exercise persistent App Server through native MXC on Windows
         id: app-server
         continue-on-error: true
@@ -880,13 +871,13 @@ jobs:
       - name: Capture fresh Windows host state for the managed proxy fixture
         id: managed-proxy-capture
         if: always() && steps.managed-proxy-build.outcome == 'success'
-        timeout-minutes: 5
+        timeout-minutes: 8
         shell: pwsh
         run: |
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:REJENTT_NATIVE_JOB_START
-          # Leave 70 minutes for Capture, test, cleanup, Verify and overhead.
+          # Leave 75 minutes for Capture, test, cleanup, Verify and overhead.
           # Refuse a new provisioning attempt instead of risking host cleanup.
-          if ($elapsed -lt 0 -or $elapsed -gt (290 * 60)) { throw 'Not enough native runner time remains for managed proxy qualification and cleanup.' }
+          if ($elapsed -lt 0 -or $elapsed -gt (285 * 60)) { throw 'Not enough native runner time remains for managed proxy qualification and cleanup.' }
           pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify native Windows offline managed proxy effects
@@ -1012,11 +1003,11 @@ jobs:
       - name: Capture fresh Windows host state for pinned managed reference
         id: managed-reference-capture
         if: always() && steps.managed-reference-build.outcome == 'success'
-        timeout-minutes: 5
+        timeout-minutes: 8
         shell: pwsh
         run: |
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:REJENTT_NATIVE_JOB_START
-          if ($elapsed -lt 0 -or $elapsed -gt (290 * 60)) { throw 'Not enough native runner time remains for pinned reference qualification and cleanup.' }
+          if ($elapsed -lt 0 -or $elapsed -gt (285 * 60)) { throw 'Not enough native runner time remains for pinned reference qualification and cleanup.' }
           if (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'codex-managed-reference-native')) {
             throw 'Refusing to reuse a pinned managed reference fixture directory.'
           }
