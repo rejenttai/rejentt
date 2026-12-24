@@ -1,5 +1,9 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 mod execution_scope;
+#[cfg(target_os = "linux")]
+mod explicit_bridge;
+#[cfg(target_os = "linux")]
+pub use explicit_bridge::{ExplicitHostBridge, PreparedExplicitHostBridge};
 #[cfg(test)]
 #[path = "proxy/managed_routing_tests.rs"]
 mod managed_routing_tests;
@@ -666,6 +670,12 @@ impl From<ManagedNetworkSandboxContext> for PreparedNetworkRoute {
 
 struct EnvironmentProxy {
     addrs: EnvironmentProxyAddrs,
+    // Preserve socket identity for a host-owned explicit bridge even if a
+    // listener task fails before its owning handle is drained.
+    #[cfg(target_os = "linux")]
+    binding_pins: Arc<Vec<StdTcpListener>>,
+    #[cfg(target_os = "linux")]
+    policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     runtime: ProxyRuntime,
 }
 
@@ -1830,6 +1840,13 @@ impl NetworkProxy {
             socks_listener,
         } = listeners;
 
+        #[cfg(target_os = "linux")]
+        let binding_pins = Arc::new(
+            std::iter::once(&http_listener)
+                .chain(socks_listener.iter())
+                .map(StdTcpListener::try_clone)
+                .collect::<std::io::Result<Vec<_>>>()?,
+        );
         let mut listeners = ProxyListeners::new();
         let environment_id = environment_id.to_string();
         let http_state = self.state.clone();
@@ -1870,6 +1887,10 @@ impl NetworkProxy {
             environment_id,
             EnvironmentProxy {
                 addrs,
+                #[cfg(target_os = "linux")]
+                binding_pins,
+                #[cfg(target_os = "linux")]
+                policy_decider: self.policy_decider.clone(),
                 runtime: ProxyRuntime::Listeners(listeners),
             },
         );

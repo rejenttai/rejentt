@@ -1,0 +1,603 @@
+// Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962,
+// linux-sandbox/src/proxy_routing.rs (Apache-2.0), explicit plan, host bridge,
+// attribution preface, bounded per-listener connections and bidirectional half-close.
+// Rejentt uses the existing proxy's owned asynchronous shutdown lifecycle.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener as AsyncListener, TcpStream};
+use tokio::task::JoinSet;
+
+fn same_decider(
+    left: &Option<Arc<dyn NetworkPolicyDecider>>,
+    right: &Option<Arc<dyn NetworkPolicyDecider>>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Host-owned plan made from the actual execution-scoped managed proxy.
+/// No process environment is returned until every trusted listener is supplied.
+#[doc(hidden)]
+pub struct PreparedExplicitHostBridge<'owner> {
+    env: HashMap<String, String>,
+    routes: BTreeMap<String, SocketAddr>,
+    scope: Arc<ExecutionScope>,
+    pins: Arc<Vec<StdTcpListener>>,
+    owner: &'owner NetworkProxyHandle,
+}
+
+/// Owns the private-namespace listeners and all accepted connections.
+/// Native launch must call shutdown after the command tree is settled.
+#[doc(hidden)]
+pub struct ExplicitHostBridge<'owner> {
+    listeners: ProxyListeners,
+    _scope: Arc<ExecutionScope>,
+    _pins: Arc<Vec<StdTcpListener>>,
+    _owner: &'owner NetworkProxyHandle,
+}
+
+impl NetworkProxy {
+    /// Stage explicit TCP routing only. The caller must keep the managed proxy
+    /// handle alive and prove the OS listener handoff via the trusted native
+    /// runner. This method does not select or grant a sandbox policy.
+    #[doc(hidden)]
+    pub async fn prepare_explicit_host_bridge<'owner>(
+        &self,
+        owner: &'owner NetworkProxyHandle,
+        mut env: HashMap<String, String>,
+    ) -> Result<PreparedExplicitHostBridge<'owner>> {
+        let parent = owner
+            .proxy()
+            .context("host bridge requires a running proxy handle")?;
+        let local = self.require_local_runtime()?;
+        anyhow::ensure!(
+            Arc::ptr_eq(
+                self.local_runtime
+                    .as_ref()
+                    .context("missing proxy runtime")?,
+                parent
+                    .local_runtime
+                    .as_ref()
+                    .context("missing owner runtime")?
+            ) && Arc::ptr_eq(&self.state, &parent.state)
+                && self.state.enabled().await?,
+            "host bridge requires the same enabled runtime owner"
+        );
+        let scope = self
+            .execution_scope
+            .as_ref()
+            .context("host bridge requires an execution scope")?;
+        anyhow::ensure!(
+            self.state
+                .for_execution_token(&scope.attribution_token)
+                .is_some(),
+            "host bridge requires live execution attribution"
+        );
+        // The pinned local transport has not yet applied attachment-specific
+        // policy overrides. Reusing an environment listener must not retain
+        // a preceding execution's fallback review callback.
+        anyhow::ensure!(
+            scope.environment_policy.is_none()
+                && same_decider(&self.policy_decider, &parent.policy_decider)
+                && !local.socks5_udp_enabled,
+            "explicit client-only bridge cannot enforce the selected attachment, review or UDP policy"
+        );
+        // Only the host bridge can hold the attribution token, including when
+        // the caller supplied a conflicting case alias.
+        env.retain(|key, _| !key.eq_ignore_ascii_case(PROXY_ATTRIBUTION_TOKEN_ENV_KEY));
+        let PreparedManagedNetwork {
+            mut env,
+            sandbox_context,
+        } = self.prepare_for_optional_environment(env, Some(&scope.environment_id))?;
+        anyhow::ensure!(
+            env.remove(PROXY_ATTRIBUTION_TOKEN_ENV_KEY).as_deref()
+                == Some(scope.attribution_token.as_str()),
+            "managed proxy attribution mismatch"
+        );
+        let context = sandbox_context.portable;
+        anyhow::ensure!(
+            !context.transparent_tcp
+                && !context.allow_local_binding
+                && context.allow_unix_sockets.is_empty()
+                && !context.dangerously_allow_all_unix_sockets,
+            "explicit client-only bridge cannot represent the selected native network policy"
+        );
+        let addrs = self.environment_proxy_addrs(
+            local,
+            &scope.environment_id,
+            EnvironmentProxyClient::SandboxedProcess,
+        )?;
+        let authorized: BTreeSet<_> = [
+            Some(addrs.http_addr),
+            local.socks_enabled.then_some(addrs.socks_addr),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        anyhow::ensure!(
+            !authorized.is_empty()
+                && authorized
+                    .iter()
+                    .all(|a| a.ip().is_loopback() && a.port() != 0),
+            "managed listener is not exclusively loopback"
+        );
+        let mut routes = BTreeMap::new();
+        for (key, value) in &env {
+            if !PROXY_URL_ENV_KEYS
+                .iter()
+                .any(|known| key.eq_ignore_ascii_case(known))
+            {
+                continue;
+            }
+            // Pinned Codex nominates only the exact aliases overwritten by the
+            // managed setup. Reject caller-supplied aliases or invalid endpoints.
+            anyhow::ensure!(
+                PROXY_ENV_KEYS.contains(&key.as_str()),
+                "unmanaged proxy environment alias"
+            );
+            let url = url::Url::parse(value).context("invalid managed proxy endpoint")?;
+            let host = url.host_str().context("missing managed proxy host")?;
+            let ip: IpAddr = host
+                .trim_matches(['[', ']'])
+                .parse()
+                .context("nonliteral managed proxy host")?;
+            let port = url
+                .port_or_known_default()
+                .context("missing managed proxy port")?;
+            let endpoint = SocketAddr::new(ip, port);
+            anyhow::ensure!(
+                matches!(url.scheme(), "http" | "socks5h")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && authorized.contains(&endpoint)
+                    && context.loopback_ports.contains(&port),
+                "proxy endpoint outside the exact managed listener set"
+            );
+            routes.insert(key.clone(), endpoint);
+        }
+        anyhow::ensure!(
+            routes.values().copied().collect::<BTreeSet<_>>() == authorized,
+            "managed network has no complete explicit listener plan"
+        );
+        let pins = {
+            let proxies = local
+                .environment_proxies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let route = proxies
+                .get(&scope.environment_id)
+                .context("managed route disappeared")?;
+            anyhow::ensure!(
+                route.addrs == addrs && same_decider(&route.policy_decider, &self.policy_decider),
+                "managed route identity or review authority changed"
+            );
+            Arc::clone(&route.binding_pins)
+        };
+        anyhow::ensure!(
+            pins.iter()
+                .map(StdTcpListener::local_addr)
+                .collect::<io::Result<BTreeSet<_>>>()?
+                == authorized,
+            "managed listener pins do not match exact endpoints"
+        );
+        Ok(PreparedExplicitHostBridge {
+            env,
+            routes,
+            scope: Arc::clone(scope),
+            pins,
+            owner,
+        })
+    }
+}
+
+impl<'owner> PreparedExplicitHostBridge<'owner> {
+    /// Deduplicated actual host endpoints; not payload-supplied loopback grants.
+    pub fn endpoints(&self) -> BTreeSet<SocketAddr> {
+        self.routes.values().copied().collect()
+    }
+
+    /// Consume exactly the authenticated listeners received from the pinned
+    /// native runner. The caller is responsible for the OS namespace/image proof;
+    /// the proxy does not accept a model-configured or arbitrary environment route.
+    pub fn activate(
+        mut self,
+        received: BTreeMap<SocketAddr, StdTcpListener>,
+    ) -> Result<(HashMap<String, String>, ExplicitHostBridge<'owner>)> {
+        anyhow::ensure!(
+            received.keys().copied().collect::<BTreeSet<_>>() == self.endpoints(),
+            "incomplete or foreign explicit listener handoff"
+        );
+        tokio::runtime::Handle::try_current()
+            .context("explicit host bridge requires its runtime")?;
+        let mut host_ports = BTreeMap::new();
+        let mut inner_ports = BTreeSet::new();
+        let mut actual = Vec::new();
+        // Validate and transfer all descriptors before starting any relay.
+        for (endpoint, listener) in received {
+            let addr = listener.local_addr()?;
+            anyhow::ensure!(
+                addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    && addr.port() != 0
+                    && inner_ports.insert(addr.port()),
+                "invalid or duplicate inner loopback listener"
+            );
+            listener.set_nonblocking(true)?;
+            actual.push((endpoint, AsyncListener::from_std(listener)?));
+            host_ports.insert(endpoint, addr.port());
+        }
+        for (key, endpoint) in self.routes {
+            let old = self
+                .env
+                .get_mut(&key)
+                .context("managed alias disappeared")?;
+            let mut url = url::Url::parse(old)?;
+            url.set_host(Some("127.0.0.1"))
+                .map_err(|_| anyhow::anyhow!("invalid loopback rewrite"))?;
+            url.set_port(Some(host_ports[&endpoint]))
+                .map_err(|_| anyhow::anyhow!("invalid loopback port"))?;
+            *old = url.to_string().trim_end_matches('/').to_string();
+        }
+        // Validate and assemble the exact source-derived frame once. Never
+        // place it in the process's environment, arguments, or output.
+        let mut frame = Vec::new();
+        crate::write_attribution_frame(&mut frame, &self.scope.attribution_token)?;
+        let frame: Arc<[u8]> = frame.into();
+        let mut listeners = ProxyListeners::new();
+        for (endpoint, listener) in actual {
+            let frame = Arc::clone(&frame);
+            listeners.spawn(move |guard| async move {
+                let mut workers = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = guard.cancelled() => break,
+                        _ = workers.join_next(), if !workers.is_empty() => {},
+                        accepted = listener.accept() => {
+                            let (mut client, _) = match accepted {
+                                Ok(client) => client,
+                                Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE)) => {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                    continue;
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
+                            // Pinned explicit routing drops surplus connections
+                            // before allocating an upstream socket.
+                            if workers.len() >= 128 {
+                                continue;
+                            }
+                            let guard = guard.clone();
+                            let frame = Arc::clone(&frame);
+                            workers.spawn(async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = guard.cancelled() => {},
+                                    _ = async {
+                                        let mut upstream = TcpStream::connect(endpoint).await?;
+                                        upstream.write_all(&frame).await?;
+                                        tokio::io::copy_bidirectional(&mut upstream, &mut client).await?;
+                                        Ok::<(), io::Error>(())
+                                    } => {},
+                                }
+                            });
+                        }
+                    }
+                }
+                workers.shutdown().await;
+                Ok(())
+            });
+        }
+        Ok((
+            self.env,
+            ExplicitHostBridge {
+                listeners,
+                _scope: self.scope,
+                _pins: self.pins,
+                _owner: self.owner,
+            },
+        ))
+    }
+}
+
+impl ExplicitHostBridge<'_> {
+    /// Drain cancellation and accepted connection tasks under the same owner.
+    pub async fn shutdown(self) {
+        self.listeners.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::network_proxy_state_for_policy;
+    use crate::{NetworkMode, NetworkProxyConfig};
+    use tokio::io::AsyncReadExt;
+
+    async fn managed_proxy() -> Result<(NetworkProxy, NetworkProxyHandle)> {
+        managed_proxy_with_udp(false).await
+    }
+
+    async fn managed_proxy_with_udp(
+        enable_socks5_udp: bool,
+    ) -> Result<(NetworkProxy, NetworkProxyHandle)> {
+        let mut config = NetworkProxyConfig {
+            enabled: true,
+            mode: NetworkMode::Full,
+            enable_socks5_udp,
+            allow_upstream_proxy: false,
+            ..Default::default()
+        };
+        config.set_allowed_domains(vec!["127.0.0.1".to_owned()]);
+        config.set_denied_domains(vec!["127.0.0.2".to_owned()]);
+        let proxy = NetworkProxy::builder()
+            .state(Arc::new(network_proxy_state_for_policy(config)))
+            .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
+            .build()
+            .await?;
+        let handle = proxy.run().await?;
+        let scope = proxy.for_execution(
+            "bridge-test",
+            "bridge-exec",
+            "host-only-test-token".to_owned(),
+            None,
+            None,
+        )?;
+        Ok((scope, handle))
+    }
+
+    #[tokio::test]
+    async fn host_bridge_forwards_attributed_http_socks_and_drains() -> Result<()> {
+        let origin = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin_port = origin.local_addr()?.port();
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await?;
+            let mut request = [0; 5];
+            stream.read_exact(&mut request).await?;
+            assert_eq!(&request, b"GET /");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await?;
+            drop(stream);
+            let (mut stream, _) = origin.accept().await?;
+            let mut payload = [0; 4];
+            stream.read_exact(&mut payload).await?;
+            assert_eq!(&payload, b"ping");
+            stream.write_all(b"pong").await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let (proxy, handle) = managed_proxy().await?;
+        let plan = proxy
+            .prepare_explicit_host_bridge(
+                &handle,
+                HashMap::from([
+                    ("HTTP_PROXY".to_owned(), "http://192.0.2.1:9".to_owned()),
+                    (
+                        "rejentt_network_proxy_attribution".to_owned(),
+                        "foreign-token".to_owned(),
+                    ),
+                ]),
+            )
+            .await?;
+        assert_eq!(plan.endpoints().len(), 2);
+        let received = plan
+            .endpoints()
+            .into_iter()
+            .map(|endpoint| Ok((endpoint, StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let (env, bridge) = plan.activate(received)?;
+        assert!(
+            !env.keys()
+                .any(|key| key.eq_ignore_ascii_case(PROXY_ATTRIBUTION_TOKEN_ENV_KEY))
+        );
+        assert!(
+            !env.values()
+                .any(|value| value.contains("host-only-test-token")
+                    || value.contains("foreign-token"))
+        );
+        let http: SocketAddr = env["HTTP_PROXY"].trim_start_matches("http://").parse()?;
+        let socks: SocketAddr = env["ALL_PROXY"].trim_start_matches("socks5h://").parse()?;
+        assert_eq!(env["https_proxy"], env["HTTP_PROXY"]);
+        assert_ne!(http, socks);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(http).await?;
+            stream.write_all(format!(
+                "GET http://127.0.0.1:{origin_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            assert_eq!(response.split_whitespace().nth(1), Some("200"));
+            assert!(response.ends_with("ok"));
+            let mut stream = TcpStream::connect(http).await?;
+            stream.write_all(b"GET http://127.0.0.2:9/ HTTP/1.1\r\nHost: 127.0.0.2:9\r\nConnection: close\r\n\r\n").await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            assert_eq!(response.split_whitespace().nth(1), Some("403"));
+
+            // Actual SOCKS transport carries application bytes to the allowed origin.
+            let mut allowed = TcpStream::connect(socks).await?;
+            allowed.write_all(&[5, 1, 0]).await?;
+            let mut greeting = [0u8; 2];
+            allowed.read_exact(&mut greeting).await?;
+            assert_eq!(greeting, [5, 0]);
+            let mut command = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            command.extend_from_slice(&origin_port.to_be_bytes());
+            allowed.write_all(&command).await?;
+            let mut head = [0u8; 4];
+            allowed.read_exact(&mut head).await?;
+            assert_eq!(head[1], 0);
+            let address_len = match head[3] { 1 => 4, 4 => 16, other => panic!("unexpected SOCKS address type {other}") };
+            let mut rest = vec![0; address_len + 2];
+            allowed.read_exact(&mut rest).await?;
+            allowed.write_all(b"ping").await?;
+            let mut reply = [0u8; 4];
+            allowed.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"pong");
+
+            // Actual SOCKS listener rejects the same explicit denial.
+            let mut stream = TcpStream::connect(socks).await?;
+            stream.write_all(&[5, 1, 0]).await?;
+            let mut greeting = [0u8; 2];
+            stream.read_exact(&mut greeting).await?;
+            assert_eq!(greeting, [5, 0]);
+            stream.write_all(&[5, 1, 0, 1, 127, 0, 0, 2, 0, 9]).await?;
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await?;
+            assert_ne!(reply[1], 0);
+            Ok::<(), anyhow::Error>(())
+        }).await??;
+        origin_task.await??;
+        let blocked = proxy.state.blocked_snapshot().await?;
+        assert!(
+            blocked
+                .iter()
+                .filter(|entry| entry.host == "127.0.0.2")
+                .count()
+                >= 2
+        );
+        assert!(
+            blocked
+                .iter()
+                .filter(|entry| entry.host == "127.0.0.2")
+                .all(|entry| entry.execution_id.as_deref() == Some("bridge-exec"))
+        );
+
+        // Retain a live half-open connection while draining the bridge.
+        let mut stalled = TcpStream::connect(socks).await?;
+        stalled.write_all(&[5, 1, 0]).await?;
+        let mut greeting = [0; 2];
+        stalled.read_exact(&mut greeting).await?;
+        assert_eq!(greeting, [5, 0]);
+        tokio::time::timeout(Duration::from_secs(5), bridge.shutdown()).await?;
+        let mut end = [0u8; 1];
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), stalled.read(&mut end)).await?,
+            Ok(0) | Err(_)
+        ));
+        assert!(TcpStream::connect(http).await.is_err());
+        assert!(TcpStream::connect(socks).await.is_err());
+        drop(proxy);
+        handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_bridge_rejects_unowned_alias_and_incomplete_listener_set() -> Result<()> {
+        let (proxy, handle) = managed_proxy().await?;
+        assert!(
+            proxy
+                .prepare_explicit_host_bridge(
+                    &handle,
+                    HashMap::from([("Http_Proxy".to_owned(), "http://127.0.0.1:1".to_owned())])
+                )
+                .await
+                .is_err()
+        );
+        let plan = proxy
+            .prepare_explicit_host_bridge(&handle, HashMap::new())
+            .await?;
+        assert!(plan.activate(BTreeMap::new()).is_err());
+        let plan = proxy
+            .prepare_explicit_host_bridge(&handle, HashMap::new())
+            .await?;
+        let mut foreign = plan.endpoints();
+        foreign.insert("127.0.0.1:0".parse()?);
+        let received = foreign
+            .into_iter()
+            .map(|endpoint| Ok((endpoint, StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        assert!(plan.activate(received).is_err());
+        let (foreign_proxy, foreign_handle) = managed_proxy().await?;
+        assert!(
+            proxy
+                .prepare_explicit_host_bridge(&foreign_handle, HashMap::new())
+                .await
+                .is_err()
+        );
+        drop(foreign_proxy);
+        foreign_handle.shutdown().await?;
+        drop(proxy);
+        handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_bridge_refuses_unapplied_attachment_and_cached_review_policy() -> Result<()> {
+        let (proxy, handle) = managed_proxy().await?;
+        let parent = handle.proxy().context("running owner required")?;
+        let scoped = parent.for_execution(
+            "bridge-test",
+            "second",
+            "second-token".to_owned(),
+            Some(crate::EnvironmentNetworkPolicy {
+                requires_proxy: true,
+                transparent_tcp: false,
+                domains: None,
+                review_domains: Vec::new(),
+                unix_sockets: None,
+                allow_upstream_proxy: false,
+                dangerously_allow_all_unix_sockets: false,
+                allow_local_binding: Some(false),
+                managed_allowed_domains_only: true,
+            }),
+            None,
+        )?;
+        assert!(
+            scoped
+                .prepare_explicit_host_bridge(&handle, HashMap::new())
+                .await
+                .is_err()
+        );
+        drop(scoped);
+        let callback: Arc<dyn NetworkPolicyDecider> =
+            Arc::new(|_request: crate::NetworkPolicyRequest| async {
+                crate::NetworkDecision::deny("test callback")
+            });
+        let scoped = parent.for_execution(
+            "bridge-test",
+            "third",
+            "third-token".to_owned(),
+            None,
+            Some(callback),
+        )?;
+        assert!(
+            scoped
+                .prepare_explicit_host_bridge(&handle, HashMap::new())
+                .await
+                .is_err()
+        );
+        // The ordinary local preparation route can predate a host bridge. It
+        // must not let an old callback become the new execution's authority.
+        scoped.prepare_for_optional_environment(HashMap::new(), Some("bridge-test"))?;
+        drop(scoped);
+        assert!(
+            proxy
+                .prepare_explicit_host_bridge(&handle, HashMap::new())
+                .await
+                .is_err()
+        );
+        drop(proxy);
+        handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_bridge_refuses_enabled_socks_udp_policy() -> Result<()> {
+        let (proxy, owner) = managed_proxy_with_udp(true).await?;
+        assert!(
+            proxy
+                .prepare_explicit_host_bridge(&owner, HashMap::new())
+                .await
+                .is_err()
+        );
+        drop(proxy);
+        owner.shutdown().await?;
+        Ok(())
+    }
+}
