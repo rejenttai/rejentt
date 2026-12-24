@@ -273,6 +273,7 @@ jobs:
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_session_retains_route_through_yield_and_drains --ignored --exact --nocapture
           # Exercise the saved owner rules through the existing TaskSession.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_loads_owner_policy_and_enforces_route --ignored --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_retains_route_across_build_turns --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
