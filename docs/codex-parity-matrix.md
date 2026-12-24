@@ -403,6 +403,45 @@ disconnect and stale/wrong request challenges. The ordinary prompt behavior
 remains unchanged. It does not enable production CLI dispatch or assert real
 TUI/App Server network approval integration.
 
+### Native follow-up and local footprint diagnostic
+
+The [exact combined full run](https://github.com/rejenttai/rejentt/actions/runs/51674726867)
+on `95c86bd977b87ed9e64f2311f872e50da504db7a` exercised the native
+Linux bundled Bubblewrap filesystem, restricted network and resumed process
+checks successfully, including the former cleanup failure. The native
+managed handoff step, its exact shared TaskSession/retained route/approval
+checks and trusted system Bubblewrap selection also passed. Its subsequent
+renderer-independent host test failed because a replaced workspace identity
+was rejected before execution; this is not a full job pass.
+
+The same run's native macOS filesystem, network and process checks passed.
+Its strict managed fixture completed real HTTP and SOCKS policy traffic but
+failed actual same-port alternate IPv6 TCP and IPv4/IPv6 UDP canaries.
+Ordinary Seatbelt behavior and explicit local bind/unlisted destination
+refusal do not establish the narrower managed routing contract. No production
+managed authorization is enabled. Strict peer attribution and canonical
+address isolation are independently outstanding.
+
+The repeat [same-host release installation measurement](https://github.com/rejenttai/rejentt/actions/runs/51674962913/job/159736170950)
+passed on `95c86bd`. Compared with the same pinned stock reference, CLI bytes
+21,454,664 to 37,652,216, TUI bytes 29,684,640 to 42,336,800; median startup
+22.9905 to 24.124 ms, median draft echo unchanged 17.351 ms, and idle ready
+RSS 10,772,480 to 13,750,272 bytes. Archive 21,598,096 bytes, payload file
+bytes 81,636,497. These within-run observations span Runtime and renderer
+changes; they are not a pure renderer comparison or active-runtime footprint.
+
+A local Linux Rust 1.94.1 release headless CLI built from combined tree
+`a10316fd0afbf24a4dcf95cc6e5584e4d32e3a29` measured 35,225,248 bytes with
+canonical debug stripping vs 28,830,352 bytes with all symbols stripped.
+All 30 allocated sections retained identical content hashes and addresses;
+both copies executed the same controlled CLI file mutation successfully.
+Fifty alternating `--version` starts measured medians 3.327 and 3.314 ms.
+The 6,394,896-byte file-size opportunity removes local symbolic diagnostics
+without removing execution code; canonical packaging still uses debug-only
+stripping. Any separate symbol/debug artifact policy must preserve provenance,
+pre-strip static/no-video evidence, crash diagnosis and exact packaged native
+regression checks. No stripping or build-profile change is part of this work.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,
