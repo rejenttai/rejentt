@@ -536,6 +536,117 @@ network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")"#,
     }
 
     #[test]
+    fn retained_session_recovers_only_after_delayed_managed_route_drain() {
+        use crate::tools::process::{
+            ProcessSessionInsert, ProcessSessionOwner, ProcessSessionRegistry,
+        };
+        use std::os::unix::process::CommandExt;
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct LeaseProbe(Arc<AtomicBool>);
+        impl Drop for LeaseProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (stop, mut stop_rx) = watch::channel(false);
+        let control = Arc::new(RouteControl {
+            stop,
+            bootstrap: Mutex::new(None),
+            worker: Mutex::new(None),
+            activated: AtomicBool::new(true),
+            drained: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
+        });
+        let release = Arc::new(AtomicBool::new(false));
+        let _release_on_failure = ReleaseOnDrop(Arc::clone(&release));
+        let release_for_worker = Arc::clone(&release);
+        let control_for_worker = Arc::clone(&control);
+        let worker = std::thread::spawn(move || {
+            while !*stop_rx.borrow_and_update() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Hold the route worker beyond both the host's 500ms probe and
+            // registry's 2s settlement deadline until explicit recovery.
+            while !release_for_worker.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            control_for_worker.drained.store(true, Ordering::Release);
+        });
+        *control.worker.lock().unwrap() = Some(worker);
+        let child = Command::new("/bin/sh")
+            .args(["-c", "printf 'managed-cleanup-evidence'"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let process_group = -(child.id() as i32);
+        let spawned = rejentt_pty::spawn_from_std_child_blocking(
+            child,
+            Box::new(move || unsafe {
+                libc::kill(process_group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .unwrap();
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: uuid::Uuid::new_v4(),
+            turn_id: uuid::Uuid::new_v4(),
+            generation: 1,
+        };
+        let lease_released = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&control);
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: uuid::Uuid::new_v4(),
+                    output_limit: 1024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(move || probe.stop_and_confirm()),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: Some(Box::new((
+                        LeaseProbe(Arc::clone(&lease_released)),
+                        Arc::clone(&control),
+                    ))),
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let held = registry.settle_turn(owner.task_id, owner.turn_id).unwrap();
+        let retained = registry.has_unsettled() && registry.contains(process_id, owner);
+        let lease_held = !lease_released.load(Ordering::SeqCst);
+        // Always release the controlled worker before asserting.
+        release.store(true, Ordering::SeqCst);
+        assert!(control.wait_cleanup());
+        let recovered = registry.settle_turn(owner.task_id, owner.turn_id).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(!held[0].cleanup_confirmed && held[0].recovery_hold);
+        assert_eq!(held[0].stdout, "managed-cleanup-evidence");
+        assert!(
+            retained && lease_held,
+            "unconfirmed route must retain original lease and registry entry"
+        );
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].cleanup_confirmed);
+        assert_eq!(recovered[0].outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(!registry.has_unsettled() && lease_released.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn managed_owner_cancels_before_native_handoff_and_confirms_joined_cleanup() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let route = ManagedRoute::start(
