@@ -295,6 +295,9 @@ jobs:
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_retains_route_across_build_turns --ignored --exact --nocapture
           # This strict native fixture proves denials/attribution, not successful dynamic forwarding.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::real_linux_managed_tasksession_routes_attempt_approval_to_exact_owner --ignored --exact --nocapture
+          # Separately require actual one-shot approved forwarding to the pinned
+          # public source. No direct-Internet capability or fallback in ordinary CI.
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::real_linux_managed_tasksession_approved_pinned_public_source_is_one_shot --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
