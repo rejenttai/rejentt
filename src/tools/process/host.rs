@@ -7,6 +7,8 @@
 mod command_safety;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 mod managed_proxy;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use managed_proxy::ManagedPolicySnapshot;
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -932,6 +934,32 @@ struct LinuxSandboxLaunch<'a> {
     session: Option<ProcessSessionLaunch<'a>>,
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
     managed: Option<managed_proxy::ManagedPolicySnapshot>,
+}
+
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_qualified_managed_exec_command_with_session(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+    session: ProcessSessionLaunch<'_>,
+    managed: ManagedPolicySnapshot,
+) -> ProcessResult {
+    run_linux_sandboxed_exec_command(
+        request,
+        workspace,
+        policy,
+        cancelled,
+        spawn_gate,
+        observer,
+        LinuxSandboxLaunch {
+            session: Some(session),
+            managed: Some(managed),
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]

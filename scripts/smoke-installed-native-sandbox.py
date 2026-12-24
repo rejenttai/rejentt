@@ -1,6 +1,8 @@
 """Verify native confinement and process sessions through an installed Unix CLI."""
 
 import argparse
+import hashlib
+import platform
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,9 @@ import subprocess
 import sys
 import threading
 import tempfile
+from statistics import median
+from time import perf_counter_ns
+import math
 
 from tui_loopback_fixture import OllamaFixture
 
@@ -201,12 +206,14 @@ def verify_reference(codex, workspace, root, writable, bundle_only):
     codex_home = root / "codex-reference"
     codex_home.mkdir(mode=0o700)
     effect = workspace / OUTPUT_NAME
+    started = perf_counter_ns()
     result = subprocess.run(
         [str(codex), "sandbox", "-P", profile, "--cd", str(workspace),
          "--", "/usr/bin/touch", OUTPUT_NAME],
         cwd=workspace, env=reference_environment(root, codex_home, bundle_only),
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
     )
+    elapsed = perf_counter_ns() - started
     if writable:
         passed = result.returncode == 0 and effect.is_file()
     else:
@@ -218,6 +225,7 @@ def verify_reference(codex, workspace, root, writable, bundle_only):
     if not passed:
         raise RuntimeError(f"pinned Codex {profile} boundary failed\n{result.stdout}\n{result.stderr}")
     print(f"Pinned Codex {profile} and installed Rejentt matched on the same host.", flush=True)
+    return elapsed
 
 
 def read_only_payload_denial(output):
@@ -249,7 +257,7 @@ def read_only_effect_verified(returncode, effect_exists, stdout):
     return False
 
 
-def verify_mode(cli, mode, bundle_only, codex):
+def verify_mode(cli, mode, bundle_only, codex, reference_first=False):
     writable = mode == "workspace-write"
     replies = [("exec_command", {"executable": "/usr/bin/touch", "argv": [OUTPUT_NAME]})]
     if writable:
@@ -258,6 +266,12 @@ def verify_mode(cli, mode, bundle_only, codex):
         root = Path(directory).resolve()
         workspace = root / "workspace"
         workspace.mkdir()
+        effect = workspace / OUTPUT_NAME
+        reference_elapsed = None
+        if codex is not None and reference_first:
+            reference_elapsed = verify_reference(codex, workspace, root, writable, bundle_only)
+            if writable:
+                effect.unlink()
         config = root / "rejentt"
         config.mkdir(mode=0o700)
         with OllamaFixture(replies, literal_goal=GOAL) as model:
@@ -270,6 +284,7 @@ def verify_mode(cli, mode, bundle_only, codex):
             env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath}
             if bundle_only:
                 env["REJENTT_FORCE_BUNDLED_BWRAP"] = "1"
+            started = perf_counter_ns()
             with subprocess.Popen(
                 [str(cli), "task", "--no-config", "--provider", "sandbox-fixture",
                  "--model", "fixture-model", "--goal", GOAL, "--max-actions", "2",
@@ -292,7 +307,7 @@ def verify_mode(cli, mode, bundle_only, codex):
                     if child.poll() is None:
                         child.kill()
                         child.communicate()
-            effect = workspace / OUTPUT_NAME
+            elapsed = perf_counter_ns() - started
             if writable:
                 passed = (
                     child.returncode == 0 and COMPLETION in stdout and effect.is_file()
@@ -305,10 +320,11 @@ def verify_mode(cli, mode, bundle_only, codex):
             if not passed:
                 raise RuntimeError(f"installed {mode} boundary failed\n{stdout}\n{stderr}")
             print(f"Installed CLI enforced the native {mode} filesystem boundary.", flush=True)
-            if codex is not None:
+            if codex is not None and not reference_first:
                 if writable:
                     effect.unlink()
-                verify_reference(codex, workspace, root, writable, bundle_only)
+                reference_elapsed = verify_reference(codex, workspace, root, writable, bundle_only)
+            return elapsed, reference_elapsed
 
 
 def verify_process_session(cli, bundle_only, codex):
@@ -704,7 +720,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("--bundled-bwrap", action="store_true")
+    parser.add_argument("--measure-rounds", type=int, default=0,
+                        help="after all native comparisons pass, run alternating warm timed pairs")
     args = parser.parse_args()
+    if args.measure_rounds != 0 and args.measure_rounds < 30:
+        parser.error("measurement requires at least 30 pairs")
     if sys.platform not in ("linux", "darwin") or (args.bundled_bwrap and sys.platform != "linux"):
         parser.error("this fixture requires a native Unix sandbox")
     cli = args.cli.resolve(strict=True)
@@ -712,6 +732,8 @@ def main():
     if os.environ.get("REJENTT_REQUIRE_CODEX_REFERENCE") == "1" and not reference:
         parser.error("this full-platform comparison requires the pinned Codex reference binary")
     codex = Path(reference).resolve(strict=True) if reference else None
+    if args.measure_rounds and codex is None:
+        parser.error("measurement requires the pinned Codex release binary")
     if codex is not None and args.bundled_bwrap:
         verify_bundled_reference_pin(codex)
     failures = []
@@ -766,6 +788,35 @@ def main():
             f"{len(failures)} pinned Codex native sandbox comparison(s) diverged; see the "
             "individual scenario evidence above. Divergences are not parity passes."
         )
+
+    if args.measure_rounds:
+        measurements = {}
+        for mode in ("read-only", "workspace-write"):
+            pairs = []
+            for index in range(args.measure_rounds + 5):
+                pair = verify_mode(cli, mode, args.bundled_bwrap, codex, reference_first=bool(index % 2))
+                if index >= 5:
+                    pairs.append(pair)
+            results = {}
+            for role, values in zip(("rejentt", "codex"), zip(*pairs)):
+                ms = [value / 1e6 for value in values]
+                results[role] = {"raw_ms": ms, "median_ms": median(ms),
+                                 "p95_ms": sorted(ms)[math.ceil(len(ms) * .95) - 1]}
+            measurements[mode] = results
+        def binary_digest(binary):
+            digest = hashlib.sha256()
+            with binary.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            return digest.hexdigest()
+
+        print("NATIVE_WRAPPER_TIMING " + json.dumps({
+            "platform": platform.platform(), "machine": platform.machine(),
+            "cli_sha256": binary_digest(cli), "codex_sha256": binary_digest(codex),
+            "boundary": "process start through exit and output drain; Rejentt additionally requires cleanup=true and recovery_hold=false; Codex launcher exit is not independent cleanup telemetry",
+            "scope": "same /usr/bin/touch payload; Rejentt CLI+local model driver vs Codex sandbox launcher, NOT pure native backend overhead",
+            "bundled_bwrap": args.bundled_bwrap, "warmups": 5, "samples": measurements,
+        }, sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

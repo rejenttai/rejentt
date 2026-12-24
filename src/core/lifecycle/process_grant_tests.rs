@@ -1284,6 +1284,9 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
         task_id,
         turn_id,
         generation,
+        expected_policy: session.task_execution_policy(task_id).unwrap(),
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_network: None,
         request: request.clone(),
         sandbox_bypass,
         workspace_identity,
@@ -1313,6 +1316,9 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
             task_id,
             turn_id,
             generation,
+            expected_policy: session.task_execution_policy(task_id).unwrap(),
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            managed_network: None,
             request,
             sandbox_bypass: true,
             workspace_identity,
@@ -1330,6 +1336,107 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
     );
     assert!(matches!(mismatch_result, Err(SpawnGateError::Denied)));
     assert!(!mismatch_spawn_called.load(Ordering::SeqCst));
+}
+
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[test]
+fn consumed_exec_authority_and_final_gate_reject_stale_external_route_after_managed_activation() {
+    use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = TempDir::with_prefix("qualified-stale-dispatch-workspace-");
+    let owner = TempDir::with_prefix("qualified-stale-dispatch-owner-");
+    std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = owner.path().join("config.toml");
+    std::fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("qualified stale route").id();
+    let turn_id = running_turn(&mut session, task_id);
+    let external = TaskExecutionPolicy {
+        sandbox: SandboxMode::ExternalSandbox,
+        ..TaskExecutionPolicy::default()
+    };
+    session
+        .set_task_execution_policy(task_id, external)
+        .unwrap();
+    let stale = session.task_execution_policy(task_id).unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+        "native-probe".into(),
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    // Deterministically interleave the old route selection and a newer host
+    // policy installation + exact grant for the same request.
+    let native = TaskExecutionPolicy {
+        sandbox: SandboxMode::WorkspaceWrite,
+        ..TaskExecutionPolicy::default()
+    };
+    session
+        .set_task_qualified_network_policy_from_owner_settings(task_id, native, &config)
+        .unwrap();
+    let (authority, _) = session
+        .task_qualified_network_rules(task_id, turn_id)
+        .unwrap();
+    session
+        .authorize_qualified_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            Duration::from_secs(60),
+            &authority,
+        )
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
+    let consumed = session
+        .consume_exec_command_authorization(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .unwrap();
+    assert_eq!(consumed.policy, native);
+    assert_ne!(consumed.policy, stale);
+    assert!(consumed.managed_network.is_some() && !consumed.sandbox_bypass);
+    let make_gate = |expected_policy, managed_network, sandbox_bypass| {
+        exec_command_spawn_gate::<u8>(ExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&session.permission_modes),
+            task_id,
+            turn_id,
+            generation: consumed.generation,
+            expected_policy,
+            managed_network,
+            request: request.clone(),
+            sandbox_bypass,
+            workspace_identity,
+            workspace_revision,
+            cancellation: Arc::clone(&consumed.cancellation),
+        })
+    };
+    let refused = make_gate(stale, consumed.managed_network.clone(), false)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| panic!("stale external route spawned")),
+    );
+    assert!(matches!(refused, Err(SpawnGateError::Denied)));
+    let refused = make_gate(native, None, false)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| panic!("missing managed route spawned")),
+    );
+    assert!(matches!(refused, Err(SpawnGateError::Denied)));
+    let refused = make_gate(native, consumed.managed_network.clone(), true)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| panic!("managed bypass spawned")),
+    );
+    assert!(matches!(refused, Err(SpawnGateError::Denied)));
+    let accepted = make_gate(native, consumed.managed_network, false)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| Ok(7)),
+    );
+    assert!(matches!(accepted, Ok(7)));
 }
 
 #[test]

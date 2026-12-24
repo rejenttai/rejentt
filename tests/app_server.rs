@@ -1026,6 +1026,15 @@ fn verify_native_sandbox(background: bool) {
             "actual retained process list: {list}"
         );
         assert_eq!(list["data"][0]["exited"], false);
+        for field in ["originTaskId", "originTurnId"] {
+            let value = list["data"][0][field]
+                .as_str()
+                .expect("origin identity string");
+            assert!(
+                uuid::Uuid::parse_str(value).is_ok(),
+                "invalid {field}: {value}"
+            );
+        }
         let process_id = list["data"][0]["processId"].as_str().unwrap().to_owned();
         write_frame(
             &mut stdin,

@@ -683,13 +683,26 @@ pub(super) struct StandaloneWorkspaceLifetime {
 
 impl StandaloneWorkspaceLifetime {
     pub(super) fn acquire(session: &mut TaskSession, task: Uuid) -> io::Result<Self> {
+        Self::acquire_at(
+            session,
+            task,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
+    }
+
+    pub(super) fn acquire_at(
+        session: &mut TaskSession,
+        task: Uuid,
+        directory: &Path,
+        workspace_state: &Path,
+    ) -> io::Result<Self> {
         let owner = session.id();
-        let path = session_path(&session_directory()?, owner);
+        let path = session_path(directory, owner);
         let root = session
             .task_workspace_root(task)
             .map_err(io::Error::other)?;
-        let marker =
-            claim_workspace_lifetime(&path, &workspace_state_directory()?, root, owner, false)?;
+        let marker = claim_workspace_lifetime(&path, workspace_state, root, owner, false)?;
         session.close_processes_on_retained_turn_end();
         Ok(Self { marker, owner })
     }

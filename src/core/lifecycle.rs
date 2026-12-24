@@ -21,6 +21,8 @@ pub use errors::{
     WorkspaceGuidanceReadError, WorkspaceListError, WorkspaceReadError, WorkspaceReplaceError,
     WorkspaceSearchError, WorkspaceSearchLocation, WorkspaceWriteError,
 };
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use session::QualifiedExecAuthority;
 pub use session::{TaskSession, TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
 
 pub use super::task::{

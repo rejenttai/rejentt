@@ -15,6 +15,17 @@ impl TaskSession {
             direct_exec,
             source_grant_id,
         } = spec;
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if self.task_qualified_managed_network_active(task_id)
+            && direct_exec.as_ref().is_some_and(|intent| {
+                intent.requirements().network()
+                    == rejentt_sandbox::NetworkRequirement::RestrictedEgress
+            })
+        {
+            return Err(
+                "fixed managed CONNECT is unavailable under qualified saved network policy",
+            );
+        }
         let task = self.get_task(task_id).ok_or("task not found")?;
         let root = task
             .workspace_root

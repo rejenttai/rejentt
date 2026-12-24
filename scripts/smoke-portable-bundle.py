@@ -397,10 +397,19 @@ def main():
             else:
                 native_pty_smoke(cli, tui, work)
         if args.native_sandbox:
+            rounds = int(os.environ.get("REJENTT_MEASURE_NATIVE_ROUNDS", "0"))
             subprocess.run(
-                [sys.executable, "-B", str(ROOT / "scripts/smoke-installed-native-sandbox.py"), str(cli)],
-                check=True, timeout=120 if os.environ.get("REJENTT_CODEX_REFERENCE_BINARY") else 60,
+                [sys.executable, "-B", str(ROOT / "scripts/smoke-installed-native-sandbox.py"), str(cli),
+                 "--measure-rounds", str(rounds)],
+                check=True, timeout=3600 if rounds else (120 if os.environ.get("REJENTT_CODEX_REFERENCE_BINARY") else 60),
             )
+
+        if os.environ.get("REJENTT_MEASURE_PACKAGE") == "1":
+            command = [sys.executable, str(ROOT / "scripts/package-footprint.py"),
+                       str(artifact), str(extracted), revision]
+            if sys.platform in installers:
+                command.append("--installed")
+            subprocess.run(command, check=True, timeout=60)
 
 
 if __name__ == "__main__":

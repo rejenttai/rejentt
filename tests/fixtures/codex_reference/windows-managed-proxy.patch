@@ -14,7 +14,7 @@ index d6cc64e33c..5b2fef25e5 100644
  use codex_core::TurnInputRequest;
 diff --git a/codex-rs/core/tests/windows_sandbox/managed_proxy_reference.rs b/codex-rs/core/tests/windows_sandbox/managed_proxy_reference.rs
 new file mode 100644
-index 0000000000..7539c01d98
+index 0000000000..30be789b80
 --- /dev/null
 +++ b/codex-rs/core/tests/windows_sandbox/managed_proxy_reference.rs
 @@ -0,0 +1,1080 @@
@@ -310,13 +310,13 @@ index 0000000000..7539c01d98
 +    let marker = root.join(MARKER);
 +    std::fs::write(&marker, b"foreign marker")?;
 +    assert!(remove_owned_reference_files(&root).is_err());
-+    assert_eq!(std::fs::read(&marker)?, b"foreign marker");
++    pretty_assertions::assert_eq!(std::fs::read(&marker)?, b"foreign marker");
 +    std::fs::write(&marker, OWNED)?;
 +    let unknown = root.join("foreign");
 +    std::fs::write(&unknown, b"foreign")?;
 +    assert!(remove_owned_reference_files(&root).is_err());
-+    assert_eq!(std::fs::read(&marker)?, OWNED);
-+    assert_eq!(std::fs::read(&unknown)?, b"foreign");
++    pretty_assertions::assert_eq!(std::fs::read(&marker)?, OWNED);
++    pretty_assertions::assert_eq!(std::fs::read(&unknown)?, b"foreign");
 +    assert!(root.join("home").join("dpapi-fixture").is_file());
 +    std::fs::remove_file(unknown)?;
 +    remove_owned_reference_files(&root)?;
@@ -356,8 +356,8 @@ index 0000000000..7539c01d98
 +    let mut ports = vec![addrs.0.port(), addrs.1.port()];
 +    ports.sort_unstable();
 +    ports.dedup();
-+    assert_eq!(ports.len(), 2);
-+    assert_eq!(prepared.sandbox_context.portable.loopback_ports, ports);
++    pretty_assertions::assert_eq!(ports.len(), 2);
++    pretty_assertions::assert_eq!(prepared.sandbox_context.portable.loopback_ports, ports);
 +    assert!(!prepared.sandbox_context.portable.allow_local_binding);
 +    let mut env = prepared.env;
 +    for (key, value) in [
@@ -472,8 +472,8 @@ index 0000000000..7539c01d98
 +    let second_handle = second.run().await?;
 +    let second_prepared =
 +        second.prepare_for_optional_environment(sandbox_env(), Some(second_scope))?;
-+    assert_eq!(local_addrs(&second)?, addrs);
-+    assert_eq!(
++    pretty_assertions::assert_eq!(local_addrs(&second)?, addrs);
++    pretty_assertions::assert_eq!(
 +        second_prepared.sandbox_context.portable.loopback_ports,
 +        ports
 +    );
@@ -490,8 +490,8 @@ index 0000000000..7539c01d98
 +        );
 +    }
 +    handle.shutdown().await?;
-+    assert_eq!(proxy.network_proxy_restricting_sid(Some(scope)), None);
-+    assert_eq!(
++    pretty_assertions::assert_eq!(proxy.network_proxy_restricting_sid(Some(scope)), None);
++    pretty_assertions::assert_eq!(
 +        second.network_proxy_restricting_sid(Some(second_scope)),
 +        Some(second_sid)
 +    );
@@ -513,7 +513,7 @@ index 0000000000..7539c01d98
 +    )
 +    .await?;
 +    second_handle.shutdown().await?;
-+    assert_eq!(
++    pretty_assertions::assert_eq!(
 +        second.network_proxy_restricting_sid(Some(second_scope)),
 +        None
 +    );
@@ -788,12 +788,12 @@ index 0000000000..7539c01d98
 +    let requests = requests
 +        .lock()
 +        .unwrap_or_else(std::sync::PoisonError::into_inner);
-+    assert_eq!(requests.len(), expected_protocols.len());
++    pretty_assertions::assert_eq!(requests.len(), expected_protocols.len());
 +    let actual_protocols = requests
 +        .iter()
 +        .map(|request| request.protocol)
 +        .collect::<Vec<_>>();
-+    assert_eq!(actual_protocols, expected_protocols);
++    pretty_assertions::assert_eq!(actual_protocols, expected_protocols);
 +    assert!(requests.iter().all(|request| {
 +        request.environment_id.as_deref() == Some(environment_id)
 +            && request.host == host
@@ -1025,11 +1025,11 @@ index 0000000000..7539c01d98
 +            && (body == b"OK" || body == b"2\r\nOK\r\n0\r\n\r\n"),
 +        "native HTTP application bytes mismatch"
 +    );
-+    assert_eq!(
++    pretty_assertions::assert_eq!(
 +        http_status(http, &format!("{DECIDER_DENIED_HOST}:{origin}"))?,
 +        403
 +    );
-+    assert_eq!(
++    pretty_assertions::assert_eq!(
 +        socks_status(socks, "127.0.0.1", origin)?,
 +        SocksOutcome::Connected
 +    );

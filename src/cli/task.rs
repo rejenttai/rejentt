@@ -89,6 +89,8 @@ where
         super::model_selection::ConfiguredModelSelectionError,
     >,
 {
+    #[cfg(test)]
+    let private_state = (!use_config).then(crate::test_support::TempDir::new);
     runner::run_task_impl(
         arguments,
         input,
@@ -97,6 +99,8 @@ where
         model_endpoint,
         TaskHost {
             use_config,
+            #[cfg(test)]
+            private_lifetime_directory: private_state.as_ref().map(|state| state.path()),
             workspace_reads_only: false,
             #[cfg(feature = "interactive-host")]
             reasoning: None,
@@ -173,6 +177,8 @@ pub(super) fn answer_chars(result: &str) -> impl Iterator<Item = char> + '_ {
 
 struct TaskHost<'a, 'approval> {
     use_config: bool,
+    #[cfg(test)]
+    private_lifetime_directory: Option<&'a std::path::Path>,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
     #[cfg(feature = "interactive-host")]
@@ -203,6 +209,8 @@ pub(super) fn run_pinned_setup_probe(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: false,
+            #[cfg(test)]
+            private_lifetime_directory: None,
             workspace_reads_only: true,
             #[cfg(feature = "interactive-host")]
             reasoning: None,
@@ -236,6 +244,8 @@ pub(super) fn run_pinned_local_task(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: false,
+            #[cfg(test)]
+            private_lifetime_directory: None,
             workspace_reads_only,
             #[cfg(feature = "interactive-host")]
             reasoning: None,
@@ -280,6 +290,8 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
+            #[cfg(test)]
+            private_lifetime_directory: None,
             workspace_reads_only: options.workspace_reads_only,
             auto_workspace_build: false,
             #[cfg(feature = "interactive-host")]
@@ -322,6 +334,8 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
+            #[cfg(test)]
+            private_lifetime_directory: None,
             workspace_reads_only,
             pinned_session: None,
             workspace_build_prompt,

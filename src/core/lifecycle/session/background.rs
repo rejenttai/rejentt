@@ -148,6 +148,12 @@ impl TaskSession {
         let Some(snapshot) = snapshots.get_mut(&task_id) else {
             return Ok(false);
         };
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if snapshot.managed_network.is_some() {
+            // Cross-turn ownership has no immutable managed-controller identity
+            // in its current contract. Same-turn yielded routes remain supported.
+            return Ok(false);
+        }
         if snapshot.policy != policy
             || snapshot.host_process_recovery_hold
             || snapshot.task_cancellation.load(Ordering::SeqCst)
@@ -207,6 +213,10 @@ impl TaskSession {
         turn_id: Uuid,
         process_id: i32,
     ) -> Option<(ProcessSessionOwner, u64, Arc<AtomicBool>)> {
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if self.task_qualified_managed_network_active(task_id) {
+            return None;
+        }
         let policy = self.background_policy?;
         let current = self.running_workspace_task(task_id, turn_id).ok()?;
         let entry = self

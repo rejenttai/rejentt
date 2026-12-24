@@ -27,6 +27,8 @@ mod outcome;
 mod provider_profiles;
 mod providers;
 mod settings;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use settings::load_qualified_network_policy;
 mod setup;
 #[cfg(feature = "interactive-host")]
 pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};

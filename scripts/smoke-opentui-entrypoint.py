@@ -114,7 +114,7 @@ def wait_terminal_exit(child, fd, timeout=5):
 
 
 @contextmanager
-def native_terminal(binary, args, workspace, env, inherited=()):
+def native_terminal(binary, args, workspace, env, inherited=(), on_spawn=None):
     mode = args[1] if args[:1] == ["--take-terminal"] and len(args) > 1 else "(default)"
     print(f"PTY: opening {Path(binary).name} {mode}", flush=True)
     fd, slave = pty.openpty()
@@ -127,6 +127,8 @@ def native_terminal(binary, args, workspace, env, inherited=()):
             start_new_session=True, cwd=workspace, env=env,
         )
         print("PTY: child started; waiting for the terminal transcript", flush=True)
+        if on_spawn is not None:
+            on_spawn(child.pid)
         yield fd
         wait_terminal_exit(child, fd)
         print("PASS: application exited 0 and restored all terminal settings", flush=True)
