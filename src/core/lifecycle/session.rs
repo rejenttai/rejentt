@@ -21,6 +21,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod background;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+mod network_approval;
 mod process_grant_installation;
 mod snapshot;
 mod workspace;
@@ -54,6 +56,8 @@ pub struct TaskSession {
     #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     pub(super) background_managed_network:
         Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(super) network_approval_turn: network_approval::CurrentApprovalTurn,
     pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
@@ -89,7 +93,7 @@ struct ExecCommandGrant {
 }
 
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct QualifiedExecAuthority {
     session_id: Uuid,
     task_id: Uuid,
@@ -146,6 +150,8 @@ impl TaskSession {
             background_policy: None,
             #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
             background_managed_network: None,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            network_approval_turn: Default::default(),
             background_interaction: Mutex::new(None),
             #[cfg(test)]
             test_process_results: Default::default(),
@@ -1006,7 +1012,10 @@ impl TaskSession {
 
         self.get_task_mut(task_id)
             .ok_or(TurnCompletionError::TaskNotFound { task_id })?
-            .complete_turn_with_correlated_activity(turn_id, outcome, activity)
+            .complete_turn_with_correlated_activity(turn_id, outcome, activity)?;
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        self.close_qualified_network_approval(task_id, turn_id);
+        Ok(())
     }
 
     /// Records metadata-only activity and cancels a running task-owned turn and its task.
@@ -1083,7 +1092,10 @@ impl TaskSession {
             }
         }
         task.record_activity(turn_index, activity);
-        task.cancel().map_err(TurnCompletionError::TaskTransition)
+        task.cancel().map_err(TurnCompletionError::TaskTransition)?;
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        self.close_qualified_network_approval(task_id, turn_id);
+        Ok(())
     }
 
     /// Grants this task the fixed offline Cargo profile for the TaskSession lifetime.
@@ -1875,6 +1887,16 @@ impl TaskSession {
                     observer,
                     process_session,
                     (*managed).clone(),
+                    Some(self.qualified_network_approval_factory(
+                        QualifiedExecAuthority {
+                            session_id: self.id,
+                            task_id,
+                            turn_id,
+                            generation,
+                            managed_network: Arc::clone(&managed),
+                        },
+                        policy,
+                    )),
                 )
             } else {
                 crate::tools::process::run_sandboxed_exec_command_with_session(

@@ -1,0 +1,936 @@
+//! Qualification-only host approval ownership, adapted from pinned Codex
+//! 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+//! core/src/tools/network_approval.rs (Apache-2.0).
+//! The existing task permission snapshot remains the authority; this module
+//! carries only a pending, one-attempt response to the actual proxy evaluator.
+
+use super::{QualifiedExecAuthority, TaskPermissionSnapshot, TaskSession};
+use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+use crate::tools::process::{ManagedApprovalFactory, ProcessSessionOwner};
+use rejentt_network_proxy::{
+    NetworkDecision, NetworkPolicyDecider, NetworkPolicyRequest, NetworkProtocol,
+};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+
+const APPROVAL_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_PENDING: usize = 64;
+
+type PermissionSnapshots = Mutex<HashMap<Uuid, TaskPermissionSnapshot>>;
+pub(in crate::core::lifecycle) type CurrentApprovalTurn = Arc<Mutex<Option<Weak<ApprovalTurn>>>>;
+
+/// A host-origin prompt, not a provider WorkspaceAction. Its one-use response
+/// grants only the held attempt(s) of this exact execution and destination.
+#[derive(Debug)]
+pub(super) struct NetworkApprovalAttempt {
+    pub(super) current_task: Uuid,
+    pub(super) current_turn: Uuid,
+    pub(super) origin_task: Uuid,
+    pub(super) origin_turn: Uuid,
+    pub(super) execution_id: String,
+    pub(super) run_id: Uuid,
+    pub(super) host: String,
+    pub(super) protocol: NetworkProtocol,
+    pub(super) port: u16,
+    pub(super) deadline: Instant,
+    pub(super) reply: oneshot::Sender<bool>,
+}
+
+#[derive(Debug)]
+pub(in crate::core::lifecycle) struct ApprovalTurn {
+    id: Uuid,
+    authority: QualifiedExecAuthority,
+    policy: TaskExecutionPolicy,
+    active: AtomicBool,
+    retained: Vec<(ProcessSessionOwner, Uuid)>,
+    requests: mpsc::Sender<NetworkApprovalAttempt>,
+}
+
+pub(super) struct ApprovalRegistration {
+    turn: Arc<ApprovalTurn>,
+    pub(super) requests: mpsc::Receiver<NetworkApprovalAttempt>,
+}
+
+impl Drop for ApprovalRegistration {
+    fn drop(&mut self) {
+        self.turn.active.store(false, Ordering::Release);
+    }
+}
+
+impl TaskSession {
+    /// The host must already have established a live qualified task/turn.
+    /// No provider call can register a reviewer or inject its replies.
+    pub(super) fn register_qualified_network_approval(
+        &self,
+        authority: &QualifiedExecAuthority,
+    ) -> Result<ApprovalRegistration, &'static str> {
+        let (current, _) = self
+            .task_qualified_network_rules(authority.task_id, authority.turn_id)
+            .ok_or("managed network approval has no active turn")?;
+        if &current != authority {
+            return Err("managed network approval authority changed");
+        }
+        let snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task policy unavailable")?;
+        let policy = snapshots
+            .get(&authority.task_id)
+            .ok_or("task policy unavailable")?
+            .policy;
+        if policy.approval == ApprovalPolicy::Never {
+            return Err("network approval disabled by current policy");
+        }
+        if !authority_is_live(&snapshots, authority, policy) {
+            return Err("managed network approval authority revoked");
+        }
+        drop(snapshots);
+        let retained = self
+            .retained_background_entries()?
+            .into_iter()
+            .filter(|entry| !entry.exited)
+            .map(|entry| (entry.owner, entry.run_id))
+            .collect();
+        let (requests, receiver) = mpsc::channel(MAX_PENDING);
+        let turn = Arc::new(ApprovalTurn {
+            id: Uuid::new_v4(),
+            authority: current,
+            policy,
+            active: AtomicBool::new(true),
+            retained,
+            requests,
+        });
+        let mut slot = self
+            .network_approval_turn
+            .lock()
+            .map_err(|_| "network approval unavailable")?;
+        if slot
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|prior| prior.active.load(Ordering::Acquire))
+        {
+            return Err("another host approval turn is active");
+        }
+        *slot = Some(Arc::downgrade(&turn));
+        Ok(ApprovalRegistration {
+            turn,
+            requests: receiver,
+        })
+    }
+
+    pub(super) fn close_qualified_network_approval(&self, task: Uuid, turn: Uuid) {
+        if let Ok(mut slot) = self.network_approval_turn.lock() {
+            if let Some(active) = slot.as_ref().and_then(Weak::upgrade) {
+                if active.authority.task_id == task && active.authority.turn_id == turn {
+                    active.active.store(false, Ordering::Release);
+                    slot.take();
+                }
+            }
+        }
+    }
+
+    // Called only after consuming the same one-shot process grant that supplies
+    // the existing final native spawn gate; a worker cannot mint an authority.
+    pub(super) fn qualified_network_approval_factory(
+        &self,
+        origin: QualifiedExecAuthority,
+        policy: TaskExecutionPolicy,
+    ) -> ManagedApprovalFactory {
+        let snapshots = Arc::downgrade(&self.permission_modes);
+        let current = Arc::downgrade(&self.network_approval_turn);
+        Box::new(
+            move |environment, execution, run_id, stop, route_deadline| {
+                let scope = Arc::new(ApprovalScope {
+                    origin,
+                    origin_policy: policy,
+                    environment,
+                    execution,
+                    run_id,
+                    stop,
+                    route_deadline,
+                    snapshots,
+                    current,
+                    pending: Mutex::default(),
+                });
+                let decide: Arc<dyn NetworkPolicyDecider> = Arc::new(move |request| {
+                    let scope = Arc::clone(&scope);
+                    async move { scope.decide(request).await }
+                });
+                decide
+            },
+        )
+    }
+}
+
+fn authority_is_live(
+    snapshots: &HashMap<Uuid, TaskPermissionSnapshot>,
+    authority: &QualifiedExecAuthority,
+    policy: TaskExecutionPolicy,
+) -> bool {
+    snapshots.get(&authority.task_id).is_some_and(|snapshot| {
+        snapshot.generation == authority.generation
+            && snapshot.policy == policy
+            && !snapshot.host_process_recovery_hold
+            && !snapshot.task_cancellation.load(Ordering::SeqCst)
+            && snapshot
+                .managed_network
+                .as_ref()
+                .is_some_and(|controller| Arc::ptr_eq(controller, &authority.managed_network))
+    })
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PendingKey {
+    turn: Uuid,
+    host: String,
+    protocol: &'static str,
+    port: u16,
+}
+type PendingMap = Mutex<HashMap<PendingKey, Arc<watch::Sender<Option<bool>>>>>;
+
+struct ApprovalScope {
+    origin: QualifiedExecAuthority,
+    origin_policy: TaskExecutionPolicy,
+    environment: String,
+    execution: String,
+    run_id: Uuid,
+    stop: watch::Receiver<bool>,
+    route_deadline: Option<Instant>,
+    snapshots: Weak<PermissionSnapshots>,
+    current: Weak<Mutex<Option<Weak<ApprovalTurn>>>>,
+    pending: PendingMap,
+}
+
+struct PendingOwner<'a> {
+    pending: &'a PendingMap,
+    key: PendingKey,
+    result: Arc<watch::Sender<Option<bool>>>,
+    allowed: bool,
+}
+impl Drop for PendingOwner<'_> {
+    fn drop(&mut self) {
+        // Resolve waiters even when the originating request was disconnected
+        // or the policy future was dropped by transport revocation.
+        // Remove before publishing: a *later* attempt must not observe
+        // an already-authorized response through the pending map.
+        if let Ok(mut map) = self.pending.lock() {
+            if map
+                .get(&self.key)
+                .is_some_and(|value| Arc::ptr_eq(value, &self.result))
+            {
+                map.remove(&self.key);
+            }
+        }
+        self.result.send_replace(Some(self.allowed));
+    }
+}
+
+impl ApprovalScope {
+    fn active_turn(&self) -> Option<Arc<ApprovalTurn>> {
+        let current = self.current.upgrade()?;
+        let turn = current.lock().ok()?.as_ref()?.upgrade()?;
+        if !self.valid(&turn) {
+            return None;
+        }
+        Some(turn)
+    }
+
+    fn valid(&self, turn: &ApprovalTurn) -> bool {
+        if *self.stop.borrow()
+            || self
+                .route_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            || !turn.active.load(Ordering::Acquire)
+            || turn.policy.approval == ApprovalPolicy::Never
+            || turn.policy != self.origin_policy
+            || turn.authority.session_id != self.origin.session_id
+            || !Arc::ptr_eq(
+                &turn.authority.managed_network,
+                &self.origin.managed_network,
+            )
+            || (turn.authority != self.origin
+                && !turn.retained.iter().any(|(owner, run_id)| {
+                    *run_id == self.run_id
+                        && owner.task_id == self.origin.task_id
+                        && owner.turn_id == self.origin.turn_id
+                        && owner.generation == self.origin.generation
+                }))
+        {
+            return false;
+        }
+        let Some(snapshots) = self.snapshots.upgrade() else {
+            return false;
+        };
+        snapshots.lock().is_ok_and(|snapshots| {
+            authority_is_live(&snapshots, &self.origin, self.origin_policy)
+                && authority_is_live(&snapshots, &turn.authority, turn.policy)
+        })
+    }
+
+    fn request_live(
+        &self,
+        request: &NetworkPolicyRequest,
+        turn: &ApprovalTurn,
+        deadline: Instant,
+    ) -> bool {
+        Instant::now() < deadline
+            && request
+                .disconnect
+                .as_ref()
+                .is_none_or(|d| d.elapsed().is_none())
+            && request
+                .cancellation
+                .as_ref()
+                .is_none_or(|c| c.reason().is_none())
+            && self.valid(turn)
+    }
+
+    async fn decide(&self, request: NetworkPolicyRequest) -> NetworkDecision {
+        let denied = || NetworkDecision::deny("not_allowed");
+        if request.environment_id.as_deref() != Some(self.environment.as_str())
+            || request.execution_id.as_deref() != Some(self.execution.as_str())
+            || request.protocol == NetworkProtocol::Socks5Udp
+            || request.port == 0
+        {
+            return denied();
+        }
+        let Some(turn) = self.active_turn() else {
+            return denied();
+        };
+        let host = rejentt_network_proxy::normalize_host(&request.host);
+        if host.is_empty() || host.len() > 253 || host.chars().any(char::is_control) {
+            return denied();
+        }
+        let key = PendingKey {
+            turn: turn.id,
+            host: host.clone(),
+            protocol: request.protocol.as_policy_protocol(),
+            port: request.port,
+        };
+        let deadline = self
+            .route_deadline
+            .map_or(Instant::now() + APPROVAL_LIFETIME, |limit| {
+                limit.min(Instant::now() + APPROVAL_LIFETIME)
+            });
+        let (pending, leader) = {
+            let Ok(mut pending) = self.pending.lock() else {
+                return denied();
+            };
+            if let Some(existing) = pending.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                if pending.len() >= MAX_PENDING {
+                    return denied();
+                }
+                let (result, _) = watch::channel(None);
+                let result = Arc::new(result);
+                pending.insert(key.clone(), Arc::clone(&result));
+                (result, true)
+            }
+        };
+        if leader {
+            let mut owner = PendingOwner {
+                pending: &self.pending,
+                key,
+                result: pending,
+                allowed: false,
+            };
+            let (reply, mut response) = oneshot::channel();
+            if !self.request_live(&request, &turn, deadline)
+                || turn
+                    .requests
+                    .try_send(NetworkApprovalAttempt {
+                        current_task: turn.authority.task_id,
+                        current_turn: turn.authority.turn_id,
+                        origin_task: self.origin.task_id,
+                        origin_turn: self.origin.turn_id,
+                        execution_id: self.execution.clone(),
+                        run_id: self.run_id,
+                        host,
+                        protocol: request.protocol,
+                        port: request.port,
+                        deadline,
+                        reply,
+                    })
+                    .is_err()
+            {
+                return denied();
+            }
+            loop {
+                if !self.request_live(&request, &turn, deadline) {
+                    return denied();
+                }
+                tokio::select! {
+                    result = &mut response => {
+                        owner.allowed = matches!(result, Ok(true)) && self.request_live(&request, &turn, deadline);
+                        return if owner.allowed { NetworkDecision::Allow } else { denied() };
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        } else {
+            let mut result = pending.subscribe();
+            loop {
+                if !self.request_live(&request, &turn, deadline) {
+                    return denied();
+                }
+                let decision = *result.borrow_and_update();
+                if let Some(allowed) = decision {
+                    return if allowed {
+                        NetworkDecision::Allow
+                    } else {
+                        denied()
+                    };
+                }
+                tokio::select! {
+                    changed = result.changed() => if changed.is_err() { return denied(); },
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::task::{TaskState, TurnOutcome, TurnState};
+    use rejentt_network_proxy::{
+        NetworkPolicyRequestArgs, NetworkRequestCancellation, NetworkRequestCancellationReason,
+    };
+    use std::future::Future;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture() -> (
+        TaskSession,
+        QualifiedExecAuthority,
+        TaskExecutionPolicy,
+        crate::test_support::TempDir,
+        crate::test_support::TempDir,
+    ) {
+        let workspace = crate::test_support::TempDir::with_prefix("managed-attempt-workspace-");
+        let owner = crate::test_support::TempDir::with_prefix("managed-attempt-owner-");
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = owner.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[features.network_proxy]\nenabled = true\ndomains = { 'blocked.invalid' = 'deny' }\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let task_id = session.create_task("managed request approval").id();
+        let task = session.get_task_mut(task_id).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let turn_id = task.create_turn().unwrap();
+        task.transition_turn(turn_id, TurnState::Running).unwrap();
+        let policy = TaskExecutionPolicy::default();
+        session
+            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
+            .unwrap();
+        let (authority, _) = session
+            .task_qualified_network_rules(task_id, turn_id)
+            .unwrap();
+        (session, authority, policy, workspace, owner)
+    }
+
+    fn request(
+        authority: &QualifiedExecAuthority,
+        execution: &str,
+        host: &str,
+        port: u16,
+    ) -> NetworkPolicyRequest {
+        let mut request = NetworkPolicyRequest::new(NetworkPolicyRequestArgs {
+            protocol: NetworkProtocol::HttpsConnect,
+            host: host.to_owned(),
+            port,
+            environment_id: Some(authority.task_id.to_string()),
+            client_addr: None,
+            method: None,
+            command: None,
+            exec_policy_hint: None,
+        });
+        request.execution_id = Some(execution.to_owned());
+        request
+    }
+
+    fn decider(
+        session: &TaskSession,
+        authority: &QualifiedExecAuthority,
+        policy: TaskExecutionPolicy,
+        execution: &str,
+        stop: watch::Receiver<bool>,
+        deadline: Option<Instant>,
+    ) -> Arc<dyn NetworkPolicyDecider> {
+        session.qualified_network_approval_factory(authority.clone(), policy)(
+            authority.task_id.to_string(),
+            execution.to_owned(),
+            Uuid::new_v4(),
+            stop,
+            deadline,
+        )
+    }
+
+    async fn attempt(registration: &mut ApprovalRegistration) -> NetworkApprovalAttempt {
+        tokio::time::timeout(Duration::from_secs(2), registration.requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn qualified_attempt_approval_deduplicates_only_inflight_exact_execution() {
+        let (session, authority, policy, _workspace, _owner) = fixture();
+        let (_stop, stop_rx) = watch::channel(false);
+        let first = decider(&session, &authority, policy, "first", stop_rx.clone(), None);
+        let second = decider(&session, &authority, policy, "second", stop_rx, None);
+        let req = request(&authority, "first", "example.invalid", 443);
+        // No active host turn is not an implied approval.
+        assert!(!matches!(
+            first.decide(req.clone()).await,
+            NetworkDecision::Allow
+        ));
+        let mut registration = session
+            .register_qualified_network_approval(&authority)
+            .unwrap();
+        assert!(session
+            .register_qualified_network_approval(&authority)
+            .is_err());
+        let first_future = first.decide(req.clone());
+        let duplicate = first.decide(req.clone());
+        tokio::pin!(first_future, duplicate);
+        // Deterministically poll both requests pending before replying; no
+        // sleeps or scheduler-dependent inference of coalescing.
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                first_future.as_mut().poll(cx).is_pending()
+                    && duplicate.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        let prompt = attempt(&mut registration).await;
+        assert_eq!(
+            (prompt.current_task, prompt.current_turn),
+            (authority.task_id, authority.turn_id)
+        );
+        assert_eq!(
+            (prompt.origin_task, prompt.origin_turn),
+            (authority.task_id, authority.turn_id)
+        );
+        assert_eq!(
+            (
+                prompt.execution_id.as_str(),
+                prompt.host.as_str(),
+                prompt.protocol,
+                prompt.port
+            ),
+            (
+                "first",
+                "example.invalid",
+                NetworkProtocol::HttpsConnect,
+                443
+            )
+        );
+        assert!(prompt.deadline > Instant::now());
+        assert!(registration.requests.try_recv().is_err());
+        prompt.reply.send(true).unwrap();
+        assert_eq!(first_future.await, NetworkDecision::Allow);
+        assert_eq!(duplicate.await, NetworkDecision::Allow);
+        // A subsequent same-destination attempt, different execution or
+        // port has no reusable result. Only an exact fresh response applies.
+        for (owner, request) in [
+            (&first, req.clone()),
+            (
+                &second,
+                request(&authority, "second", "example.invalid", 443),
+            ),
+            (
+                &first,
+                request(&authority, "first", "example.invalid", 8443),
+            ),
+        ] {
+            let future = owner.decide(request);
+            tokio::pin!(future);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    future.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            let prompt = attempt(&mut registration).await;
+            prompt.reply.send(false).unwrap();
+            assert!(!matches!(future.await, NetworkDecision::Allow));
+        }
+        let wrong = request(&authority, "foreign", "example.invalid", 443);
+        assert!(!matches!(first.decide(wrong).await, NetworkDecision::Allow));
+        assert!(registration.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn qualified_attempt_approval_revokes_on_turn_close_and_route_stop() {
+        let (mut session, authority, policy, _workspace, _owner) = fixture();
+        let (stop, stop_rx) = watch::channel(false);
+        let endpoint = decider(&session, &authority, policy, "owned", stop_rx.clone(), None);
+        let mut registration = session
+            .register_qualified_network_approval(&authority)
+            .unwrap();
+        let request = request(&authority, "owned", "example.invalid", 443);
+        let first = endpoint.decide(request.clone());
+        tokio::pin!(first);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending()))
+                .await
+        );
+        let prompt = attempt(&mut registration).await;
+        stop.send_replace(true);
+        let _ = prompt.reply.send(true);
+        assert!(!matches!(first.await, NetworkDecision::Allow));
+        let (_stop, stop_rx) = watch::channel(false);
+        let endpoint = decider(&session, &authority, policy, "owned", stop_rx, None);
+        let second = endpoint.decide(request.clone());
+        tokio::pin!(second);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                second.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        let prompt = attempt(&mut registration).await;
+        // Actual TaskSession lifecycle completion expires the host review
+        // endpoint and late replies cannot authorize another request.
+        session
+            .complete_turn(
+                authority.task_id,
+                authority.turn_id,
+                TurnOutcome::Success {
+                    result: "completed".into(),
+                },
+            )
+            .unwrap();
+        let _ = prompt.reply.send(true);
+        assert!(!matches!(second.await, NetworkDecision::Allow));
+        assert!(!matches!(
+            endpoint.decide(request).await,
+            NetworkDecision::Allow
+        ));
+    }
+    #[tokio::test]
+    async fn qualified_attempt_approval_withdrawal_and_policy_generation_fail_closed() {
+        let (session, authority, policy, _workspace, owner) = fixture();
+        let (_stop, stop_rx) = watch::channel(false);
+        let endpoint = decider(&session, &authority, policy, "owned", stop_rx.clone(), None);
+        let mut registration = session
+            .register_qualified_network_approval(&authority)
+            .unwrap();
+        let mut req = request(&authority, "owned", "example.invalid", 443);
+        let cancellation = NetworkRequestCancellation::default();
+        req.cancellation = Some(cancellation.clone());
+        let future = endpoint.decide(req);
+        tokio::pin!(future);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                future.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        let prompt = attempt(&mut registration).await;
+        cancellation.record(NetworkRequestCancellationReason::ConnectionClosed);
+        let _ = prompt.reply.send(true);
+        assert!(!matches!(future.await, NetworkDecision::Allow));
+        let expired = decider(
+            &session,
+            &authority,
+            policy,
+            "expired",
+            stop_rx,
+            Some(Instant::now()),
+        );
+        assert!(!matches!(
+            expired
+                .decide(request(&authority, "expired", "example.invalid", 443))
+                .await,
+            NetworkDecision::Allow
+        ));
+        assert!(registration.requests.try_recv().is_err());
+        let future = endpoint.decide(request(&authority, "owned", "example.invalid", 443));
+        tokio::pin!(future);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                future.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        let prompt = attempt(&mut registration).await;
+        let never = TaskExecutionPolicy {
+            approval: ApprovalPolicy::Never,
+            ..policy
+        };
+        session
+            .set_task_qualified_network_policy_from_owner_settings(
+                authority.task_id,
+                never,
+                &owner.path().join("config.toml"),
+            )
+            .unwrap();
+        let _ = prompt.reply.send(true);
+        assert!(!matches!(future.await, NetworkDecision::Allow));
+        drop(registration);
+        let (current, _) = session
+            .task_qualified_network_rules(authority.task_id, authority.turn_id)
+            .unwrap();
+        assert!(session
+            .register_qualified_network_approval(&current)
+            .is_err());
+    }
+    #[tokio::test]
+    async fn qualified_attempt_approval_abandoned_owner_denies_all_pending_duplicates() {
+        let (session, authority, policy, _workspace, _owner) = fixture();
+        let (_stop, stop_rx) = watch::channel(false);
+        let endpoint = decider(&session, &authority, policy, "owned", stop_rx, None);
+        let mut registration = session
+            .register_qualified_network_approval(&authority)
+            .unwrap();
+        let req = request(&authority, "owned", "example.invalid", 443);
+        let mut leader = Box::pin(endpoint.decide(req.clone()));
+        let mut duplicate = Box::pin(endpoint.decide(req));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                leader.as_mut().poll(cx).is_pending() && duplicate.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        let prompt = attempt(&mut registration).await;
+        drop(leader);
+        assert!(prompt.reply.send(true).is_err());
+        assert!(!matches!(duplicate.await, NetworkDecision::Allow));
+    }
+
+    #[test]
+    #[ignore = "strict actual native Linux per-attempt approval; unavailable hosts must fail"]
+    fn real_linux_managed_tasksession_routes_attempt_approval_to_exact_owner() {
+        let (session, authority, _policy, workspace, _owner) = fixture();
+        let mut registration = session
+            .register_qualified_network_approval(&authority)
+            .unwrap();
+        let task_id = authority.task_id;
+        let turn_id = authority.turn_id;
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let reviewer = std::thread::spawn(move || {
+            let mut attempts = 0;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline && !worker_done.load(Ordering::SeqCst) {
+                match registration.requests.try_recv() {
+                    Ok(prompt) => {
+                        assert_eq!(
+                            (prompt.current_task, prompt.current_turn),
+                            (task_id, turn_id)
+                        );
+                        assert_eq!((prompt.origin_task, prompt.origin_turn), (task_id, turn_id));
+                        assert_eq!(prompt.host, "example.invalid");
+                        assert_eq!(prompt.protocol, NetworkProtocol::Http);
+                        assert_eq!(prompt.port, 80);
+                        assert!(prompt.execution_id.starts_with(&task_id.to_string()));
+                        prompt.reply.send(false).unwrap();
+                        attempts += 1;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            attempts
+        });
+        let payload = r#"
+import os,socket,urllib.parse
+proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+def status(host):
+    with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
+        conn.sendall(f"GET http://{host}:80/ HTTP/1.1\r\nHost: {host}:80\r\nConnection: close\r\n\r\n".encode())
+        data=b""
+        while True:
+            part=conn.recv(4096)
+            if not part: break
+            data+=part
+        return data.split()[1]
+assert status("127.0.0.2")==b"403"
+assert status("blocked.invalid")==b"403"
+assert status("example.invalid")==b"403"
+assert status("example.invalid")==b"403"
+print("MANAGED_ATTEMPT_DENIAL_OK")
+"#;
+        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+            "/usr/bin/python3".into(),
+            vec!["-c".into(), format!("exec({payload:?})")],
+            Some(workspace.path().display().to_string()),
+        )
+        .unwrap()
+        .with_yield_time_ms(10_000);
+        session
+            .authorize_qualified_exec_command_once(
+                task_id,
+                turn_id,
+                request.clone(),
+                Duration::from_secs(30),
+                &authority,
+            )
+            .unwrap();
+        let result = session
+            .run_exec_command(task_id, turn_id, &request)
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        let attempts = reviewer.join().unwrap();
+        assert_eq!(
+            result.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "{result:?}"
+        );
+        assert!(result.stdout.contains("MANAGED_ATTEMPT_DENIAL_OK"));
+        assert!(result.cleanup_confirmed && !result.recovery_hold);
+        assert_eq!(
+            attempts, 2,
+            "private destination never prompts; sequential exact attempts require separate reviews"
+        );
+        assert!(!session.process_sessions.has_unsettled());
+    }
+    #[tokio::test]
+    async fn qualified_attempt_approval_retained_origin_requires_exact_current_host_turn() {
+        let (mut session, first, initial_policy, _workspace, owner) = fixture();
+        let config = owner.path().join("config.toml");
+        let policy = TaskExecutionPolicy {
+            sandbox: crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+            ..initial_policy
+        };
+        session.close_processes_on_retained_turn_end();
+        let controller = session
+            .load_qualified_background_controller(policy, &config)
+            .unwrap();
+        assert!(session
+            .prepare_qualified_retained_background_access(policy, true, controller)
+            .unwrap()
+            .is_empty());
+        session
+            .set_task_qualified_network_policy_from_owner_settings(first.task_id, policy, &config)
+            .unwrap();
+        let (origin, _) = session
+            .task_qualified_network_rules(first.task_id, first.turn_id)
+            .unwrap();
+        let id = session.insert_controlled_managed_background_process(
+            origin.task_id,
+            origin.turn_id,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (_stop, stop_rx) = watch::channel(false);
+        let first_registration = session
+            .register_qualified_network_approval(&origin)
+            .unwrap();
+        assert!(session
+            .retain_completed_turn_processes(origin.task_id, origin.turn_id)
+            .unwrap());
+        let run_id = session
+            .retained_background_entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.process_id == id)
+            .unwrap()
+            .run_id;
+        let endpoint = session.qualified_network_approval_factory(origin.clone(), policy)(
+            origin.task_id.to_string(),
+            "retained".into(),
+            run_id,
+            stop_rx.clone(),
+            None,
+        );
+        let sibling_endpoint = session.qualified_network_approval_factory(origin.clone(), policy)(
+            origin.task_id.to_string(),
+            "different-run".into(),
+            Uuid::new_v4(),
+            stop_rx,
+            None,
+        );
+        session
+            .complete_turn(
+                origin.task_id,
+                origin.turn_id,
+                TurnOutcome::Success {
+                    result: "retained".into(),
+                },
+            )
+            .unwrap();
+        session
+            .get_task_mut(origin.task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        let req = request(&origin, "retained", "example.invalid", 443);
+        assert!(!matches!(
+            endpoint.decide(req.clone()).await,
+            NetworkDecision::Allow
+        ));
+        drop(first_registration);
+        let controller = session
+            .load_qualified_background_controller(policy, &config)
+            .unwrap();
+        assert!(session
+            .prepare_qualified_retained_background_access(policy, true, controller)
+            .unwrap()
+            .is_empty());
+        let current_task = session.create_task("current managed request").id();
+        let task = session.get_task_mut(current_task).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let current_turn = task.create_turn().unwrap();
+        task.transition_turn(current_turn, TurnState::Running)
+            .unwrap();
+        session
+            .set_task_qualified_network_policy_from_owner_settings(current_task, policy, &config)
+            .unwrap();
+        let (current, _) = session
+            .task_qualified_network_rules(current_task, current_turn)
+            .unwrap();
+        let mut current_registration = session
+            .register_qualified_network_approval(&current)
+            .unwrap();
+        assert!(!matches!(
+            sibling_endpoint
+                .decide(request(&origin, "different-run", "example.invalid", 443))
+                .await,
+            NetworkDecision::Allow
+        ));
+        assert!(current_registration.requests.try_recv().is_err());
+        let attempt_future = endpoint.decide(req);
+        tokio::pin!(attempt_future);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                attempt_future.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        let prompt = attempt(&mut current_registration).await;
+        assert_eq!(
+            (prompt.current_task, prompt.current_turn),
+            (current_task, current_turn)
+        );
+        assert_eq!(
+            (prompt.origin_task, prompt.origin_turn),
+            (origin.task_id, origin.turn_id)
+        );
+        assert_eq!(prompt.run_id, run_id);
+        // Changing the trusted owner policy revokes both current and retained
+        // origin generations, cancels the real child, and preserves settlement.
+        std::fs::write(&config, "[features.network_proxy]\nenabled = true\ndomains = { 'different.invalid' = 'deny' }\n").unwrap();
+        assert!(session
+            .set_task_qualified_network_policy_from_owner_settings(current_task, policy, &config)
+            .is_err());
+        let _ = prompt.reply.send(true);
+        assert!(!matches!(attempt_future.await, NetworkDecision::Allow));
+        let results = session.close_retained_background(Some(id)).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].cleanup_confirmed && !results[0].recovery_hold,
+            "{results:?}"
+        );
+        assert!(!session.process_sessions.has_unsettled());
+    }
+}

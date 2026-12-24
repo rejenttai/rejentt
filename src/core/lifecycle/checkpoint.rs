@@ -887,6 +887,8 @@ impl TaskSession {
             background_policy: None,
             #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
             background_managed_network: None,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            network_approval_turn: Default::default(),
             background_interaction: Default::default(),
             #[cfg(test)]
             test_process_results: Default::default(),

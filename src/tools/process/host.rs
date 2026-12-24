@@ -10,7 +10,7 @@ mod linux_spawn_parent;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 mod managed_proxy;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-pub(crate) use managed_proxy::ManagedPolicySnapshot;
+pub(crate) use managed_proxy::{ManagedApprovalFactory, ManagedPolicySnapshot};
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -926,6 +926,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             session,
             #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
             managed: None,
+            #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+            approval: None,
         },
     )
 }
@@ -936,6 +938,8 @@ struct LinuxSandboxLaunch<'a> {
     session: Option<ProcessSessionLaunch<'a>>,
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
     managed: Option<managed_proxy::ManagedPolicySnapshot>,
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+    approval: Option<ManagedApprovalFactory>,
 }
 
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -949,6 +953,7 @@ pub(crate) fn run_qualified_managed_exec_command_with_session(
     observer: &mut dyn ProcessOutputObserver,
     session: ProcessSessionLaunch<'_>,
     managed: ManagedPolicySnapshot,
+    approval: Option<ManagedApprovalFactory>,
 ) -> ProcessResult {
     run_linux_sandboxed_exec_command(
         request,
@@ -960,6 +965,7 @@ pub(crate) fn run_qualified_managed_exec_command_with_session(
         LinuxSandboxLaunch {
             session: Some(session),
             managed: Some(managed),
+            approval,
         },
     )
 }
@@ -980,6 +986,8 @@ fn run_linux_sandboxed_exec_command(
         session,
         #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
         managed,
+        #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+        approval,
     } = launch;
 
     let empty_sandbox_result = |outcome| {
@@ -1097,14 +1105,16 @@ fn run_linux_sandboxed_exec_command(
         filesystem,
         network,
     };
+    let run_id = uuid::Uuid::new_v4();
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
     let mut route = match managed {
         Some(snapshot) if network == LinuxExecNetworkAccess::Restricted => {
             match managed_proxy::ManagedRoute::start(
                 snapshot,
-                managed_proxy::ManagedScope::from_launch(session.as_ref()),
+                managed_proxy::ManagedScope::from_launch(session.as_ref(), run_id),
                 Arc::clone(&cancelled),
                 wall_limit.and_then(|duration| Instant::now().checked_add(duration)),
+                approval,
             ) {
                 Ok(route) => Some(route),
                 Err(failure) => {
@@ -1170,7 +1180,6 @@ fn run_linux_sandboxed_exec_command(
     let nested_process_group = status_monitor.nested_process_group();
     let status_handle = status_monitor.status_handle();
     let started = Instant::now();
-    let run_id = uuid::Uuid::new_v4();
     let mut command = command;
     command
         .current_dir("/")
@@ -4931,6 +4940,7 @@ print("MANAGED_SHARED_HOST_OK")
             super::LinuxSandboxLaunch {
                 session: None,
                 managed: Some(super::managed_proxy::tests::snapshot()),
+                approval: None,
             },
         );
         let server_result = server.join().unwrap();
@@ -4993,6 +5003,7 @@ print("MANAGED_SHARED_HOST_OK")
             super::LinuxSandboxLaunch {
                 session: None,
                 managed: Some(super::managed_proxy::tests::snapshot()),
+                approval: None,
             },
         );
         assert!(
@@ -5061,6 +5072,7 @@ print("MANAGED_SHARED_HOST_OK")
             super::LinuxSandboxLaunch {
                 session: Some(launch),
                 managed: Some(super::managed_proxy::tests::snapshot()),
+                approval: None,
             },
         );
         assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
