@@ -484,7 +484,7 @@ network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")"#,
 
     /// Deliberately delay transport drain beyond the host cleanup probe's
     /// 500ms budget; recovery must keep ownership until this worker joins.
-    pub(crate) fn delayed_route_control() -> Arc<RouteControl> {
+    pub(crate) fn delayed_route_control() -> (Arc<RouteControl>, Arc<AtomicBool>) {
         let (stop, mut stop_rx) = watch::channel(false);
         let control = Arc::new(RouteControl {
             stop,
@@ -494,34 +494,43 @@ network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")"#,
             drained: AtomicBool::new(false),
             joined: AtomicBool::new(false),
         });
+        let release = Arc::new(AtomicBool::new(false));
+        let release_for_worker = Arc::clone(&release);
         let control_for_worker = Arc::clone(&control);
         let worker = std::thread::spawn(move || {
             while !*stop_rx.borrow_and_update() {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(800));
+            while !release_for_worker.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             control_for_worker.drained.store(true, Ordering::Release);
         });
         *control.worker.lock().unwrap() = Some(worker);
-        control
+        (control, release)
     }
 
     #[test]
     fn delayed_route_cleanup_not_confirmed_before_worker_join() {
-        let control = delayed_route_control();
+        let (control, release) = delayed_route_control();
         let deadline = Instant::now() + Duration::from_millis(500);
+        let mut premature = false;
         loop {
-            assert!(
-                !control.stop_and_confirm(),
-                "reported cleanup before delayed transport drain"
-            );
+            premature |= control.stop_and_confirm();
             if Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Release even when the assertion would fail.
+        release.store(true, Ordering::SeqCst);
+        let recovered = control.wait_cleanup();
         assert!(
-            control.wait_cleanup(),
+            !premature,
+            "reported cleanup before delayed transport drain"
+        );
+        assert!(
+            recovered,
             "delayed route must recover after worker drain and join"
         );
     }
