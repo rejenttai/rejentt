@@ -134,7 +134,9 @@ pub use proxy::is_managed_proxy_env_var;
 pub use proxy::proxy_url_env_value;
 pub use proxy::strip_managed_proxy_env;
 #[cfg(target_os = "linux")]
-pub use proxy::{ExplicitHostBridge, PreparedExplicitHostBridge};
+pub use proxy::{
+    ExplicitHostBridge, PreparedExplicitHostBridge, qualification_explicit_proxy_environment,
+};
 pub use rejentt_path_uri::Platform;
 pub use remote_config::RemoteCredentialBrokerCache;
 pub use remote_config::RemoteCredentialMasking;

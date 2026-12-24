@@ -795,10 +795,9 @@ pub fn entry() {
     #[cfg(feature = "explicit-proxy-host-fixture")]
     {
         let arguments = std::env::args_os().collect::<Vec<_>>();
-        if arguments
-            .get(1)
-            .is_some_and(|arg| arg == explicit_proxy_fixture::ENTRY)
-        {
+        if arguments.get(1).is_some_and(|arg| {
+            arg == explicit_proxy_fixture::ENTRY || arg == explicit_proxy_fixture::MANAGED_ENTRY
+        }) {
             match explicit_proxy_fixture::run(&arguments) {
                 Ok(()) => std::process::exit(0),
                 Err(error) => {

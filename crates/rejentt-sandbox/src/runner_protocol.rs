@@ -5,6 +5,8 @@ use std::io;
 pub const STATUS_FD: i32 = 204;
 pub const ACK_FD: i32 = 205;
 pub const NETWORK_HANDOFF_FD: i32 = 208;
+/// Separate fixed SOCKS bootstrap slot for the dual managed qualification.
+pub const SOCKS_HANDOFF_FD: i32 = 211;
 pub const ACK_FRAME: &[u8; 8] = b"KRYACK1\n";
 pub const STATUS_FRAME_LEN: usize = 28;
 pub const BROKER_READY_FRAME_LEN: usize = 20;

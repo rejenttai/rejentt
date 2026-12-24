@@ -138,3 +138,22 @@ echo test is not an attribution or HTTP/SOCKS policy test. The production
 Runtime does not select this path or grant saved network rules; the managed
 transport's session attribution, authorization, and cleanup with actual
 frontend dispatch remain required before enabling it.
+
+The same qualification-only feature also exercises the scoped managed HTTP and
+SOCKS transport with two independently owned private listener handoffs. The
+trusted runner sends both listeners before waiting; the host acknowledges only
+after the complete execution-scoped bridge has activated, including attribution.
+The original single-listener echo fixture remains unchanged. The additional
+strict native test uses actual HTTP and SOCKS allow/deny requests to disposable
+loopback origins and checks the execution attribution records, direct host
+access denial, descriptor closure, read-only workspace and owner shutdown.
+
+```sh
+cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture
+cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture -- --ignored --exact native_managed_http_socks_routes_enforce_policy_and_attribution --nocapture
+```
+
+The proxy transport is an optional Linux dependency of this qualification
+feature only; the ordinary product link and policy selector remain unchanged.
+A managed fixture pass does not establish actual TaskSession/frontend
+authorization, policy attachment or other native platform parity.

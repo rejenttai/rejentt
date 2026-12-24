@@ -65,7 +65,7 @@ required-features = ["app-server"]
 app-server = []
 tui = ["dep:crossterm", "dep:ratatui"]
 bounded-workspace-host-fixture = ["rejentt-sandbox/bounded-workspace-host-fixture"]
-explicit-proxy-host-fixture = ["rejentt-sandbox/explicit-proxy-host-fixture"]
+explicit-proxy-host-fixture = ["rejentt-sandbox/explicit-proxy-host-fixture", "dep:rejentt-network-proxy"]
 
 [dependencies]
 crossterm = { version = "0.29", optional = true }
@@ -105,6 +105,7 @@ tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time"] }
 keyring-core = "1.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rejentt-network-proxy = { version = "=0.0.0-dev.1", path = "crates/rejentt-network-proxy", optional = true }
 zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

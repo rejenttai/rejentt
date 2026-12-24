@@ -385,7 +385,7 @@ pub(super) fn sandbox(
         &["--remount-ro", "/"],
     );
     // Pinned directory descriptors remove validation-to-mount pathname races; cgroup
-    // attachment precedes sandbox exec. Sources stay at or above 211; fixed child descriptors
+    // attachment precedes sandbox exec. Sources stay at or above 212; fixed child descriptors
     // 200-208 are populated only after close_range marks ambient descriptors close-on-exec.
     //
     // SAFETY: the closure runs between fork and exec, where only async-signal-safe calls are
@@ -729,7 +729,7 @@ mod tests {
         assert_eq!(args.get(seccomp + 1).map(String::as_str), Some("203"));
         assert_eq!(SECCOMP_FD, 203);
         assert_eq!(RUNNER_MOUNT_FD, 206);
-        assert_eq!(FIRST_PINNED_FD, 211);
+        assert_eq!(FIRST_PINNED_FD, 212);
         assert!(evidence.controls().iter().any(|record| {
             record.control == SandboxControl::SandboxRuntime
                 && record.status == SandboxEvidenceStatus::Requested

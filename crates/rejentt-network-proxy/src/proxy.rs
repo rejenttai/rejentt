@@ -994,6 +994,30 @@ fn is_codex_proxy_git_ssh_command(command: &str) -> bool {
         && command.ends_with(REJENTT_PROXY_GIT_SSH_COMMAND_SUFFIX)
 }
 
+/// Qualification-only inner listener projection. The values are derived from
+/// established private namespace listeners, never from host endpoints or an
+/// incoming process environment. Reuse the normal pinned alias implementation.
+#[doc(hidden)]
+pub fn qualification_explicit_proxy_environment(
+    http: u16,
+    socks: u16,
+) -> Result<HashMap<String, String>> {
+    anyhow::ensure!(
+        http != 0 && socks != 0 && http != socks,
+        "invalid private proxy listener ports"
+    );
+    let mut env = HashMap::new();
+    apply_proxy_env_overrides(
+        &mut env,
+        SocketAddr::from(([127, 0, 0, 1], http)),
+        SocketAddr::from(([127, 0, 0, 1], socks)),
+        true,
+        false,
+        None,
+    );
+    Ok(env)
+}
+
 fn apply_proxy_env_overrides(
     env: &mut HashMap<String, String>,
     http_addr: SocketAddr,

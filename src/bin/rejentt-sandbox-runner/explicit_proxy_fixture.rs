@@ -4,7 +4,7 @@
 
 use crate::loopback_verify::{parse_namespace, verify};
 use rejentt_sandbox::runner_contract::RUNNER_MOUNT_PATH;
-use rejentt_sandbox::runner_protocol::NETWORK_HANDOFF_FD;
+use rejentt_sandbox::runner_protocol::{NETWORK_HANDOFF_FD, SOCKS_HANDOFF_FD};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::Command;
 
 pub(super) const ENTRY: &str = "--rejentt-explicit-proxy-inner-fixture-v1";
+pub(super) const MANAGED_ENTRY: &str = "--rejentt-managed-proxy-inner-fixture-v1";
 
 pub(super) fn run(arguments: &[OsString]) -> io::Result<()> {
     let invalid = || {
@@ -38,11 +39,17 @@ pub(super) fn run(arguments: &[OsString]) -> io::Result<()> {
         Some("read-only") => false,
         _ => return Err(invalid()),
     };
-    if arguments.get(5).map(OsString::as_os_str) != Some(OsStr::new("--")) {
+    let managed = match arguments.get(1).and_then(|arg| arg.to_str()) {
+        Some(ENTRY) => false,
+        Some(MANAGED_ENTRY) if arguments.get(5).and_then(|arg| arg.to_str()) == Some("2") => true,
+        _ => return Err(invalid()),
+    };
+    let separator = if managed { 6 } else { 5 };
+    if arguments.get(separator).map(OsString::as_os_str) != Some(OsStr::new("--")) {
         return Err(invalid());
     }
     let executable = arguments
-        .get(6)
+        .get(separator + 1)
         .filter(|arg| !arg.is_empty())
         .ok_or_else(invalid)?;
     let cwd = std::env::current_dir()?;
@@ -70,25 +77,36 @@ pub(super) fn run(arguments: &[OsString]) -> io::Result<()> {
     // interfaces, no default routes, zero effective/permitted/inheritable
     // caps, no-new-privs and active bootstrap seccomp.
     verify(parent)?;
-    let flags = unsafe { libc::fcntl(NETWORK_HANDOFF_FD, libc::F_GETFD) };
-    if flags < 0
-        || unsafe { libc::fcntl(NETWORK_HANDOFF_FD, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // The fixed slot contains only the host-created exclusive bootstrap channel.
-    let channel = unsafe { File::from_raw_fd(NETWORK_HANDOFF_FD) };
-    let port = rejentt_sandbox::activate_explicit_proxy_fixture(channel)?;
+    let take = |fd| -> io::Result<File> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The exact fixed slots contain only host-created exclusive channels.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    };
+    let channel = take(NETWORK_HANDOFF_FD)?;
+    let environment = if managed {
+        let socks = take(SOCKS_HANDOFF_FD)?;
+        let (http_port, socks_port) =
+            rejentt_sandbox::activate_managed_proxy_fixture(channel, socks)?;
+        rejentt_network_proxy::qualification_explicit_proxy_environment(http_port, socks_port)
+            .map_err(io::Error::other)?
+    } else {
+        let port = rejentt_sandbox::activate_explicit_proxy_fixture(channel)?;
+        std::collections::HashMap::from([(
+            "REJENTT_EXPLICIT_PROXY_FIXTURE_PORT".to_string(),
+            port.to_string(),
+        )])
+    };
     // No host filesystem or bootstrap descriptors may survive the literal exec.
     if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
         return Err(io::Error::last_os_error());
     }
     rejentt_sandbox::install_explicit_proxy_fixture_filter(workspace_write)?;
-    // The fixture uses a local echo endpoint, not a real HTTP proxy transport.
-    // This value describes the already-established private netns listener; it
-    // does not grant or select any access.
+    // Environment values are only the already-established private listeners.
     Err(Command::new(executable)
-        .args(&arguments[7..])
-        .env("REJENTT_EXPLICIT_PROXY_FIXTURE_PORT", port.to_string())
+        .args(&arguments[separator + 2..])
+        .envs(environment)
         .exec())
 }

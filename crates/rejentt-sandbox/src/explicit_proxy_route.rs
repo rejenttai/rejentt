@@ -64,18 +64,54 @@ pub(super) fn prepare_routes(
         .collect()
 }
 
+/// Readiness for a listener received from the trusted inner process. Keeping
+/// this separate lets the supervisor activate the complete HTTP+SOCKS bridge
+/// before acknowledging either channel.
+pub(super) struct PendingHostReady(UnixStream);
+
+impl PendingHostReady {
+    pub(super) fn acknowledge(mut self) -> io::Result<()> {
+        self.0.write_all(&[HOST_BRIDGE_READY])
+    }
+}
+
 impl HostRoute {
-    /// Transfer listener ownership to the host supervisor. Only after the
-    /// listener is validated is readiness sent and the bootstrap channel closed.
-    /// The returned listener may belong to a different network namespace; the
-    /// endpoint is the already validated host-side upstream.
-    pub(super) fn receive(mut self) -> io::Result<(SocketAddr, TcpListener)> {
+    pub(super) fn receive_pending(self) -> io::Result<(SocketAddr, TcpListener, PendingHostReady)> {
         self.control.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
         self.control.set_write_timeout(Some(HANDOFF_TIMEOUT))?;
         let listener = receive_listener(&self.control)?;
-        self.control.write_all(&[HOST_BRIDGE_READY])?;
-        drop(self.control);
-        Ok((self.endpoint, listener))
+        Ok((self.endpoint, listener, PendingHostReady(self.control)))
+    }
+
+    /// Preserve the existing single-listener echo fixture.
+    pub(super) fn receive(self) -> io::Result<(SocketAddr, TcpListener)> {
+        let (endpoint, listener, ready) = self.receive_pending()?;
+        ready.acknowledge()?;
+        Ok((endpoint, listener))
+    }
+}
+
+/// Until the owner acknowledges the entire set, the trusted helper retains
+/// the listener and control. Any error drops both and must prevent literal exec.
+pub(super) struct PendingInnerReady {
+    control: UnixStream,
+    listener: TcpListener,
+}
+
+impl PendingInnerReady {
+    pub(super) fn finish(mut self) -> io::Result<u16> {
+        let mut ready = [0u8; 1];
+        self.control.read_exact(&mut ready)?;
+        if ready != [HOST_BRIDGE_READY] {
+            return Err(io::Error::other("host bridge did not accept its listener"));
+        }
+        if self.control.read(&mut ready)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected trailing proxy readiness data",
+            ));
+        }
+        Ok(self.listener.local_addr()?.port())
     }
 }
 
@@ -89,29 +125,21 @@ impl InnerRoute {
         Self { control }
     }
 
-    /// Called only by the mounted, pinned, trusted inner helper after network
-    /// namespace setup. The trusted caller owns the descriptor and consumes it.
-    /// Neither the control nor listener descriptor survives a successful return.
-    pub(super) fn activate(mut self) -> io::Result<u16> {
+    /// Send each private listener before awaiting the complete host bridge.
+    pub(super) fn begin(self) -> io::Result<PendingInnerReady> {
         self.control.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
         self.control.set_write_timeout(Some(HANDOFF_TIMEOUT))?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = listener.local_addr()?.port();
         send_listener(&self.control, &listener)?;
-        let mut ready = [0u8; 1];
-        self.control.read_exact(&mut ready)?;
-        if ready != [HOST_BRIDGE_READY] {
-            return Err(io::Error::other("host bridge did not accept its listener"));
-        }
-        // Require the expected supervisor to release its bootstrap channel,
-        // rather than accepting an ACK followed by arbitrary trailing bytes.
-        if self.control.read(&mut ready)? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected trailing proxy readiness data",
-            ));
-        }
-        Ok(port)
+        Ok(PendingInnerReady {
+            control: self.control,
+            listener,
+        })
+    }
+
+    /// Existing single-listener qualification; no descriptor survives return.
+    pub(super) fn activate(self) -> io::Result<u16> {
+        self.begin()?.finish()
     }
 }
 
@@ -161,6 +189,74 @@ mod tests {
         assert_eq!(&data, b"hello");
         drop(listener);
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    #[test]
+    fn both_listeners_transfer_before_full_owner_acknowledgment() {
+        let http = "127.0.0.1:4321".parse().unwrap();
+        let socks = "127.0.0.1:4322".parse().unwrap();
+        let authorized = BTreeSet::from([http, socks]);
+        let (hosts, inners): (Vec<_>, Vec<_>) = prepare_routes([http, socks], &authorized)
+            .unwrap()
+            .into_iter()
+            .unzip();
+        let pending = inners
+            .into_iter()
+            .map(InnerRoute::begin)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let received = hosts
+            .into_iter()
+            .map(HostRoute::receive_pending)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let mut ports = Vec::new();
+        for (endpoint, listener, ready) in received {
+            assert!(authorized.contains(&endpoint));
+            ports.push((listener.local_addr().unwrap().port(), listener));
+            ready.acknowledge().unwrap();
+        }
+        let acknowledged = pending
+            .into_iter()
+            .map(PendingInnerReady::finish)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            acknowledged,
+            ports.iter().map(|(port, _)| *port).collect::<Vec<_>>()
+        );
+        assert_ne!(acknowledged[0], acknowledged[1]);
+    }
+
+    #[test]
+    fn partial_owner_acknowledgment_fails_closed() {
+        let http = "127.0.0.1:4321".parse().unwrap();
+        let socks = "127.0.0.1:4322".parse().unwrap();
+        let (hosts, inners): (Vec<_>, Vec<_>) =
+            prepare_routes([http, socks], &BTreeSet::from([http, socks]))
+                .unwrap()
+                .into_iter()
+                .unzip();
+        let pending = inners
+            .into_iter()
+            .map(InnerRoute::begin)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let mut received = hosts
+            .into_iter()
+            .map(HostRoute::receive_pending)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap()
+            .into_iter();
+        let (_, first, ready) = received.next().unwrap();
+        ready.acknowledge().unwrap();
+        drop(received); // second listener rejected, no second ready
+        assert!(pending
+            .into_iter()
+            .map(PendingInnerReady::finish)
+            .collect::<io::Result<Vec<_>>>()
+            .is_err());
+        drop(first);
     }
 
     #[test]

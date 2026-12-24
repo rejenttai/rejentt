@@ -4125,6 +4125,7 @@ dependencies = [
  "ratatui",
  "regex",
  "rejentt-execpolicy",
+ "rejentt-network-proxy",
  "rejentt-pty",
  "rejentt-sandbox",
  "rejentt-windows-mxc-sandbox",

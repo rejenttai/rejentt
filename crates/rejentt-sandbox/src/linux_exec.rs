@@ -326,6 +326,7 @@ pub fn build_linux_exec_command(spec: LinuxExecCommandSpec) -> io::Result<Comman
 struct ExplicitRouteLaunch {
     pin: crate::runner_pin::SandboxRunnerPin,
     inner: crate::explicit_proxy_route::InnerRoute,
+    socks: Option<crate::explicit_proxy_route::InnerRoute>,
     parent_namespace: (u64, u64),
 }
 
@@ -379,7 +380,7 @@ fn build_linux_exec_command_with_path_and_route(
     route: Option<ExplicitRouteLaunch>,
 ) -> io::Result<Command> {
     use crate::runner_contract::{RUNNER_MOUNT_FD, RUNNER_MOUNT_PATH};
-    use crate::runner_protocol::NETWORK_HANDOFF_FD;
+    use crate::runner_protocol::{NETWORK_HANDOFF_FD, SOCKS_HANDOFF_FD};
     use std::os::unix::fs::MetadataExt;
     let LinuxExecCommandSpec {
         executable,
@@ -429,9 +430,17 @@ fn build_linux_exec_command_with_path_and_route(
                 duplicate_fd_at_or_above(route.pin.executable().as_raw_fd(), FIRST_PINNED_FD)?;
             let control = route.inner.into_control();
             let control = duplicate_fd_at_or_above(control.as_raw_fd(), FIRST_PINNED_FD)?;
+            let socks = route
+                .socks
+                .map(|inner| {
+                    let stream = inner.into_control();
+                    duplicate_fd_at_or_above(stream.as_raw_fd(), FIRST_PINNED_FD)
+                })
+                .transpose()?;
             Ok((
                 pin,
                 control,
+                socks,
                 route.parent_namespace,
                 (metadata.dev(), metadata.ino()),
             ))
@@ -559,18 +568,25 @@ fn build_linux_exec_command_with_path_and_route(
         .args(["--json-status-fd", &status_fd])
         .args(["--seccomp", &seccomp_fd])
         .arg("--");
-    if let Some((_, _, (net_dev, net_ino), (runner_dev, runner_ino))) = &pinned_route {
+    if let Some((_, _, socks, (net_dev, net_ino), (runner_dev, runner_ino))) = &pinned_route {
         command
             .arg(RUNNER_MOUNT_PATH)
-            .arg("--rejentt-explicit-proxy-inner-fixture-v1")
+            .arg(if socks.is_some() {
+                "--rejentt-managed-proxy-inner-fixture-v1"
+            } else {
+                "--rejentt-explicit-proxy-inner-fixture-v1"
+            })
             .arg(format!("{net_dev}:{net_ino}"))
             .arg(format!("{runner_dev}:{runner_ino}"))
             .arg(if filesystem == LinuxExecFilesystemAccess::WorkspaceWrite {
                 "workspace-write"
             } else {
                 "read-only"
-            })
-            .arg("--");
+            });
+        if socks.is_some() {
+            command.arg("2"); // exact host-generated protocol count
+        }
+        command.arg("--");
     }
     command.arg(executable).args(arguments);
 
@@ -594,11 +610,16 @@ fn build_linux_exec_command_with_path_and_route(
             {
                 return Err(io::Error::last_os_error());
             }
-            if let Some((runner, control, _, _)) = pinned_route.as_ref() {
+            if let Some((runner, control, socks, _, _)) = pinned_route.as_ref() {
                 if libc::dup2(runner.as_raw_fd(), RUNNER_MOUNT_FD) < 0
                     || libc::dup2(control.as_raw_fd(), NETWORK_HANDOFF_FD) < 0
                 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(socks) = socks {
+                    if libc::dup2(socks.as_raw_fd(), SOCKS_HANDOFF_FD) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
             }
             for (_, descriptor) in &pinned_read_only_paths {
@@ -641,6 +662,7 @@ pub fn build_linux_explicit_proxy_fixture(
         Some(ExplicitRouteLaunch {
             pin,
             inner,
+            socks: None,
             parent_namespace: (ns.dev(), ns.ino()),
         }),
     )?;
@@ -656,6 +678,86 @@ pub struct ExplicitProxyFixtureHost(crate::explicit_proxy_route::HostRoute);
 impl ExplicitProxyFixtureHost {
     pub fn receive(self) -> io::Result<(std::net::SocketAddr, std::net::TcpListener)> {
         self.0.receive()
+    }
+}
+
+/// Two actual host-owned managed proxy endpoints in a qualification-only launch.
+/// Normal runtime does not call this entry point. The HTTP and SOCKS endpoint
+/// identity must be selected by the scoped proxy plan, not payload arguments.
+#[cfg(feature = "explicit-proxy-host-fixture")]
+#[doc(hidden)]
+pub fn build_linux_managed_proxy_fixture(
+    spec: LinuxExecCommandSpec,
+    http: std::net::SocketAddr,
+    socks: std::net::SocketAddr,
+) -> io::Result<(Command, ManagedProxyFixtureHost)> {
+    use std::os::unix::fs::MetadataExt;
+    if http == socks {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "managed HTTP and SOCKS endpoints must be distinct",
+        ));
+    }
+    let authorized = std::collections::BTreeSet::from([http, socks]);
+    let pair = |endpoint| {
+        crate::explicit_proxy_route::prepare_routes([endpoint], &authorized)?
+            .pop()
+            .ok_or_else(|| io::Error::other("missing managed route"))
+    };
+    let (http_host, inner) = pair(http)?;
+    let (socks_host, socks) = pair(socks)?;
+    let pin = crate::runner_pin::SandboxRunnerPin::resolve_sibling()?;
+    let ns = std::fs::metadata("/proc/self/ns/net")?;
+    let command = build_linux_exec_command_with_route(
+        spec,
+        Some(ExplicitRouteLaunch {
+            pin,
+            inner,
+            socks: Some(socks),
+            parent_namespace: (ns.dev(), ns.ino()),
+        }),
+    )?;
+    Ok((command, ManagedProxyFixtureHost([http_host, socks_host])))
+}
+
+#[cfg(feature = "explicit-proxy-host-fixture")]
+#[doc(hidden)]
+pub struct ManagedProxyFixtureHost([crate::explicit_proxy_route::HostRoute; 2]);
+
+#[cfg(feature = "explicit-proxy-host-fixture")]
+#[doc(hidden)]
+pub struct ManagedProxyFixtureReady([crate::explicit_proxy_route::PendingHostReady; 2]);
+
+#[cfg(feature = "explicit-proxy-host-fixture")]
+impl ManagedProxyFixtureHost {
+    /// Receive both authenticated listeners before sending either READY.
+    pub fn receive(
+        self,
+    ) -> io::Result<(
+        std::collections::BTreeMap<std::net::SocketAddr, std::net::TcpListener>,
+        ManagedProxyFixtureReady,
+    )> {
+        let [http, socks] = self.0;
+        let (http_endpoint, http_listener, http_ready) = http.receive_pending()?;
+        let (socks_endpoint, socks_listener, socks_ready) = socks.receive_pending()?;
+        Ok((
+            std::collections::BTreeMap::from([
+                (http_endpoint, http_listener),
+                (socks_endpoint, socks_listener),
+            ]),
+            ManagedProxyFixtureReady([http_ready, socks_ready]),
+        ))
+    }
+}
+
+#[cfg(feature = "explicit-proxy-host-fixture")]
+impl ManagedProxyFixtureReady {
+    /// Call only after the host-owned bridge accepts and owns the complete set.
+    pub fn acknowledge(self) -> io::Result<()> {
+        let [http, socks] = self.0;
+        http.acknowledge()?;
+        socks.acknowledge()?;
+        Ok(())
     }
 }
 
@@ -839,6 +941,7 @@ mod tests {
                 )
                 .unwrap(),
                 inner,
+                socks: None,
                 parent_namespace: (7, 8),
             }
         };
@@ -893,6 +996,64 @@ mod tests {
             &args[args.len() - 3..],
             ["--", "/usr/bin/echo", "a; literal argument"]
         );
+    }
+
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[test]
+    fn managed_fixture_uses_separate_fixed_channels_and_exact_count() {
+        use super::{build_linux_exec_command_with_path_and_route, ExplicitRouteLaunch};
+        let http = "127.0.0.1:4321".parse().unwrap();
+        let socks = "127.0.0.1:4322".parse().unwrap();
+        let (hosts, mut inners): (Vec<_>, Vec<_>) = crate::explicit_proxy_route::prepare_routes(
+            [http, socks],
+            &std::collections::BTreeSet::from([http, socks]),
+        )
+        .unwrap()
+        .into_iter()
+        .unzip();
+        let route = ExplicitRouteLaunch {
+            pin: crate::runner_pin::SandboxRunnerPin::from_open_file(
+                File::open("/usr/bin/true").unwrap(),
+            )
+            .unwrap(),
+            socks: Some(inners.pop().unwrap()),
+            inner: inners.pop().unwrap(),
+            parent_namespace: (7, 8),
+        };
+        let spec = LinuxExecCommandSpec {
+            executable: "/usr/bin/echo".into(),
+            arguments: vec!["literal;not shell".into()],
+            workspace_fd: File::open("/tmp").unwrap(),
+            working_directory_fd: None,
+            status_fd: File::open("/dev/null").unwrap(),
+            working_directory: ".".into(),
+            read_only_paths: vec![],
+            filesystem: LinuxExecFilesystemAccess::ReadOnly,
+            network: LinuxExecNetworkAccess::Restricted,
+        };
+        let command = build_linux_exec_command_with_path_and_route(
+            Path::new("/usr/bin/bwrap"),
+            spec,
+            Some(route),
+        )
+        .unwrap();
+        let args = command
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let entry = args
+            .iter()
+            .position(|arg| arg == "--rejentt-managed-proxy-inner-fixture-v1")
+            .unwrap();
+        assert_eq!(args[entry + 4], "2");
+        assert_eq!(
+            &args[entry + 5..],
+            ["--", "/usr/bin/echo", "literal;not shell"]
+        );
+        assert_eq!(crate::runner_protocol::NETWORK_HANDOFF_FD, 208);
+        assert_eq!(crate::runner_protocol::SOCKS_HANDOFF_FD, 211);
+        assert_eq!(super::FIRST_PINNED_FD, 212);
+        drop(hosts);
     }
 
     #[test]

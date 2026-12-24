@@ -948,7 +948,10 @@ pub use linux_exec::{
 
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 #[doc(hidden)]
-pub use linux_exec::{build_linux_explicit_proxy_fixture, ExplicitProxyFixtureHost};
+pub use linux_exec::{
+    build_linux_explicit_proxy_fixture, build_linux_managed_proxy_fixture,
+    ExplicitProxyFixtureHost, ManagedProxyFixtureHost, ManagedProxyFixtureReady,
+};
 
 /// The mounted, pinned runner invokes this only after verifying its native namespace.
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -958,6 +961,32 @@ pub fn activate_explicit_proxy_fixture(handoff: std::fs::File) -> std::io::Resul
     use std::os::unix::net::UnixStream;
     explicit_proxy_route::InnerRoute::from_control(UnixStream::from(OwnedFd::from(handoff)))
         .activate()
+}
+
+/// Send both listeners before waiting, so neither ACK alone can release a payload.
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[doc(hidden)]
+pub fn activate_managed_proxy_fixture(
+    http: std::fs::File,
+    socks: std::fs::File,
+) -> std::io::Result<(u16, u16)> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let http =
+        explicit_proxy_route::InnerRoute::from_control(UnixStream::from(OwnedFd::from(http)))
+            .begin()?;
+    let socks =
+        explicit_proxy_route::InnerRoute::from_control(UnixStream::from(OwnedFd::from(socks)))
+            .begin()?;
+    let http = http.finish()?;
+    let socks = socks.finish()?;
+    if http == socks {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "duplicate managed proxy listeners",
+        ));
+    }
+    Ok((http, socks))
 }
 
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]

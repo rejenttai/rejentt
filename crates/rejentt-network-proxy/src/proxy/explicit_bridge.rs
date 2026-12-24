@@ -203,6 +203,33 @@ impl<'owner> PreparedExplicitHostBridge<'owner> {
         self.routes.values().copied().collect()
     }
 
+    /// Use only the actual scoped plan's HTTP and SOCKS listeners; no payload
+    /// environment is consulted. The qualification requires both protocols.
+    #[doc(hidden)]
+    pub fn qualification_http_socks_endpoints(&self) -> Result<(SocketAddr, SocketAddr)> {
+        let http = *self
+            .routes
+            .get("HTTP_PROXY")
+            .context("missing managed HTTP route")?;
+        let socks = *self
+            .routes
+            .get("ALL_PROXY")
+            .context("missing managed SOCKS route")?;
+        anyhow::ensure!(
+            self.env
+                .get("HTTP_PROXY")
+                .is_some_and(|value| value.starts_with("http://"))
+                && self
+                    .env
+                    .get("ALL_PROXY")
+                    .is_some_and(|value| value.starts_with("socks5h://"))
+                && http != socks
+                && self.endpoints() == BTreeSet::from([http, socks]),
+            "qualification requires distinct HTTP and SOCKS routes"
+        );
+        Ok((http, socks))
+    }
+
     /// Consume exactly the authenticated listeners received from the pinned
     /// native runner. The caller is responsible for the OS namespace/image proof;
     /// the proxy does not accept a model-configured or arbitrary environment route.
