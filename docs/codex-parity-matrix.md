@@ -7,7 +7,7 @@ not native execution evidence.
 
 | Area | Pinned Codex behavior | Rejentt adaptation | Evidence required for acceptance |
 | --- | --- | --- | --- |
-| Runtime and authority | One execution path resolves approval, sandbox, network, resource, and process decisions before reaching the OS backend. An explicit prefix `allow` can bypass managed sandboxing only when every lowered segment has an explicit matching allow rule; heuristic approval does not grant that bypass. Trusted project rules load only under explicit user trust. | The existing Core/Harness/Tools path owns authorization, and `rejentt-sandbox` enforces the selected policy unless the shared gate grants one exact host-process request from a trusted user or explicitly trusted project rule. That request has no Rejentt-managed filesystem or network confinement; the explicit resource policy remains active. The one-shot grant remains task/turn/workspace-bound and is rechecked at spawn. CLI, TUI and the persistent stdio App Server use the same host task path. The App Server negotiates task execution explicitly; sandbox, network and approval remain host-selected. Network rules are not integrated. | Exercise rule and no-rule requests through CLI, TUI and App Server execution entry points. Confirm that unmatched segments, prompt approval, heuristics, sandbox setup failure, replay and stale grants cannot select the host path. Verify the Windows TUI session path on a native console and retain exact-head native process evidence for each frontend. |
+| Runtime and authority | One execution path resolves approval, sandbox, network, resource, and process decisions before reaching the OS backend. An explicit prefix `allow` can bypass managed sandboxing only when every lowered segment has an explicit matching allow rule; heuristic approval does not grant that bypass. Trusted project rules load only under explicit user trust. | The existing Core/Harness/Tools path owns authorization, and `rejentt-sandbox` enforces the selected policy unless the shared gate grants one exact host-process request from a trusted user or explicitly trusted project rule. That request has no Rejentt-managed filesystem or network confinement; the explicit resource policy remains active. The one-shot grant remains task/turn/workspace-bound and is rechecked at spawn. CLI, TUI and the persistent stdio App Server use the same host task path. The App Server negotiates task execution explicitly; sandbox, network and approval remain host-selected. Saved network rules compile into a source-derived exact-host static decision; the shared loader still rejects them until an actual native managed route is integrated. Static configured decisions are not grants. | Exercise rule and no-rule requests through CLI, TUI and App Server execution entry points. Confirm that unmatched segments, prompt approval, heuristics, sandbox setup failure, replay and stale grants cannot select the host path. Verify the Windows TUI session path on a native console and retain exact-head native process evidence for each frontend. |
 | Command and session contract | `exec_command` accepts shell or direct argv, working directory, PTY, yield time, and `max_output_tokens`. Initial yield defaults to 10 seconds. `write_stdin` defaults to 250 ms; empty polls are bounded from 5 to 300 seconds. Windows initial yield has a 10-second floor. The session table uses a soft limit of 64 with LRU eviction and protects recently used sessions; contention can temporarily exceed the limit. | The shared task-bound process session carries stdin, PTY, yield/resume, cancellation, timeout, sandbox evidence, and output through the selected backend. Rejentt uses the same yield defaults and numerical session limit, but rejects and cleans up new sessions at the hard limit rather than evicting retained results. The hard limit preserves the existing verified result-retention behavior; identical eviction parity is not established and any change must preserve that contract. Stdin writes use bounded nonblocking queue admission; the result explicitly says whether the bytes were queued so backpressure never blocks a yield or masquerades as successful delivery. | Native session tests must pass on Linux, macOS, and Windows. `SandboxUnavailable`, setup failure, skipped, ignored, or older-head results are not passes. Matched-host lifecycle comparison remains separate from source-derived unit tests. |
 | Output | Codex retains a combined ordered stream with a 1 MiB stable head/tail byte cap. `max_output_tokens` defaults to 10,000 and truncates the combined model-facing result on UTF-8 boundaries. | Resumable sessions retain bounded ordered output from both pipes, expose one model-facing output field, preserve separate stream fields for trusted Rejentt callers, and enforce the token budget across the combined result. There is no pending-chunk-count cap. | Exercise combined stdout/stderr output, truncation, zero and explicit token budgets, UTF-8 boundaries, and output across resumed polls. Include native process/session evidence. |
 | Linux | The launcher selects a compatible system Bubblewrap or its bundled helper and applies native filesystem, network, namespace, and syscall policy. Ordinary sandboxing does not require systemd or cgroups. | The shared resolver selects system or bundled Bubblewrap before spawn. The pinned helper is bundled, digest-checked, opened without following symlinks, and retained through launch. Workspace and current-directory descriptors are pinned. | On the exact head, run native system and bundled helper checks, filesystem and network allow/deny tests, process session checks, and same-host pinned-Codex effect comparisons. |
@@ -83,11 +83,65 @@ COPYING and seven retained C/header build inputs byte-identical to the pinned
 upstream tree; the Windows vendored Apache license and pinned Microsoft MXC
 MIT license also match their upstream sources. The portable bundle checks
 exercise source/notice inclusion, but these checks are not legal clearance or
-proof of a reproducible standalone helper source build. The isolated OpenTUI
-example's new `opentui-sys` 0.9.18 exception is separate from the native
-sandbox license requirements and remains a license-policy reconciliation item;
-passing the audit under that exception does not resolve it. Do not weaken
-coverage or broaden the exception to claim acceptance.
+proof of a reproducible standalone helper source build. The historical `f9970b0` audit included an isolated OpenTUI example
+`opentui-sys` 0.9.18 exception. That exception was removed on `5c27770` and
+[Audit on `e2b626f`](https://github.com/rejenttai/rejentt/actions/runs/51431970024/job/158926939301)
+failed on the unchanged upstream license declaration. OpenTUI migration is a
+separate dependency workstream; do not restore the exception, weaken checks,
+or duplicate that migration here.
+
+## Follow-up evidence after `f9970b0`
+
+- [`e2b626f` ordinary Verify](https://github.com/rejenttai/rejentt/actions/runs/51431969613/attempts/2)
+  passed on attempt 2, including [native Windows 11 MXC/App Server and host-state
+  cleanup](https://github.com/rejenttai/rejentt/actions/runs/51431969613/job/158937787262).
+  Attempt 1 passed native process execution but failed strict WFP restoration:
+  three new MXC registrations and changes to non-MXC provider contexts and filters
+  were observed. The cleanup planner declined ambiguous deletion. The unchanged-head
+  retry does not erase the failure or establish its cause. A future recurrence
+  requires isolating the idle host inventory and reference/lifecycle phases, not
+  weakening the final semantic fingerprint. Ordinary Verify omitted the full
+  macOS and pinned reference qualification.
+- [Ubuntu install rehearsal](https://github.com/rejenttai/rejentt/actions/runs/51431969616)
+  on `e2b626f` verified the installed bundle, locked standalone Bubblewrap source
+  rebuild and version. The previous same-host comparisons forced Rejentt's bundled
+  helper but did not establish that the pinned Codex reference selected its bundled
+  helper. Bundled-to-bundled qualification requires the reference helper built first,
+  its digest pinned at CLI compilation, and actual selection evidence under a
+  controlled lookup path. Core-01 bundled availability is not established.
+- Follow-up local Rust 1.89 regressions demonstrated that a FIFO at the installed
+  helper name blocked before file-type validation and that two queued polls could
+  return the same terminal result twice. The nonblocking open and interaction-lock
+  recheck passed their regressions without weakening inode verification, authority,
+  or output retention. A separate descriptor invariant ensures the sealed helper
+  remains above the fixed child `dup2` destinations; the bundled helper focused
+  suite passed 5/5 and the process session suite passed 15/15. These are local
+  regression results, not new native qualification.
+- The unchanged pinned network-proxy `domain_matcher.rs` and `policy.rs` compiled
+  in an isolated Rust 1.89 fixture with already locked `anyhow` and `url` versions.
+  Thirteen tested exact configured-host vectors matched the source evaluation and
+  the adapted policy tests (33/33 passed). `CompiledNetworkDomains` retains literal
+  grammar, numeric denial equivalence, scoped address handling and deny precedence;
+  it does not start a proxy, evaluate DNS results, grant network access or replace
+  the runtime's fail-closed loader. The entire pinned managed proxy cannot be used
+  unchanged on Rust 1.89: all nine Rama alpha.4 target/direct framework crates
+  declare Rust 1.91, and the pinned nonoptional AWS dependency chain selects
+  `aws-smithy-types` 1.9.0 (Rust 1.94.1). This is a lower bound for the complete
+  pinned graph, not a measured minimum compiler for a final Rejentt feature closure.
+  An MSRV change remains a separate compatibility decision affecting source users
+  and CI. No new dependency version was introduced by the static evaluator slice.
+
+The base-to-`e2b626f` root lock grew from 249 to 496 package-version entries.
+The current Linux normal/build graph selects 324 entries; the exact hosted
+release build compiled 357 entries including build helpers/proc macros, 161
+not present in the base lock. These counts describe different scopes, not linked
+bytes. The pinned Starlark parser closure accounts for 106 new lock entries
+(99 were observed compiling in the release run); keep the parser and security
+behavior. PowerShell grammar is a potential Unix-only compile-graph reduction
+only after verifying all real callers and keeping cross-host tests. URL remains
+needed by the pinned static evaluator's numeric host normalization. No component
+was removed based solely on counts. Steady-state and installed payload/actual
+execution overhead remain distinct measurements to complete.
 
 ## Remaining acceptance evidence
 
