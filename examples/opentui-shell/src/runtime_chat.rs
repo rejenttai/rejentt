@@ -2030,8 +2030,8 @@ fn safe_text(text: &str) -> String {
 mod tests {
     use super::*;
 
-    // These fixtures construct the real workspace host, which is Linux/macOS-only.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // Headless presentation tests can use the real session workspace capture
+    // on all supported hosts without enabling platform-specific local reads.
     use opentui::testing::TestApp;
 
     #[cfg(windows)]
@@ -2045,7 +2045,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_chat(rows: u16) -> (TestApp, Rc<RefCell<Chat>>) {
         let app = TestApp::new(80, rows);
         let workspace = std::env::current_dir().unwrap();
@@ -2054,7 +2053,7 @@ mod tests {
             &app,
             shell.clone(),
             Host {
-                workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
+                workspace: LocalReadWorkspace::capture_session(&workspace).unwrap(),
                 retained: Arc::default(),
                 route: None,
                 follow_ups: SessionFollowUpQueue::default(),
