@@ -373,26 +373,33 @@ impl HostProcessRequest {
         )
     }
 
-    pub(crate) fn exec_policy_command_requires_approval(
+    pub(crate) fn exec_policy_command_approval_risk(
         command: &[String],
         origin: command_safety::is_dangerous_command::ExecPolicyCommandOrigin,
-    ) -> bool {
-        command_safety::is_dangerous_command::command_requires_approval_with_origin(
+    ) -> crate::tools::permission_policy::ExecCommandRisk {
+        command_safety::is_dangerous_command::command_approval_risk_with_origin(
             command,
             command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
             origin,
         )
     }
 
-    pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
+    pub(crate) fn command_approval_risk(&self) -> crate::tools::permission_policy::ExecCommandRisk {
+        use crate::tools::permission_policy::ExecCommandRisk;
         let Some(argv) = self.command_safety_argv() else {
-            return true;
+            return ExecCommandRisk::Unclassified;
         };
-        command_safety::is_dangerous_command::command_requires_approval(
+        Self::exec_policy_command_approval_risk(
             &argv,
-            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
+            command_safety::is_dangerous_command::ExecPolicyCommandOrigin::Generic,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
+        self.command_approval_risk() != crate::tools::permission_policy::ExecCommandRisk::Ordinary
+    }
+
 }
 
 #[cfg(unix)]
