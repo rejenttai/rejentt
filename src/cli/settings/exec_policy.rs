@@ -56,7 +56,7 @@ fn load_policy(
 }
 
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-fn load_qualified_network_policy(
+pub(crate) fn load_qualified_network_policy(
     config_path: &Path,
     workspace_path: Option<&Path>,
     execution: crate::tools::permission_policy::TaskExecutionPolicy,

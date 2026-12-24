@@ -8,6 +8,8 @@ mod private_files;
 
 pub(super) use credential_transaction::CredentialRecoveryOutcome;
 pub(super) use exec_policy::load_exec_policy_rules_for_workspace;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use exec_policy::load_qualified_network_policy;
 
 use self::credential_transaction::{
     credential_journal_path, recover_credential_transaction, remove_credentials_unlocked,

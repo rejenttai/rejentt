@@ -103,6 +103,8 @@ fn start_gate_rejects_overlap_even_after_cancellation_until_runner_cleanup_retur
             sandbox: SandboxMode::DangerFullAccess,
             ..TaskExecutionPolicy::default()
         },
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_network: None,
         generation: 1,
         task_cancellation: Arc::new(AtomicBool::new(false)),
         exec_command_grant: None,
@@ -185,6 +187,8 @@ fn spawn_gate_rechecks_the_task_mode_generation_before_spawn() {
                 sandbox: SandboxMode::DangerFullAccess,
                 ..TaskExecutionPolicy::default()
             },
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            managed_network: None,
             generation: 4,
             task_cancellation: Arc::clone(&cancellation),
             exec_command_grant: None,
@@ -233,6 +237,8 @@ fn spawn_gate_rejects_a_different_task_id() {
                 sandbox: SandboxMode::DangerFullAccess,
                 ..TaskExecutionPolicy::default()
             },
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            managed_network: None,
             generation: 1,
             task_cancellation: Arc::clone(&cancellation),
             exec_command_grant: None,

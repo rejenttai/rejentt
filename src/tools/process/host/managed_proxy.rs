@@ -17,12 +17,35 @@ const DRAIN_WAIT: Duration = Duration::from_secs(5);
 
 /// Immutable controller-selected policy merged with validated saved selectors.
 /// No fields originate in a model's process request or its environment.
-pub(super) struct ManagedPolicySnapshot {
+#[derive(Clone)]
+pub(crate) struct ManagedPolicySnapshot {
+    command_rules: rejentt_execpolicy::RequirementsExecPolicy,
     config: NetworkProxyConfig,
     constraints: NetworkProxyConstraints,
 }
+impl PartialEq for ManagedPolicySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.constraints == other.constraints
+            && self.command_rules == other.command_rules
+            && self.command_rules.as_ref().host_executables()
+                == other.command_rules.as_ref().host_executables()
+            && self.command_rules.as_ref().network_rules()
+                == other.command_rules.as_ref().network_rules()
+    }
+}
+impl Eq for ManagedPolicySnapshot {}
+impl std::fmt::Debug for ManagedPolicySnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedPolicySnapshot")
+            .finish_non_exhaustive()
+    }
+}
 impl ManagedPolicySnapshot {
-    pub(super) fn compile(
+    pub(crate) fn command_rules(&self) -> &rejentt_execpolicy::Policy {
+        self.command_rules.as_ref()
+    }
+    pub(crate) fn compile(
         policy: &rejentt_execpolicy::Policy,
         config: NetworkProxyConfig,
         constraints: NetworkProxyConstraints,
@@ -30,8 +53,7 @@ impl ManagedPolicySnapshot {
         policy
             .validate_compiled_network_domains()
             .map_err(io::Error::other)?;
-        if policy.network_rules().is_empty()
-            || !config.enabled
+        if !config.enabled
             || !config.enable_socks5
             || config.enable_socks5_udp
             || config.transparent_tcp
@@ -58,6 +80,7 @@ impl ManagedPolicySnapshot {
             compile_saved_domain_policy(config, &constraints, allowed, &denied, Platform::native())
                 .map_err(io::Error::other)?;
         Ok(Self {
+            command_rules: rejentt_execpolicy::RequirementsExecPolicy::new(policy.clone()),
             config,
             constraints,
         })

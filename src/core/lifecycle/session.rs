@@ -64,6 +64,8 @@ pub struct TaskSession {
 #[derive(Debug)]
 pub(super) struct TaskPermissionSnapshot {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
     generation: u64,
     task_cancellation: Arc<AtomicBool>,
     exec_command_grant: Option<ExecCommandGrant>,
@@ -81,6 +83,14 @@ struct ExecCommandGrant {
     generation: u64,
     expires_at: std::time::Instant,
     consumed: bool,
+}
+
+struct ConsumedExecAuthorization {
+    generation: u64,
+    cancellation: Arc<AtomicBool>,
+    sandbox_bypass: bool,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 }
 
 struct ProcessGrantSpec {
@@ -271,6 +281,110 @@ impl TaskSession {
         task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
     ) -> Result<(), &'static str> {
+        self.install_task_execution_policy(
+            task_id,
+            policy,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            None,
+        )
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn set_task_qualified_network_policy_from_owner_settings(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        config_path: &std::path::Path,
+    ) -> Result<rejentt_execpolicy::Policy, &'static str> {
+        // Never transfer a background process from a different policy authority.
+        if !self.retained_background_entries()?.is_empty() {
+            return Err("close retained background processes before setting a managed controller");
+        }
+        let workspace = self
+            .task_workspace_root(task_id)
+            .map_err(|_| "task workspace unavailable")?;
+        let (rules, controller) = match crate::cli::load_qualified_network_policy(
+            config_path,
+            Some(workspace.path()),
+            policy,
+            rejentt_network_proxy::Platform::native(),
+        ) {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                self.invalidate_qualified_network_authority(task_id)?;
+                return Err("qualified network controller unavailable");
+            }
+        };
+        let snapshot = controller
+            .map(|config| {
+                crate::tools::process::ManagedPolicySnapshot::compile(
+                    &rules,
+                    config,
+                    rejentt_network_proxy::NetworkProxyConstraints::default(),
+                )
+            })
+            .transpose()
+            .map_err(|_| "qualified managed network snapshot unavailable")?
+            .map(Arc::new);
+        self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
+        Ok(rules)
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    fn invalidate_qualified_network_authority(&self, task_id: Uuid) -> Result<(), &'static str> {
+        let mut snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task permission state unavailable")?;
+        let active = snapshots.get_mut(&task_id).is_some_and(|snapshot| {
+            if snapshot.managed_network.is_none() {
+                return false;
+            }
+            snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
+            snapshot.exec_command_grant = None;
+            snapshot.task_cancellation.store(true, Ordering::SeqCst);
+            if let Some(flag) = &snapshot.active_host_cancellation {
+                flag.store(true, Ordering::SeqCst);
+            }
+            true
+        });
+        drop(snapshots);
+        if active {
+            self.revoke_offline_cargo_tests(task_id)?;
+            self.process_sessions.cancel_task(task_id);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn task_qualified_managed_network_active(&self, task_id: Uuid) -> bool {
+        self.permission_modes.lock().map_or(true, |snapshots| {
+            snapshots
+                .get(&task_id)
+                .is_some_and(|snapshot| snapshot.managed_network.is_some())
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn task_qualified_network_rules(
+        &self,
+        task_id: Uuid,
+    ) -> Option<(u64, rejentt_execpolicy::Policy)> {
+        let snapshots = self.permission_modes.lock().ok()?;
+        let snapshot = snapshots.get(&task_id)?;
+        Some((
+            snapshot.generation,
+            snapshot.managed_network.as_ref()?.command_rules().clone(),
+        ))
+    }
+
+    fn install_task_execution_policy(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_update: Option<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>>,
+    ) -> Result<(), &'static str> {
         if self.get_task(task_id).is_none() {
             return Err("task not found");
         }
@@ -287,9 +401,31 @@ impl TaskSession {
             .permission_modes
             .lock()
             .map_err(|_| "task permission state is unavailable")?;
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        let managed_network = managed_update.unwrap_or_else(|| {
+            snapshots
+                .get(&task_id)
+                .and_then(|snapshot| snapshot.managed_network.clone())
+        });
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if managed_network.is_some()
+            && (policy.network != crate::tools::permission_policy::NetworkPolicy::Restricted
+                || !matches!(
+                    policy.sandbox,
+                    crate::tools::permission_policy::SandboxMode::ReadOnly
+                        | crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                ))
+        {
+            return Err("managed network policy requires restricted native sandbox");
+        }
         let changed = snapshots
             .get(&task_id)
             .is_none_or(|snapshot| snapshot.policy != policy);
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        let changed = changed
+            || snapshots
+                .get(&task_id)
+                .is_some_and(|snapshot| snapshot.managed_network != managed_network);
         if changed {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
                 snapshot.task_cancellation.store(true, Ordering::SeqCst);
@@ -298,6 +434,10 @@ impl TaskSession {
                 }
                 snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
                 snapshot.policy = policy;
+                #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+                {
+                    snapshot.managed_network = managed_network;
+                }
                 snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
                 snapshot.exec_command_grant = None;
             } else {
@@ -305,6 +445,12 @@ impl TaskSession {
                     task_id,
                     TaskPermissionSnapshot {
                         policy,
+                        #[cfg(all(
+                            test,
+                            target_os = "linux",
+                            feature = "explicit-proxy-host-fixture"
+                        ))]
+                        managed_network,
                         generation: 1,
                         task_cancellation: Arc::new(AtomicBool::new(false)),
                         exec_command_grant: None,
@@ -422,6 +568,46 @@ impl TaskSession {
         sandbox_bypass: bool,
         lifetime: Duration,
     ) -> Result<(), &'static str> {
+        self.authorize_exec_command_once_inner(
+            task_id,
+            turn_id,
+            request,
+            sandbox_bypass,
+            lifetime,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            None,
+        )
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn authorize_qualified_exec_command_once(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: crate::tools::process::HostProcessRequest,
+        lifetime: Duration,
+        generation: u64,
+    ) -> Result<(), &'static str> {
+        self.authorize_exec_command_once_inner(
+            task_id,
+            turn_id,
+            request,
+            false,
+            lifetime,
+            Some(generation),
+        )
+    }
+
+    fn authorize_exec_command_once_inner(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: crate::tools::process::HostProcessRequest,
+        sandbox_bypass: bool,
+        lifetime: Duration,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        qualified_generation: Option<u64>,
+    ) -> Result<(), &'static str> {
         if lifetime.is_zero() || lifetime > Duration::from_secs(60) {
             return Err("exec command grant lifetime is outside the supported range");
         }
@@ -459,6 +645,13 @@ impl TaskSession {
         {
             return Err("exec command authorization is unavailable for this task state");
         }
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if (snapshot.managed_network.is_some()
+            && (sandbox_bypass || qualified_generation != Some(snapshot.generation)))
+            || (snapshot.managed_network.is_none() && qualified_generation.is_some())
+        {
+            return Err("managed network authorization is stale, missing, or attempts a bypass");
+        }
         snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
             request,
@@ -474,6 +667,7 @@ impl TaskSession {
 
     /// Consume the exact shell request after validating its task, turn, workspace identity and
     /// workspace revision. The caller holds a workspace read lease across process lifetime.
+    #[cfg(test)]
     pub(crate) fn consume_exec_command_once(
         &self,
         task_id: Uuid,
@@ -482,6 +676,24 @@ impl TaskSession {
         workspace_identity: crate::tools::FileIdentity,
         workspace_revision: u64,
     ) -> Result<(u64, Arc<AtomicBool>, bool), &'static str> {
+        self.consume_exec_command_authorization(
+            task_id,
+            turn_id,
+            request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .map(|grant| (grant.generation, grant.cancellation, grant.sandbox_bypass))
+    }
+
+    fn consume_exec_command_authorization(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        workspace_identity: crate::tools::FileIdentity,
+        workspace_revision: u64,
+    ) -> Result<ConsumedExecAuthorization, &'static str> {
         let task = self
             .running_workspace_task(task_id, turn_id)
             .map_err(|_| "task turn is not available")?;
@@ -530,10 +742,20 @@ impl TaskSession {
             return Err("exec command authorization is stale, mismatched, or expired");
         }
         let sandbox_bypass = grant.sandbox_bypass;
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if snapshot.managed_network.is_some() && sandbox_bypass {
+            return Err("managed network policy cannot authorize a sandbox bypass");
+        }
         grant.consumed = true;
         let cancellation = Arc::clone(&snapshot.task_cancellation);
         snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
-        Ok((generation, cancellation, sandbox_bypass))
+        Ok(ConsumedExecAuthorization {
+            generation,
+            cancellation,
+            sandbox_bypass,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            managed_network: snapshot.managed_network.clone(),
+        })
     }
 
     /// Return the task cancellation token only for the current unconsumed exec command grant.
@@ -1137,6 +1359,15 @@ impl TaskSession {
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let requirements = request.requirements();
         let profile = crate::contracts::process_execution::direct_exec_profile(&requirements);
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        if requirements.network() == rejentt_sandbox::NetworkRequirement::RestrictedEgress
+            && self.task_qualified_managed_network_active(task_id)
+        {
+            return Ok(crate::ProcessResult::empty_for_profile(
+                crate::ProcessOutcome::Denied,
+                profile,
+            ));
+        }
         let denied =
             || crate::ProcessResult::empty_for_profile(crate::ProcessOutcome::Denied, profile);
         let task = self.running_workspace_task(task_id, turn_id)?;
@@ -1412,7 +1643,13 @@ impl TaskSession {
             Err(_) => return Ok(denied()),
         };
         let resolved_request = request.resolve_working_directory(root.path());
-        let (generation, cancellation, sandbox_bypass) = match self.consume_exec_command_once(
+        let ConsumedExecAuthorization {
+            generation,
+            cancellation,
+            sandbox_bypass,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            managed_network,
+        } = match self.consume_exec_command_authorization(
             task_id,
             turn_id,
             request,
@@ -1451,7 +1688,7 @@ impl TaskSession {
                 return Ok(denied());
             }
         };
-        let process_session = Some(crate::tools::process::ProcessSessionLaunch {
+        let process_session = crate::tools::process::ProcessSessionLaunch {
             registry: &self.process_sessions,
             owner: crate::tools::process::ProcessSessionOwner {
                 task_id,
@@ -1464,31 +1701,34 @@ impl TaskSession {
             finalizer: None,
             sandbox_evidence: None,
             guard: Some(Box::new(lease)),
-        });
-        let mut result =
-            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
-                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-                crate::tools::process::run_external_sandbox_exec_command_with_session(
-                    &resolved_request,
-                    policy.resources,
-                    Arc::clone(&cancellation),
-                    spawn_gate,
-                    observer,
-                    process_session,
-                )
-            } else if sandbox_bypass {
-                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-                crate::tools::process::run_host_process_with_session(
-                    &resolved_request,
-                    policy.resources,
-                    Arc::clone(&cancellation),
-                    spawn_gate,
-                    observer,
-                    process_session,
-                )
-            } else {
-                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-                crate::tools::process::run_sandboxed_exec_command_with_session(
+        };
+        let mut result = if policy.sandbox
+            == crate::tools::permission_policy::SandboxMode::ExternalSandbox
+        {
+            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+            crate::tools::process::run_external_sandbox_exec_command_with_session(
+                &resolved_request,
+                policy.resources,
+                Arc::clone(&cancellation),
+                spawn_gate,
+                observer,
+                Some(process_session),
+            )
+        } else if sandbox_bypass {
+            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+            crate::tools::process::run_host_process_with_session(
+                &resolved_request,
+                policy.resources,
+                Arc::clone(&cancellation),
+                spawn_gate,
+                observer,
+                Some(process_session),
+            )
+        } else {
+            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if let Some(managed) = managed_network {
+                crate::tools::process::run_qualified_managed_exec_command_with_session(
                     &resolved_request,
                     root,
                     policy,
@@ -1496,8 +1736,30 @@ impl TaskSession {
                     spawn_gate,
                     observer,
                     process_session,
+                    (*managed).clone(),
                 )
-            };
+            } else {
+                crate::tools::process::run_sandboxed_exec_command_with_session(
+                    &resolved_request,
+                    root,
+                    policy,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                    Some(process_session),
+                )
+            }
+            #[cfg(not(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture")))]
+            crate::tools::process::run_sandboxed_exec_command_with_session(
+                &resolved_request,
+                root,
+                policy,
+                Arc::clone(&cancellation),
+                spawn_gate,
+                observer,
+                Some(process_session),
+            )
+        };
         drop(revision_lease);
 
         if result.outcome != crate::ProcessOutcome::Running
@@ -1970,6 +2232,10 @@ fn exec_command_spawn_gate<T: 'static>(
             return Err(SpawnGateError::Denied);
         };
         let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            if snapshot.managed_network.is_some() && sandbox_bypass {
+                return false;
+            }
             snapshot.generation == generation
                 && snapshot.policy.sandbox
                     != crate::tools::permission_policy::SandboxMode::DangerFullAccess

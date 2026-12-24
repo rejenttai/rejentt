@@ -73,6 +73,14 @@ fn execute_with_extensions(
     permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
 ) -> Result<ActionExecution, GoalTurnError> {
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    if matches!(action, super::WorkspaceAction::Extension { .. })
+        && session.task_qualified_managed_network_active(task_id)
+    {
+        return Err(GoalTurnError::PermissionUnavailable {
+            action: "registered extension",
+        });
+    }
     if let (super::WorkspaceAction::Extension { name, arguments }, Some(extensions)) =
         (action, extensions)
     {

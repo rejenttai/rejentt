@@ -27,6 +27,10 @@ pub(crate) use self::host::{
 pub(crate) use self::host::{
     run_observed_with_session as run_host_process_with_session, ProcessSessionLaunch,
 };
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use self::host::{
+    run_qualified_managed_exec_command_with_session, ManagedPolicySnapshot,
+};
 #[allow(unused_imports)]
 pub use self::outcome::{ProcessOutcome, ProcessResource};
 pub(crate) use self::policy::{validate_test_filter, ProcessPolicyFacts, MAX_TEST_FILTER_BYTES};
