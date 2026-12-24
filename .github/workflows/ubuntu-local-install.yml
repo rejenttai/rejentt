@@ -2,6 +2,11 @@ name: Ubuntu local install rehearsal
 
 on:
   workflow_dispatch:
+    inputs:
+      compare_stock_renderer:
+        description: 'Measure pinned stock and candidate release renderers on the same runner'
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
@@ -34,7 +39,7 @@ concurrency:
 jobs:
   rehearse-local-install:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -63,16 +68,16 @@ jobs:
           REJENTT_SMOKE_INSTALL_LOCAL_PREFIX: '1'
         run: GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-bundle"
       - name: Check out the pinned stock OpenTUI baseline
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: f8ee92f4712dc998aa552d45d8412830010099de
           path: opentui-stock-baseline
           persist-credentials: false
       - name: Compare stock and no-video release builds on the same runner
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
         env:
-          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha }}
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
           STOCK_SOURCE: f8ee92f4712dc998aa552d45d8412830010099de
         run: |
           set -euo pipefail
@@ -82,7 +87,7 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/opentui-stock-target" bash opentui-stock-baseline/scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-stock-bundle" release
           python3 -u scripts/benchmark-opentui-bundle.py \
             "$RUNNER_TEMP/opentui-stock-bundle" "$RUNNER_TEMP/opentui-bundle" \
-            --stock-sha "$STOCK_SOURCE" --candidate-sha "$REHEARSAL_SOURCE"
+            --stock-sha "$STOCK_SOURCE" --candidate-sha "$REHEARSAL_SOURCE" --samples 50 --memory
           inventory() {
             cargo tree --locked --offline --manifest-path "$1/examples/opentui-shell/Cargo.toml" \
               --target x86_64-unknown-linux-gnu --no-default-features --features runtime-host \
