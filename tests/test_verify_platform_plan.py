@@ -18,7 +18,7 @@ PLATFORMS = [
 class WorkflowPauseTests(unittest.TestCase):
     # Exercise the actual planner shell step, rather than a second policy
     # implementation. No checkout, network, or GitHub credentials needed.
-    def select(self, event, full="false", paused="true"):
+    def select(self, event, full="false", paused="true", measure="false"):
         source = WORKFLOW.read_text(encoding="utf-8")
         step = source.split("      - name: Select platform verification scope\n", 1)[1]
         shell = dedent(step.split("        run: |\n", 1)[1].split("  verify-platforms:\n", 1)[0])
@@ -29,14 +29,17 @@ class WorkflowPauseTests(unittest.TestCase):
                 "GITHUB_EVENT_NAME": event,
                 "MACOS_CI_PAUSED": paused,
                 "FULL_PLATFORMS": full,
+                "MEASURE_PERFORMANCE": measure,
                 "GITHUB_OUTPUT": str(out),
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
-            if result.returncode:
-                return result.returncode, {}, ""
-            values = dict(line.split("=", 1) for line in out.read_text().splitlines())
-            return result.returncode, values, summary.read_text()
+            values = (
+                dict(line.split("=", 1) for line in out.read_text().splitlines())
+                if out.exists()
+                else {}
+            )
+            return result.returncode, values, summary.read_text() if summary.exists() else ""
 
     def test_normal_events_require_linux_and_windows_without_macos(self):
         for event in ("pull_request", "push", "workflow_dispatch"):
@@ -57,6 +60,19 @@ class WorkflowPauseTests(unittest.TestCase):
         self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
         _, values, _ = self.select("pull_request", full="true")
         self.assertEqual(values["scope"], "macos-paused")
+
+    def test_performance_measurement_requires_full_platforms(self):
+        code, values, summary = self.select("workflow_dispatch", measure="true")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(values)
+        self.assertFalse(summary)
+        code, values, summary = self.select(
+            "workflow_dispatch", full="true", measure="true"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(values["scope"], "full")
+        self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
+        self.assertIn("explicit manual qualification", summary)
 
     def test_restore_and_invalid_policy(self):
         for event in ("pull_request", "push", "workflow_dispatch"):
