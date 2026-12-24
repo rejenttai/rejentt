@@ -720,6 +720,10 @@ jobs:
           $target = Join-Path $env:RUNNER_TEMP 'codex-native-target'
           git init $reference
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Keep this private checkout's source bytes identical to the pinned
+          # blobs, independently of the Windows runner's global Git config.
+          git -C $reference config --local core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $reference fetch --no-tags --depth=1 https://github.com/openai/codex.git $env:CODEX_REFERENCE_COMMIT
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $reference checkout --detach FETCH_HEAD
@@ -976,7 +980,21 @@ jobs:
           if ((git -C $reference rev-parse HEAD).Trim() -ne $env:CODEX_REFERENCE_COMMIT -or (git -C $reference status --porcelain --untracked-files=all)) {
             throw 'Pinned Core reference checkout is not the exact clean source.'
           }
-          $patch = Join-Path $env:GITHUB_WORKSPACE 'tests/fixtures/codex_reference/windows-managed-proxy.patch'
+          $patchRelative = 'tests/fixtures/codex_reference/windows-managed-proxy.patch'
+          $patch = Join-Path $env:GITHUB_WORKSPACE $patchRelative
+          $patchBlob = (git -C $env:GITHUB_WORKSPACE rev-parse "HEAD:$patchRelative").Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualPatchBlob = (git hash-object --no-filters $patch).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualPatchBlob -cne $patchBlob) {
+            throw 'Reference overlay working-tree bytes differ from the exact Product blob.'
+          }
+          $sourceRelative = 'codex-rs/core/tests/windows_sandbox.rs'
+          $sourceBlob = (git -C $reference rev-parse "HEAD:$sourceRelative").Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualSourceBlob = (git -C $reference hash-object --no-filters (Join-Path $reference $sourceRelative)).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualSourceBlob -cne $sourceBlob) {
+            throw 'Reference overlay target working-tree bytes differ from the pinned source blob.'
+          }
           git -C $reference apply --check $patch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $reference apply $patch
