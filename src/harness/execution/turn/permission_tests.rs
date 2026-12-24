@@ -807,7 +807,7 @@ fn impact_checked_correction_cannot_skip_the_permission_gate() {
 fn session_background_uses_fresh_exact_current_turn_authorization() {
     let (mut session, workspace, task_id, turn_id) = running_turn();
     session.close_processes_on_retained_turn_end();
-    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::UnlessTrusted);
     assert!(session
         .prepare_retained_background_access(policy, true)
         .unwrap()
@@ -1193,4 +1193,134 @@ fn two_background_processes_settle_independently_without_releasing_other_mutatio
         std::fs::read_to_string(workspace.path().join("independent.txt")).unwrap(),
         "verified write"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn matched_background_baseline_authorizes_on_request_and_never_without_extra_prompt() {
+    for approval_mode in [ApprovalPolicy::OnRequest, ApprovalPolicy::Never] {
+        let (mut session, workspace, task_id, turn_id) = running_turn();
+        session.close_processes_on_retained_turn_end();
+        let policy = TaskExecutionPolicy::danger_full_access(approval_mode);
+        session
+            .prepare_retained_background_access(policy, true)
+            .unwrap();
+        session.set_task_execution_policy(task_id, policy).unwrap();
+        let request = crate::tools::process::HostProcessRequest::new(
+            "cat".into(),
+            Vec::new(),
+            workspace.path().display().to_string(),
+        )
+        .unwrap()
+        .with_yield_time_ms(250);
+        let mut id = None;
+        let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+            if observations.is_empty() {
+                WorkspaceAction::ExecCommand {
+                    request: request.clone(),
+                }
+            } else {
+                let WorkspaceObservation::ProcessFinished { result } = &observations[0] else {
+                    panic!("expected yielded process");
+                };
+                assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+                id = result.session_id;
+                WorkspaceAction::Complete {
+                    result: "ordinary cat background".into(),
+                }
+            }
+        };
+        let mut unexpected_prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| -> Result<bool, ()> {
+            panic!("ordinary matching baseline must not require extra approval");
+        };
+        let mut gate = ActionPermissionGate::with_execution_policy(
+            policy,
+            false,
+            Some(&mut unexpected_prompt),
+        );
+        let result = run_goal_turn_with_budget_and_permission_gate(
+            &mut session,
+            task_id,
+            turn_id,
+            "start ordinary background",
+            3,
+            &mut decide,
+            &mut gate,
+        )
+        .unwrap();
+        assert_eq!(
+            result.stop_reason(),
+            GoalTurnStopReason::Completed,
+            "{approval_mode:?}"
+        );
+        let id = id.unwrap();
+        session
+            .get_task_mut(task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        assert!(session
+            .prepare_retained_background_access(policy, true)
+            .unwrap()
+            .is_empty());
+        let next = session.create_task("new interaction").id();
+        let task = session.get_task_mut(next).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let next_turn = task.create_turn().unwrap();
+        task.transition_turn(next_turn, TurnState::Running).unwrap();
+        session.set_task_execution_policy(next, policy).unwrap();
+        assert_eq!(
+            session
+                .write_stdin(next, next_turn, id, "must-not-write\n", 250, None)
+                .unwrap()
+                .outcome,
+            crate::ProcessOutcome::Denied
+        );
+        let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+            if observations.is_empty() {
+                WorkspaceAction::WriteStdin {
+                    session_id: id,
+                    chars: "baseline-fresh\n".into(),
+                    yield_time_ms: 250,
+                    max_output_tokens: None,
+                }
+            } else {
+                WorkspaceAction::Complete {
+                    result: "ordinary input authorized".into(),
+                }
+            }
+        };
+        let mut gate = ActionPermissionGate::with_execution_policy(
+            policy,
+            false,
+            Some(&mut unexpected_prompt),
+        );
+        let result = run_goal_turn_with_budget_and_permission_gate(
+            &mut session,
+            next,
+            next_turn,
+            "current baseline interaction",
+            3,
+            &mut decide,
+            &mut gate,
+        )
+        .unwrap();
+        assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+        let WorkspaceObservation::ProcessFinished { result: observed } = &result.observations()[0]
+        else {
+            panic!("expected real input observation");
+        };
+        assert_eq!(observed.outcome, crate::ProcessOutcome::Running);
+        assert_eq!(observed.stdout, "baseline-fresh\n");
+        assert_eq!(observed.stdin_write_queued, Some(true));
+        session
+            .get_task_mut(next)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        let settled = session.close_retained_background(Some(id)).unwrap();
+        assert_eq!(settled.len(), 1);
+        assert!(settled[0].cleanup_confirmed);
+        assert!(!session.retained_process_cleanup_pending());
+    }
 }

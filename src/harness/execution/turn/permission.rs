@@ -280,11 +280,39 @@ impl<'a> ActionPermissionGate<'a> {
             if !session.background_interaction_available(task_id, turn_id, *session_id) {
                 return Err(GoalTurnError::PermissionUnavailable { action: operation });
             }
-            // A new turn has no original stdin grant. Nonempty input goes
-            // through the current host permission gate; empty polls only
-            // collect already-authorized process output under the same policy.
+            // The original native profile, workspace, generation and current
+            // policy have matched above, with no additional grant or bypass.
+            // Reference stdin review treats that retained baseline as
+            // UseDefault, not a new sandbox escalation. Apply the selected
+            // ordinary host decision: Untrusted still asks, while OnRequest,
+            // Never and granular baseline authorization need no extra prompt.
+            // Empty input only collects already-authorized process output.
             if !chars.is_empty() {
-                self.authorize_decision(task_id, turn_id, action)?;
+                match decide_exec_command_with_execution_policy(self.policy, false) {
+                    PermissionDecision::Allow => {}
+                    PermissionDecision::Deny => {
+                        return Err(GoalTurnError::PermissionDenied { action: operation })
+                    }
+                    PermissionDecision::Ask => {
+                        if chars.contains('\0') {
+                            return Err(GoalTurnError::PermissionUnavailable { action: operation });
+                        }
+                        let prompt = self.prompt.as_deref_mut().ok_or(
+                            GoalTurnError::PermissionPromptUnavailable { action: operation },
+                        )?;
+                        match prompt(task_id, turn_id, action) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(GoalTurnError::PermissionDenied { action: operation })
+                            }
+                            Err(()) => {
+                                return Err(GoalTurnError::PermissionPromptFailed {
+                                    action: operation,
+                                })
+                            }
+                        }
+                    }
+                }
             }
             session
                 .authorize_background_interaction_once(
