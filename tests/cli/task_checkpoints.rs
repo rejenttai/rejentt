@@ -454,29 +454,23 @@ fn task_resume_after_interrupted_file_creation_retries_from_the_original_checkpo
         .windows(FILE_CONTENTS.len())
         .any(|window| window == FILE_CONTENTS.as_bytes()));
 
-    let mut child = KillOnDrop(
-        command(
-            Some(temporary.path()),
-            &[
-                "task",
-                "--resume",
-                checkpoint_arg,
-                "--max-actions",
-                "6",
-                "--workspace",
-                workspace_arg,
-                "--checkpoint-out",
-                next_checkpoint_arg,
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start interrupted checkpoint resume"),
-    );
-    let mut stdin = child.0.stdin.take().expect("piped stdin");
-    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.0);
+    let mut child = KillOnDrop::spawn(command(
+        Some(temporary.path()),
+        &[
+            "task",
+            "--resume",
+            checkpoint_arg,
+            "--max-actions",
+            "6",
+            "--workspace",
+            workspace_arg,
+            "--checkpoint-out",
+            next_checkpoint_arg,
+        ],
+    ))
+    .expect("start interrupted checkpoint resume");
+    let mut stdin = child.child.stdin.take().expect("piped stdin");
+    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.child);
 
     let mut output = Vec::new();
     let mut error = Vec::new();
@@ -499,11 +493,11 @@ fn task_resume_after_interrupted_file_creation_retries_from_the_original_checkpo
     assert!(!next_checkpoint.exists());
 
     child
-        .0
+        .child
         .kill()
         .expect("stop resumed process at the next action prompt");
     drop(stdin);
-    let interrupted_status = child.0.wait().expect("reap interrupted process");
+    let interrupted_status = child.child.wait().expect("reap interrupted process");
     assert!(!interrupted_status.success());
     for message in receiver {
         match message {
@@ -593,29 +587,23 @@ fn task_resume_after_interrupted_directory_creation_retries_from_the_original_ch
     assert!(!directory.exists());
     let checkpoint_bytes = fs::read(&checkpoint).unwrap();
 
-    let mut child = KillOnDrop(
-        command(
-            Some(temporary.path()),
-            &[
-                "task",
-                "--resume",
-                checkpoint_arg,
-                "--max-actions",
-                "6",
-                "--workspace",
-                workspace_arg,
-                "--checkpoint-out",
-                next_checkpoint_arg,
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start interrupted checkpoint resume"),
-    );
-    let mut stdin = child.0.stdin.take().expect("piped stdin");
-    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.0);
+    let mut child = KillOnDrop::spawn(command(
+        Some(temporary.path()),
+        &[
+            "task",
+            "--resume",
+            checkpoint_arg,
+            "--max-actions",
+            "6",
+            "--workspace",
+            workspace_arg,
+            "--checkpoint-out",
+            next_checkpoint_arg,
+        ],
+    ))
+    .expect("start interrupted checkpoint resume");
+    let mut stdin = child.child.stdin.take().expect("piped stdin");
+    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.child);
 
     let mut output = Vec::new();
     let mut error = Vec::new();
@@ -633,11 +621,11 @@ fn task_resume_after_interrupted_directory_creation_retries_from_the_original_ch
     assert!(!next_checkpoint.exists());
 
     child
-        .0
+        .child
         .kill()
         .expect("stop resumed process at the next action prompt");
     drop(stdin);
-    let interrupted_status = child.0.wait().expect("reap interrupted process");
+    let interrupted_status = child.child.wait().expect("reap interrupted process");
     assert!(!interrupted_status.success());
     for message in receiver {
         match message {
@@ -734,29 +722,23 @@ fn task_resume_after_interrupted_text_replacement_retries_from_the_original_chec
         .windows(MATCH_TEXT.len())
         .any(|window| window == MATCH_TEXT.as_bytes()));
 
-    let mut child = KillOnDrop(
-        command(
-            Some(temporary.path()),
-            &[
-                "task",
-                "--resume",
-                checkpoint_arg,
-                "--max-actions",
-                "6",
-                "--workspace",
-                workspace_arg,
-                "--checkpoint-out",
-                next_checkpoint_arg,
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start interrupted checkpoint resume"),
-    );
-    let mut stdin = child.0.stdin.take().expect("piped stdin");
-    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.0);
+    let mut child = KillOnDrop::spawn(command(
+        Some(temporary.path()),
+        &[
+            "task",
+            "--resume",
+            checkpoint_arg,
+            "--max-actions",
+            "6",
+            "--workspace",
+            workspace_arg,
+            "--checkpoint-out",
+            next_checkpoint_arg,
+        ],
+    ))
+    .expect("start interrupted checkpoint resume");
+    let mut stdin = child.child.stdin.take().expect("piped stdin");
+    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.child);
 
     let mut output = Vec::new();
     let mut error = Vec::new();
@@ -782,10 +764,10 @@ fn task_resume_after_interrupted_text_replacement_retries_from_the_original_chec
     assert!(!next_checkpoint.exists());
 
     child
-        .0
+        .child
         .kill()
         .expect("stop resumed process at the next action prompt");
-    let interrupted_status = child.0.wait().expect("reap interrupted process");
+    let interrupted_status = child.child.wait().expect("reap interrupted process");
     drop(stdin);
     assert!(!interrupted_status.success());
     for message in receiver {

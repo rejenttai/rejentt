@@ -138,12 +138,36 @@ fn run_with_input_before_deadline(cwd: &Path, args: &[&str], input: &[u8]) -> Ou
     }
 }
 
-struct KillOnDrop(Child);
+struct KillOnDrop {
+    child: Child,
+    // Interactive children use the private config and HOME throughout
+    // durable process admission and settlement, not just at spawn.
+    _config_root: TempDir,
+}
+
+impl KillOnDrop {
+    fn spawn(test_command: TestCommand) -> std::io::Result<Self> {
+        let TestCommand {
+            mut command,
+            _config_root,
+        } = test_command;
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Self {
+            child,
+            _config_root,
+        })
+    }
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The owned config root is dropped only after the child is reaped.
     }
 }
 
@@ -171,7 +195,11 @@ fn read_task_cli_until_prompt(
     {
         let message = receiver
             .recv_timeout(Duration::from_secs(10))
-            .expect("receive CLI output before the next action prompt");
+            .unwrap_or_else(|cause| {
+                panic!("receive CLI output before the next action prompt: {cause}; stdout: {:?}; stderr: {:?}",
+                    String::from_utf8_lossy(&stdout[stdout.len().saturating_sub(4096)..]),
+                    String::from_utf8_lossy(&stderr[stderr.len().saturating_sub(4096)..]))
+            });
         match message {
             TaskCliOutput::Stdout(bytes) => stdout.extend(bytes),
             TaskCliOutput::Stderr(bytes) => stderr.extend(bytes),
@@ -193,7 +221,13 @@ fn read_task_cli_until_stdout_contains(
     while !String::from_utf8_lossy(stdout).contains(expected) {
         let message = receiver
             .recv_timeout(Duration::from_secs(10))
-            .expect("receive expected CLI output");
+            .unwrap_or_else(|cause| {
+                panic!(
+                    "receive expected CLI output: {cause}; stdout: {:?}; stderr: {:?}",
+                    String::from_utf8_lossy(&stdout[stdout.len().saturating_sub(4096)..]),
+                    String::from_utf8_lossy(&stderr[stderr.len().saturating_sub(4096)..])
+                )
+            });
         match message {
             TaskCliOutput::Stdout(bytes) => stdout.extend(bytes),
             TaskCliOutput::Stderr(bytes) => stderr.extend(bytes),
