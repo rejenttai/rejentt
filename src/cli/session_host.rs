@@ -1257,6 +1257,7 @@ fn run_chat_session_message_events_internal<'approval>(
             chat,
             route,
             plan_mode,
+            report_process_settlement: stream_answers,
             cancelled: &|| cancellation.requested(),
             report: &context_report,
             on_admission: &|admitted, source| {

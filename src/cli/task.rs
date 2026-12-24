@@ -146,6 +146,7 @@ pub(super) struct RetainedChat<'a> {
     pub(super) chat: &'a mut super::ChatSession,
     pub(super) route: &'a crate::frontend::session_model::SessionModelRoute,
     pub(super) plan_mode: bool,
+    pub(super) report_process_settlement: bool,
     pub(super) cancelled: &'a dyn Fn() -> bool,
     pub(super) report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
     pub(super) on_admission: &'a OnChatAdmission<'a>,
@@ -154,6 +155,7 @@ pub(super) struct RetainedChat<'a> {
 struct PendingChatContext<'a> {
     context: super::chat_context::ChatContext,
     model_goal: String,
+    report_process_settlement: bool,
     path: std::path::PathBuf,
     cancelled: &'a dyn Fn() -> bool,
     report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,

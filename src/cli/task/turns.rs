@@ -106,6 +106,9 @@ pub(super) fn run_task_turns(
         task_cancellation,
         initial_selection: mut last_reported_selection,
     } = sources;
+    let report_process_settlement = pending_chat_context
+        .as_ref()
+        .is_some_and(|context| context.report_process_settlement);
     let mut line = Vec::new();
     let mut observation_number = 0;
     let mut decisions = 0;
@@ -735,6 +738,30 @@ pub(super) fn run_task_turns(
             last_stream_positions = positions;
         }
 
+        // Retained native clients opt into typed cleanup evidence, independent
+        // of provisional assistant streaming or raw tool output. Deliver only
+        // after the authoritative result exists, before its terminal outcome.
+        if report_process_settlement && !usage_stream_damaged {
+            for result in result.settled_process_results() {
+                let event = StreamEvent::TaskProcessSettled {
+                    task_id: task_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    run_id: result.run_id.to_string(),
+                    profile: result.profile,
+                    outcome: result.outcome,
+                    cleanup_confirmed: result.cleanup_confirmed,
+                    recovery_hold: result.recovery_hold,
+                    retained_output_bytes: result.output_bytes,
+                    truncated: result.truncated,
+                };
+                if let Err(cause) = write_stream_event(writers, &mut stream_event_sequence, event) {
+                    usage_stream_damaged = true;
+                    usage_delivery_error.get_or_insert(cause);
+                    break;
+                }
+            }
+        }
+
         if task_history_events && output_error.is_none() && !usage_stream_damaged {
             if let Err(cause) = write_live_history(
                 session,
@@ -1173,6 +1200,172 @@ mod text_stream_tests {
 
     #[path = "provider_loopback_tests.rs"]
     mod provider_loopback_tests;
+
+    #[cfg(unix)]
+    #[test]
+    fn real_retained_process_settlement_is_opt_in_metadata_before_outcome() {
+        struct YieldingDecision(crate::tools::process::HostProcessRequest);
+        impl BoundedDecisionSource for YieldingDecision {
+            fn choose_action(
+                &mut self,
+                _goal: &str,
+                observations: &[WorkspaceObservation],
+            ) -> WorkspaceAction {
+                if observations.is_empty() {
+                    WorkspaceAction::ExecCommand {
+                        request: self.0.clone(),
+                    }
+                } else {
+                    assert!(
+                        matches!(&observations[0], WorkspaceObservation::ProcessFinished { result } if result.outcome == crate::ProcessOutcome::Running)
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(850));
+                    WorkspaceAction::Complete {
+                        result: "completed".into(),
+                    }
+                }
+            }
+        }
+        impl ProviderDecisionSource for YieldingDecision {}
+
+        for opt_in in [false, true] {
+            let workspace = crate::test_support::TempDir::with_prefix("rejentt-settlement-stream-");
+            let state =
+                crate::test_support::TempDir::with_prefix("rejentt-settlement-stream-state-");
+            let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+            session.close_processes_on_retained_turn_end();
+            let task = session.create_task("process settlement fixture");
+            let task_id = task.id();
+            task.transition(TaskState::Running).unwrap();
+            let turn_id = task.create_turn().unwrap();
+            task.transition_turn(turn_id, TurnState::Running).unwrap();
+            use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+            let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+            session.set_task_execution_policy(task_id, policy).unwrap();
+            let request = crate::tools::process::HostProcessRequest::new_shell(
+                "printf first; sleep 0.6; printf 'private-fixture-tail'".into(),
+                None,
+                Some("/bin/sh".into()),
+                Some(false),
+            )
+            .unwrap()
+            .with_yield_time_ms(250);
+            let source = ModelDecisionSource::from_source_for_test(
+                AdapterId::new("retained-settlement-stream-test"),
+                YieldingDecision(request),
+            );
+            let mut model_source = None;
+            let mut task_source = Some(TaskDecisionSource::Single {
+                source,
+                selection: None,
+            });
+            let route = crate::frontend::session_model::SessionModelRoute {
+                provider: "ollama".into(),
+                model: "fixture-model".into(),
+                connection_binding: None,
+            };
+            let goal = "process settlement fixture";
+            let context = crate::cli::chat_context::prepare(&session, &route, goal).unwrap();
+            let report = RefCell::new(None);
+            let pending = super::super::PendingChatContext {
+                context,
+                model_goal: goal.into(),
+                report_process_settlement: opt_in,
+                path: state.path().join("summary"),
+                cancelled: &|| false,
+                report: &report,
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut input = io::empty();
+            let mut writers = TaskOutput::new(&mut stdout, &mut stderr, true);
+            let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None);
+            let run = run_task_turns(
+                &mut session,
+                BufReader::new(&mut input),
+                &mut writers,
+                &mut gate,
+                TaskTurnOptions {
+                    task_id,
+                    goal,
+                    pending_chat_context: Some(pending),
+                    max_actions: 3,
+                    verified: false,
+                    verify_files: &[],
+                    checkpoint_out: None,
+                    activity_jsonl: false,
+                    stream_events_jsonl: true,
+                    stream_text_jsonl: false,
+                    task_start_event: true,
+                    task_outcome_events: true,
+                    task_history_events: true,
+                    history_start: None,
+                    model_usage_jsonl: false,
+                    usage_route: None,
+                    frontend_progress: true,
+                    frontend_answers: false,
+                },
+                TaskTurnSources {
+                    turn_id,
+                    model_source: &mut model_source,
+                    task_decision_source: &mut task_source,
+                    task_cancellation: None,
+                    initial_selection: None,
+                },
+            )
+            .unwrap();
+            let settled = run.turn_results[0]
+                .settled_process_results()
+                .next()
+                .unwrap();
+            assert_eq!(settled.outcome, crate::ProcessOutcome::Exited(0));
+            assert!(settled.cleanup_confirmed);
+            assert_eq!(settled.stdout, "private-fixture-tail");
+            let events: Vec<StreamEnvelope> = std::str::from_utf8(&stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let outcome_position = events
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event.event,
+                        StreamEvent::TaskOutcome {
+                            outcome: crate::streaming::TaskInvocationOutcome::Succeeded,
+                            ..
+                        }
+                    )
+                })
+                .unwrap();
+            let matching: Vec<_> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| matches!(event.event, StreamEvent::TaskProcessSettled { .. }))
+                .collect();
+            assert_eq!(matching.len(), usize::from(opt_in));
+            if opt_in {
+                let (position, event) = matching[0];
+                assert!(position < outcome_position);
+                assert_eq!(
+                    event.event,
+                    StreamEvent::TaskProcessSettled {
+                        task_id: task_id.to_string(),
+                        turn_id: turn_id.to_string(),
+                        run_id: settled.run_id.to_string(),
+                        profile: settled.profile,
+                        outcome: settled.outcome,
+                        cleanup_confirmed: true,
+                        recovery_hold: false,
+                        retained_output_bytes: settled.output_bytes,
+                        truncated: settled.truncated,
+                    }
+                );
+            }
+            assert!(!String::from_utf8_lossy(&stdout).contains("private-fixture-tail"));
+            assert!(String::from_utf8_lossy(&stderr).contains("private-fixture-tail"));
+        }
+    }
 
     #[derive(Default)]
     struct TextDecisionCalls {

@@ -526,13 +526,14 @@ fn settle_retained_turn(
     turn_id: Uuid,
     observations: &mut Vec<WorkspaceObservation>,
     activity: &mut Vec<CorrelatedTurnActivity>,
-) -> Result<bool, GoalTurnError> {
+) -> Result<(bool, usize), GoalTurnError> {
     let results = session
         .settle_retained_turn_processes(task_id, turn_id)
         .map_err(|message| GoalTurnError::UnsupportedAction {
             action: message.to_owned(),
         })?;
     let all_succeeded = results.iter().all(crate::ProcessResult::succeeded);
+    let count = results.len();
     for result in results {
         let observation = WorkspaceObservation::ProcessFinished { result };
         activity.extend(
@@ -542,7 +543,7 @@ fn settle_retained_turn(
         );
         observations.push(observation);
     }
-    Ok(all_succeeded)
+    Ok((all_succeeded, count))
 }
 
 pub(super) fn cancel_turn_with_correlated_activity(
@@ -553,7 +554,8 @@ pub(super) fn cancel_turn_with_correlated_activity(
     mut activity: Vec<CorrelatedTurnActivity>,
     actions_taken: usize,
 ) -> Result<GoalTurnResult, GoalTurnError> {
-    settle_retained_turn(session, task_id, turn_id, &mut observations, &mut activity)?;
+    let (_, settled_process_observations) =
+        settle_retained_turn(session, task_id, turn_id, &mut observations, &mut activity)?;
     activity.push(TurnActivitySummary::Cancelled.into());
     session
         .cancel_turn_with_correlated_activity(task_id, turn_id, &activity)
@@ -572,6 +574,7 @@ pub(super) fn cancel_turn_with_correlated_activity(
         turn_id,
         read_result,
         observations,
+        settled_process_observations,
         actions_taken,
         stop_reason: GoalTurnStopReason::Cancelled,
         outcome: None,
@@ -585,7 +588,7 @@ pub(super) fn finish_turn(
     mut observations: Vec<WorkspaceObservation>,
     mut completion: TurnCompletionData,
 ) -> Result<GoalTurnResult, GoalTurnError> {
-    let all_succeeded = settle_retained_turn(
+    let (all_succeeded, settled_process_observations) = settle_retained_turn(
         session,
         task_id,
         turn_id,
@@ -628,6 +631,7 @@ pub(super) fn finish_turn(
         turn_id,
         read_result,
         observations,
+        settled_process_observations,
         actions_taken: completion.actions_taken,
         stop_reason: completion.stop_reason,
         outcome: Some(completion.outcome),

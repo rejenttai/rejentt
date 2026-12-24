@@ -466,6 +466,8 @@ pub struct GoalTurnResult {
     pub(crate) turn_id: Uuid,
     pub(crate) read_result: String,
     pub(crate) observations: Vec<WorkspaceObservation>,
+    /// Number of trailing process observations collected at retained turn close.
+    pub(crate) settled_process_observations: usize,
     pub(crate) actions_taken: usize,
     pub(crate) stop_reason: GoalTurnStopReason,
     pub(crate) outcome: Option<TurnOutcome>,
@@ -492,6 +494,19 @@ impl GoalTurnResult {
     /// Returns the ordered results of successful and failed workspace actions.
     pub fn observations(&self) -> &[WorkspaceObservation] {
         &self.observations
+    }
+
+    /// Process results verified or held for recovery at the retained terminal
+    /// boundary, not model-selected actions. No raw output is projected into
+    /// metadata consumers automatically.
+    pub(crate) fn settled_process_results(&self) -> impl Iterator<Item = &crate::ProcessResult> {
+        self.observations
+            .iter()
+            .skip(self.observations.len() - self.settled_process_observations)
+            .filter_map(|observation| match observation {
+                WorkspaceObservation::ProcessFinished { result } => Some(result),
+                _ => None,
+            })
     }
 
     /// Returns the number of decisions made, including explicit completion.

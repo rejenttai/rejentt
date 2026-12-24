@@ -274,6 +274,7 @@ where
             chat,
             route,
             plan_mode,
+            report_process_settlement,
             cancelled,
             report,
             on_admission,
@@ -301,6 +302,7 @@ where
         pending_chat_context = Some(super::PendingChatContext {
             context,
             model_goal,
+            report_process_settlement,
             path: chat.compaction_path(),
             cancelled,
             report,

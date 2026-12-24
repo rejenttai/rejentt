@@ -5,11 +5,11 @@
 //! depend on the Tools implementation module.
 
 use rejentt_sandbox::{CgroupMemoryEventEvidence, SandboxIsolationEvidence};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Lifecycle state of one fixed-profile process attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessOutcome {
     /// The process remains active and can be polled or written to by session ID.
@@ -34,7 +34,7 @@ pub enum ProcessOutcome {
 }
 
 /// The kernel-enforced resource whose limit prevented normal completion.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessResource {
     Cpu,
@@ -44,7 +44,7 @@ pub enum ProcessResource {
 }
 
 /// Host-owned process profile represented by one result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessExecutionProfile {
     /// The legacy fixed offline Cargo test profile.
