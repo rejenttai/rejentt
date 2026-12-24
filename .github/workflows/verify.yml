@@ -270,6 +270,8 @@ jobs:
           shared_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths={r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="rejentt" and "lib" in r.get("target",{}).get("kind",[]) and r.get("profile",{}).get("test") and r.get("executable")}; assert len(paths)==1, paths; print(paths.pop())' "$RUNNER_TEMP/shared-managed-route.jsonl")
           cp "$shared_binary" "$fixture_dir/shared-fixture"
           sha256sum "$fixture_dir/shared-fixture"
+          # Controlled detached host projection only; not a native Core-origin App Server grant.
+          cargo test --locked --features app-server,explicit-proxy-host-fixture --bin rejentt-app-server
           # Controlled exact per-attempt authorization tests must execute and pass before native proof.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::exact_identity_responds_once_and_wrong_identity_denies --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::expiry_cancellation_disconnect_and_drop_are_fail_closed --exact --nocapture
