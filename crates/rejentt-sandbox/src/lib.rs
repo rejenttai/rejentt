@@ -953,7 +953,8 @@ pub use linux_exec::{
 #[doc(hidden)]
 pub use linux_exec::{
     build_linux_explicit_proxy_fixture, build_linux_managed_proxy_fixture,
-    ExplicitProxyFixtureHost, ManagedProxyFixtureHost, ManagedProxyFixtureReady,
+    ExplicitProxyFixtureHost, ManagedProxyFixtureCancel, ManagedProxyFixtureHost,
+    ManagedProxyFixtureReady,
 };
 
 /// The mounted, pinned runner invokes this only after verifying its native namespace.

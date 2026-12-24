@@ -728,8 +728,31 @@ pub struct ManagedProxyFixtureHost([crate::explicit_proxy_route::HostRoute; 2]);
 #[doc(hidden)]
 pub struct ManagedProxyFixtureReady([crate::explicit_proxy_route::PendingHostReady; 2]);
 
+/// A supervisor can interrupt both bootstrap receives without waiting for
+/// their socket timeouts. Drop this duplicate before sending READY: the
+/// trusted inner helper must observe EOF on the original private channel.
+#[cfg(feature = "explicit-proxy-host-fixture")]
+#[doc(hidden)]
+pub struct ManagedProxyFixtureCancel([std::os::unix::net::UnixStream; 2]);
+
+#[cfg(feature = "explicit-proxy-host-fixture")]
+impl ManagedProxyFixtureCancel {
+    pub fn cancel(self) {
+        for control in self.0 {
+            let _ = control.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 #[cfg(feature = "explicit-proxy-host-fixture")]
 impl ManagedProxyFixtureHost {
+    pub fn cancellation_handle(&self) -> io::Result<ManagedProxyFixtureCancel> {
+        Ok(ManagedProxyFixtureCancel([
+            self.0[0].clone_control()?,
+            self.0[1].clone_control()?,
+        ]))
+    }
+
     /// Receive both authenticated listeners before sending either READY.
     pub fn receive(
         self,

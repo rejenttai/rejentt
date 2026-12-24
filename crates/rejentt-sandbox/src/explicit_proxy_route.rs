@@ -76,6 +76,11 @@ impl PendingHostReady {
 }
 
 impl HostRoute {
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    pub(super) fn clone_control(&self) -> io::Result<UnixStream> {
+        self.control.try_clone()
+    }
+
     pub(super) fn receive_pending(self) -> io::Result<(SocketAddr, TcpListener, PendingHostReady)> {
         self.control.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
         self.control.set_write_timeout(Some(HANDOFF_TIMEOUT))?;
@@ -226,6 +231,21 @@ mod tests {
             ports.iter().map(|(port, _)| *port).collect::<Vec<_>>()
         );
         assert_ne!(acknowledged[0], acknowledged[1]);
+    }
+
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[test]
+    fn supervisor_duplicate_interrupts_private_receive_before_ack() {
+        let endpoint = "127.0.0.1:4321".parse().unwrap();
+        let (host, inner) = prepare_routes([endpoint], &BTreeSet::from([endpoint]))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let cancel = host.clone_control().unwrap();
+        let worker = std::thread::spawn(move || host.receive_pending().is_err());
+        cancel.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(worker.join().unwrap());
+        assert!(inner.activate().is_err());
     }
 
     #[test]
