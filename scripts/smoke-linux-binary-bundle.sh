@@ -243,6 +243,13 @@ env -i HOME="$work/terminal-home" PATH="$work/runtime-path" \
   --bubblewrap "$extracted/bin/rejentt-bwrap"
 if [[ "${REJENTT_REAL_SANDBOX:-0}" == 1 ]]; then
   "$python3_path" -B "$checkout/scripts/smoke-installed-native-sandbox.py" \
-    "$extracted/bin/rejentt" --bundled-bwrap
+    "$extracted/bin/rejentt" --bundled-bwrap --measure-rounds "${REJENTT_MEASURE_NATIVE_ROUNDS:-0}"
+fi
+if [[ "${REJENTT_MEASURE_PACKAGE:-0}" == 1 ]]; then
+  measurement=()
+  if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
+    measurement+=(--installed)
+  fi
+  "$python3_path" "$checkout/scripts/package-footprint.py" "$work/$name" "$extracted" "$revision" "${measurement[@]}"
 fi
 printf 'Linux tar checksum, notices, source checkout and extracted CLI/TUI verified: %s\n' "$revision"
