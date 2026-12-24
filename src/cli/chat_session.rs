@@ -10,6 +10,8 @@ use super::settings::{
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "interactive-host")]
+use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
 
@@ -225,7 +227,24 @@ impl ChatSession {
     }
 
     fn create_at(workspace: &Path, directory: &Path) -> io::Result<Self> {
-        let mut session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        let session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        Self::create_with_session(session, directory)
+    }
+
+    #[cfg(feature = "interactive-host")]
+    pub(super) fn from_captured_workspace(
+        root: Arc<crate::tools::WorkspaceRoot>,
+    ) -> io::Result<Self> {
+        Self::create_with_session(
+            TaskSession::with_workspace_root(root),
+            &session_directory()?,
+        )
+    }
+
+    pub(super) fn create_with_session(
+        mut session: TaskSession,
+        directory: &Path,
+    ) -> io::Result<Self> {
         session.create_task(NEW_CHAT);
         let path = session_path(directory, session.id());
         let lock = acquire_lock(&path, session.id())?;
@@ -368,11 +387,19 @@ fn read_saved_session(
     Ok((session, metadata.modified().ok()))
 }
 
+/// The retained conversation is bound to a different or unverifiable connection.
+#[derive(Debug)]
+pub struct ChatConnectionRefused;
+
+impl std::fmt::Display for ChatConnectionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chat history cannot be sent to this connection; select its original connection or start a new thread")
+    }
+}
+impl std::error::Error for ChatConnectionRefused {}
+
 fn connection_refused() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "chat history cannot be sent to this connection; select its original connection or start a new thread",
-    )
+    io::Error::new(io::ErrorKind::PermissionDenied, ChatConnectionRefused)
 }
 
 fn saved_title(path: &Path) -> io::Result<Option<String>> {

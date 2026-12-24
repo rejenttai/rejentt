@@ -50,7 +50,7 @@ where
         super::super::model_selection::ConfiguredModelSelectionError,
     >,
 {
-    let pinned_frontend = host.pinned_session.is_some();
+    let pinned_frontend = host.pinned_session.is_some() || host.retained_chat.is_some();
     // Pinned host wrappers supply their own known arguments and literal goals.
     // In particular, a goal of "--help" is model data there.
     if host.pinned_session.is_none()
@@ -273,6 +273,7 @@ where
         let super::RetainedChat {
             chat,
             route,
+            plan_mode,
             cancelled,
             report,
             on_admission,
@@ -291,9 +292,15 @@ where
             .as_mut()
             .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
         chat.verify_connection(source)?;
-        let context = super::super::chat_context::prepare(chat.session(), route, &goal)?;
+        let model_goal = if plan_mode {
+            format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.\n\nUser request:\n{goal}")
+        } else {
+            goal.clone()
+        };
+        let context = super::super::chat_context::prepare(chat.session(), route, &model_goal)?;
         pending_chat_context = Some(super::PendingChatContext {
             context,
+            model_goal,
             path: chat.compaction_path(),
             cancelled,
             report,

@@ -39,6 +39,12 @@ impl LocalReadWorkspace {
             .map_err(|_| io::Error::other("could not capture selected workspace"))
     }
 
+    /// Create a retained chat using this exact captured workspace capability.
+    #[cfg(feature = "tui")]
+    pub fn new_chat(&self) -> io::Result<super::ChatSession> {
+        super::ChatSession::from_captured_workspace(Arc::clone(&self.0))
+    }
+
     pub fn validate_path(path: &str) -> io::Result<()> {
         if path.is_empty()
             || path.len() > 4096
@@ -1077,6 +1083,10 @@ pub fn run_chat_session_message_events(
         },
         true,
         None,
+        false,
+        false,
+        None,
+        false,
     )
 }
 
@@ -1116,6 +1126,73 @@ pub fn run_chat_session_access_message_events<'approval>(
         access,
         workspace_reads_only,
         approval,
+        false,
+        false,
+        None,
+        false,
+    )
+}
+
+/// A native renderer may retain provisional answers and selected reasoning in
+/// the same host-owned chat used by App Server, with the existing one-use
+/// Full Access proof and strict workspace/connection checks.
+#[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_retained_tui_streaming_message_events<'approval>(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    // Compare live capabilities, not paths. A newly captured/replaced directory
+    // or resumed chat cannot reuse an earlier native Full Access proof.
+    let first_task = chat
+        .session()
+        .list_tasks()
+        .first()
+        .ok_or_else(|| io::Error::other("missing chat task"))?;
+    if !chat
+        .session()
+        .task_workspace_root(first_task.id())
+        .is_ok_and(|root| std::ptr::eq(root, workspace.0.as_ref()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "chat workspace capture does not match",
+        ));
+    }
+    let reasoning = reasoning.value_for(route)?;
+    check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)?;
+    let approval = match (access.effective_approval(), approval) {
+        (TuiApprovalMode::Never, _) => None,
+        (TuiApprovalMode::OnRequest, approval) => approval,
+        (mode, None) if mode.needs_approval_channel() => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the selected approval policy requires approval-channel support",
+            ))
+        }
+        (_, approval) => approval,
+    };
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        access,
+        access.effective_sandbox() == TuiSandboxScope::ReadOnly,
+        approval,
+        true,
+        true,
+        reasoning,
+        access.mode == TuiWorkMode::Plan,
     )
 }
 
@@ -1129,25 +1206,13 @@ fn run_chat_session_message_events_internal<'approval>(
     access: TuiTurnAccess,
     workspace_reads_only: bool,
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    allow_catalog: bool,
+    stream_answers: bool,
+    reasoning: Option<bool>,
+    plan_mode: bool,
 ) -> io::Result<ChatMessageTurn> {
-    use crate::brain::ModelProvider;
-
-    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a built-in session provider",
-        )
-    })?;
-    crate::brain::validate_model_name_for_provider(&route.model, provider)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
-        .map_err(io::Error::other)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            InputError::IncompatibleTextToolModel,
-        ));
-    }
+    let profile_source = prepare_session_route_source(route, allow_catalog)?;
+    let frontend_answers = stream_answers && profile_source.is_none();
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
@@ -1191,10 +1256,14 @@ fn run_chat_session_message_events_internal<'approval>(
         super::task::RetainedChat {
             chat,
             route,
+            plan_mode,
             cancelled: &|| cancellation.requested(),
             report: &context_report,
             on_admission: &|admitted, source| {
-                if first_submission && !cancellation.requested() {
+                // The native renderer currently has no thread-title consumer.
+                // Preserve its existing request count; the durable fallback title
+                // remains available without launching an unconsumed metadata job.
+                if first_submission && !stream_answers && !cancellation.requested() {
                     *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
                         admitted, source,
                     ));
@@ -1207,6 +1276,9 @@ fn run_chat_session_message_events_internal<'approval>(
         },
         workspace_reads_only,
         approval,
+        profile_source,
+        reasoning,
+        frontend_answers,
     );
     if !admitted.get() {
         // No decision or title request can run before the initial delivery
@@ -1411,44 +1483,9 @@ fn run_session_message_turn_with_mode(
 ) -> io::Result<MessageTurn> {
     #[cfg(not(feature = "tui"))]
     let _ = reasoning;
-    use crate::brain::ModelProvider;
-
     let goal = prepare_text_input(input)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let profile_source = if let Some(provider) = ModelProvider::parse(&route.provider) {
-        crate::brain::validate_model_name_for_provider(&route.model, provider)
-            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
-            .map_err(io::Error::other)?
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                InputError::IncompatibleTextToolModel,
-            ));
-        }
-        None
-    } else {
-        if !delivery.allows_catalog_profile() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a built-in session provider",
-            ));
-        }
-        #[cfg(feature = "tui")]
-        {
-            Some(super::model_selection::prepare_session_profile_source(
-                &route.provider,
-                &route.model,
-                SESSION_MAX_ACTIONS,
-                route.connection_binding,
-            )?)
-        }
-        #[cfg(not(feature = "tui"))]
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "catalog session providers require the TUI feature",
-        ));
-    };
+    let profile_source = prepare_session_route_source(route, delivery.allows_catalog_profile())?;
     let plan_goal;
     let goal = if mode == Some(TuiWorkMode::Plan) {
         plan_goal = format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.\n\nUser request:\n{goal}");
@@ -1489,6 +1526,52 @@ fn run_session_message_turn_with_mode(
         },
     );
     complete_frontend_result(execution, answer.into_inner())
+}
+
+fn prepare_session_route_source(
+    route: &crate::frontend::session_model::SessionModelRoute,
+    allow_catalog: bool,
+) -> io::Result<Option<crate::brain::ModelDecisionSource>> {
+    use crate::brain::ModelProvider;
+    Ok(
+        if let Some(provider) = ModelProvider::parse(&route.provider) {
+            crate::brain::validate_model_name_for_provider(&route.model, provider)
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            if !crate::catalog_data::builtin_text_tool_session_supported(
+                &route.provider,
+                &route.model,
+            )
+            .map_err(io::Error::other)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    InputError::IncompatibleTextToolModel,
+                ));
+            }
+            None
+        } else {
+            if !allow_catalog {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a built-in session provider",
+                ));
+            }
+            #[cfg(feature = "tui")]
+            {
+                Some(super::model_selection::prepare_session_profile_source(
+                    &route.provider,
+                    &route.model,
+                    SESSION_MAX_ACTIONS,
+                    route.connection_binding,
+                )?)
+            }
+            #[cfg(not(feature = "tui"))]
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "catalog session providers require the TUI feature",
+            ));
+        },
+    )
 }
 
 fn complete_frontend_result(
@@ -1628,6 +1711,155 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(
+        feature = "tui",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn native_retained_chat_rejects_other_capture_and_unconfirmed_full_access() {
+        use crate::frontend::session_model::SessionModelRoute;
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-native-retained-");
+        let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let other_capture = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let state = crate::test_support::TempDir::with_prefix("rejentt-native-retained-state-");
+        let mut chat = super::super::ChatSession::create_with_session(
+            TaskSession::with_workspace_root(Arc::clone(&workspace.0)),
+            state.path(),
+        )
+        .unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let mut mode = TuiWorkModeState::default();
+        mode.select(TuiWorkMode::Build, true).unwrap();
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        let reasoning = super::super::TuiReasoningState::default().snapshot(&route);
+        let cancellation = LocalReadCancellation::default();
+        let proof = prepare_tui_full_access_authorization(
+            &other_capture,
+            &route,
+            "native retained request",
+            mode.snapshot(),
+            "yes",
+        )
+        .unwrap();
+        let error = run_retained_tui_streaming_message_events(
+            &other_capture,
+            &mut chat,
+            &route,
+            "native retained request",
+            mode.snapshot(),
+            reasoning,
+            &cancellation,
+            None,
+            Some(proof),
+            &mut |_| panic!("wrong workspace must not admit"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = run_retained_tui_streaming_message_events(
+            &workspace,
+            &mut chat,
+            &route,
+            "native retained request",
+            mode.snapshot(),
+            super::super::TuiReasoningState::default().snapshot(&route),
+            &cancellation,
+            None,
+            None,
+            &mut |_| panic!("missing proof must not admit"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!cancellation.task_was_bound());
+        assert_eq!(
+            chat.session().list_tasks()[0].state(),
+            crate::task_lifecycle::TaskState::Pending
+        );
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "tui",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn native_retained_chat_refuses_new_connection_before_admission() {
+        use crate::brain::ModelProvider;
+        use crate::frontend::session_model::SessionModelRoute;
+        use crate::task_lifecycle::{TaskState, TurnOutcome};
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-native-connection-");
+        let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let state = crate::test_support::TempDir::with_prefix("rejentt-native-connection-state-");
+        let mut chat = super::super::ChatSession::create_with_session(
+            TaskSession::with_workspace_root(Arc::clone(&workspace.0)),
+            state.path(),
+        )
+        .unwrap();
+        let source = super::super::model_selection::prepare_model_source(
+            Some("fixture-model".into()),
+            Some(ModelProvider::Ollama),
+            1,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 11435)),
+        )
+        .unwrap()
+        .unwrap();
+        chat.verify_connection(&source).unwrap();
+        let (task, turn) = chat.begin_submission("historical private message").unwrap();
+        chat.session_mut()
+            .complete_turn(
+                task,
+                turn,
+                TurnOutcome::Success {
+                    result: "private result".into(),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        chat.save().unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let cancellation = LocalReadCancellation::default();
+        let access = TuiTurnAccess {
+            mode: TuiWorkMode::Plan,
+            build_scope: TuiSandboxScope::ReadOnly,
+            build_network: TuiNetworkScope::Restricted,
+            build_approval: TuiApprovalMode::OnRequest,
+        };
+        let error = run_retained_tui_streaming_message_events(
+            &workspace,
+            &mut chat,
+            &route,
+            "do not transfer prior context",
+            access,
+            super::super::TuiReasoningState::default().snapshot(&route),
+            &cancellation,
+            None,
+            None,
+            &mut |_| panic!("changed connection must not admit"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!cancellation.task_was_bound());
+        assert_eq!(chat.session().list_tasks().len(), 1);
+        assert_eq!(
+            chat.session().list_tasks()[0].description(),
+            "historical private message"
+        );
+    }
 
     #[test]
     fn retained_chat_access_rejects_missing_approval_and_unconfirmed_full_access() {

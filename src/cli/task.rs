@@ -145,6 +145,7 @@ type OnChatAdmission<'a> = dyn Fn(&super::ChatSession, &ModelDecisionSource) + '
 pub(super) struct RetainedChat<'a> {
     pub(super) chat: &'a mut super::ChatSession,
     pub(super) route: &'a crate::frontend::session_model::SessionModelRoute,
+    pub(super) plan_mode: bool,
     pub(super) cancelled: &'a dyn Fn() -> bool,
     pub(super) report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
     pub(super) on_admission: &'a OnChatAdmission<'a>,
@@ -152,6 +153,7 @@ pub(super) struct RetainedChat<'a> {
 
 struct PendingChatContext<'a> {
     context: super::chat_context::ChatContext,
+    model_goal: String,
     path: std::path::PathBuf,
     cancelled: &'a dyn Fn() -> bool,
     report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
@@ -292,6 +294,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     arguments: &[OsString],
     output: &mut dyn Write,
@@ -302,7 +305,12 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     workspace_build_prompt: Option<
         &'approval mut crate::harness::execution::PermissionPrompt<'approval>,
     >,
+    profile_source: Option<ModelDecisionSource>,
+    reasoning: Option<bool>,
+    frontend_answers: bool,
 ) -> io::Result<i32> {
+    #[cfg(not(feature = "tui"))]
+    let _ = reasoning;
     runner::run_task_impl(
         arguments,
         &mut io::empty(),
@@ -315,14 +323,14 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
             pinned_session: None,
             workspace_build_prompt,
             #[cfg(feature = "tui")]
-            reasoning: None,
+            reasoning,
             auto_workspace_build: false,
             retained_chat: Some(retained),
-            pinned_setup_source: None,
+            pinned_setup_source: profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage: true,
-            frontend_answers: false,
+            frontend_answers,
         },
         |_| Ok(None),
     )

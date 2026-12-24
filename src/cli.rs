@@ -5,7 +5,9 @@ use std::io::{self, Read, Write};
 mod chat_context;
 pub use self::chat_context::ChatContextReport;
 mod chat_session;
-pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
+pub use self::chat_session::{
+    ChatConnectionRefused, ChatSession, ChatSessionList, ChatSessionSummary,
+};
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
@@ -38,8 +40,6 @@ pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
 mod session_host;
 #[cfg(feature = "tui")]
 mod tui_reasoning;
-#[cfg(feature = "tui")]
-pub use self::session_host::run_session_input_events;
 pub use self::session_host::{
     prepare_tui_full_access_authorization, run_chat_session_access_message_events,
     run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
@@ -52,6 +52,8 @@ pub use self::session_host::{
     TuiMessageTurn, TuiNetworkScope, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode,
     TuiWorkModeState,
 };
+#[cfg(feature = "tui")]
+pub use self::session_host::{run_retained_tui_streaming_message_events, run_session_input_events};
 #[cfg(feature = "tui")]
 pub use self::session_host::{
     run_tui_access_message_events, run_tui_access_message_events_with_full_access,

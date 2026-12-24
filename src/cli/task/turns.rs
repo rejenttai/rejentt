@@ -155,7 +155,7 @@ pub(super) fn run_task_turns(
         };
         match pending.context.compact(
             &pending.path,
-            goal,
+            &pending.model_goal,
             source,
             pending.cancelled,
             task_cancellation,
