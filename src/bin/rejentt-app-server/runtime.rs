@@ -138,6 +138,7 @@ struct ApprovalRequest {
 struct TurnFailure {
     kind: io::ErrorKind,
     workspace_cleanup_pending: bool,
+    diagnostic_code: Option<&'static str>,
 }
 
 impl From<io::Error> for TurnFailure {
@@ -147,6 +148,16 @@ impl From<io::Error> for TurnFailure {
             workspace_cleanup_pending: error
                 .get_ref()
                 .is_some_and(|cause| cause.is::<cli::ChatProcessCleanupPending>()),
+            // Host-readable category from a typed shared Runtime failure;
+            // never expose raw provider errors, workspace paths or guidance.
+            diagnostic_code: match error.get_ref().and_then(|cause| {
+                cause.downcast_ref::<rejentt::harness::execution::GoalTurnError>()
+            }) {
+                Some(rejentt::harness::execution::GoalTurnError::RootProjectGuidance(_)) => {
+                    Some("project_guidance_unavailable")
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -565,6 +576,7 @@ impl Server<'_> {
                     TurnFailure {
                         kind: io::ErrorKind::Other,
                         workspace_cleanup_pending: recovery.is_err(),
+                        diagnostic_code: None,
                     }
                 })
                 .and_then(|result| {
@@ -731,6 +743,8 @@ impl Server<'_> {
                 let mut result = json!({"status":"failed","errorKind":failure.kind.to_string()});
                 if failure.workspace_cleanup_pending {
                     result["code"] = json!("workspace_process_cleanup_pending");
+                } else if let Some(code) = failure.diagnostic_code {
+                    result["code"] = json!(code);
                 }
                 result
             }
@@ -959,6 +973,23 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use uuid::Uuid;
+
+    #[test]
+    fn root_guidance_failure_projects_only_safe_typed_diagnostic() {
+        use rejentt::harness::execution::GoalTurnError;
+        use rejentt::task_lifecycle::WorkspaceGuidanceReadError;
+        let failure = super::TurnFailure::from(std::io::Error::other(
+            GoalTurnError::RootProjectGuidance(WorkspaceGuidanceReadError::ReadFailed),
+        ));
+        assert_eq!(
+            failure.diagnostic_code,
+            Some("project_guidance_unavailable")
+        );
+        let unrelated =
+            super::TurnFailure::from(std::io::Error::other("private provider error fixture"));
+        assert_eq!(unrelated.diagnostic_code, None);
+        assert!(!failure.workspace_cleanup_pending);
+    }
 
     #[test]
     fn cancelled_approval_wait_finishes_without_a_host_reply() {
