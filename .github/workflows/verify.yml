@@ -206,6 +206,32 @@ jobs:
           bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           --ignored --exact --show-output
+      - name: Qualify explicit proxy handoff through the pinned native runner
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # Keep the feature-only qualification runner separate from packaged
+          # executables; this cannot activate saved rules in the Product runtime.
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/explicit-route-target"
+          cargo build --locked --features explicit-proxy-host-fixture --bin rejentt-sandbox-runner
+          cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture direct_runner_cannot_activate_without_the_trusted_native_context -- --exact
+          cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture --no-run --message-format=json > "$RUNNER_TEMP/explicit-route.jsonl"
+          fixture_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="native_explicit_proxy_fixture" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/explicit-route.jsonl")
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/explicit-route.XXXXXXXX")
+          cp "$fixture_binary" "$fixture_dir/fixture"
+          cp "$CARGO_TARGET_DIR/debug/rejentt-sandbox-runner" "$fixture_dir/rejentt-sandbox-runner"
+          cp target/debug/rejentt-bwrap "$fixture_dir/rejentt-bwrap"
+          sha256sum "$fixture_dir/fixture" "$fixture_dir/rejentt-sandbox-runner" "$fixture_dir/rejentt-bwrap"
+          test "$(sha256sum "$fixture_dir/rejentt-bwrap" | cut -d' ' -f1)" = "${REJENTT_BWRAP_SHA256:?missing bundled helper pin}"
+          bash scripts/verify-native-test.sh "$fixture_dir/fixture" native_explicit_proxy_inner_routes_only_to_host_owned_endpoint --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
