@@ -23,6 +23,9 @@ const MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION: u32 = 1;
 /// A checkpoint could not be exported or did not describe a valid restorable session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TaskSessionCheckpointError {
+    /// A legacy transport checkpoint cannot safely represent uncertain live
+    /// retained process lifetime. Use the private chat history format.
+    ProcessCleanupPending,
     /// Checkpoints are only safe when no task-owned turn is currently running.
     RunningTurn { task_id: Uuid, turn_id: Uuid },
     /// A workspace root could not be resolved or duplicated.
@@ -40,6 +43,7 @@ pub enum TaskSessionCheckpointError {
 impl fmt::Display for TaskSessionCheckpointError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ProcessCleanupPending => formatter.write_str("cannot export a transferable checkpoint while retained process cleanup is unresolved"),
             Self::RunningTurn { task_id, turn_id } => write!(
                 formatter,
                 "cannot checkpoint task '{task_id}' while turn '{turn_id}' is running"
@@ -88,6 +92,10 @@ struct ChatCheckpointHeader {
     version: u32,
     session_id: String,
     task_count: usize,
+    // Marker only. Old clean private snapshots omit this field; a marked
+    // snapshot never restores native handles or permission capabilities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unresolved_process_lifetime: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -573,6 +581,9 @@ impl TaskSession {
     /// encoded checkpoint exceeds 1 MiB. Restore the bytes from the same current directory, or
     /// use [`Self::restore_checkpoint_in_workspace`] to supply the captured workspace explicitly.
     pub fn export_checkpoint(&self) -> Result<Vec<u8>, TaskSessionCheckpointError> {
+        if self.unresolved_retained_process_lifetime() {
+            return Err(TaskSessionCheckpointError::ProcessCleanupPending);
+        }
         if checkpoint_text_size(self).is_none_or(|size| size > MAX_TASK_SESSION_CHECKPOINT_BYTES) {
             return Err(TaskSessionCheckpointError::TooLarge);
         }
@@ -622,6 +633,7 @@ impl TaskSession {
             version: TASK_SESSION_CHECKPOINT_VERSION,
             session_id: self.id.to_string(),
             task_count: self.tasks.len(),
+            unresolved_process_lifetime: self.unresolved_retained_process_lifetime(),
         };
         write_chat_record(&mut writer, &header)?;
         for task in self.checkpoint_tasks() {
@@ -667,7 +679,12 @@ impl TaskSession {
             session_id: header.session_id,
             tasks,
         };
-        Self::restore_decoded_checkpoint(checkpoint, Some(workspace)).map_err(io::Error::other)
+        let mut session = Self::restore_decoded_checkpoint(checkpoint, Some(workspace))
+            .map_err(io::Error::other)?;
+        if header.unresolved_process_lifetime {
+            session.mark_recovered_process_cleanup_pending();
+        }
+        Ok(session)
     }
 
     /// Restores a checkpoint only when every task remains bound to the current directory.
@@ -797,6 +814,7 @@ impl TaskSession {
             permission_modes: Arc::new(std::sync::Mutex::default()),
             process_sessions: Default::default(),
             close_processes_on_turn_end: false,
+            recovered_process_cleanup_pending: false,
             background_policy: None,
             background_interaction: Default::default(),
             #[cfg(test)]

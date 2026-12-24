@@ -805,7 +805,7 @@ fn impact_checked_correction_cannot_skip_the_permission_gate() {
 #[cfg(unix)]
 #[test]
 fn session_background_uses_fresh_exact_current_turn_authorization() {
-    let (mut session, _workspace, task_id, turn_id) = running_turn();
+    let (mut session, workspace, task_id, turn_id) = running_turn();
     session.close_processes_on_retained_turn_end();
     let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
     assert!(session
@@ -865,6 +865,21 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
     assert_eq!(entries[0].owner.turn_id, turn_id);
     assert!(!entries[0].exited);
     assert!(!session.retained_process_cleanup_pending());
+    assert!(matches!(
+        session.export_checkpoint(),
+        Err(crate::task_lifecycle::TaskSessionCheckpointError::ProcessCleanupPending)
+    ));
+    let mut saved = Vec::new();
+    session.export_chat_checkpoint(&mut saved).unwrap();
+    let restored =
+        TaskSession::restore_chat_checkpoint(std::io::Cursor::new(saved), workspace.path())
+            .unwrap();
+    assert!(restored.retained_process_cleanup_pending());
+    assert!(
+        restored.retained_background_entries().unwrap().is_empty(),
+        "native handles are never restored"
+    );
+    assert!(restored.unresolved_retained_process_lifetime());
     assert!(session
         .prepare_retained_background_access(policy, true)
         .unwrap()

@@ -46,6 +46,9 @@ pub struct TaskSession {
     pub(super) process_sessions: crate::tools::process::ProcessSessionRegistry,
     /// A persistent chat cannot reuse prior task/turn-bound process grants.
     pub(super) close_processes_on_turn_end: bool,
+    /// Historical uncertainty only. A restored record never restores a
+    /// process handle, approval, or ability to claim native cleanup.
+    pub(super) recovered_process_cleanup_pending: bool,
     /// Host-selected live session background policy, never serialized.
     pub(super) background_policy: Option<crate::tools::permission_policy::TaskExecutionPolicy>,
     pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
@@ -102,6 +105,7 @@ impl TaskSession {
             permission_modes: Arc::new(Mutex::default()),
             process_sessions: Default::default(),
             close_processes_on_turn_end: false,
+            recovered_process_cleanup_pending: false,
             background_policy: None,
             background_interaction: Mutex::new(None),
             #[cfg(test)]
@@ -167,13 +171,31 @@ impl TaskSession {
     }
 
     pub(crate) fn retained_process_cleanup_pending(&self) -> bool {
-        self.close_processes_on_turn_end
-            && (self.process_sessions.has_unsettled_nonbackground()
-                || self.permission_modes.lock().map_or(true, |snapshots| {
-                    snapshots
-                        .values()
-                        .any(|snapshot| snapshot.host_process_recovery_hold)
-                }))
+        self.recovered_process_cleanup_pending
+            || (self.close_processes_on_turn_end
+                && (self.process_sessions.has_unsettled_nonbackground()
+                    || self.permission_modes.lock().map_or(true, |snapshots| {
+                        snapshots
+                            .values()
+                            .any(|snapshot| snapshot.host_process_recovery_hold)
+                    })))
+    }
+
+    /// Historical marker only: a saved chat may have live retained processes
+    /// or unconfirmed cleanup. No native process capability is serialized.
+    pub(crate) fn unresolved_retained_process_lifetime(&self) -> bool {
+        self.recovered_process_cleanup_pending
+            || (self.close_processes_on_turn_end
+                && (self.process_sessions.has_unsettled()
+                    || self.permission_modes.lock().map_or(true, |snapshots| {
+                        snapshots
+                            .values()
+                            .any(|snapshot| snapshot.host_process_recovery_hold)
+                    })))
+    }
+
+    pub(crate) fn mark_recovered_process_cleanup_pending(&mut self) {
+        self.recovered_process_cleanup_pending = true;
     }
 
     pub(crate) fn settle_retained_turn_processes(

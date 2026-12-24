@@ -25,6 +25,11 @@ impl TaskSession {
         task_id: Uuid,
         turn_id: Uuid,
     ) -> Result<&Task, WorkspaceReadError> {
+        if self.recovered_process_cleanup_pending {
+            return Err(WorkspaceReadError::File {
+                message: "previous process lifetime could not be reconciled after restart".into(),
+            });
+        }
         let task = self
             .get_task(task_id)
             .ok_or(WorkspaceReadError::TaskNotFound { task_id })?;

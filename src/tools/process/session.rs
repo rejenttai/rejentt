@@ -601,7 +601,6 @@ impl ProcessSessionRegistry {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn has_unsettled(&self) -> bool {
         self.sessions
             .lock()

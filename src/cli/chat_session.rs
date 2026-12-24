@@ -10,13 +10,17 @@ use super::settings::{
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "interactive-host")]
+#[cfg(feature = "tui")]
 use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
 
 const NEW_CHAT: &str = "New chat";
 const MAX_TITLE_CHARS: usize = 80;
+const PROCESS_LIFETIME_PENDING: &[u8] = b"REJENTT_PROCESS_LIFETIME_PENDING_V1
+";
+const PROCESS_LIFETIME_CLEAR: &[u8] = b"REJENTT_PROCESS_LIFETIME_CLEAR_V1
+";
 
 /// Read-only metadata from a validated, saved thread in the selected workspace.
 pub struct ChatSessionSummary {
@@ -117,6 +121,38 @@ impl ChatSession {
         persist_private_file_with(&self.path, "chat session", |file| {
             self.session.export_chat_checkpoint(file)
         })
+        .map_err(io::Error::other)?;
+        // Clear only after the quiescent snapshot is durably committed and
+        // every exact native lifetime is verified. A crash between writes
+        // leaves the conservative pending marker in place.
+        if !self.session.unresolved_retained_process_lifetime() {
+            match std::fs::symlink_metadata(self.process_lifetime_path()) {
+                Ok(_) => persist_private_file(
+                    &self.process_lifetime_path(),
+                    PROCESS_LIFETIME_CLEAR,
+                    "chat process lifetime",
+                )
+                .map_err(io::Error::other)?,
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+                Err(cause) => return Err(cause),
+            }
+        }
+        Ok(())
+    }
+
+    fn process_lifetime_path(&self) -> PathBuf {
+        self.path.with_extension("process-lifetime")
+    }
+
+    // Write-ahead lifetime marker before any retained task admission that
+    // could create a native process. A crash before the next checkpoint is
+    // distinguishable from an ordinary successfully closed chat.
+    fn mark_process_lifetime_pending(&self) -> io::Result<()> {
+        persist_private_file(
+            &self.process_lifetime_path(),
+            PROCESS_LIFETIME_PENDING,
+            "chat process lifetime",
+        )
         .map_err(io::Error::other)
     }
 
@@ -155,6 +191,7 @@ impl ChatSession {
                 "chat has unfinished work; recover it before a new submission",
             ));
         }
+        self.mark_process_lifetime_pending()?;
         let task_id = if initial {
             self.session.list_tasks()[0].id()
         } else {
@@ -257,7 +294,7 @@ impl ChatSession {
         Self::create_with_session(session, directory)
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(feature = "tui")]
     pub(super) fn from_captured_workspace(
         root: Arc<crate::tools::WorkspaceRoot>,
     ) -> io::Result<Self> {
@@ -299,6 +336,12 @@ impl ChatSession {
         let lock = acquire_lock(&path, id)?;
         let (mut session, _) = read_saved_session(&path, id, workspace)?;
         session.close_processes_on_retained_turn_end();
+        if process_lifetime_pending(&path.with_extension("process-lifetime")).unwrap_or(true) {
+            // Invalid, inaccessible or pending marker: the historical chat is
+            // still readable, but admission remains blocked. No process from
+            // another host instance can be reauthorized or claimed stopped.
+            session.mark_recovered_process_cleanup_pending();
+        }
         Ok(Self {
             session,
             path,
@@ -341,7 +384,8 @@ impl ChatSession {
     ) -> io::Result<()> {
         self.session
             .rollback_unadmitted_chat(previous_count, first_submission, NEW_CHAT)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        self.save()
     }
 
     fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
@@ -387,6 +431,43 @@ impl ChatSession {
                 .then_with(|| left.thread_id.cmp(&right.thread_id))
         });
         Ok(result)
+    }
+}
+
+fn process_lifetime_pending(path: &Path) -> io::Result<bool> {
+    let path_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(cause) => return Err(cause),
+    };
+    if !path_metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid process lifetime marker",
+        ));
+    }
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid process lifetime marker",
+        ));
+    }
+    ensure_private_permissions_with_source(path, &metadata, "chat process lifetime")
+        .map_err(io::Error::other)?;
+    let mut marker = Vec::new();
+    file.take((PROCESS_LIFETIME_PENDING.len() + 1) as u64)
+        .read_to_end(&mut marker)?;
+    if marker == PROCESS_LIFETIME_PENDING {
+        Ok(true)
+    } else if marker == PROCESS_LIFETIME_CLEAR {
+        Ok(false)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid process lifetime marker",
+        ))
     }
 }
 
@@ -650,6 +731,48 @@ mod tests {
     }
 
     #[test]
+    fn crash_before_checkpoint_after_lifetime_marker_blocks_fresh_admission() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        chat.mark_process_lifetime_pending().unwrap();
+        assert!(process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        // Simulate restart after the write-ahead record, before a new private
+        // history checkpoint. No process handles or permissions are restored.
+        drop(chat);
+        let mut recovered = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(recovered.session().list_tasks().len(), 1);
+        assert!(recovered.session().retained_process_cleanup_pending());
+        let error = recovered.begin_submission("must not start").unwrap_err();
+        assert!(error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ChatProcessCleanupPending>()));
+        recovered.save().unwrap();
+        assert!(process_lifetime_pending(&recovered.process_lifetime_path()).unwrap());
+        drop(recovered);
+        let mut again = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(again.begin_submission("still blocked").is_err());
+    }
+
+    #[test]
+    fn clean_checkpoint_clears_only_previously_marked_lifetime() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        chat.mark_process_lifetime_pending().unwrap();
+        chat.save().unwrap(); // no task admitted or process launched
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        drop(chat);
+        let mut recovered = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(!recovered.session().retained_process_cleanup_pending());
+        assert!(recovered.begin_submission("clean admission").is_ok());
+    }
+
+    #[test]
     fn retained_chat_rejects_known_incompatible_model_before_admission() {
         let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
         let state = TempDir::with_prefix("rejentt-chat-state-");
@@ -849,6 +972,10 @@ mod tests {
         let id = chat.thread_id();
         let (task, turn) = chat.begin_submission("First").unwrap();
         finish(&mut chat, task, turn);
+        // Emulate a genuinely clean legacy snapshot from before the
+        // write-ahead marker existed, not a crashed new-format admission.
+        chat.save().unwrap();
+        std::fs::remove_file(chat.process_lifetime_path()).unwrap();
         let legacy = chat.session().export_checkpoint().unwrap();
         persist_private_file(&chat.path, &legacy, "chat session").unwrap();
         let path = chat.path.clone();
