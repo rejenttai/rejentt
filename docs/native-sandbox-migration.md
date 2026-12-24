@@ -112,3 +112,29 @@ and native Bubblewrap. macOS and Windows App Server exact-head runs remain
 required. External-sandbox claims are limited to scenarios with a real
 caller-owned outer boundary. A green check that omitted any applicable native
 fixture leaves that acceptance item open.
+
+### Linux explicit proxy native qualification checkpoint
+
+The qualification-only Cargo feature `explicit-proxy-host-fixture` exercises the
+existing general Bubblewrap launcher with a canonical descriptor-pinned
+`rejentt-sandbox-runner` mounted read-only. The runner verifies its image,
+the private loopback namespace and existing security-state requirements before
+the exclusive listener handoff, closes all inherited non-standard descriptors,
+and installs the explicit socket-family filter before literal argv execution.
+The strict fixture transfers the isolated listener to a host-owned local echo
+endpoint and checks actual bytes, denied direct access to the host endpoint,
+denied standalone Unix sockets, read-only workspace and descriptor cleanup.
+
+On a suitable native Linux runner:
+
+```sh
+cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture
+cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture -- --ignored --nocapture
+```
+
+The second command must pass with actual payload evidence; unavailable host,
+setup failure, or an ignored-only test run is not qualification. This local
+echo test is not an attribution or HTTP/SOCKS policy test. The production
+Runtime does not select this path or grant saved network rules; the managed
+transport's session attribution, authorization, and cleanup with actual
+frontend dispatch remain required before enabling it.

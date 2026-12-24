@@ -440,6 +440,62 @@ pub(crate) fn compile_general_exec_filter(
     ))
 }
 
+/// Compile and apply the staged explicit policy in the single-threaded trusted
+/// inner process. The native fixture verifies namespace and runner identity first.
+#[cfg(all(
+    feature = "explicit-proxy-host-fixture",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+pub(crate) fn install_explicit_proxy_fixture_filter(workspace_write: bool) -> io::Result<()> {
+    let bytes =
+        compile_general_exec_filter_mode(GeneralNetworkMode::ProxyRoutedExplicit, workspace_write)?;
+    let (instructions, remainder) = bytes.as_chunks::<8>();
+    if !remainder.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid explicit filter length",
+        ));
+    }
+    let program = instructions
+        .iter()
+        .map(|instruction| sock_filter {
+            code: u16::from_ne_bytes([instruction[0], instruction[1]]),
+            jt: instruction[2],
+            jf: instruction[3],
+            k: u32::from_ne_bytes([
+                instruction[4],
+                instruction[5],
+                instruction[6],
+                instruction[7],
+            ]),
+        })
+        .collect::<Vec<_>>();
+    seccompiler::apply_filter(&program).map_err(io::Error::other)
+}
+
+#[cfg(all(
+    feature = "explicit-proxy-host-fixture",
+    not(all(
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))
+))]
+pub(crate) fn install_explicit_proxy_fixture_filter(_workspace_write: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "explicit proxy filter unsupported",
+    ))
+}
+
 /// Install defense-in-depth restrictions in the host-side CONNECT broker after DNS setup.
 /// Network calls remain available, while host process control, path-based opens, arbitrary file
 /// handles, Unix sockets and raw/non-IP sockets are denied.

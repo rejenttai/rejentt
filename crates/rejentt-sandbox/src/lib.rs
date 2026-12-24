@@ -946,6 +946,26 @@ pub use linux_exec::{
     LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
 };
 
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[doc(hidden)]
+pub use linux_exec::{build_linux_explicit_proxy_fixture, ExplicitProxyFixtureHost};
+
+/// The mounted, pinned runner invokes this only after verifying its native namespace.
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[doc(hidden)]
+pub fn activate_explicit_proxy_fixture(handoff: std::fs::File) -> std::io::Result<u16> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    explicit_proxy_route::InnerRoute::from_control(UnixStream::from(OwnedFd::from(handoff)))
+        .activate()
+}
+
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[doc(hidden)]
+pub fn install_explicit_proxy_fixture_filter(workspace_write: bool) -> std::io::Result<()> {
+    seccomp::install_explicit_proxy_fixture_filter(workspace_write)
+}
+
 /// A finite set of hard bounds. The runner validates these against its own fixed ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RunLimits {

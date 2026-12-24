@@ -4,6 +4,10 @@
 #[path = "rejentt-sandbox-runner/loopback_verify.rs"]
 mod loopback_verify;
 
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[path = "rejentt-sandbox-runner/explicit_proxy_fixture.rs"]
+mod explicit_proxy_fixture;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use rejentt_sandbox::runner_contract::{
@@ -788,6 +792,22 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 pub fn entry() {
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    {
+        let arguments = std::env::args_os().collect::<Vec<_>>();
+        if arguments
+            .get(1)
+            .is_some_and(|arg| arg == explicit_proxy_fixture::ENTRY)
+        {
+            match explicit_proxy_fixture::run(&arguments) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("explicit native route fixture refused before payload: {error}");
+                    std::process::exit(125);
+                }
+            }
+        }
+    }
     let arguments = std::env::args().collect::<Vec<_>>();
     if arguments
         .get(1)

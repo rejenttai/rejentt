@@ -80,6 +80,15 @@ impl HostRoute {
 }
 
 impl InnerRoute {
+    pub(super) fn into_control(self) -> UnixStream {
+        self.control
+    }
+
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    pub(super) fn from_control(control: UnixStream) -> Self {
+        Self { control }
+    }
+
     /// Called only by the mounted, pinned, trusted inner helper after network
     /// namespace setup. The trusted caller owns the descriptor and consumes it.
     /// Neither the control nor listener descriptor survives a successful return.
