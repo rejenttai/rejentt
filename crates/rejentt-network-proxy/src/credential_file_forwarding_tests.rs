@@ -17,15 +17,23 @@ use rama_tls_rustls::dep::tokio_rustls::client::TlsStream;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 
-const PASSWORD: &str = "synthetic-password";
+// Test-only credentials are generated independently so no hard-coded password
+// can be mistaken for a reusable secret or shared across fixtures.
+fn fixture_password() -> String {
+    format!("fixture-{:032x}", rand::random::<u128>())
+}
 
 fn basic(password: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("alice:{password}")))
 }
 
-async fn prepare_file(proxy: &NetworkProxy, route: &str) -> Result<Option<Vec<u8>>> {
+async fn prepare_file(
+    proxy: &NetworkProxy,
+    route: &str,
+    password: &str,
+) -> Result<Option<Vec<u8>>> {
     proxy
-        .prepare_credential_file(PASSWORD.as_bytes(), WholeFile, &[route.to_owned()])
+        .prepare_credential_file(password.as_bytes(), WholeFile, &[route.to_owned()])
         .await
 }
 
@@ -81,6 +89,7 @@ async fn attributed_tunnel(
 
 #[tokio::test]
 async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> {
+    let password = fixture_password();
     let dir = tempdir()?;
     let (listener, acceptor, origin_roots) = tls_listener(b"http/1.1").await;
     let port = listener.local_addr()?.port();
@@ -114,7 +123,7 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
     let sibling = command("sibling-token")?;
     let file = issuer
         .prepare_credential_file(
-            format!("{PASSWORD}\r\n").as_bytes(),
+            format!("{password}\r\n").as_bytes(),
             WholeFile,
             std::slice::from_ref(&route),
         )
@@ -123,9 +132,9 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
     let placeholder = std::str::from_utf8(&file)?
         .strip_suffix("\r\n")
         .expect("the masked file retains its line ending");
-    assert_ne!(placeholder, PASSWORD);
+    assert_ne!(placeholder, password);
     let masked = basic(placeholder);
-    let real = basic(PASSWORD);
+    let real = basic(&password);
 
     // Either the MITM proxy or the passthrough origin may terminate a client's TLS connection.
     let mut roots = origin_roots;
@@ -175,10 +184,10 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
             |user: &str| format!("Basic {}", STANDARD.encode(format!("{user}:literal")));
         for (sent, expected) in [
             (masked.clone(), real.clone()),
-            (basic_user(placeholder), basic_user(PASSWORD)),
+            (basic_user(placeholder), basic_user(&password)),
             (
                 format!("Bearer {placeholder}"),
-                format!("Bearer {PASSWORD}"),
+                format!("Bearer {password}"),
             ),
         ] {
             check(&mut owner_tunnel, "/private/download", &sent, &expected).await?;
@@ -189,17 +198,21 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
         // This TLS connection was authenticated before the issuing command exited.
         check(&mut owner_tunnel, "/private/download", &masked, &masked).await?;
 
-        let file = prepare_file(&sibling, &route).await?.expect("masked file");
+        let file = prepare_file(&sibling, &route, &password)
+            .await?
+            .expect("masked file");
         let previous = basic(std::str::from_utf8(&file)?);
         let mut before_reload =
             attributed_tunnel(proxy_addr, "sibling-token", &authority, &client).await?;
         check(&mut before_reload, "/private", &previous, &real).await?;
         state.set_network_mode(NetworkMode::Limited).await?;
-        assert!(prepare_file(&sibling, &route).await.is_err());
+        assert!(prepare_file(&sibling, &route, &password).await.is_err());
         check(&mut before_reload, "/private", &previous, &previous).await?;
 
         let fresh = command("fresh-token")?;
-        let file = prepare_file(&fresh, &route).await?.expect("masked file");
+        let file = prepare_file(&fresh, &route, &password)
+            .await?
+            .expect("masked file");
         let current = basic(std::str::from_utf8(&file)?);
         assert_ne!(current, previous);
         let mut after_reload =
@@ -208,8 +221,8 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
         check(&mut before_reload, "/private", &current, &current).await?;
         let peer = command("peer-token")?;
         fresh.revoke_credential_files();
-        assert!(prepare_file(&fresh, &route).await.is_err());
-        assert!(prepare_file(&peer, &route).await?.is_some());
+        assert!(prepare_file(&fresh, &route, &password).await.is_err());
+        assert!(prepare_file(&peer, &route, &password).await?.is_some());
         check(&mut after_reload, "/private", &current, &current).await?;
         anyhow::Ok(())
     };
@@ -240,6 +253,7 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
 
 #[tokio::test]
 async fn file_registration_checks_the_live_proxy_policy() -> Result<()> {
+    let password = fixture_password();
     let dir = tempdir()?;
     let ca = ManagedMitmCa::for_test(dir.path())?;
     let mut config = NetworkProxyConfig {
@@ -269,13 +283,15 @@ async fn file_registration_checks_the_live_proxy_policy() -> Result<()> {
         /*environment_policy*/ None,
         /*fallback_policy_decider*/ None,
     )?;
-    assert!(prepare_file(&proxy, route).await.is_err());
+    assert!(prepare_file(&proxy, route, &password).await.is_err());
     assert!(
-        prepare_file(&command, "https://localhost/private")
+        prepare_file(&command, "https://localhost/private", &password)
             .await
             .is_err()
     );
-    let file = prepare_file(&command, route).await?.expect("masked file");
+    let file = prepare_file(&command, route, &password)
+        .await?
+        .expect("masked file");
     let masked = basic(std::str::from_utf8(&file)?);
     let api_key = "provider_abcdefghijklmnopqrstuvwx";
     let mut env = HashMap::from([("SIDE_KEY".to_owned(), api_key.to_owned())]);
@@ -292,7 +308,7 @@ async fn file_registration_checks_the_live_proxy_policy() -> Result<()> {
         Ok(headers)
     };
     let authorized = forwarded(route)?;
-    assert_eq!(authorized["authorization"], basic(PASSWORD));
+    assert_eq!(authorized["authorization"], basic(&password));
     assert_eq!(authorized["x-api-key"], api_key);
     for ineligible in [
         "https://other.example:8443/private",
@@ -329,6 +345,6 @@ async fn file_registration_checks_the_live_proxy_policy() -> Result<()> {
         })
         .await?;
     assert_eq!(forwarded(route)?["authorization"], masked);
-    assert!(prepare_file(&command, route).await.is_err());
+    assert!(prepare_file(&command, route, &password).await.is_err());
     Ok(())
 }
