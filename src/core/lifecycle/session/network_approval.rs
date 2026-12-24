@@ -664,8 +664,7 @@ mod tests {
                     while !String::from_utf8_lossy(&transcript).contains(&prompt) {
                         assert!(
                             Instant::now() < deadline,
-                            "terminal did not display the typed prompt: {}",
-                            String::from_utf8_lossy(&transcript)
+                            "terminal did not display the typed prompt"
                         );
                         match master.read(&mut bytes) {
                             Ok(0) => panic!("terminal disconnected before prompt"),
@@ -707,19 +706,22 @@ mod tests {
                 );
                 let (transcript, master) = worker.join().unwrap();
                 let text = String::from_utf8_lossy(&transcript);
-                assert!(text.contains("HTTPS CONNECT example.invalid:443"), "{text}");
-                for exact in [
-                    identity.session_id,
-                    identity.current_task,
-                    identity.current_turn,
-                    identity.origin_task,
-                    identity.origin_turn,
-                    identity.run_id,
-                    identity.request_id,
+                assert!(
+                    text.contains("HTTPS CONNECT example.invalid:443"),
+                    "missing exact destination"
+                );
+                for (field, exact) in [
+                    ("session", identity.session_id),
+                    ("current task", identity.current_task),
+                    ("current turn", identity.current_turn),
+                    ("origin task", identity.origin_task),
+                    ("origin turn", identity.origin_turn),
+                    ("run", identity.run_id),
+                    ("request", identity.request_id),
                 ] {
                     assert!(
                         text.contains(&exact.to_string()),
-                        "missing exact identity {exact}: {text}"
+                        "missing exact {field} identity"
                     );
                 }
                 assert!(text.contains("does not change the network policy"));
