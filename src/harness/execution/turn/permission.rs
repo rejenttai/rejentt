@@ -3,7 +3,8 @@ use super::TurnExtensions;
 use crate::task_lifecycle::TaskSession;
 use crate::tools::permission_policy::{
     classify_registered_operation, decide_exec_command_with_execution_policy,
-    decide_with_execution_policy, EffectClass, ExecCommandRisk, PermissionDecision, TaskExecutionPolicy,
+    decide_with_execution_policy, EffectClass, ExecCommandRisk, PermissionDecision,
+    TaskExecutionPolicy,
 };
 #[cfg(test)]
 use crate::tools::permission_policy::{decide, PermissionMode};
@@ -348,7 +349,10 @@ impl<'a> ActionPermissionGate<'a> {
             // Never and granular baseline authorization need no extra prompt.
             // Empty input only collects already-authorized process output.
             if !chars.is_empty() {
-                match decide_exec_command_with_execution_policy(self.policy, ExecCommandRisk::Ordinary) {
+                match decide_exec_command_with_execution_policy(
+                    self.policy,
+                    ExecCommandRisk::Ordinary,
+                ) {
                     PermissionDecision::Allow => {}
                     PermissionDecision::Deny => {
                         return Err(GoalTurnError::PermissionDenied { action: operation })
@@ -704,7 +708,10 @@ impl<'a> ActionPermissionGate<'a> {
             return self.decide_exec_command(request);
         }
         if matches!(action, WorkspaceAction::WriteStdin { .. }) {
-            return decide_exec_command_with_execution_policy(self.policy, ExecCommandRisk::Unclassified);
+            return decide_exec_command_with_execution_policy(
+                self.policy,
+                ExecCommandRisk::Unclassified,
+            );
         }
         self.decide(effect)
     }
@@ -731,16 +738,18 @@ impl<'a> ActionPermissionGate<'a> {
         };
         let Some(commands) = request.exec_policy_argvs() else {
             return (
-                decide_exec_command_with_execution_policy(self.policy, ExecCommandRisk::Unclassified),
+                decide_exec_command_with_execution_policy(
+                    self.policy,
+                    ExecCommandRisk::Unclassified,
+                ),
                 false,
             );
         };
         let fallback = |command: &[String]| {
-            let risk =
-                crate::tools::process::HostProcessRequest::exec_policy_command_approval_risk(
-                    command,
-                    commands.origin,
-                );
+            let risk = crate::tools::process::HostProcessRequest::exec_policy_command_approval_risk(
+                command,
+                commands.origin,
+            );
             match decide_exec_command_with_execution_policy(self.policy, risk) {
                 PermissionDecision::Allow => ExecPolicyDecision::Allow,
                 PermissionDecision::Ask => ExecPolicyDecision::Prompt,
@@ -1248,8 +1257,18 @@ mod work_mode_tests {
         use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
 
         for (approval, accept, expected_prompts, effect) in [
-            (ApprovalPolicy::Granular(GranularApprovalPolicy::default()), false, 1, false),
-            (ApprovalPolicy::Granular(GranularApprovalPolicy::default()), true, 1, true),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                false,
+                1,
+                false,
+            ),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                true,
+                1,
+                true,
+            ),
             (ApprovalPolicy::Never, true, 0, false),
         ] {
             let workspace = tempfile::tempdir().expect("workspace fixture");
@@ -1267,21 +1286,33 @@ mod work_mode_tests {
             let policy = TaskExecutionPolicy::danger_full_access(approval);
             session.set_task_execution_policy(task_id, policy).unwrap();
             let request = crate::tools::process::HostProcessRequest::new(
-                "rm".into(), vec!["-f".into(), "fixture".into()],
+                "rm".into(),
+                vec!["-f".into(), "fixture".into()],
                 workspace.path().to_string_lossy().into_owned(),
-            ).unwrap();
-            let action = WorkspaceAction::ExecCommand { request: request.clone() };
+            )
+            .unwrap();
+            let action = WorkspaceAction::ExecCommand {
+                request: request.clone(),
+            };
             let calls = std::cell::Cell::new(0);
             let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
                 calls.set(calls.get() + 1);
                 Ok(accept)
             };
-            let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
-            let authorization = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+            let mut gate =
+                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+            let authorization =
+                gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
             assert_eq!(authorization.is_ok(), effect, "{approval:?}");
             if authorization.is_ok() {
-                let result = session.run_exec_command(task_id, turn_id, &request).unwrap();
-                assert_eq!(result.outcome, crate::ProcessOutcome::Exited(0), "{result:?}");
+                let result = session
+                    .run_exec_command(task_id, turn_id, &request)
+                    .unwrap();
+                assert_eq!(
+                    result.outcome,
+                    crate::ProcessOutcome::Exited(0),
+                    "{result:?}"
+                );
                 assert!(result.cleanup_confirmed, "{result:?}");
             }
             assert_eq!(calls.get(), expected_prompts);
@@ -1295,43 +1326,82 @@ mod work_mode_tests {
     fn unclassified_shell_cannot_borrow_dangerous_review_exception() {
         use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
         let request = crate::tools::process::HostProcessRequest::new_shell(
-            "cmd=printf; $cmd ok".into(), None, Some("bash".into()), Some(false),
-        ).unwrap();
-        assert_eq!(request.command_approval_risk(), ExecCommandRisk::Unclassified);
-        let action = WorkspaceAction::ExecCommand { request: request.clone() };
-        let policy = TaskExecutionPolicy::danger_full_access(
-            ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+            "cmd=printf; $cmd ok".into(),
+            None,
+            Some("bash".into()),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(
+            request.command_approval_risk(),
+            ExecCommandRisk::Unclassified
         );
+        let action = WorkspaceAction::ExecCommand {
+            request: request.clone(),
+        };
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::Granular(
+            GranularApprovalPolicy::default(),
+        ));
         let calls = std::cell::Cell::new(0);
         let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
             calls.set(calls.get() + 1);
             Ok(true)
         };
-        let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
-        assert_eq!(gate.decide_exec_command_with_bypass(&request), (PermissionDecision::Deny, false));
-        assert!(matches!(gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None), Err(GoalTurnError::PermissionDenied { .. })));
+        let mut gate =
+            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+        assert_eq!(
+            gate.decide_exec_command_with_bypass(&request),
+            (PermissionDecision::Deny, false)
+        );
+        assert!(matches!(
+            gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None),
+            Err(GoalTurnError::PermissionDenied { .. })
+        ));
         assert_eq!(calls.get(), 0);
     }
 
     #[test]
     fn explicit_rule_prompts_obey_current_approval_policy() {
-        use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode};
-        for rule in [ExecPolicyDecision::Prompt, ExecPolicyDecision::PromptUser, ExecPolicyDecision::Forbidden] {
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
+            SandboxMode,
+        };
+        for rule in [
+            ExecPolicyDecision::Prompt,
+            ExecPolicyDecision::PromptUser,
+            ExecPolicyDecision::Forbidden,
+        ] {
             for (approval, enabled) in [
                 (ApprovalPolicy::Never, false),
-                (ApprovalPolicy::Granular(GranularApprovalPolicy::default()), false),
-                (ApprovalPolicy::Granular(GranularApprovalPolicy { rules: true, ..GranularApprovalPolicy::default() }), true),
+                (
+                    ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                    false,
+                ),
+                (
+                    ApprovalPolicy::Granular(GranularApprovalPolicy {
+                        rules: true,
+                        ..GranularApprovalPolicy::default()
+                    }),
+                    true,
+                ),
             ] {
                 let policy = TaskExecutionPolicy {
-                    approval, sandbox: SandboxMode::WorkspaceWrite,
+                    approval,
+                    sandbox: SandboxMode::WorkspaceWrite,
                     windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                    windows_mxc_allowed: true, network: NetworkPolicy::Restricted,
+                    windows_mxc_allowed: true,
+                    network: NetworkPolicy::Restricted,
                     resources: ProcessResourcePolicy::ReferenceDefaults,
                 };
                 let request = crate::tools::process::HostProcessRequest::new(
-                    "printf".into(), vec!["ok".into()], std::env::temp_dir().to_string_lossy().into_owned(),
-                ).unwrap();
-                let action = WorkspaceAction::ExecCommand { request: request.clone() };
+                    "printf".into(),
+                    vec!["ok".into()],
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let action = WorkspaceAction::ExecCommand {
+                    request: request.clone(),
+                };
                 let mut rules = Policy::empty();
                 rules.add_prefix_rule(&["printf".into()], rule).unwrap();
                 let calls = std::cell::Cell::new(0);
@@ -1339,10 +1409,26 @@ mod work_mode_tests {
                     calls.set(calls.get() + 1);
                     Ok(true)
                 };
-                let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt)).with_exec_policy(rules);
+                let mut gate =
+                    ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt))
+                        .with_exec_policy(rules);
                 let expected = enabled && rule != ExecPolicyDecision::Forbidden;
-                assert_eq!(gate.decide_exec_command_with_bypass(&request), (if expected { PermissionDecision::Ask } else { PermissionDecision::Deny }, false));
-                assert_eq!(gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None).is_ok(), expected);
+                assert_eq!(
+                    gate.decide_exec_command_with_bypass(&request),
+                    (
+                        if expected {
+                            PermissionDecision::Ask
+                        } else {
+                            PermissionDecision::Deny
+                        },
+                        false
+                    )
+                );
+                assert_eq!(
+                    gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None)
+                        .is_ok(),
+                    expected
+                );
                 assert_eq!(calls.get(), usize::from(expected));
             }
         }

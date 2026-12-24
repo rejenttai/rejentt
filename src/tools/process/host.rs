@@ -399,7 +399,6 @@ impl HostProcessRequest {
     pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
         self.command_approval_risk() != crate::tools::permission_policy::ExecCommandRisk::Ordinary
     }
-
 }
 
 #[cfg(unix)]

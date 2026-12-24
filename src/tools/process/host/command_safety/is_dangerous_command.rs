@@ -110,9 +110,7 @@ pub(crate) fn command_approval_risk_with_origin(
         ExecPolicyCommandOrigin::Generic if platform == DangerousCommandPlatform::host() => {
             dangerous_command_match(command)
         }
-        ExecPolicyCommandOrigin::Generic => {
-            dangerous_command_match_for_platform(command, platform)
-        }
+        ExecPolicyCommandOrigin::Generic => dangerous_command_match_for_platform(command, platform),
         ExecPolicyCommandOrigin::PowerShellLiteral => {
             dangerous_powershell_literal_words_match(command, platform)
         }
@@ -126,7 +124,11 @@ pub(crate) fn command_approval_risk_with_origin(
         ExecPolicyCommandOrigin::Generic => shell_invocation_is_unclassified(command, platform),
         ExecPolicyCommandOrigin::PowerShellLiteral => false,
     };
-    if unclassified { ExecCommandRisk::Unclassified } else { ExecCommandRisk::Ordinary }
+    if unclassified {
+        ExecCommandRisk::Unclassified
+    } else {
+        ExecCommandRisk::Ordinary
+    }
 }
 
 /// Return the PowerShell-specific rule matched by a strictly lowered literal command.
@@ -516,7 +518,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             command_approval_risk_with_origin(
-                &command, DangerousCommandPlatform::Posix, ExecPolicyCommandOrigin::Generic,
+                &command,
+                DangerousCommandPlatform::Posix,
+                ExecPolicyCommandOrigin::Generic,
             ),
             crate::tools::permission_policy::ExecCommandRisk::Unclassified,
         );
@@ -618,11 +622,14 @@ mod tests {
             lowered.commands,
             vec![vec_str(&["Remove-Item", "-Force", "target"])]
         );
-        assert_eq!(command_approval_risk_with_origin(
-            &lowered.commands[0],
-            DangerousCommandPlatform::Windows,
-            lowered.origin,
-        ), crate::tools::permission_policy::ExecCommandRisk::Dangerous);
+        assert_eq!(
+            command_approval_risk_with_origin(
+                &lowered.commands[0],
+                DangerousCommandPlatform::Windows,
+                lowered.origin,
+            ),
+            crate::tools::permission_policy::ExecCommandRisk::Dangerous
+        );
     }
 
     #[test]
