@@ -431,7 +431,8 @@ pub(super) mod tests {
         parser
             .parse(
                 "managed.rules",
-                r#"network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")"#,
+                r#"network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")
+network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")"#,
             )
             .unwrap();
         let config = NetworkProxyConfig {
@@ -479,6 +480,50 @@ pub(super) mod tests {
             NetworkProxyConstraints::default()
         )
         .is_err());
+    }
+
+    /// Deliberately delay transport drain beyond the host cleanup probe's
+    /// 500ms budget; recovery must keep ownership until this worker joins.
+    pub(crate) fn delayed_route_control() -> Arc<RouteControl> {
+        let (stop, mut stop_rx) = watch::channel(false);
+        let control = Arc::new(RouteControl {
+            stop,
+            bootstrap: Mutex::new(None),
+            worker: Mutex::new(None),
+            activated: AtomicBool::new(true),
+            drained: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
+        });
+        let control_for_worker = Arc::clone(&control);
+        let worker = std::thread::spawn(move || {
+            while !*stop_rx.borrow_and_update() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            control_for_worker.drained.store(true, Ordering::Release);
+        });
+        *control.worker.lock().unwrap() = Some(worker);
+        control
+    }
+
+    #[test]
+    fn delayed_route_cleanup_not_confirmed_before_worker_join() {
+        let control = delayed_route_control();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            assert!(
+                !control.stop_and_confirm(),
+                "reported cleanup before delayed transport drain"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            control.wait_cleanup(),
+            "delayed route must recover after worker drain and join"
+        );
     }
 
     #[test]

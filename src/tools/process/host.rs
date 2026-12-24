@@ -4603,11 +4603,109 @@ mod tests {
         use std::sync::{atomic::AtomicBool, Arc};
         let temporary = crate::test_support::TempDir::with_prefix("rejentt-managed-shared-host-");
         let workspace = capture_workspace_root_at(temporary.path()).unwrap();
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::{Duration, Instant};
+        let allowed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let allowed_port = allowed.local_addr().unwrap().port();
+        let denied = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+        let denied_port = denied.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            allowed.set_nonblocking(true)?;
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    match allowed.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false)?;
+                            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+                            return Ok(stream);
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            let mut http = accept()?;
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                if header.len() >= 8192 {
+                    return Err(std::io::Error::other("bounded fixture HTTP header"));
+                }
+                let mut byte = [0];
+                http.read_exact(&mut byte)?;
+                header.push(byte[0]);
+            }
+            assert!(header.starts_with(b"GET /"));
+            http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
+            http.flush()?;
+            http.shutdown(std::net::Shutdown::Write)?;
+            drop(http);
+            let mut socks = accept()?;
+            let mut bytes = [0; 4];
+            socks.read_exact(&mut bytes)?;
+            assert_eq!(&bytes, b"ping");
+            socks.write_all(b"pong")?;
+            socks.flush()?;
+            socks.shutdown(std::net::Shutdown::Write)?;
+            Ok(())
+        });
+        let payload = r#"
+import os,socket,struct,urllib.parse,sys
+ap,dp=map(int,sys.argv[1:])
+h=urllib.parse.urlparse(os.environ["HTTP_PROXY"])
+s=urllib.parse.urlparse(os.environ["ALL_PROXY"])
+assert h.scheme=="http" and s.scheme=="socks5h"
+assert not any("attribution" in k.lower() for k in os.environ)
+def exact(c,n):
+    b=b""
+    while len(b)<n:
+        d=c.recv(n-len(b)); assert d; b+=d
+    return b
+def http(ip,p):
+    with socket.create_connection((h.hostname,h.port),timeout=3) as c:
+        c.sendall(f"GET http://{ip}:{p}/ HTTP/1.1\r\nHost: {ip}:{p}\r\nConnection: close\r\n\r\n".encode())
+        b=b""
+        while True:
+            d=c.recv(4096)
+            if not d: break
+            b+=d
+        return b
+assert http("127.0.0.1",ap).endswith(b"ok")
+assert http("127.0.0.2",dp).split()[1]==b"403"
+def socks(ip,p,allow):
+    with socket.create_connection((s.hostname,s.port),timeout=3) as c:
+        c.sendall(bytes([5,1,0])); assert exact(c,2)==bytes([5,0])
+        c.sendall(bytes([5,1,0,1])+socket.inet_aton(ip)+struct.pack("!H",p))
+        r=exact(c,4)
+        if not allow:
+            assert r[1]!=0; return
+        assert r[1]==0
+        exact(c,{1:4,4:16}[r[3]]+2)
+        c.sendall(b"ping"); assert exact(c,4)==b"pong"
+socks("127.0.0.1",ap,True)
+socks("127.0.0.2",dp,False)
+print("MANAGED_SHARED_HOST_OK")
+"#;
+        // The existing direct-argv request prohibits literal control characters.
+        // Python's string literal unescapes the fixed qualification source.
         let request = HostProcessRequest::new(
             "/usr/bin/python3".into(),
-            vec!["-c".into(), "import os; assert os.environ['HTTP_PROXY'].startswith('http://127.0.0.1:'); assert os.environ['ALL_PROXY'].startswith('socks5h://127.0.0.1:'); assert not any('attribution' in k.lower() for k in os.environ); print('MANAGED_SHARED_HOST_OK')".into()],
+            vec![
+                "-c".into(),
+                format!("exec({payload:?})"),
+                allowed_port.to_string(),
+                denied_port.to_string(),
+            ],
             temporary.path().display().to_string(),
-        ).unwrap();
+        )
+        .unwrap();
         let result = super::run_linux_sandboxed_exec_command(
             &request,
             &workspace,
@@ -4625,12 +4723,75 @@ mod tests {
             None,
             Some(super::managed_proxy::tests::snapshot()),
         );
+        let server_result = server.join().unwrap();
         assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        server_result.expect("actual managed HTTP/SOCKS allowed bytes");
+        denied.set_nonblocking(true).unwrap();
+        assert_eq!(
+            denied.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "denied host origin got a connection"
+        );
+
         assert!(
             result.cleanup_confirmed && !result.recovery_hold,
             "{result:?}"
         );
         assert_eq!(result.stdout.trim(), "MANAGED_SHARED_HOST_OK");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    #[ignore = "requires the native helper installation but never launches a child"]
+    fn real_linux_managed_shared_rejecting_spawn_gate_revokes_route() {
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let temporary = crate::test_support::TempDir::with_prefix("rejentt-managed-gate-denial-");
+        let workspace = capture_workspace_root_at(temporary.path()).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/echo".into(),
+            vec!["INVALID_MANAGED_PAYLOAD".into()],
+            temporary.path().display().to_string(),
+        )
+        .unwrap();
+        let reached = Arc::new(AtomicBool::new(false));
+        let reached_at_gate = Arc::clone(&reached);
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(move |_command, _spawn| {
+            reached_at_gate.store(true, Ordering::SeqCst);
+            Err(rejentt_sandbox::SpawnGateError::Denied)
+        });
+        let result = super::run_linux_sandboxed_exec_command(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ReadOnly,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+            Arc::new(AtomicBool::new(false)),
+            gate,
+            &mut crate::tools::process::discard_process_output,
+            None,
+            Some(super::managed_proxy::tests::snapshot()),
+        );
+        assert!(
+            reached.load(Ordering::SeqCst),
+            "authorization gate never reached: {result:?}"
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Denied, "{result:?}");
+        assert!(
+            result.stdout.is_empty() && result.cleanup_confirmed && !result.recovery_hold,
+            "{result:?}"
+        );
     }
 
     #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
