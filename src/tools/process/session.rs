@@ -1046,7 +1046,13 @@ fn watch_process(process: Arc<ManagedProcess>) {
 impl ManagedProcess {
     fn can_retain(&self) -> bool {
         self.state.lock().is_ok_and(|state| {
-            state.forced_outcome.is_none() || self.cleanup_confirmed.load(Ordering::Acquire)
+            if self.cleanup_confirmed.load(Ordering::Acquire) {
+                return true;
+            }
+            // Exit/EOF can become visible before the native cleanup
+            // watchdog records its proof. Never transfer that terminal
+            // pending state as an ordinarily resumable background handle.
+            !self.handle.has_exited() && state.forced_outcome.is_none()
         })
     }
 
@@ -1484,6 +1490,81 @@ mod tests {
         assert!(recovered[0].cleanup_confirmed);
         assert_eq!(recovered[0].outcome, ProcessOutcome::OutcomeUnknown);
         assert!(!registry.has_unsettled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_terminal_pending_cleanup_is_not_interaction_eligible() {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 0.4; printf 'background-tail'"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = -(child.id() as i32);
+        // SAFETY: signal only the group created for this fixture.
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .unwrap();
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(61),
+            turn_id: Uuid::from_u128(62),
+            generation: 63,
+        };
+        let cleanup_ready = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&cleanup_ready);
+        let profile = ProcessExecutionProfile::SandboxedExecCommandV1;
+        let id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile,
+                    run_id: Uuid::from_u128(64),
+                    output_limit: 1_024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(move || probe.load(Ordering::SeqCst)),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .unwrap();
+        assert!(registry.retain_turn(owner, profile).unwrap());
+        assert!(!registry.has_unsettled_nonbackground());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let entry = loop {
+            let entry = registry.background_state().unwrap()[0];
+            if entry.exited || std::time::Instant::now() >= deadline {
+                break entry;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let pending = registry.has_unsettled_nonbackground();
+        // Release the actual watchdog even if an assertion subsequently fails.
+        cleanup_ready.store(true, Ordering::SeqCst);
+        assert_eq!(entry.process_id, id);
+        assert!(entry.exited);
+        assert!(!entry.cleanup_confirmed);
+        assert!(!entry.interaction_allowed);
+        assert!(pending);
+        let settled = registry.settle_background(Some(id)).unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].0, owner);
+        assert!(settled[0].1.cleanup_confirmed);
+        assert_eq!(settled[0].1.stdout, "background-tail");
+        assert!(!registry.has_unsettled_nonbackground());
+        assert!(registry.background_state().unwrap().is_empty());
     }
 
     #[cfg(unix)]
