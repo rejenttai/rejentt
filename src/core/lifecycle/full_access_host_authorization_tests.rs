@@ -95,6 +95,60 @@ fn direct_argv_relative_working_directory_resolves_from_the_task_workspace() {
     assert_eq!(result.stdout.trim(), workspace_path.to_string_lossy());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "current_thread")]
+async fn synchronous_host_process_drains_and_exits_on_current_thread_tokio_for_pipe_and_pty() {
+    // The synchronous shared runtime must not require this caller's event
+    // loop to progress during the bounded native process poll and cleanup.
+    for tty in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut session = super::TaskSession::new_in_workspace(workspace.path()).unwrap();
+        session.close_processes_on_retained_turn_end();
+        let task_id = session.create_task("current-thread host transport").id();
+        let turn_id = {
+            let task = session.get_task_mut(task_id).unwrap();
+            task.transition(TaskState::Running).unwrap();
+            let turn = task.create_turn().unwrap();
+            task.transition_turn(turn, TurnState::Running).unwrap();
+            turn
+        };
+        session
+            .set_task_execution_policy(task_id, danger_full_access_policy())
+            .unwrap();
+        let request = crate::tools::process::HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf driver-tail; printf stderr-tail >&2".into(),
+            ],
+            workspace.path().to_string_lossy().into_owned(),
+        )
+        .unwrap()
+        .with_yield_time_ms(2_000)
+        .with_tty(tty);
+        let result = session
+            .run_exec_command(task_id, turn_id, &request)
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "tty={tty}: {result:?}"
+        );
+        assert!(
+            result.cleanup_confirmed && !result.recovery_hold,
+            "{result:?}"
+        );
+        assert!(result.stdout.contains("driver-tail"), "{result:?}");
+        if tty {
+            assert!(result.stdout.contains("stderr-tail"), "{result:?}");
+        } else {
+            assert!(result.stderr.contains("stderr-tail"), "{result:?}");
+        }
+        assert!(!session.retained_process_cleanup_pending());
+        assert!(!session.process_sessions.has_unsettled());
+    }
+}
+
 #[test]
 fn start_gate_rejects_overlap_even_after_cancellation_until_runner_cleanup_returns() {
     let mut snapshot = TaskPermissionSnapshot {
