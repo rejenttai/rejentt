@@ -143,6 +143,86 @@ needed by the pinned static evaluator's numeric host normalization. No component
 was removed based solely on counts. Steady-state and installed payload/actual
 execution overhead remain distinct measurements to complete.
 
+## Linux release measurements on the `a5e1ece` tree
+
+Measured locally on Debian 13 x86_64 with Rust 1.89.0, same host and
+`cargo build --release --locked --features app-server,tui` for the four
+explicit binaries. Base `ed4338470bea1c79133647486bababdd6172684e` and
+candidate tree `f80470adea722d81823f194beae1e859e2afa047` (remote
+`a5e1ece80b336d10ba74191c28c107141f9e154e`) were rebuilt, with no host security
+policy change. Comparable unpinned binary bytes:
+
+| Binary | Base bytes | Candidate bytes |
+| --- | ---: | ---: |
+| rejentt | 21,019,720 | 35,105,200 |
+| rejentt-tui | 17,624,600 | 31,933,696 |
+| rejentt-app-server | 625,328 | 31,066,176 |
+| rejentt-sandbox-runner | 854,752 | 850,456 |
+
+The bundled helper was subsequently built from retained source with libcap 2.75
+headers extracted into a temporary build directory from the Debian package;
+no system installation was performed. Its digest was pinned for a second
+candidate build. The helper is 516,928 bytes and dynamically uses libcap.so.2.
+The two checkout-specific Linux packaging scripts actually verified checksums,
+extraction, isolated-prefix installation, no-model Quickstart, terminal smoke,
+uninstall, and the candidate's standalone locked helper source rebuild/version.
+Local package metadata uses the tested checkout object ID (candidate local
+commit `6b3e40a`, identical tree to remote `a5e1ece`); no release artifact was
+published. The packages exclude the separately built App Server.
+
+| Package data | Base | Candidate |
+| --- | ---: | ---: |
+| gzip archive bytes | 11,738,333 | 20,043,065 |
+| sum of installed payload file bytes | 39,512,775 | 68,643,248 |
+| payload files | 9 | 25 |
+
+For the unpinned builds, a small native wait4 launcher measured 50 warm,
+interleaved invocations per revision after five warm-ups. Peak RSS uses
+`wait4`, not cumulative child statistics or the Python process's inherited
+high-water value.
+
+| Operation | Base median / p95 ms | Candidate median / p95 ms | Median peak RSS KiB (base / candidate) |
+| --- | ---: | ---: | ---: |
+| CLI --version | 0.8325 / 1.0312 | 1.0442 / 1.4964 | 2708 / 5526 |
+| App Server initialize and EOF | 0.7852 / 1.0009 | 1.3057 / 1.8048 | 1326 / 6390 |
+
+The initialized persistent candidate App Server measured `/proc` RSS 6368 KiB,
+PSS 5606–5614 KiB, two threads at 1, 5 and 10 seconds while stdin remained open;
+EOF exited 0. The base handshake process exited immediately, so it has no
+comparable idle server measurement. A separate actual idle scripted TUI
+preview in a 120-column by 32-row PTY at 1.5 seconds measured RSS/PSS 3504/2793
+KiB (base) and 6792/6079 KiB (candidate), one thread each; both exited 0 and
+restored the alternate screen. This is a preview measurement, not live model
+chat or the separate OpenTUI renderer migration. The same controlled loopback
+provider fixture ran a real Full Access `/bin/echo` through the CLI and required the
+payload, exit/cleanup and final task result; 30 iterations after two warm-ups.
+Median/p95 time from the first provider response to the next request served
+was 1.8844/2.6550 ms; direct echo in the same temporary workspace/env was
+0.6712/0.7823 ms, with median paired difference 1.2503 ms (includes dispatch,
+process supervision, provider loopback, not pure sandbox latency). A separate
+10-iteration real Full Access stdin/yield/resume fixture confirmed stdin and
+both streams in the next model observation: median yield-to-next-request
+252.9374 ms (requested 250 ms), resume-to-next-request 1.4067 ms. The base has
+no equivalent persistent process-session interface. Neither Full Access
+measurement establishes native sandbox overhead.
+
+The pinned candidate native attempt on this cloud host failed before payload
+execution: Bubblewrap could not create the NETLINK_ROUTE socket. A previously
+permissive read-only fixture actually reported a false PASS on this same
+pre-payload failure. The focused correction recognizes the exact upstream
+startup diagnostic only when the complete private status stream lacks an
+exit record; the anti-spoof regression retains a real payload exit if an
+exit record exists. The new fixture requires the controlled touch payload's
+actual denial in the quoted observation and rejects unrelated setup errors.
+The old fixture failed four regression assertions; the patched Python tests
+passed 3/3 (also independently re-run). The Rust startup/anti-spoof tests
+passed 2/2. A real rebuilt debug CLI with the bundled digest then returned
+`SandboxUnavailable` and the strict fixture rejected qualification on this
+unchanged host. Native Linux performance is BLOCKED here, not a measured pass.
+Earlier qualification receipts are retained historically; the stricter
+read-only evidence requirement must run on the next exact head across the
+applicable native hosts.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,
