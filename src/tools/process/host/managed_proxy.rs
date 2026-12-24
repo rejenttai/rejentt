@@ -590,8 +590,12 @@ network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")"#,
         let process_group = -(child.id() as i32);
         let spawned = rejentt_pty::spawn_from_std_child_blocking(
             child,
-            Box::new(move || unsafe {
-                libc::kill(process_group, libc::SIGKILL);
+            Box::new(move || {
+                // SAFETY: kill takes scalar PID/signal values; the fixture's
+                // own process group was created by process_group(0).
+                unsafe {
+                    libc::kill(process_group, libc::SIGKILL);
+                }
             }),
             false,
         )
