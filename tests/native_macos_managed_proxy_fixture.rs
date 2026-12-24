@@ -317,7 +317,11 @@ fn status_pipe() -> Result<(File, File)> {
 #[test]
 #[ignore = "strict native macOS qualification; no unavailable/skip success"]
 fn native_macos_managed_http_socks_policy_and_isolation() {
-    assert_eq!(std::env::consts::OS, "macos", "requires actual native macOS");
+    assert_eq!(
+        std::env::consts::OS,
+        "macos",
+        "requires actual native macOS"
+    );
     assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
     // Create marker pipe before the Tokio runtime allocates descriptors, as the
     // existing shell startup trampoline uses an ordinary numeric descriptor.
