@@ -3,17 +3,80 @@
 import argparse
 from contextlib import redirect_stdout
 import io
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 from statistics import median
 import tempfile
 import subprocess
 from time import perf_counter_ns, sleep
 
+
+
+SECTION = re.compile(
+    r"^\s*\[\s*(\d+)\]\s+(\S+)\s+(\S+)\s+"
+    r"[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+"
+)
+
+
+def elf_sections(output):
+    result = {}
+    for line in output.splitlines():
+        match = SECTION.match(line)
+        if not match or match.group(1) == "0":
+            continue
+        _, name, section_type, hex_size = match.groups()
+        size = int(hex_size, 16)
+        if name in result:
+            raise RuntimeError(f"duplicate ELF section name: {name}")
+        result[name] = {
+            "type": section_type,
+            "section_bytes": size,
+            "file_payload_bytes": 0 if section_type == "NOBITS" else size,
+        }
+    if ".text" not in result:
+        raise RuntimeError("ELF section inventory has no .text")
+    return result
+
+
+def sized_symbols(output):
+    symbols = []
+    for line in output.splitlines():
+        fields = line.split(maxsplit=3)
+        if (len(fields) == 4 and fields[0].isdigit()
+                and fields[1].isdigit() and len(fields[2]) == 1):
+            symbols.append({"name": fields[3], "type": fields[2], "bytes": int(fields[1])})
+    return {
+        "defined_sized_symbol_count": len(symbols),
+        "largest_defined_sized_symbols": sorted(symbols, key=lambda entry: (-entry["bytes"], entry["name"]))[:20],
+        "scope": "nm defined sized symbols still present after packaging; aliases may overlap; not additive link attribution",
+    }
+
+
+def elf_inventory(binary):
+    env = {**os.environ, "LC_ALL": "C"}
+    sections = subprocess.check_output(["readelf", "-SW", str(binary)], text=True, env=env)
+    symbols = subprocess.run(
+        ["nm", "-C", "-S", "--size-sort", "--radix=d", "--defined-only", str(binary)],
+        check=True, text=True, capture_output=True, env=env,
+    )
+    report = sized_symbols(symbols.stdout)
+    # An intentionally stripped symbol table is unavailable evidence, not zero
+    # linked code. Preserve the GNU nm diagnostic separately from section sizes.
+    report["symbol_table_diagnostic"] = symbols.stderr.strip().replace(str(binary), binary.name)
+    report["sections"] = elf_sections(sections)
+    report["section_scope"] = "ELF section payload only; excludes file offsets, padding and headers; NOBITS not stored in file"
+    digest = hashlib.sha256()
+    with binary.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    report["sha256"] = digest.hexdigest()
+    return report
 
 def process_tree_rss(supervisor):
     # Exclude the Python PTY supervisor; count only its live descendants.
@@ -112,6 +175,10 @@ def main():
         evidence[role] = {
             "binary_bytes": {
                 name: (directory / name).stat().st_size
+                for name in ("rejentt", "rejentt-tui", "rejentt-sandbox-runner")
+            },
+            "elf_inventory": {
+                name: elf_inventory(directory / name)
                 for name in ("rejentt", "rejentt-tui", "rejentt-sandbox-runner")
             },
             "startup_ms": startup,

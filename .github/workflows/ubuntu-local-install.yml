@@ -24,6 +24,8 @@ on:
       - vendor/opentui-no-video-0.9.19/**
       - scripts/smoke-opentui-entrypoint.py
       - scripts/benchmark-opentui-bundle.py
+      - scripts/compare-cargo-inventory.py
+      - scripts/tests/test_bundle_comparison.py
       - examples/opentui-shell/**
       - src/main.rs
       - scripts/smoke-linux-binary-bundle.sh
@@ -99,17 +101,6 @@ jobs:
           python3 -u scripts/benchmark-opentui-bundle.py \
             "$RUNNER_TEMP/opentui-stock-bundle" "$RUNNER_TEMP/opentui-bundle" \
             --stock-sha "$STOCK_SOURCE" --candidate-sha "$REHEARSAL_SOURCE" --samples 50 --memory
-          inventory() {
-            cargo tree --locked --offline --manifest-path "$1/examples/opentui-shell/Cargo.toml" \
-              --target x86_64-unknown-linux-gnu --no-default-features --features runtime-host \
-              --edges normal,build --prefix none --format '{p}' \
-              | sed -E 's/ \(\*\)$//; s/ \([^)]*\)$//' | LC_ALL=C sort -u
-          }
-          inventory opentui-stock-baseline > "$RUNNER_TEMP/opentui-stock-deps"
-          inventory . > "$RUNNER_TEMP/opentui-no-video-deps"
-          echo 'Resolved normal/build package counts before and after'
-          wc -l "$RUNNER_TEMP/opentui-stock-deps" "$RUNNER_TEMP/opentui-no-video-deps"
-          echo 'Stock-only packages:'
-          LC_ALL=C comm -23 "$RUNNER_TEMP/opentui-stock-deps" "$RUNNER_TEMP/opentui-no-video-deps"
-          echo 'No-video-only packages:'
-          LC_ALL=C comm -13 "$RUNNER_TEMP/opentui-stock-deps" "$RUNNER_TEMP/opentui-no-video-deps"
+          python3 -m unittest discover -s scripts/tests -p test_bundle_comparison.py
+          python3 -u scripts/compare-cargo-inventory.py opentui-stock-baseline . \
+            --target x86_64-unknown-linux-gnu
