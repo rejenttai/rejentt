@@ -5,6 +5,8 @@
 //! request and reaches the host only through TaskSession's task-bound process authorization.
 
 mod command_safety;
+#[cfg(target_os = "linux")]
+mod linux_spawn_parent;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 mod managed_proxy;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -2349,6 +2351,31 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         session,
     } = prepared;
 
+    #[cfg(target_os = "linux")]
+    let resumable_native =
+        session.is_some() && profile == crate::ProcessExecutionProfile::SandboxedExecCommandV1;
+    #[cfg(target_os = "linux")]
+    let (spawn, spawn_parent): (SpawnAction, _) = {
+        let (parent, receive_parent) = std::sync::mpsc::sync_channel(1);
+        (
+            Box::new(move |mut command| {
+                if !resumable_native {
+                    return command.spawn();
+                }
+                // The original gate stays locked until this actual native spawn
+                // reports its result; the worker captures no permission grant.
+                let (mut child, owner) = linux_spawn_parent::LinuxSpawnParent::spawn(command)?;
+                if parent.send(owner).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::other("native spawn ownership handoff failed"));
+                }
+                Ok(child)
+            }),
+            receive_parent,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
     let spawn: SpawnAction = Box::new(|mut command| command.spawn());
     let mut child = match spawn_gate(command, spawn) {
         Ok(child) => child,
@@ -2378,6 +2405,35 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                 profile,
             )
         }
+    };
+    #[cfg(target_os = "linux")]
+    let spawn_parent = {
+        let parent = spawn_parent.try_recv().ok();
+        if resumable_native && parent.is_none() {
+            // A gate must never return a child without the authorized native
+            // lifetime handoff. Terminate our own child and retain uncertainty.
+            let _ = signal_process_group(child.id(), libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            return host_result_for_profile(
+                HostResultDetails {
+                    outcome: ProcessOutcome::OutcomeUnknown,
+                    diagnostic: Some(
+                        "native spawn ownership unavailable; termination requested".into(),
+                    ),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    cleanup_confirmed: false,
+                    recovery_hold: true,
+                    output_limit,
+                    output_bytes: 0,
+                    truncated: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                },
+                profile,
+            );
+        }
+        std::sync::Mutex::new(parent)
     };
     let process_group = child.id();
     #[cfg(target_os = "linux")]
@@ -2441,6 +2497,16 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                     .is_none_or(NestedProcessGroup::cleaned);
                 let barrier_complete = cleanup_barrier.as_ref().is_none_or(|barrier| barrier());
                 if host_group_cleaned && nested_cleaned && barrier_complete {
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Release the creating Linux thread only after actual
+                        // cleanup, not the short-lived frontend turn. Keep it
+                        // separate from any intentionally held workspace lease.
+                        let Ok(mut parent) = spawn_parent.lock() else {
+                            return false;
+                        };
+                        drop(parent.take());
+                    }
                     return true;
                 }
                 if Instant::now() >= deadline {
@@ -3210,6 +3276,112 @@ mod tests {
         assert!(result.succeeded(), "{result:?}");
         assert_eq!(result.stdout, "outerr");
         assert!(result.stderr.is_empty());
+    }
+
+    // Controlled Linux kernel/lifetime fixture, not a native sandbox claim.
+    // Exercise the actual host gate, resumable registry and cleanup probe
+    // through a caller which exits before the retained process is consumed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resumable_linux_native_spawn_lifetime_is_owned_by_existing_registry() {
+        use crate::tools::process::{
+            ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
+        };
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use uuid::Uuid;
+
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let registry = Arc::new(ProcessSessionRegistry::default());
+        let test_registry = Arc::clone(&registry);
+        let gate_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&gate_calls);
+        let profile = crate::ProcessExecutionProfile::SandboxedExecCommandV1;
+        let first = std::thread::spawn(move || {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "IFS= read -r line; printf 'accepted:%s' \"$line\""])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // SAFETY: scalar prctl sets the actual Linux parent-thread death
+            // signal on our own controlled child, with no memory arguments.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let spawn_gate: rejentt_sandbox::SpawnAuthorizationGate =
+                Box::new(move |command, spawn| {
+                    assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+                    spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+                });
+            let result = super::run_prepared_command(super::PreparedHostProcess {
+                command,
+                terminal: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                spawn_gate,
+                wall_limit: Some(Duration::from_secs(15)),
+                output_limit: 1024,
+                observer: &mut crate::tools::process::discard_process_output,
+                started: Instant::now(),
+                run_id: Uuid::new_v4(),
+                profile,
+                nested_process_group: None,
+                #[cfg(feature = "explicit-proxy-host-fixture")]
+                managed_stop: None,
+                session: Some(super::ProcessSessionLaunch {
+                    registry: &test_registry,
+                    owner,
+                    yield_time: Duration::from_millis(100),
+                    max_output_tokens: None,
+                    cleanup_barrier: None,
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                }),
+            });
+            assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+            assert!(test_registry.retain_turn(owner, profile).unwrap());
+            result.session_id.unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
+        let entries = registry.background_state().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].process_id, first);
+        assert!(!entries[0].exited);
+        let result = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id: first,
+                    owner,
+                    input: Some(b"next-turn\n"),
+                    close_stdin: true,
+                    yield_time: Some(Duration::from_secs(3)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .unwrap();
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_eq!(result.stdout, "accepted:next-turn");
+        assert!(result.cleanup_confirmed);
+        assert!(registry.background_state().unwrap().is_empty());
     }
 
     #[cfg(unix)]
