@@ -18,7 +18,7 @@ runtime-host = ["dep:rejentt", "dep:time", "dep:crossterm"]
 opentui = { package = "rejentt-opentui-no-video", path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }
 time = { version = "=0.3.55", features = ["local-offset"], optional = true }
 # Reuse the existing authorized frontend host without the compatibility renderer.
-rejentt = { path = "../..", version = ">=0.0.0-dev.1", features = ["interactive-host"], optional = true }
+rejentt = { path = "../..", version = "=0.0.0-dev.1", features = ["interactive-host"], optional = true }
 
 [dev-dependencies]
 serde_json = "1"
