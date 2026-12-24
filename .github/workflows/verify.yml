@@ -671,6 +671,7 @@ jobs:
         timeout-minutes: 100
         env:
           REJENTT_REAL_SANDBOX: '1'
+          REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS: '1'
           REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
         shell: pwsh
         run: |

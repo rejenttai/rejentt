@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Capture', 'Verify', 'Checkpoint')]
     [string]$Action,
-    [ValidateSet('IdleControl', 'AfterAppServer', 'AfterIntegrated')]
+    [ValidateSet('IdleControl', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated')]
     [string]$Phase
 )
 

@@ -2032,6 +2032,80 @@ mod tests {
             return;
         }
 
+        // Read-only diagnostics on the authorized, disposable native CI runner.
+        // The original final snapshot/cleanup gate remains the only acceptance
+        // evidence; a failed or timed-out sample is explicitly inconclusive.
+        fn wfp_checkpoint(phase: &'static str) {
+            use std::path::PathBuf;
+            use std::process::{Command, Stdio};
+            if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+                || std::env::var("REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS").as_deref() != Ok("1")
+            {
+                return;
+            }
+            let expected = std::env::var_os("RUNNER_TEMP")
+                .map(PathBuf::from)
+                .map(|root| root.join("rejentt-native-mxc-host-state"));
+            let configured =
+                std::env::var_os("REJENTT_WINDOWS_SANDBOX_STATE_DIR").map(PathBuf::from);
+            let executable = std::env::var_os("ProgramFiles")
+                .map(PathBuf::from)
+                .map(|root| root.join("PowerShell\\7\\pwsh.exe"))
+                .filter(|path| path.is_absolute() && path.is_file());
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("scripts/check-windows-native-mxc-host-state.ps1");
+            let inconclusive =
+                || println!("WFP diagnostic {phase} INCONCLUSIVE: sample unavailable.");
+            let Some(executable) = executable else {
+                inconclusive();
+                return;
+            };
+            if expected != configured
+                || !expected.as_ref().is_some_and(|path| path.is_dir())
+                || !script.is_file()
+            {
+                inconclusive();
+                return;
+            }
+            let Ok(mut child) = Command::new(executable)
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(script)
+                .args(["-Action", "Checkpoint", "-Phase", phase])
+                .stdin(Stdio::null())
+                .spawn()
+            else {
+                inconclusive();
+                return;
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(90);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            inconclusive();
+                        }
+                        return;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while matches!(child.try_wait(), Ok(None))
+                            && std::time::Instant::now() < reap_deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        // A failed OS reap is inconclusive, not proof of cleanup.
+                        // Never kill unrelated processes or change the final gate.
+                        inconclusive();
+                        return;
+                    }
+                }
+            }
+        }
+
         fn start_loopback_listener() -> Result<
             (
                 u16,
@@ -2329,6 +2403,8 @@ mod tests {
                     "native Windows sandbox ConPTY probe failed: {terminal:?}"
                 ));
             }
+
+            wfp_checkpoint("AfterFilesystem");
 
             let host_listener =
                 TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
@@ -2657,6 +2733,8 @@ mod tests {
                 println!("Pinned Codex and Rejentt matched restricted and enabled Windows UDP loopback effects.");
             }
 
+            wfp_checkpoint("AfterNetwork");
+
             let session_command =
                 "set /p line= & echo received:!line! & echo process-stderr-marker 1>&2";
             let session_request = HostProcessRequest::new(
@@ -2884,7 +2962,9 @@ mod tests {
                         .to_owned(),
                 );
             }
+            wfp_checkpoint("BeforeControllerCrash");
             super::native_crash_probe::verify_controller_crash(&test_root)?;
+            wfp_checkpoint("AfterControllerCrash");
 
             let output_request = HostProcessRequest::new(
                 "cmd.exe".into(),
