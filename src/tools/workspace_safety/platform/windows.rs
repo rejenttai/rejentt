@@ -1,6 +1,6 @@
 //! Windows workspace identity handles used by native sandbox execution.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -9,13 +9,19 @@ use std::path::{Path, PathBuf};
 
 use super::super::syscalls::{OpenRequest, RenameFileError};
 use super::super::types::{CreateMode, DirHandle, FileIdentity, FileKind, FileStatus};
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
+use windows_sys::Win32::Foundation::{
+    RtlNtStatusToDosError, ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
+    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0};
 
 const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
 const FILETIME_TICKS_PER_SECOND: i128 = 10_000_000;
@@ -46,7 +52,7 @@ pub(crate) fn open_directory_path(path: &Path) -> io::Result<DirHandle> {
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
-            FILE_READ_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -194,16 +200,180 @@ fn unavailable() -> io::Error {
     )
 }
 
-pub(crate) fn open_at(
-    _parent: &DirHandle,
-    _name: &OsStr,
-    _request: OpenRequest,
-) -> io::Result<File> {
-    Err(unavailable())
+// Adapt the existing native handle-relative no-reparse opening pattern from
+// pinned Codex 68d847b07bcc38a7ca8cbf623f74bb0abefcf962,
+// windows-sandbox/src/no_reparse_dir.rs (Apache-2.0). Keep this read-only
+// workspace boundary separate from native sandbox provisioning/mutation.
+const FILE_OPEN: u32 = 1;
+const FILE_DIRECTORY_FILE: u32 = 1;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *const UNICODE_STRING,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
 }
 
-pub(crate) fn stat_at(_parent: &DirHandle, _name: &OsStr) -> io::Result<FileStatus> {
-    Err(unavailable())
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> NTSTATUS;
+}
+
+fn open_relative_read_only(
+    parent: &DirHandle,
+    name: &OsStr,
+    access: u32,
+    share_access: u32,
+    options: u32,
+) -> io::Result<File> {
+    // This native call accepts a single *relative* component only. An ADS,
+    // separator, absolute/device prefix or dot component could bypass the
+    // descriptor walk if passed through to NT name resolution.
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name == [b'.' as u16]
+        || name == [b'.' as u16, b'.' as u16]
+        || name
+            .iter()
+            .any(|unit| matches!(*unit, 0 | 0x2f | 0x5c | 0x3a))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid workspace entry component",
+        ));
+    }
+    let length = u16::try_from(name.len() * std::mem::size_of::<u16>()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace entry name is too long",
+        )
+    })?;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    if fstat_file(parent.file())?.kind != FileKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace parent is not a directory",
+        ));
+    }
+    let attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.file().as_raw_handle().cast::<c_void>(),
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    let mut io_status = IO_STATUS_BLOCK {
+        Anonymous: IO_STATUS_BLOCK_0 { Status: 0 },
+        Information: 0,
+    };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: the parent handle is borrowed and live; UTF-16 name, attributes,
+    // and writable handle/status buffers remain valid throughout this synchronous
+    // call. No unvalidated absolute path or write/create access is supplied.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut io_status,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share_access,
+            FILE_OPEN,
+            options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: NTSTATUS is a scalar returned by this native operation.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::other("invalid relative workspace handle"));
+    }
+    // SAFETY: NtCreateFile returned a distinct owned handle successfully.
+    let file = unsafe { File::from_raw_handle(handle.cast()) };
+    // SAFETY: file holds the newly owned valid native handle for this call.
+    if unsafe { GetFileType(file.as_raw_handle().cast::<c_void>()) } != FILE_TYPE_DISK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace entry is not a disk file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_at(parent: &DirHandle, name: &OsStr, request: OpenRequest) -> io::Result<File> {
+    let (access, options, expected) = match request {
+        OpenRequest::ReadFile => (
+            FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+            FILE_NON_DIRECTORY_FILE,
+            FileKind::Regular,
+        ),
+        OpenRequest::ReadDirectory => (
+            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE,
+            FILE_DIRECTORY_FILE,
+            FileKind::Directory,
+        ),
+        OpenRequest::CreateFile(_) => return Err(unavailable()),
+    };
+    // Do not share write/delete while consuming the pinned entry. A prior
+    // writer/delete handle prevents this open instead of silently invalidating
+    // the contents read under one identity. Directory walking stays no-reparse.
+    let file = open_relative_read_only(parent, name, access, FILE_SHARE_READ, options)?;
+    let status = fstat_file(&file)?;
+    if status.kind == FileKind::Symlink {
+        return Err(io::Error::from_raw_os_error(
+            ERROR_REPARSE_POINT_ENCOUNTERED as i32,
+        ));
+    }
+    if status.kind != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace entry changed file type",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn stat_at(parent: &DirHandle, name: &OsStr) -> io::Result<FileStatus> {
+    // FILE_OPEN_REPARSE_POINT queries the entry itself. If the kernel refuses
+    // even that no-follow open, the error propagates; absence is only an actual
+    // native NotFound response, never an unsupported/denied lookup.
+    let file = open_relative_read_only(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0,
+    )?;
+    fstat_file(&file)
 }
 
 pub(crate) fn try_lock_file_exclusive(_file: &File) -> io::Result<()> {
@@ -266,8 +436,8 @@ impl DirectoryStream {
     }
 }
 
-pub(crate) fn is_symlink_loop(_error: &io::Error) -> bool {
-    false
+pub(crate) fn is_symlink_loop(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED as i32)
 }
 
 pub(crate) fn contains_nul(path: &OsStr) -> bool {
@@ -327,6 +497,93 @@ mod tests {
         std::fs::write(&file_path, b"not a directory").expect("write fixture file");
         let error = open_directory_path(&file_path).expect_err("reject regular file root");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn windows_root_guidance_distinguishes_absence_regular_file_and_nonregular_entry() {
+        use crate::tools::workspace_safety::read::{
+            capture_workspace_root_at, read_root_agents_md_at,
+        };
+        use crate::tools::workspace_safety::types::RootGuidanceReadError;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = capture_workspace_root_at(fixture.path()).unwrap();
+        assert_eq!(read_root_agents_md_at(&root).unwrap(), None);
+        let guidance = fixture.path().join("AGENTS.md");
+        std::fs::write(&guidance, "native root guidance marker").unwrap();
+        assert_eq!(
+            read_root_agents_md_at(&root).unwrap().as_deref(),
+            Some("native root guidance marker")
+        );
+        std::fs::remove_file(&guidance).unwrap();
+        std::fs::create_dir(&guidance).unwrap();
+        assert_eq!(
+            read_root_agents_md_at(&root).unwrap_err(),
+            RootGuidanceReadError::NotRegularFile
+        );
+    }
+
+    #[test]
+    fn windows_root_guidance_never_reads_reparse_or_outside_target() {
+        use crate::tools::workspace_safety::read::{
+            capture_workspace_root_at, read_root_agents_md_at,
+        };
+        use crate::tools::workspace_safety::types::RootGuidanceReadError;
+        use std::os::windows::fs::symlink_file;
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = fixture.path().join("outside.txt");
+        std::fs::write(&outside, "must never reach the model").unwrap();
+        let root = capture_workspace_root_at(&workspace).unwrap();
+        symlink_file(&outside, workspace.join("AGENTS.md"))
+            .expect("native Windows reparse test requires creating its actual fixture");
+        let rejected = read_root_agents_md_at(&root).unwrap_err();
+        assert!(
+            matches!(
+                rejected,
+                RootGuidanceReadError::Symlink | RootGuidanceReadError::ReadFailed
+            ),
+            "reparse must fail closed: {rejected:?}"
+        );
+        let directory = open_directory_path(&workspace).unwrap();
+        for unsafe_name in [
+            "..",
+            "../outside.txt",
+            "AGENTS.md:stream",
+            "C:\\outside.txt",
+        ] {
+            let error = super::stat_at(&directory, std::ffi::OsStr::new(unsafe_name)).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidInput,
+                "unsafe component was not rejected: {unsafe_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_root_guidance_rejects_replaced_captured_workspace_identity() {
+        use crate::tools::workspace_safety::read::{
+            capture_workspace_root_at, read_root_agents_md_at,
+        };
+        use crate::tools::workspace_safety::types::RootGuidanceReadError;
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        let previous = fixture.path().join("previous");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "original guidance").unwrap();
+        let root = capture_workspace_root_at(&workspace).unwrap();
+        assert_eq!(
+            read_root_agents_md_at(&root).unwrap().as_deref(),
+            Some("original guidance")
+        );
+        std::fs::rename(&workspace, &previous).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "replacement must not be read").unwrap();
+        assert_eq!(
+            read_root_agents_md_at(&root).unwrap_err(),
+            RootGuidanceReadError::ChangedDuringRead
+        );
     }
 
     use std::io;
