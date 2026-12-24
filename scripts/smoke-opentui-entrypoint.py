@@ -359,13 +359,18 @@ def smoke_background_lifetime(binary, workspace, env):
             complete("Background retained first"),
             ("write_stdin", {"session_id": 1000, "chars": "approved\n", "yield_time_ms": 1000}),
             complete("Background collected first"),
-            command("sleep 1; printf remaining-collect-tail"),
+            command("sh collect.sh"),
             complete("Background retained collect"),
-            command("sleep 1; echo stop-tail; sleep 8; touch stopped-effect.txt"),
+            command("sh stop.sh"),
             complete("Background retained second"),
-            command("sleep 8; printf late > plan-effect.txt"),
+            command("sh plan.sh"),
             complete("Background retained third"),
         ]
+        # Keep exact approval previews within the existing bound, using
+        # disposable, known fixture scripts rather than weakening review.
+        (work / "collect.sh").write_text("sleep 1; printf remaining-collect-tail\n")
+        (work / "stop.sh").write_text("sleep 1; echo stop-tail; sleep 8; touch stopped-effect.txt\n")
+        (work / "plan.sh").write_text("sleep 8; printf late > plan-effect.txt\n")
         expected = [(), (), ("Live session process state", "1000: Running"),
                     ("done:approved", "stdin_write_queued"), (), (), (), (), (), ()]
 
