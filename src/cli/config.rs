@@ -550,7 +550,7 @@ pub(super) fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationE
 /// Qualification-only owner controller: the pinned Codex legacy feature table,
 /// restricted to arguments the explicit native proxy can actually enforce.
 /// This does not change the ordinary config parser or activate a route.
-#[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(super) fn parse_qualified_network_controller(
     text: &str,
 ) -> Result<

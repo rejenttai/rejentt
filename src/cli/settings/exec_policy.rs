@@ -17,7 +17,7 @@ pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
     config_path: &Path,
     workspace_path: Option<&Path>,
 ) -> io::Result<Policy> {
-    let policy = load_policy(config_path, workspace_path, trusted_project_root)?;
+    let policy = load_policy(config_path, workspace_path, trusted_project_root, false)?;
     if !policy.network_rules().is_empty() {
         policy
             .validate_compiled_network_domains()
@@ -33,6 +33,7 @@ fn load_policy(
     config_path: &Path,
     workspace_path: Option<&Path>,
     project_root: impl FnOnce(&Path, &Path) -> io::Result<Option<PathBuf>>,
+    require_single_link_private_rules: bool,
 ) -> io::Result<Policy> {
     let user_rules_dir = config_path
         .parent()
@@ -40,13 +41,13 @@ fn load_policy(
         .join(RULES_DIRECTORY);
     let mut parser = PolicyParser::new();
     if let Some(paths) = load_rule_paths(&user_rules_dir, true)? {
-        parse_rule_paths(&mut parser, paths, true)?;
+        parse_rule_paths(&mut parser, paths, true, require_single_link_private_rules)?;
     }
     if let Some(workspace_path) = workspace_path {
         if let Some(project_root) = project_root(config_path, workspace_path)? {
             for rules_dir in project_rule_directories(&project_root, workspace_path)? {
                 if let Some(paths) = load_rule_paths(&rules_dir, false)? {
-                    parse_rule_paths(&mut parser, paths, false)?;
+                    parse_rule_paths(&mut parser, paths, false, false)?;
                 }
             }
         }
@@ -54,7 +55,7 @@ fn load_policy(
     Ok(parser.build())
 }
 
-#[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 fn load_qualified_network_policy(
     config_path: &Path,
     workspace_path: Option<&Path>,
@@ -64,13 +65,52 @@ fn load_qualified_network_policy(
     use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
     use rejentt_network_proxy::{compile_saved_domain_policy, NetworkProxyConstraints, Platform};
 
+    // A private mode bit is insufficient when the task can mutate the same
+    // user's settings directory. Resolve aliases and refuse physical overlap
+    // with the entire owner config/rules root before reading any authority.
+    if let Some(workspace) = workspace_path {
+        let workspace = fs::canonicalize(workspace)?;
+        let owner_root = config_path
+            .parent()
+            .ok_or_else(|| io::Error::other("network controller config has no parent"))?;
+        // A final canonical path alone misses an outside -> workspace
+        // chooser -> outside alias chain. Qualification conservatively
+        // accepts only a direct, absolute owner directory path.
+        if !owner_root.is_absolute()
+            || owner_root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::other(
+                "network controller settings path is not direct",
+            ));
+        }
+        for ancestor in owner_root.ancestors() {
+            if !fs::symlink_metadata(ancestor)?.file_type().is_dir() {
+                return Err(io::Error::other(
+                    "network controller settings path traverses an alias",
+                ));
+            }
+        }
+        let owner_root = fs::canonicalize(owner_root)?;
+        if crate::tools::process::paths_overlap_with_mounts(&workspace, &owner_root)
+            .map_err(io::Error::other)?
+        {
+            return Err(io::Error::other(
+                "network controller settings root overlaps the task workspace",
+            ));
+        }
+    }
     // Same ordinary owner settings path and permissions as the existing trust
     // source. No project or REJENTT_CONFIG override supplies controller authority.
     let (parsed, controller) = match open_private_file(config_path) {
         Ok(file) => {
             let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(io::Error::other("network controller is not a regular file"));
+            use std::os::unix::fs::MetadataExt;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(io::Error::other(
+                    "network controller is not an unaliased regular file",
+                ));
             }
             ensure_private_permissions_with_source(config_path, &metadata, "user config")
                 .map_err(|_| io::Error::other("unsafe network controller config"))?;
@@ -87,9 +127,12 @@ fn load_qualified_network_policy(
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => (Default::default(), None),
         Err(cause) => return Err(cause),
     };
-    let policy = load_policy(config_path, workspace_path, |_, workspace| {
-        trusted_project_root_from_config(parsed, workspace)
-    })?;
+    let policy = load_policy(
+        config_path,
+        workspace_path,
+        |_, workspace| trusted_project_root_from_config(parsed, workspace),
+        true,
+    )?;
     policy
         .validate_compiled_network_domains()
         .map_err(io::Error::other)?;
@@ -101,7 +144,8 @@ fn load_qualified_network_policy(
             "network rules require an enabled trusted controller",
         ));
     };
-    if platform != Platform::Linux
+    if workspace_path.is_none()
+        || platform != Platform::Linux
         || execution.network != NetworkPolicy::Restricted
         || !matches!(
             execution.sandbox,
@@ -180,9 +224,10 @@ fn parse_rule_paths(
     parser: &mut PolicyParser,
     paths: Vec<PathBuf>,
     private: bool,
+    require_single_link: bool,
 ) -> io::Result<()> {
     for path in paths {
-        let contents = read_rule_file(&path, private)?;
+        let contents = read_rule_file(&path, private, require_single_link)?;
         let identifier = path.to_string_lossy();
         parser.parse(&identifier, &contents).map_err(|cause| {
             io::Error::other(format!(
@@ -194,7 +239,7 @@ fn parse_rule_paths(
     Ok(())
 }
 
-fn read_rule_file(path: &Path, private: bool) -> io::Result<String> {
+fn read_rule_file(path: &Path, private: bool, require_single_link: bool) -> io::Result<String> {
     let file = open_private_file(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -204,6 +249,21 @@ fn read_rule_file(path: &Path, private: bool) -> io::Result<String> {
                 "execution policy path '{}' is not a regular file",
                 path.display()
             ),
+        ));
+    }
+    if require_single_link {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err(io::Error::other(
+                    "owner execution policy file has hard-link aliases",
+                ));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::other(
+            "owner rule alias verification unavailable",
         ));
     }
     if private {
@@ -416,7 +476,7 @@ mod tests {
         fs::write(rules.join("default.rules"), body).unwrap();
     }
 
-    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     #[test]
     fn qualified_controller_requires_explicit_private_config_and_native_route() {
         use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
@@ -424,8 +484,9 @@ mod tests {
         let root = private_tempdir();
         let path = root.path().join("config.toml");
         let execution = TaskExecutionPolicy::default();
+        let workspace = private_tempdir();
         let load = |execution, platform| {
-            super::load_qualified_network_policy(&path, None, execution, platform)
+            super::load_qualified_network_policy(&path, Some(workspace.path()), execution, platform)
         };
         assert!(load(execution, Platform::Linux).unwrap().1.is_none());
         write_rule(
@@ -439,6 +500,9 @@ mod tests {
         write_private_config(&path, "[features.network_proxy]\nenabled = true\n");
         assert!(load_exec_policy_rules_for_workspace(&path, None).is_err());
         assert!(load(execution, Platform::Linux).unwrap().1.is_some());
+        assert!(
+            super::load_qualified_network_policy(&path, None, execution, Platform::Linux).is_err()
+        );
         for sandbox in [SandboxMode::DangerFullAccess, SandboxMode::ExternalSandbox] {
             assert!(load(
                 TaskExecutionPolicy {
@@ -478,7 +542,70 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_controller_rejects_owner_root_overlap_and_alias_but_preserves_project_trust() {
+        use crate::tools::permission_policy::TaskExecutionPolicy;
+        use rejentt_network_proxy::Platform;
+        use std::os::unix::fs::symlink;
+        let owner = private_tempdir();
+        let path = owner.path().join("config.toml");
+        let nested = owner.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        write_private_config(&path, "[features.network_proxy]\nenabled = true\n");
+        let load = |path: &std::path::Path, workspace: &std::path::Path| {
+            super::load_qualified_network_policy(
+                path,
+                Some(workspace),
+                TaskExecutionPolicy::default(),
+                Platform::Linux,
+            )
+        };
+        assert!(load(&path, owner.path()).is_err());
+        assert!(load(&path, &nested).is_err());
+        let project = private_tempdir();
+        let alias = project.path().join("owner-alias");
+        symlink(owner.path(), &alias).unwrap();
+        assert!(load(&alias.join("config.toml"), owner.path()).is_err());
+        let chooser_root = private_tempdir();
+        let chooser = project.path().join("chooser");
+        symlink(owner.path(), &chooser).unwrap();
+        let outside_alias = chooser_root.path().join("outside-alias");
+        symlink(&chooser, &outside_alias).unwrap();
+        assert!(load(&outside_alias.join("config.toml"), project.path()).is_err());
+        let linked_config = project.path().join("hardlinked-config");
+        fs::hard_link(&path, &linked_config).unwrap();
+        assert!(load(&path, project.path()).is_err());
+        fs::remove_file(linked_config).unwrap();
+        write_rule(
+            &path,
+            "owner.rules",
+            r#"network_rule(host = "8.8.8.8", protocol = "https", decision = "allow")"#,
+        );
+        let linked_rule = project.path().join("hardlinked-rule");
+        fs::hard_link(owner.path().join("rules/owner.rules"), &linked_rule).unwrap();
+        assert!(load(&path, project.path()).is_err());
+        fs::remove_file(linked_rule).unwrap();
+        fs::remove_file(owner.path().join("rules/owner.rules")).unwrap();
+        // Separate, explicitly trusted project rule layers still work normally.
+        let content = format!(
+            "[features.network_proxy]\nenabled = true\n{}",
+            project_trust_entry(project.path(), "trusted")
+        );
+        write_private_config(&path, &content);
+        write_project_rule(
+            project.path(),
+            r#"network_rule(host = "1.1.1.1", protocol = "https", decision = "allow")"#,
+        );
+        let (policy, effective) = load(&path, project.path()).unwrap();
+        assert_eq!(policy.network_rules().len(), 1);
+        assert_eq!(
+            effective.unwrap().allowed_domains().unwrap(),
+            vec!["1.1.1.1".to_owned()]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     #[test]
     fn qualified_controller_merges_saved_rules_without_granting_prompt_or_overwriting_denial() {
         use crate::tools::permission_policy::TaskExecutionPolicy;
@@ -497,9 +624,10 @@ network_rule(host = "8.8.8.8", protocol = "https", decision = "allow")
 network_rule(host = "9.9.9.9", protocol = "https", decision = "prompt")
 network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
         );
+        let workspace = private_tempdir();
         let (policy, config) = super::load_qualified_network_policy(
             &path,
-            None,
+            Some(workspace.path()),
             TaskExecutionPolicy::default(),
             Platform::Linux,
         )
