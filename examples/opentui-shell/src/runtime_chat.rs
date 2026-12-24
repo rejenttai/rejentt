@@ -1406,6 +1406,12 @@ impl Chat {
         let mut label = "Task result unavailable";
         let mut paused = false;
         let mut verified_reply = false;
+        let process_cleanup_pending = joined
+            && result
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<rejentt::cli::ChatProcessCleanupPending>());
         let history_connection_refused = joined
             && result
                 .as_ref()
@@ -1501,7 +1507,9 @@ impl Chat {
                     // The queue owns recovery for this text; do not leave a
                     // duplicate in history or overwrite the current draft.
                     running.prompt.detach();
-                    label = if history_connection_refused {
+                    label = if process_cleanup_pending {
+                        "Unconfirmed process cleanup · recover before new request"
+                    } else if history_connection_refused {
                         "History connection mismatch · select original connection or restart"
                     } else if connection_changed {
                         "Connection changed · reselect in /model"
@@ -1511,7 +1519,9 @@ impl Chat {
                 } else if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
-                    label = if history_connection_refused {
+                    label = if process_cleanup_pending {
+                        "Unconfirmed process cleanup · draft restored"
+                    } else if history_connection_refused {
                         "History connection mismatch · select original connection or restart · draft restored"
                     } else if connection_changed {
                         "Connection changed · reselect in /model · draft restored"
@@ -1524,7 +1534,9 @@ impl Chat {
                     if let Some(previous) = self.last_unstarted_prompt.replace(running.prompt) {
                         previous.detach();
                     }
-                    label = if history_connection_refused {
+                    label = if process_cleanup_pending {
+                        "Unconfirmed process cleanup · submitted text in history"
+                    } else if history_connection_refused {
                         "History connection mismatch · select original connection or restart · submitted text in history"
                     } else if connection_changed {
                         "Connection changed · reselect in /model · submitted text in history"

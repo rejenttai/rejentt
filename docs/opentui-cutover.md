@@ -70,6 +70,13 @@ the companion to begin an empty thread. The native renderer still has no
 thread list/resume or generated-title consumer; the durable first-message
 title fallback is available without issuing a separate metadata request.
 
+The retained host also closes its task/turn-scoped process authority before a
+terminal turn returns. Naturally exited results are collected, still-running
+processes are stopped and a premature completion fails; uncertain cleanup
+prevents new submissions in the current live chat. Same-turn yield and resume
+remain available. Codex session-level background lifetime is not yet supported
+by this task/turn-scoped authority model.
+
 Linux loopback PTY verifies same-connection history, stored canonical
 exchanges, rejected writes, cancellation and fresh submissions. This is
 not full retained-chat parity across every provider, permission or native
