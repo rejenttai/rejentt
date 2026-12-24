@@ -78,8 +78,9 @@ pub(crate) fn start_runner_stdin_writer(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn start_runner_stdout_reader(
-    mut pipe_read: File,
+    pipe_read: File,
     stdout_tx: broadcast::Sender<Vec<u8>>,
     stderr_tx: Option<broadcast::Sender<Vec<u8>>>,
     exit_tx: oneshot::Sender<i32>,

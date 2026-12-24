@@ -142,6 +142,7 @@ impl CheckedAce {
     ///
     /// # Safety
     /// The caller must keep the ACL's OS-owned backing buffer alive and exclusively borrowed.
+    #[cfg(test)]
     pub(crate) unsafe fn map_generic_mask(mut self, mapping: &GENERIC_MAPPING) -> bool {
         let mask_offset = std::mem::size_of::<ACE_HEADER>();
         let Some(mask_bytes) = self

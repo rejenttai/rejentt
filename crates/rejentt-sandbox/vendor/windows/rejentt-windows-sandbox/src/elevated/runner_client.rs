@@ -234,7 +234,7 @@ pub(crate) fn retry_runner_spawn_once<T>(
     mut spawn: impl FnMut(SandboxCreds) -> Result<T>,
     refresh: impl FnOnce() -> Result<SandboxCreds>,
 ) -> Result<T> {
-    let result = match spawn(sandbox_creds.clone()) {
+    match spawn(sandbox_creds.clone()) {
         Ok(result) => Ok(result),
         // No runner (and therefore no user command) started. Keep credentials unchanged.
         Err(err)
@@ -246,8 +246,7 @@ pub(crate) fn retry_runner_spawn_once<T>(
         }
         Err(err) if is_refreshable_sandbox_creds_error(&err, command) => refresh().and_then(spawn),
         Err(err) => Err(err),
-    };
-    result
+    }
 }
 
 impl RunnerTransport {

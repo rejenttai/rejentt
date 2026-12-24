@@ -5,8 +5,6 @@
 use std::mem::size_of_val;
 use std::ptr;
 use windows_sys::Win32::System::Registry as registry;
-use windows_sys::Win32::System::Services as services;
-use windows_sys::Win32::System::Services::SERVICE_STATUS_PROCESS;
 
 /// Last lifecycle outcome reported by the service, not an inferred crash diagnosis.
 #[derive(Clone, Copy)]
