@@ -503,6 +503,7 @@ mod tests {
     enum TerminalAnswer {
         Approve,
         DenyAfterPretypedYes,
+        WrongRequestChallenge,
         Cancel,
         Disconnect,
         Expire,
@@ -569,6 +570,7 @@ mod tests {
         for answer in [
             TerminalAnswer::Approve,
             TerminalAnswer::DenyAfterPretypedYes,
+            TerminalAnswer::WrongRequestChallenge,
             TerminalAnswer::Cancel,
             TerminalAnswer::Disconnect,
             TerminalAnswer::Expire,
@@ -628,7 +630,9 @@ mod tests {
             let before = terminal_settings(&terminal);
             if answer == TerminalAnswer::DenyAfterPretypedYes {
                 // An already queued answer must not approve a future prompt.
-                master.write_all(b"yes\n").unwrap();
+                master
+                    .write_all(format!("yes {}\n", identity.request_id).as_bytes())
+                    .unwrap();
             }
             let mut prompter = OfflinePermissionPrompter::new(true);
             if matches!(
@@ -653,9 +657,11 @@ mod tests {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     let mut transcript = Vec::new();
                     let mut bytes = [0_u8; 1024];
-                    while !String::from_utf8_lossy(&transcript)
-                        .contains("Type yes to approve this attempt only: ")
-                    {
+                    let prompt = format!(
+                        "Type yes {} to approve this attempt only: ",
+                        identity.request_id
+                    );
+                    while !String::from_utf8_lossy(&transcript).contains(&prompt) {
                         assert!(
                             Instant::now() < deadline,
                             "terminal did not display the typed prompt: {}",
@@ -671,11 +677,18 @@ mod tests {
                         }
                     }
                     match answer {
-                        TerminalAnswer::Approve => master.write_all(b"yes\n").unwrap(),
+                        TerminalAnswer::Approve => master
+                            .write_all(format!("yes {}\n", identity.request_id).as_bytes())
+                            .unwrap(),
                         TerminalAnswer::DenyAfterPretypedYes => master.write_all(b"no\n").unwrap(),
+                        TerminalAnswer::WrongRequestChallenge => master
+                            .write_all(format!("yes {}\n", Uuid::new_v4()).as_bytes())
+                            .unwrap(),
                         TerminalAnswer::Cancel => {
                             host_cancel.store(true, Ordering::SeqCst);
-                            master.write_all(b"yes\n").unwrap();
+                            master
+                                .write_all(format!("yes {}\n", identity.request_id).as_bytes())
+                                .unwrap();
                         }
                         TerminalAnswer::Expire => std::thread::sleep(Duration::from_millis(2200)),
                         TerminalAnswer::Disconnect => {
@@ -712,7 +725,8 @@ mod tests {
                 assert!(text.contains("does not change the network policy"));
                 match answer {
                     TerminalAnswer::Approve => assert!(response.unwrap()),
-                    TerminalAnswer::DenyAfterPretypedYes => assert!(!response.unwrap()),
+                    TerminalAnswer::DenyAfterPretypedYes
+                    | TerminalAnswer::WrongRequestChallenge => assert!(!response.unwrap()),
                     TerminalAnswer::Cancel => {
                         assert!(response.is_err(), "cancelled reply cannot approve")
                     }
