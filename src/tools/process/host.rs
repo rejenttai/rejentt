@@ -918,17 +918,23 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         cancelled,
         spawn_gate,
         observer,
-        session,
-        #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
-        None,
+        LinuxSandboxLaunch {
+            session,
+            #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+            managed: None,
+        },
     )
 }
 
+/// Host-owned launch context; qualification supplies a capability, never a request field.
 #[cfg(target_os = "linux")]
-#[cfg_attr(
-    all(test, feature = "explicit-proxy-host-fixture"),
-    allow(clippy::too_many_arguments)
-)] // Qualification supplies an additional host-owned capability, never a request field.
+struct LinuxSandboxLaunch<'a> {
+    session: Option<ProcessSessionLaunch<'a>>,
+    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+    managed: Option<managed_proxy::ManagedPolicySnapshot>,
+}
+
+#[cfg(target_os = "linux")]
 fn run_linux_sandboxed_exec_command(
     request: &HostProcessRequest,
     workspace: &crate::tools::WorkspaceRoot,
@@ -936,13 +942,15 @@ fn run_linux_sandboxed_exec_command(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
-    #[cfg(all(test, feature = "explicit-proxy-host-fixture"))] managed: Option<
-        managed_proxy::ManagedPolicySnapshot,
-    >,
+    launch: LinuxSandboxLaunch<'_>,
 ) -> ProcessResult {
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
+    let LinuxSandboxLaunch {
+        session,
+        #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+        managed,
+    } = launch;
 
     let empty_sandbox_result = |outcome| {
         ProcessResult::empty_for_profile(
@@ -4720,8 +4728,10 @@ print("MANAGED_SHARED_HOST_OK")
             Arc::new(AtomicBool::new(false)),
             unrestricted_test_gate(),
             &mut crate::tools::process::discard_process_output,
-            None,
-            Some(super::managed_proxy::tests::snapshot()),
+            super::LinuxSandboxLaunch {
+                session: None,
+                managed: Some(super::managed_proxy::tests::snapshot()),
+            },
         );
         let server_result = server.join().unwrap();
         assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
@@ -4780,8 +4790,10 @@ print("MANAGED_SHARED_HOST_OK")
             Arc::new(AtomicBool::new(false)),
             gate,
             &mut crate::tools::process::discard_process_output,
-            None,
-            Some(super::managed_proxy::tests::snapshot()),
+            super::LinuxSandboxLaunch {
+                session: None,
+                managed: Some(super::managed_proxy::tests::snapshot()),
+            },
         );
         assert!(
             reached.load(Ordering::SeqCst),
@@ -4846,8 +4858,10 @@ print("MANAGED_SHARED_HOST_OK")
             Arc::new(AtomicBool::new(false)),
             unrestricted_test_gate(),
             &mut discard_process_output,
-            Some(launch),
-            Some(super::managed_proxy::tests::snapshot()),
+            super::LinuxSandboxLaunch {
+                session: Some(launch),
+                managed: Some(super::managed_proxy::tests::snapshot()),
+            },
         );
         assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
         let process_id = result.session_id.expect("native managed process session");
