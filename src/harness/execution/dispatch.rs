@@ -115,7 +115,7 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
         .validate_running_turn(task_id, turn_id)
         .map_err(ExtensionDispatchError::Turn)?;
 
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     if session.task_qualified_managed_network_active(task_id) {
         return Err(ExtensionDispatchError::AuthorizationUnavailable);
     }
@@ -206,7 +206,7 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
                     workspace_revision,
                 );
                 let final_digest = final_intent.digest()?;
-                #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+                #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
                 if session.task_qualified_managed_network_active(task_id) {
                     return Err(ExtensionDispatchError::AuthorizationUnavailable);
                 }

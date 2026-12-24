@@ -10,7 +10,7 @@ mod linux_spawn_parent;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 mod managed_proxy;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-pub(crate) use managed_proxy::{ManagedApprovalFactory, ManagedPolicySnapshot};
+use super::{ManagedApprovalFactory, ManagedPolicySnapshot};
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -945,7 +945,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
 struct LinuxSandboxLaunch<'a> {
     session: Option<ProcessSessionLaunch<'a>>,
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
-    managed: Option<managed_proxy::ManagedPolicySnapshot>,
+    managed: Option<ManagedPolicySnapshot>,
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
     approval: Option<ManagedApprovalFactory>,
 }

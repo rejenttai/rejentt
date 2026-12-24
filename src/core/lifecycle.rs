@@ -23,6 +23,8 @@ pub use errors::{
 };
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use session::QualifiedExecAuthority;
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use session::CoreApprovalProbe;
 pub use session::{TaskSession, TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
 
 pub use super::task::{

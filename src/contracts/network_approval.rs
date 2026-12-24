@@ -7,35 +7,46 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NetworkApprovalProtocol {
+pub enum NetworkApprovalProtocol {
     Http,
     HttpsConnect,
     Socks5Tcp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NetworkApprovalIdentity {
-    pub(crate) session_id: Uuid,
-    pub(crate) current_task: Uuid,
-    pub(crate) current_turn: Uuid,
-    pub(crate) origin_task: Uuid,
-    pub(crate) origin_turn: Uuid,
-    pub(crate) run_id: Uuid,
-    pub(crate) request_id: Uuid,
+pub struct NetworkApprovalIdentity {
+    pub session_id: Uuid,
+    pub current_task: Uuid,
+    pub current_turn: Uuid,
+    pub origin_task: Uuid,
+    pub origin_turn: Uuid,
+    pub run_id: Uuid,
+    pub request_id: Uuid,
 }
 
-#[derive(Debug)]
-pub(crate) struct NetworkApprovalView {
-    pub(crate) identity: NetworkApprovalIdentity,
+pub struct NetworkApprovalView {
+    pub identity: NetworkApprovalIdentity,
     pub(crate) execution_id: String,
-    pub(crate) host: String,
-    pub(crate) protocol: NetworkApprovalProtocol,
-    pub(crate) port: u16,
-    pub(crate) deadline: Instant,
+    pub host: String,
+    pub protocol: NetworkApprovalProtocol,
+    pub port: u16,
+    pub deadline: Instant,
+}
+
+impl std::fmt::Debug for NetworkApprovalView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("NetworkApprovalView")
+            .field("identity", &self.identity)
+            .field("host", &self.host)
+            .field("protocol", &self.protocol)
+            .field("port", &self.port)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NetworkApprovalResponseError {
+pub enum NetworkApprovalResponseError {
     WrongRequest,
     ExpiredOrRevoked,
     Disconnected,
@@ -44,7 +55,7 @@ pub(crate) enum NetworkApprovalResponseError {
 /// One actual held request. Only the trusted internal evaluator adapter can
 /// supply the reply channel. The view contains no command, model action,
 /// arbitrary header, token, client identity secret, or serialized authority.
-pub(crate) struct PendingNetworkApproval {
+pub struct PendingNetworkApproval {
     view: NetworkApprovalView,
     reply: oneshot::Sender<bool>,
     live: Box<dyn Fn() -> bool + Send + Sync>,
@@ -63,18 +74,18 @@ impl PendingNetworkApproval {
         }
     }
 
-    pub(crate) fn view(&self) -> &NetworkApprovalView {
+    pub fn view(&self) -> &NetworkApprovalView {
         &self.view
     }
 
-    pub(crate) fn is_live(&self) -> bool {
+    pub fn is_live(&self) -> bool {
         Instant::now() < self.view.deadline && (self.live)()
     }
 
     /// Consume this one-shot response even on an error. Dropping the sender
     /// without an answer denies the abandoned attempt; the actual policy
     /// evaluator independently rechecks authority after receiving the result.
-    pub(crate) fn respond(
+    pub fn respond(
         self,
         identity: NetworkApprovalIdentity,
         approved: bool,

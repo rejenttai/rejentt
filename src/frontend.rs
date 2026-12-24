@@ -4,6 +4,9 @@
 //! an actor, grant access to a task, or create an approval or execution route.
 
 pub mod configured_models;
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[doc(hidden)]
+pub mod network_approval_qualification;
 pub mod provider_directory;
 pub mod session_model;
 pub mod turn_control;
