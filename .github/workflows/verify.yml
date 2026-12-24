@@ -130,6 +130,7 @@ jobs:
         run: |
           cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
           export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_CLIPPY_OPENTUI=1
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-bundle" debug
           bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-bundle"
       - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration

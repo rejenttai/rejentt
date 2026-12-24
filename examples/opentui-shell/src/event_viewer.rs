@@ -167,7 +167,7 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
     let resize_state = state.clone();
     let resize_status = status_line.clone();
     app.on_resize(move |_, cols, _| {
-        resized.set(u16::try_from(cols).unwrap_or(u16::MAX));
+        resized.set(cols);
         set_status(
             &resize_status,
             resize_state.borrow().presentation().1,

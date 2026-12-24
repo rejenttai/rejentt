@@ -1295,7 +1295,7 @@ impl Chat {
         let rejected_before_start = joined
             && result.is_some()
             && !delivery_incomplete
-            && !reported_turn.is_some_and(|turn| turn.final_message.is_some())
+            && reported_turn.is_none_or(|turn| turn.final_message.is_none())
             && projection.task.is_none()
             && !was_bound;
         let mut label = "Task result unavailable";
@@ -1487,9 +1487,7 @@ fn terminal_outcome(
     if let Some((_, outcome)) = &projection.terminal {
         return Some(*outcome);
     }
-    if result.event_delivery_error.is_none() {
-        return None;
-    }
+    result.event_delivery_error.as_ref()?;
     match result.exit_code {
         0 if result.final_message.is_some() => Some(TaskInvocationOutcome::Succeeded),
         130 => Some(TaskInvocationOutcome::Cancelled),

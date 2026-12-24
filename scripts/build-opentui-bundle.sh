@@ -53,6 +53,9 @@ cargo_profile=release
 if [[ "$profile" == debug ]]; then
   cargo_profile=dev
   cargo test --locked --manifest-path "$manifest" --features runtime-host
+  if [[ "${REJENTT_CLIPPY_OPENTUI:-0}" == 1 ]]; then
+    cargo clippy --locked --manifest-path "$manifest" --all-targets --features runtime-host -- -D warnings
+  fi
 fi
 if [[ -z "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
   cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"

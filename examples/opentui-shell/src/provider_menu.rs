@@ -838,7 +838,7 @@ enum Page {
     Browse,
     Endpoint(String),
     AzureMapping(String),
-    Review(PendingCatalogProfile),
+    Review(Box<PendingCatalogProfile>),
     Info,
     BuildApproval,
     ReasoningWait,
@@ -1837,7 +1837,7 @@ impl ProviderMenu {
                 match pending {
                     Ok(pending) => self.show_form(
                         app,
-                        Page::Review(pending),
+                        Page::Review(Box::new(pending)),
                         "Trust this destination?",
                         "",
                         "Type YES and Enter to save",
@@ -1934,7 +1934,7 @@ impl ProviderMenu {
         match PendingCatalogProfile::prepare_fresh(catalog, endpoint) {
             Ok(pending) => self.show_form(
                 app,
-                Page::Review(pending),
+                Page::Review(Box::new(pending)),
                 "Trust this destination?",
                 "",
                 "Type YES and Enter to save",
