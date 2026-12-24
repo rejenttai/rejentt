@@ -188,29 +188,148 @@ mod local_read_host {
 
     #[test]
     fn captured_workspace_cannot_read_from_a_replacement_directory() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::path::PathBuf;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct StateSnapshot {
+            bytes: Vec<u8>,
+            identity: (u64, u64),
+            mode: u32,
+            modified: (i64, i64),
+            changed: (i64, i64),
+        }
+
+        fn state_snapshot(path: &Path) -> Option<StateSnapshot> {
+            let metadata = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+                Err(error) => panic!("cannot inspect fixture lifetime state: {error}"),
+            };
+            assert!(metadata.is_file());
+            Some(StateSnapshot {
+                bytes: std::fs::read(path).unwrap(),
+                identity: (metadata.dev(), metadata.ino()),
+                mode: metadata.mode(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            })
+        }
+
+        fn marker_for(state: &Path, workspace: &Path) -> PathBuf {
+            let metadata = std::fs::metadata(workspace).unwrap();
+            state.join(format!(
+                "workspace-{:016x}-{:016x}.process-workspace",
+                metadata.dev(),
+                metadata.ino()
+            ))
+        }
+
+        fn marker_pair(marker: &Path) -> [Option<StateSnapshot>; 2] {
+            [
+                state_snapshot(marker),
+                state_snapshot(&marker.with_extension("process-workspace-lock")),
+            ]
+        }
+
+        // Existing shared lifetime state is keyed by stable host HOME, not
+        // XDG_CONFIG_HOME. Only inspect the two unique fixture identities,
+        // never mutate global environment during parallel integration tests.
+        let state = PathBuf::from(
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .expect("fixture requires a host private home"),
+        )
+        .join(".config/rejentt/sessions");
+
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("selected");
         std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("original.txt"), "original root").unwrap();
         let capture = LocalReadWorkspace::capture(&root).unwrap();
-        std::fs::rename(&root, parent.path().join("original")).unwrap();
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("only-in-replacement.txt"), "different root").unwrap();
 
-        let mut output = Vec::new();
-        let code = run_tui_local_read(&capture, "only-in-replacement.txt", &mut output).unwrap();
-        assert_ne!(code, 0);
-        let events = String::from_utf8(output).unwrap();
-        assert!(!events.contains("different root"));
-        assert!(events
+        // The exact capture and its private lifetime state can admit a normal
+        // read before the workspace identity is replaced.
+        let mut admitted = Vec::new();
+        assert_eq!(
+            run_tui_local_read(&capture, "original.txt", &mut admitted).unwrap(),
+            0
+        );
+        let admitted = String::from_utf8(admitted).unwrap();
+        assert!(!admitted.contains("original root"));
+        let admitted_events: Vec<StreamEnvelope> = admitted
             .lines()
-            .map(|line| serde_json::from_str::<StreamEnvelope>(line).unwrap())
-            .any(|envelope| matches!(
-                envelope.event,
-                StreamEvent::TaskOutcome {
-                    outcome: TaskInvocationOutcome::Failed,
-                    ..
-                }
-            )));
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            admitted_events
+                .iter()
+                .filter(|event| matches!(
+                    event.event,
+                    StreamEvent::TaskActivityRecorded {
+                        kind: TaskActivityKind::FileRead,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            admitted_events.last().map(|event| &event.event),
+            Some(StreamEvent::TaskOutcome {
+                outcome: TaskInvocationOutcome::Succeeded,
+                ..
+            })
+        ));
+
+        let original_marker = marker_for(&state, &root);
+        let original_before = marker_pair(&original_marker);
+        assert_eq!(
+            original_before[0].as_ref().unwrap().bytes,
+            b"REJENTT_PROCESS_LIFETIME_CLEAR_V1\n"
+        );
+        assert!(original_before[1].as_ref().unwrap().bytes.is_empty());
+
+        let original = parent.path().join("original");
+        std::fs::rename(&root, &original).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let replacement = root.join("only-in-replacement.txt");
+        std::fs::write(&replacement, "different root").unwrap();
+
+        let replacement_marker = marker_for(&state, &root);
+        assert_ne!(original_marker, replacement_marker);
+        let replacement_before = marker_pair(&replacement_marker);
+
+        // Lifetime admission rejects a changed root before starting a task
+        // turn or claiming private state for the replacement. In-memory task
+        // preparation is not admission and produces no terminal outcome.
+        let mut output = Vec::new();
+        let control = LocalReadCancellation::default();
+        let error = run_tui_local_read_cancellable(
+            &capture,
+            "only-in-replacement.txt",
+            &mut output,
+            &control,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "private process lifetime state must be outside the task workspace"
+        );
+        assert!(output.is_empty());
+        assert_eq!(marker_pair(&original_marker), original_before);
+        assert_eq!(marker_pair(&replacement_marker), replacement_before);
+        assert_eq!(
+            std::fs::read_to_string(&replacement).unwrap(),
+            "different root"
+        );
+        assert_eq!(
+            std::fs::read_to_string(original.join("original.txt")).unwrap(),
+            "original root"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&original).unwrap().count(), 1);
     }
 
     #[test]
