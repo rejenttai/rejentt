@@ -140,6 +140,21 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           -- --ignored --exact --show-output
+      - name: Qualify explicit macOS Seatbelt managed transport
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
@@ -678,6 +693,17 @@ jobs:
           if ($testExit -ne 0) { exit $testExit }
           if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Managed proxy identity admission fixture did not run exactly once and pass.'
+          }
+      - name: Verify preprovisioned managed runner refuses credential repair
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-windows-sandbox --lib unified_exec::backends::elevated::tests::preprovisioned_managed_retry_refuses_account_repair_and_route_drift -- --exact --nocapture
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Preprovisioned managed runner retry fixture did not run exactly once and pass.'
           }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state

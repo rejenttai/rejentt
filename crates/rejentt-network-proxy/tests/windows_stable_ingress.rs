@@ -685,6 +685,20 @@ fn socks_status(
         return Ok(SocksOutcome::Denied(reply[1]));
     }
     consume_socks_bound_address(&mut stream, reply[3])?;
+    // A connect reply alone does not prove the restricted child can actually
+    // exchange application bytes through this attributed SOCKS route.
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {host}:{origin_port}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = Vec::new();
+    stream.take(64 * 1024).read_to_end(&mut response)?;
+    if !response.starts_with(b"HTTP/1.1 200 OK\r\n") || !response.ends_with(b"\r\n\r\nOK") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "SOCKS route did not return the expected HTTP fixture response",
+        ));
+    }
     Ok(SocksOutcome::Connected)
 }
 
