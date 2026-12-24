@@ -57,7 +57,7 @@ impl LocalReadWorkspace {
     }
 
     /// Create a retained chat using this exact captured workspace capability.
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub fn new_chat(&self) -> io::Result<super::ChatSession> {
         super::ChatSession::from_captured_workspace(Arc::clone(&self.0))
     }
@@ -728,7 +728,7 @@ pub fn run_tui_work_mode_message_events(
     )
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui_work_mode_message_events_with_reasoning(
     workspace: &LocalReadWorkspace,
@@ -937,7 +937,7 @@ fn check_full_access_authorization(
 
 /// The frontend can provide an approval channel, but it never chooses whether
 /// dispatch asks: only the runtime's immutable effective permission does.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui_access_message_events(
     workspace: &LocalReadWorkspace,
@@ -962,7 +962,7 @@ pub fn run_tui_access_message_events(
     )
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui_access_message_events_with_full_access(
     workspace: &LocalReadWorkspace,
@@ -991,7 +991,7 @@ pub fn run_tui_access_message_events_with_full_access(
 
 /// Opt the native renderer into provisional text without changing the
 /// effective permission or the requirements for danger-full-access authorization.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui_access_streaming_message_events(
     workspace: &LocalReadWorkspace,
@@ -1203,7 +1203,7 @@ fn run_chat_session_access_internal<'approval>(
 /// A native renderer may retain provisional answers and selected reasoning in
 /// the same host-owned chat used by App Server, with the existing one-use
 /// Full Access proof and strict workspace/connection checks.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_retained_tui_streaming_message_events<'approval>(
     workspace: &LocalReadWorkspace,
@@ -1426,7 +1426,7 @@ fn run_chat_session_message_events_internal<'approval>(
 /// Submit ordered input against the existing explicit session route. Text is
 /// the only executable input today; asset references never cause I/O. The
 /// caller still owns the surrounding thread/UI, and receives typed metadata.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub fn run_session_input_events(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -1516,7 +1516,7 @@ enum SessionDelivery {
     LegacyOutcome,
     MessageMetadata,
     TransientTui,
-    #[cfg(any(feature = "tui", test))]
+    #[cfg(any(feature = "interactive-host", test))]
     TypedInputMetadata,
 }
 
@@ -1525,12 +1525,12 @@ impl SessionDelivery {
         !matches!(self, Self::LegacyOutcome)
     }
 
-    #[cfg(any(feature = "tui", test))]
+    #[cfg(any(feature = "interactive-host", test))]
     const fn allows_catalog_profile(self) -> bool {
         !matches!(self, Self::TypedInputMetadata)
     }
 
-    #[cfg(not(any(feature = "tui", test)))]
+    #[cfg(not(any(feature = "interactive-host", test)))]
     const fn allows_catalog_profile(self) -> bool {
         // Headless builds have no separate typed-input frontend entry point.
         true
@@ -1580,7 +1580,7 @@ fn run_session_message_turn_with_mode(
     network_scope: TuiNetworkScope,
     approval: Option<&mut TuiActionApproval<'_>>,
 ) -> io::Result<MessageTurn> {
-    #[cfg(not(feature = "tui"))]
+    #[cfg(not(feature = "interactive-host"))]
     let _ = reasoning;
     let goal = prepare_text_input(input)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -1618,7 +1618,7 @@ fn run_session_message_turn_with_mode(
             frontend_usage: delivery.report_usage(),
             frontend_answers: delivery.stream_answers() && profile_source.is_none(),
             profile_source,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning,
             workspace_reads_only: sandbox_scope == TuiSandboxScope::ReadOnly,
             workspace_build_prompt: has_approval.then_some(&mut relay),
@@ -1655,7 +1655,7 @@ fn prepare_session_route_source(
                     "expected a built-in session provider",
                 ));
             }
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             {
                 Some(super::model_selection::prepare_session_profile_source(
                     &route.provider,
@@ -1664,7 +1664,7 @@ fn prepare_session_route_source(
                     route.connection_binding,
                 )?)
             }
-            #[cfg(not(feature = "tui"))]
+            #[cfg(not(feature = "interactive-host"))]
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "catalog session providers require the TUI feature",
@@ -1839,7 +1839,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn native_retained_chat_rejects_other_capture_and_unconfirmed_full_access() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-native-retained-");
@@ -1908,7 +1911,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn native_retained_chat_refuses_new_connection_before_admission() {
         use crate::brain::ModelProvider;
         use crate::frontend::session_model::SessionModelRoute;
@@ -2241,7 +2247,7 @@ mod tests {
 
     #[test]
     #[cfg(all(
-        feature = "tui",
+        feature = "interactive-host",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     fn full_access_without_token_stops_before_provider_and_task() {
@@ -2576,7 +2582,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn typed_submission_rejects_non_executable_input_before_binding_or_delivery() {
         let root = crate::test_support::TempDir::with_prefix("rejentt-typed-admission-");
         let workspace = super::LocalReadWorkspace::capture(root.path()).unwrap();

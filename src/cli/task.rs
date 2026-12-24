@@ -98,7 +98,7 @@ where
         TaskHost {
             use_config,
             workspace_reads_only: false,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
@@ -175,7 +175,7 @@ struct TaskHost<'a, 'approval> {
     use_config: bool,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     reasoning: Option<bool>,
     workspace_build_prompt:
         Option<&'approval mut crate::harness::execution::PermissionPrompt<'approval>>,
@@ -204,7 +204,7 @@ pub(super) fn run_pinned_setup_probe(
         TaskHost {
             use_config: false,
             workspace_reads_only: true,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
@@ -237,7 +237,7 @@ pub(super) fn run_pinned_local_task(
         TaskHost {
             use_config: false,
             workspace_reads_only,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
@@ -257,7 +257,7 @@ pub(super) struct PinnedFrontendOptions<'a> {
     pub(super) frontend_usage: bool,
     pub(super) frontend_answers: bool,
     pub(super) profile_source: Option<ModelDecisionSource>,
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub(super) reasoning: Option<bool>,
     pub(super) workspace_reads_only: bool,
     pub(super) workspace_build_prompt:
@@ -282,7 +282,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
             use_config: true,
             workspace_reads_only: options.workspace_reads_only,
             auto_workspace_build: false,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: options.reasoning,
             workspace_build_prompt: options.workspace_build_prompt,
             pinned_session: Some(session),
@@ -312,7 +312,7 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     reasoning: Option<bool>,
     frontend_answers: bool,
 ) -> io::Result<i32> {
-    #[cfg(not(feature = "tui"))]
+    #[cfg(not(feature = "interactive-host"))]
     let _ = reasoning;
     runner::run_task_impl(
         arguments,
@@ -325,7 +325,7 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
             workspace_reads_only,
             pinned_session: None,
             workspace_build_prompt,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning,
             auto_workspace_build: false,
             retained_chat: Some(retained),

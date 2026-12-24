@@ -1,15 +1,24 @@
-"""Verify the default and opt-in Cargo dependency graphs for this host."""
+"""Verify the headless and native renderer dependency graphs for this host."""
+import os
+from pathlib import Path
 import subprocess
 
 
-def packages(*feature_args):
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def packages(manifest, package, *feature_args):
     graph = subprocess.run(
         [
             "cargo",
             "tree",
             "--locked",
+            "--manifest-path",
+            str(ROOT / manifest),
             "--package",
-            "rejentt",
+            package,
+            "--edges",
+            "normal,build",
             "--prefix",
             "none",
             "--format",
@@ -27,21 +36,32 @@ def packages(*feature_args):
 
 
 def main():
-    default = packages()
-    opt_in = packages("--features", "tui")
-    required = {"ratatui", "crossterm"}
-    missing = required - opt_in
-    leaked = {
-        name for name in default
-        if name in required or name.startswith(("ratatui-", "crossterm_"))
-    }
-    if "rejentt" not in default or "rejentt" not in opt_in:
-        raise SystemExit("Cargo did not report Rejentt in both dependency graphs")
-    if leaked:
-        raise SystemExit(f"Default Rejentt graph includes TUI dependencies: {', '.join(sorted(leaked))}")
-    if missing:
-        raise SystemExit(f"Opt-in TUI graph is missing: {', '.join(sorted(missing))}")
-    print("Default graph excludes TUI dependencies; the opt-in graph includes both.")
+    def removed_graph(name):
+        return name == "ratatui" or name.startswith("ratatui-")
+
+    def windows_input(name):
+        return name == "crossterm" or name.startswith("crossterm_")
+
+    no_video_packages = {"rejentt-opentui-no-video", "rejentt-opentui-sys-no-video"}
+
+    def stock_native(name):
+        return name == "opentui" or name.startswith("opentui-")
+
+    def native(name):
+        return stock_native(name) or name in no_video_packages
+
+    for features in ((), ("--all-features",)):
+        cli = packages("Cargo.toml", "rejentt", *features)
+        if "rejentt" not in cli or any(removed_graph(n) or windows_input(n) or native(n) for n in cli):
+            raise SystemExit("The root CLI and App Server must stay renderer-free")
+
+    shell = packages("examples/opentui-shell/Cargo.toml", "rejentt-opentui-shell",
+                     "--features", "runtime-host")
+    if not no_video_packages <= shell or any(removed_graph(n) or stock_native(n) for n in shell):
+        raise SystemExit("The TUI companion must use only the local no-video OpenTUI graph, without Ratatui")
+    if (os.name == "nt") != ("crossterm" in shell):
+        raise SystemExit("Only the Windows companion may link the Crossterm keyboard decoder")
+    print("CLI is renderer-free; companion uses local no-video OpenTUI and only Windows uses the input decoder.")
 
 
 if __name__ == "__main__":

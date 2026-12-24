@@ -63,13 +63,16 @@ jobs:
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && matrix.os != 'windows-latest' && 120 || 45 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && matrix.os != 'windows-latest' && 120 || 65 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -356,9 +359,6 @@ jobs:
         run: bash scripts/verify-external-sandbox-outer-boundary.sh
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
-      - name: Preserve the default Linux CLI before enabling the TUI
-        if: runner.os == 'Linux'
-        run: cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
       - name: Smoke-test optional App Server handshake
         shell: bash
         run: |
@@ -366,72 +366,33 @@ jobs:
           cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
           cargo build --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
           cargo run --locked --no-default-features --features app-server --example app_server_probe
-      - name: Test the opt-in offline TUI adapter and renderer
-        env:
-          REJENTT_TEST_HEADLESS_CLI: ${{ runner.os == 'Linux' && format('{0}/rejentt-headless', runner.temp) || '' }}
-        run: cargo test --features tui --bin rejentt-tui --test tui_checkpoint --locked -- --show-output
-      - name: Test the shared runtime in the isolated OpenTUI frontend
-        if: runner.os == 'Linux'
-        timeout-minutes: 15
+      - name: Test the renderer-independent interactive host
         shell: bash
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/opentui-native-v0.9.18-linux-x64.zip"
-          native="$RUNNER_TEMP/opentui-native-v0.9.18-linux-x64"
-          curl --fail --location --retry 3 --silent --show-error \
-            https://github.com/anomalyco/opentui/releases/download/v0.9.18/opentui-native-v0.9.18-linux-x64.zip \
-            --output "$archive"
-          printf '%s  %s\n' \
-            'ccebd8979fd7c8eb1c24f106eb95265f2dfbab39e60dbcd4276f136d82c81e83' \
-            "$archive" | sha256sum --check --status
-          mkdir -p "$native"
-          unzip -q "$archive" -d "$native"
-          OPENTUI_LIB_DIR="$native" cargo test \
-            --manifest-path examples/opentui-shell/Cargo.toml \
-            --locked --features runtime-host
-          OPENTUI_LIB_DIR="$native" cargo clippy \
-            --manifest-path examples/opentui-shell/Cargo.toml \
-            --locked --all-targets --features runtime-host -- -D warnings
-      - name: Exercise the isolated model composer in a native Linux PTY
+          cargo test --locked --features interactive-host --lib frontend::scripted_preview::tests
+          cargo test --locked --features interactive-host --test frontend_host -- --show-output
+      - name: Verify the shared runtime in the no-video OpenTUI companion
         if: runner.os == 'Linux'
-        timeout-minutes: 2
+        timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail
-          artifacts=$(mktemp "$RUNNER_TEMP/rejentt-tui-artifacts.XXXXXX")
-          trap 'rm -f "$artifacts"' EXIT
-          cargo test --locked --features tui --bin rejentt-tui --no-run --message-format=json > "$artifacts"
-          test_binary=$(python3 - "$artifacts" <<'PYTHON'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as artifacts:
-              paths = {
-                  artifact["executable"]
-                  for artifact in map(json.loads, artifacts)
-                  if artifact.get("reason") == "compiler-artifact"
-                  and artifact.get("target", {}).get("name") == "rejentt-tui"
-                  and artifact.get("profile", {}).get("test") is True
-                  and artifact.get("executable")
-              }
-          if len(paths) != 1:
-              raise SystemExit("expected one Cargo test executable for rejentt-tui")
-          print(paths.pop())
-          PYTHON
-          )
-          python3 -B scripts/smoke-tui-pty.py "$test_binary" --local-model-pilot-only
+          cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_CLIPPY_OPENTUI=1
+          bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         if: runner.os != 'Windows'
+        timeout-minutes: 50
         shell: bash
         run: |
           set -euo pipefail
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          bash scripts/build-opentui-bundle.sh "$bundle" release
           if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo build --locked --release -p rejentt-bwrap --bin rejentt-bwrap
-            bwrap_digest=$(sha256sum target/release/rejentt-bwrap | cut -d' ' -f1)
+            bwrap_digest=$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)
             printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
-            REJENTT_BWRAP_SHA256="$bwrap_digest" cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
-          else
-            cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
           fi
       - name: Prepare release-profile native test with bundled Bubblewrap helper
         if: runner.os == 'Linux'
@@ -518,7 +479,7 @@ jobs:
         env:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
-        run: bash scripts/smoke-linux-binary-bundle.sh target/release
+        run: bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-release-bundle"
       - name: Compare native distribution Bubblewrap with pinned Codex
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 12
@@ -538,7 +499,8 @@ jobs:
           # payload; incompatible distro versions or denied namespaces fail.
           system_dir=$(mktemp -d "$RUNNER_TEMP/native-system-bwrap.XXXXXXXX")
           mkdir "$system_dir/product" "$system_dir/reference"
-          cp target/release/rejentt target/release/rejentt-sandbox-runner "$system_dir/product/"
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/product/"
           cp "${REJENTT_CODEX_REFERENCE_BINARY:?missing pinned reference}" "$system_dir/reference/codex"
           test ! -e "$system_dir/product/rejentt-bwrap"
           test ! -e "$system_dir/reference/codex-resources/bwrap"
@@ -548,37 +510,32 @@ jobs:
             REJENTT_REQUIRE_CODEX_REFERENCE=1 \
             python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/product/rejentt"
           printf '%s\n' 'Distribution Bubblewrap: both same-host native paths matched with no bundled helper available.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Exercise the opt-in TUI in a native Windows pseudoconsole
+      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         if: runner.os == 'Windows'
-        timeout-minutes: 3
+        timeout-minutes: 50
         run: |
-          cargo build --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --features tui --example tui_windows_key_probe --locked
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/smoke-tui-conpty.py target/debug/rejentt-tui.exe --keyboard-probe target/debug/examples/tui_windows_key_probe.exe
-      - name: Build release CLI and TUI for the Windows package smoke test
+      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
         if: runner.os == 'Windows'
-        timeout-minutes: 15
+        timeout-minutes: 50
         run: |
-          cargo build --release --features tui --bin rejentt --bin rejentt-tui --locked
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p rejentt-windows-sandbox --bin rejentt-command-runner --bin rejentt-windows-sandbox-setup --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Smoke-test an extracted CLI/TUI ZIP on Windows
-        if: runner.os == 'Windows'
-        timeout-minutes: 1
-        run: >-
-          python scripts/smoke-portable-bundle.py target/release/rejentt.exe
-          target/release/rejentt-tui.exe
-          --windows-command-runner target/release/rejentt-command-runner.exe
-          --windows-sandbox-setup target/release/rejentt-windows-sandbox-setup.exe
-          --check-workspace-unavailable
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
-        run: >-
-          python3 scripts/smoke-portable-bundle.py target/release/rejentt
-          target/release/rejentt-tui --native-pty
+        run: |
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
       - name: Compare native macOS Seatbelt effects with pinned Codex
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 15
@@ -586,7 +543,7 @@ jobs:
           REJENTT_REQUIRE_CODEX_REFERENCE: '1'
         run: >-
           python3 -B scripts/smoke-installed-native-sandbox.py
-          target/release/rejentt
+          "${{ runner.temp }}/opentui-release-bundle/rejentt"
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked

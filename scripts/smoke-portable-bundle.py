@@ -223,6 +223,7 @@ def rehearse_local_install(archive, expected_digest, work, platform_name, script
 
 def main():
     from portable_zip_verifier import verified_snapshot
+    from opentui_notices import NATIVE_NOTICE_FILES, WINDOWS_NATIVE_NOTICE_FILES
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
@@ -236,7 +237,19 @@ def main():
     parser.add_argument("--native-pty", action="store_true", help="run the existing Unix PTY smoke after extraction")
     parser.add_argument("--native-sandbox", action="store_true",
                         help="verify the installed macOS CLI enforces native filesystem policy")
+    parser.add_argument("--opentui-notices", type=Path,
+                        help="native OpenTUI notice directory from the pinned build")
+    parser.add_argument("--windows-opentui-preview", action="store_true",
+                        help="run installed OpenTUI preview in native ConPTY")
+    parser.add_argument("--windows-keyboard-probe", type=Path,
+                        help="run the verified Win32 input decoder regression in ConPTY")
     args = parser.parse_args()
+    if args.windows_opentui_preview and (os.name != "nt" or not args.opentui_notices):
+        parser.error("--windows-opentui-preview requires Windows and native notices")
+    if args.windows_keyboard_probe and not args.windows_opentui_preview:
+        parser.error("--windows-keyboard-probe requires --windows-opentui-preview")
+    if args.opentui_notices and sys.platform not in ("darwin", "win32"):
+        parser.error("--opentui-notices requires macOS or Windows")
     if args.native_pty and sys.platform not in ("linux", "darwin"):
         parser.error("--native-pty requires Linux or macOS")
     if args.native_sandbox and sys.platform != "darwin":
@@ -272,6 +285,12 @@ def main():
         )
     elif args.windows_command_runner is not None or args.windows_sandbox_setup is not None:
         parser.error("Windows sandbox helpers require native Windows")
+
+    if args.opentui_notices:
+        if sys.platform == "darwin":
+            del inputs["notices/crossterm/LICENSE"]
+        native_notices = WINDOWS_NATIVE_NOTICE_FILES if os.name == "nt" else NATIVE_NOTICE_FILES
+        inputs.update({name: args.opentui_notices / Path(name).name for name in native_notices})
 
     revision = checkout_revision()
 
@@ -355,8 +374,28 @@ def main():
         )
         if args.check_workspace_unavailable:
             check_workspace_unavailable(cli, work)
+        if args.windows_opentui_preview:
+            for option in (("--runtime-chat",), ("--take-terminal", "--chat", str(work)),
+                           ("--take-terminal", "--read-local", str(work))):
+                result = subprocess.run(
+                    [str(tui), *option], cwd=work, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=10, check=False, text=True,
+                )
+                if result.returncode == 0 or result.stdout or "Unsupported" not in result.stderr:
+                    raise RuntimeError(f"installed Windows companion did not deny {option[0]}")
+            command = [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
+                       "--opentui-preview"]
+            if args.windows_keyboard_probe:
+                command.extend(("--keyboard-probe", str(args.windows_keyboard_probe.resolve(strict=True))))
+            subprocess.run(command, cwd=work, check=True, timeout=150)
         if args.native_pty:
-            native_pty_smoke(cli, tui, work)
+            if args.opentui_notices:
+                subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/smoke-opentui-entrypoint.py"), str(cli)],
+                    cwd=work, check=True, timeout=120,
+                )
+            else:
+                native_pty_smoke(cli, tui, work)
         if args.native_sandbox:
             subprocess.run(
                 [sys.executable, "-B", str(ROOT / "scripts/smoke-installed-native-sandbox.py"), str(cli)],

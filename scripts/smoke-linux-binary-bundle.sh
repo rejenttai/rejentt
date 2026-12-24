@@ -57,13 +57,18 @@ name="rejentt-local-linux-$architecture.tar.gz"
 mkdir -p "$bundle/bin" "$work/home" "$work/workspace" "$work/runtime-path"
 cp "$bin/rejentt" "$bin/rejentt-tui" "$bin/rejentt-sandbox-runner" \
   "$bin/rejentt-bwrap" "$bundle/bin/"
-mkdir -p "$bundle/notices/models-dev" "$bundle/notices/crossterm" \
+mkdir -p "$bundle/notices/models-dev" \
   "$bundle/notices/bubblewrap/src" "$bundle/notices/bubblewrap/vendor/bubblewrap"
 source_git show "$revision:LICENSE" > "$bundle/LICENSE"
 source_git show "$revision:NOTICE" > "$bundle/NOTICE"
 source_git show "$revision:snapshots/models-dev/LICENSE" > "$bundle/notices/models-dev/LICENSE"
 source_git show "$revision:snapshots/models-dev/metadata.json" > "$bundle/notices/models-dev/metadata.json"
-source_git show "$revision:vendor/crossterm-0.29.0/LICENSE" > "$bundle/notices/crossterm/LICENSE"
+if [[ -d "$bin/notices/opentui" ]]; then
+  cp -r "$bin/notices/opentui" "$bundle/notices/"
+else
+  mkdir "$bundle/notices/crossterm"
+  source_git show "$revision:vendor/crossterm-0.29.0/LICENSE" > "$bundle/notices/crossterm/LICENSE"
+fi
 source_git show "$revision:crates/rejentt-bwrap/UPSTREAM.md" > "$bundle/notices/bubblewrap/UPSTREAM.md"
 source_git show "$revision:crates/rejentt-bwrap/Cargo.toml" > "$bundle/notices/bubblewrap/Cargo.toml"
 source_git show "$revision:crates/rejentt-bwrap/build.rs" > "$bundle/notices/bubblewrap/build.rs"
@@ -84,7 +89,7 @@ chmod 0755 "$bundle/bin/rejentt" "$bundle/bin/rejentt-tui" \
   "$bundle/bin/rejentt-sandbox-runner" "$bundle/bin/rejentt-bwrap"
 chmod 0644 "$bundle/LICENSE" "$bundle/NOTICE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/BWRAP_SHA256" \
   "$bundle/notices/models-dev/LICENSE" "$bundle/notices/models-dev/metadata.json" \
-  "$bundle/notices/crossterm/LICENSE" "$bundle/notices/bubblewrap/UPSTREAM.md" \
+  "$bundle/notices/bubblewrap/UPSTREAM.md" \
   "$bundle/notices/bubblewrap/Cargo.toml" "$bundle/notices/bubblewrap/Cargo.lock" \
   "$bundle/notices/bubblewrap/build.rs" \
   "$bundle/notices/bubblewrap/src/main.rs" "$bundle/notices/bubblewrap/COPYING" \
@@ -120,7 +125,7 @@ else
   printf '%s\n' 'Local bundle SHA-256, layout and private staging verified'
 fi
 for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt-bwrap LICENSE NOTICE \
-  BWRAP_SHA256 notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE \
+  BWRAP_SHA256 notices/models-dev/LICENSE notices/models-dev/metadata.json \
   notices/bubblewrap/UPSTREAM.md notices/bubblewrap/Cargo.toml notices/bubblewrap/Cargo.lock \
   notices/bubblewrap/build.rs \
   notices/bubblewrap/src/main.rs notices/bubblewrap/COPYING \
@@ -130,6 +135,7 @@ for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt
   notices/bubblewrap/vendor/bubblewrap/utils.h; do
   cmp "$bundle/$member" "$extracted/$member"
 done
+diff -r "$bundle/notices" "$extracted/notices"
 cmp "$bundle/SOURCE_COMMIT" "$extracted/SOURCE_COMMIT"
 test -x "$extracted/bin/rejentt-sandbox-runner"
 test -x "$extracted/bin/rejentt-bwrap"
@@ -234,9 +240,12 @@ grep -Fx 'Task outcome: succeeded' "$work/outcome"
 test "$(cat smoke.txt)" = 'installed bundle'
 
 mkdir -p "$work/terminal-home"
-env -i HOME="$work/terminal-home" PATH="$work/runtime-path" \
-  "$python3_path" "$checkout/scripts/smoke-tui-pty.py" \
-  "$extracted/bin/rejentt-tui" --cli-binary "$extracted/bin/rejentt"
+if [[ -d "$extracted/notices/opentui" ]]; then
+  grep -Fxq 'Rejentt TUI (OpenTUI)' "$work/tui-help"
+  env -i HOME="$work/terminal-home" PATH="$work/runtime-path"     "$python3_path" "$checkout/scripts/smoke-opentui-entrypoint.py" "$extracted/bin/rejentt"
+else
+  env -i HOME="$work/terminal-home" PATH="$work/runtime-path"     "$python3_path" "$checkout/scripts/smoke-tui-pty.py"     "$extracted/bin/rejentt-tui" --cli-binary "$extracted/bin/rejentt"
+fi
 "$python3_path" "$checkout/scripts/smoke-installed-prefix.py" \
   "$extracted/bin/rejentt" "$extracted/bin/rejentt-tui" \
   "$extracted/VERSION" --sandbox-runner "$extracted/bin/rejentt-sandbox-runner" \

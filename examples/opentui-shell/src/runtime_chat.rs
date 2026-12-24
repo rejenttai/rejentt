@@ -1,6 +1,6 @@
 //! Opt-in local chat pilot. All task effects stay in the existing authorized
 //! host; the UI receives its typed metadata and correlated canonical answer.
-//! This is not multi-turn model memory, raw provider preview or a second loop.
+//! Retained conversation and task effects are owned by the shared host.
 
 use crate::motion::title::{TitleMode, TitleStatus};
 use crate::{
@@ -12,18 +12,21 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
-    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiSandboxScope, TuiWorkModeState,
+    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
+    tui_reasoning_options, ChatSession, LocalReadCancellation, LocalReadWorkspace,
+    TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiSandboxScope,
+    TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,6 +39,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Host {
     workspace: LocalReadWorkspace,
+    retained: Arc<Mutex<Option<ChatSession>>>,
     route: Option<SessionModelRoute>,
     follow_ups: SessionFollowUpQueue,
 }
@@ -47,7 +51,8 @@ impl Host {
             SessionModelDefault::Unconfigured | SessionModelDefault::Automatic => None,
         };
         Ok(Self {
-            workspace: LocalReadWorkspace::capture(workspace)?,
+            workspace: LocalReadWorkspace::capture_session(workspace)?,
+            retained: Arc::default(),
             route,
             follow_ups: SessionFollowUpQueue::default(),
         })
@@ -57,6 +62,8 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
+    CheckpointWarning,
+    BackgroundSettlements(Vec<BackgroundSettlementPresentation>),
     Approval {
         task_id: String,
         turn_id: String,
@@ -82,6 +89,7 @@ struct Running {
     assistant_blocked: bool,
     assistant_decision: Option<u64>,
     pending_finish: Option<io::Result<TuiMessageTurn>>,
+    checkpoint_warning: bool,
 }
 
 #[derive(Default)]
@@ -93,6 +101,7 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     token_label: Option<String>,
+    settled_runs: BTreeSet<String>,
 }
 
 impl Projection {
@@ -114,6 +123,7 @@ impl Projection {
                 self.progress = None;
                 self.usage = None;
                 self.token_label = None;
+                self.settled_runs.clear();
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -146,6 +156,16 @@ impl Projection {
                         .progress
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
+            }
+            StreamEvent::TaskProcessSettled {
+                task_id,
+                turn_id,
+                run_id,
+                ..
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
+                event.is_valid_process_settlement()
+                    && self.settled_runs.len() < 64
+                    && self.settled_runs.insert(run_id.clone())
             }
             StreamEvent::TaskActivityRecorded { task_id, .. }
                 if self.task.as_ref() == Some(task_id) =>
@@ -266,6 +286,9 @@ fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> 
         }
         WorkspaceAction::ApplyPatch { path, patch } => format!("Patch {:?}: {:?}", path, patch),
         WorkspaceAction::ExecCommand { request } => request.approval_summary(),
+        WorkspaceAction::WriteStdin {
+            session_id, chars, ..
+        } => format!("Input to retained process #{session_id}: {chars:?}"),
         _ => return None,
     };
     // Escape Unicode and control characters so terminal width and the
@@ -282,6 +305,21 @@ fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> 
         }
     }
     Some(visible)
+}
+
+#[cfg(test)]
+mod background_output_tests {
+    use super::*;
+    #[test]
+    fn background_output_is_bounded_and_escapes_controls() {
+        let visible = escape_background_output("tail\n\x1b[31munsafe\u{202e}direction\r");
+        assert!(visible.contains("tail\n"));
+        assert!(visible.contains(r"\u{1b}[31munsafe\u{202e}direction\u{d}"));
+        assert!(!visible.contains('\x1b'));
+        let bounded = escape_background_output(&"a\n".repeat(10_000));
+        assert!(bounded.ends_with("[additional captured output omitted from this display]"));
+        assert!(bounded.lines().count() <= 258);
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +602,12 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().cancel(cx.app());
+            } else if cfg!(windows) && key.matches("esc") {
+                // Preserve the native Windows session's idle Escape exit.
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().title.set(cx.app(), TitleMode::Idle);
+                cx.app().quit();
             }
         });
         state
@@ -573,6 +617,85 @@ impl Chat {
         self.menu.resize_with_app(app, cols, rows);
     }
 
+    fn show_background(&mut self, app: &App) -> bool {
+        if self.running.is_some() {
+            self.notice(app, "Background controls unavailable while working");
+            return false;
+        }
+        let result = (|| -> io::Result<_> {
+            let retained = self
+                .host
+                .retained
+                .try_lock()
+                .map_err(|_| io::Error::other("chat host busy"))?;
+            match retained.as_ref() {
+                Some(chat) => chat.background_processes(),
+                None => Ok(Vec::new()),
+            }
+        })();
+        match result {
+            Ok(processes) => {
+                self.menu.show_background(app, &processes);
+                true
+            }
+            Err(_) => {
+                self.notice(app, "Background process state unavailable");
+                false
+            }
+        }
+    }
+
+    fn close_background(&mut self, app: &App, id: Option<i32>) -> bool {
+        let result = (|| -> io::Result<_> {
+            let mut retained = self
+                .host
+                .retained
+                .try_lock()
+                .map_err(|_| io::Error::other("chat host busy"))?;
+            let Some(chat) = retained.as_mut() else {
+                return Ok((Vec::new(), true, true));
+            };
+            let closed = chat.close_background_processes(id)?;
+            let mut results = chat.take_background_settlements();
+            results.extend(closed);
+            let healthy = !chat.background_cleanup_pending();
+            // Save/clear the durable marker only after actual cleanup. A save
+            // failure must not erase the observed process result.
+            let saved = chat.save().is_ok();
+            Ok((results, healthy, saved))
+        })();
+        match result {
+            Ok((results, healthy, saved)) => {
+                let matched = !results.is_empty();
+                for settlement in results {
+                    if let Some(presentation) = background_settlement_presentation(&settlement) {
+                        add_background_settlement(app, &self.shell.transcript, presentation);
+                    }
+                }
+                self.shell.resize(app.size().0, app.size().1);
+                if !healthy {
+                    self.notice(app, "Background cleanup unconfirmed · transition blocked");
+                    false
+                } else if !saved {
+                    self.notice(
+                        app,
+                        "Background cleanup checkpoint unavailable · transition blocked",
+                    );
+                    false
+                } else {
+                    if id.is_some() && !matched {
+                        self.notice(app, "Selected process is no longer retained");
+                    }
+                    true
+                }
+            }
+            Err(_) => {
+                self.notice(app, "Background cleanup unavailable · transition blocked");
+                false
+            }
+        }
+    }
+
     fn activate_menu(&mut self, app: &App) {
         match self.menu.activate(app) {
             MenuAction::Stay => {}
@@ -580,6 +703,18 @@ impl Chat {
             MenuAction::Select(route) => {
                 if self.running.is_none() {
                     if self.host.route.as_ref() != Some(&route) {
+                        let same_verified_connection =
+                            self.host.route.as_ref().is_some_and(|old| {
+                                old.provider == route.provider
+                                    && old.connection_binding.is_some()
+                                    && old.connection_binding == route.connection_binding
+                            });
+                        if (!same_verified_connection
+                            || self.mode.build_sandbox() == TuiSandboxScope::DangerFullAccess)
+                            && !self.close_background(app, None)
+                        {
+                            return;
+                        }
                         self.full_access_session.revoke();
                         if self.mode.build_sandbox() == TuiSandboxScope::DangerFullAccess {
                             self.mode
@@ -601,6 +736,9 @@ impl Chat {
             }
             MenuAction::SetMode(mode) => {
                 if self.running.is_none() {
+                    if self.mode.selected() != mode && !self.close_background(app, None) {
+                        return;
+                    }
                     if let Ok(selected) = self.mode.select(mode, true) {
                         self.menu.set_mode(selected);
                         self.close_menu(app);
@@ -610,6 +748,7 @@ impl Chat {
             }
             MenuAction::SetApprovalMode(approval) => {
                 if self.running.is_some()
+                    || (self.mode.build_approval() != approval && !self.close_background(app, None))
                     || self.mode.select_build_approval(approval, true).is_err()
                 {
                     return;
@@ -625,6 +764,9 @@ impl Chat {
                     return;
                 }
                 let previous_sandbox = self.mode.build_sandbox();
+                if previous_sandbox != scope && !self.close_background(app, None) {
+                    return;
+                }
                 if let Err(error) = self.mode.select_build_sandbox(scope) {
                     self.notice(app, error.to_string());
                     return;
@@ -656,6 +798,9 @@ impl Chat {
                 if self.running.is_some() {
                     return;
                 }
+                if self.mode.build_network() != network && !self.close_background(app, None) {
+                    return;
+                }
                 if let Err(error) = self.mode.select_build_network(network) {
                     self.notice(app, error.to_string());
                     return;
@@ -663,6 +808,14 @@ impl Chat {
                 self.menu.set_build_network(network);
                 self.close_menu(app);
                 self.refresh_access_display();
+            }
+            MenuAction::OpenBackground => {
+                self.show_background(app);
+            }
+            MenuAction::CloseBackground(id) => {
+                if self.running.is_none() && self.close_background(app, Some(id)) {
+                    self.show_background(app);
+                }
             }
             MenuAction::OpenReasoning => {
                 self.request_reasoning(app, None);
@@ -933,6 +1086,13 @@ impl Chat {
     }
 
     fn open_command(&mut self, app: &App, command: Command) {
+        if command == Command::Background {
+            if self.show_background(app) {
+                self.slash.close(app);
+                self.shell.draft.set_text("");
+            }
+            return;
+        }
         if command == Command::Reasoning {
             if self.request_reasoning(app, None) {
                 self.slash.close(app);
@@ -991,6 +1151,7 @@ impl Chat {
             return false;
         }
         let workspace = chat.host.workspace.clone();
+        let retained = Arc::clone(&chat.host.retained);
         let access = chat.mode.snapshot();
         let authorization =
             if access.effective_sandbox() == rejentt::cli::TuiSandboxScope::DangerFullAccess {
@@ -998,6 +1159,9 @@ impl Chat {
                     .full_access_session
                     .prepare_turn(&workspace, &route, &goal, access)
                 else {
+                    if !chat.close_background(app, None) {
+                        return false;
+                    }
                     chat.notice(
                         app,
                         "Select Danger Full Access in Sandbox for this session · draft retained",
@@ -1050,20 +1214,50 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_access_streaming_message_events(
-                    &workspace,
-                    &worker_route,
-                    &worker_goal,
-                    access,
-                    reasoning,
-                    &worker_control,
-                    Some(approve),
-                    authorization,
-                    &mut |event| {
-                        tx.send(Update::Event(event, Instant::now()))
-                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-                    },
-                );
+                let result = (|| {
+                    // One shared TaskSession is owned by this worker for each
+                    // submission, never by renderer widgets. An uncertain
+                    // worker panic poisons the host instead of replaying work.
+                    let mut retained = retained
+                        .lock()
+                        .map_err(|_| io::Error::other("retained chat worker failed"))?;
+                    if retained.is_none() {
+                        *retained = Some(workspace.new_chat()?);
+                    }
+                    let session = retained.as_mut().expect("initialized retained chat");
+                    let outcome = run_retained_tui_streaming_message_events(
+                        &workspace,
+                        session,
+                        &worker_route,
+                        &worker_goal,
+                        access,
+                        reasoning,
+                        &worker_control,
+                        Some(approve),
+                        authorization,
+                        &mut |event| {
+                            tx.send(Update::Event(event, Instant::now()))
+                                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                        },
+                    );
+                    let settled: Vec<_> = session
+                        .take_background_settlements()
+                        .iter()
+                        .filter_map(background_settlement_presentation)
+                        .collect();
+                    if !settled.is_empty() {
+                        tx.send(Update::BackgroundSettlements(settled))
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                    }
+                    let outcome = outcome?;
+                    // Checkpoint failure is separate from live terminal outcome:
+                    // never obscure completed actions or automatically retry.
+                    if outcome.save_error.is_some() {
+                        tx.send(Update::CheckpointWarning)
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                    }
+                    Ok(outcome.turn)
+                })();
                 let _ = tx.send(Update::Finished(result));
             });
         let Ok(worker) = worker else {
@@ -1088,6 +1282,7 @@ impl Chat {
             cancellation,
             worker,
             pending_finish: None,
+            checkpoint_warning: false,
             prompt,
             prompt_time: time,
             submitted: Some(goal),
@@ -1235,6 +1430,12 @@ impl Chat {
                             // The sync_channel provides bounded host backpressure.
                             running.assistant_blocked = message.append(&text).is_err();
                         }
+                        event @ StreamEvent::TaskProcessSettled { .. } => {
+                            if let Some(label) = process_settlement_label(&event) {
+                                add_process_settlement_line(app, &self.shell.transcript, label);
+                                self.shell.resize(app.size().0, app.size().1);
+                            }
+                        }
                         // The history event remains authoritative, but only
                         // phase/outcome signals drive live presentation.
                         StreamEvent::TaskActivityRecorded { .. } => {}
@@ -1284,6 +1485,15 @@ impl Chat {
                     } else {
                         let _ = response.try_send(false);
                     }
+                }
+                Ok(Update::BackgroundSettlements(presentations)) => {
+                    for presentation in presentations {
+                        add_background_settlement(app, &self.shell.transcript, presentation);
+                    }
+                    self.shell.resize(app.size().0, app.size().1);
+                }
+                Ok(Update::CheckpointWarning) => {
+                    running.checkpoint_warning = true;
                 }
                 Ok(Update::Finished(result)) => {
                     // Keep an already accepted burst on the same native
@@ -1369,6 +1579,18 @@ impl Chat {
         let mut label = "Task result unavailable";
         let mut paused = false;
         let mut verified_reply = false;
+        let process_cleanup_pending = joined
+            && result
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<rejentt::cli::ChatProcessCleanupPending>());
+        let history_connection_refused = joined
+            && result
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<rejentt::cli::ChatConnectionRefused>());
         let connection_changed = joined
             && result.as_ref().is_some_and(|result| {
                 result
@@ -1458,7 +1680,11 @@ impl Chat {
                     // The queue owns recovery for this text; do not leave a
                     // duplicate in history or overwrite the current draft.
                     running.prompt.detach();
-                    label = if connection_changed {
+                    label = if process_cleanup_pending {
+                        "Unconfirmed process cleanup · recover before new request"
+                    } else if history_connection_refused {
+                        "History connection mismatch · select original connection or restart"
+                    } else if connection_changed {
                         "Connection changed · reselect in /model"
                     } else {
                         "Queued request not started · check model connection"
@@ -1466,7 +1692,11 @@ impl Chat {
                 } else if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
-                    label = if connection_changed {
+                    label = if process_cleanup_pending {
+                        "Unconfirmed process cleanup · draft restored"
+                    } else if history_connection_refused {
+                        "History connection mismatch · select original connection or restart · draft restored"
+                    } else if connection_changed {
                         "Connection changed · reselect in /model · draft restored"
                     } else {
                         "Task not started · check model connection · draft restored"
@@ -1477,7 +1707,11 @@ impl Chat {
                     if let Some(previous) = self.last_unstarted_prompt.replace(running.prompt) {
                         previous.detach();
                     }
-                    label = if connection_changed {
+                    label = if process_cleanup_pending {
+                        "Unconfirmed process cleanup · submitted text in history"
+                    } else if history_connection_refused {
+                        "History connection mismatch · select original connection or restart · submitted text in history"
+                    } else if connection_changed {
                         "Connection changed · reselect in /model · submitted text in history"
                     } else {
                         "Task not started · check model connection · submitted text in history"
@@ -1486,6 +1720,12 @@ impl Chat {
             }
         }
         let mut summary = label.to_owned();
+        if running.checkpoint_warning {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            summary.push_str("Chat checkpoint could not be saved");
+        }
         if delivery_incomplete {
             if !summary.is_empty() {
                 summary.push_str(" · ");
@@ -1519,6 +1759,30 @@ impl Chat {
             drop(running.rx);
             finish_worker_on_exit(running.worker);
         }
+        match self.host.retained.try_lock() {
+            Ok(mut retained) => {
+                if let Some(chat) = retained.as_mut() {
+                    match chat.close_background_processes(None) {
+                        Ok(results) => {
+                            for result in results {
+                                if let Some(label) = background_settlement_label(&result) {
+                                    eprintln!("{label}");
+                                }
+                            }
+                            if chat.background_cleanup_pending() || chat.save().is_err() {
+                                eprintln!("Background process lifetime remains pending; cleanup was not verified durably.");
+                            }
+                        }
+                        Err(_) => eprintln!(
+                            "Background process lifetime remains pending; cleanup unavailable."
+                        ),
+                    }
+                }
+            }
+            Err(_) => {
+                eprintln!("Background process lifetime remains pending; host worker not settled.")
+            }
+        }
     }
 }
 
@@ -1532,6 +1796,173 @@ fn finish_worker_on_exit(worker: JoinHandle<()>) {
     }
     // Dropping the handle detaches the stalled worker only while the
     // executable exits. No further invocation can be started here.
+}
+
+fn process_settlement_label(event: &StreamEvent) -> Option<String> {
+    let StreamEvent::TaskProcessSettled {
+        profile,
+        outcome,
+        cleanup_confirmed,
+        recovery_hold,
+        retained_output_bytes,
+        truncated,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    format_settlement_label(
+        *profile,
+        outcome,
+        *cleanup_confirmed,
+        *recovery_hold,
+        *retained_output_bytes,
+        *truncated,
+    )
+}
+
+struct BackgroundSettlementPresentation {
+    label: String,
+    output: Option<String>,
+}
+
+fn background_settlement_presentation(
+    result: &rejentt::ProcessResult,
+) -> Option<BackgroundSettlementPresentation> {
+    Some(BackgroundSettlementPresentation {
+        label: background_settlement_label(result)?,
+        output: local_background_output(result),
+    })
+}
+
+// Actual retained process bytes stay local to the user-facing transcript.
+// Escape terminal/control/bidi sequences, preserve ordinary newlines,
+// and bound independent rendering work even for a very long line or many
+// short lines. No raw content is placed in stream events or checkpoints.
+fn local_background_output(result: &rejentt::ProcessResult) -> Option<String> {
+    match result.combined_output.as_deref() {
+        Some(output) if !output.is_empty() => Some(escape_background_output(output)),
+        _ if result.stdout.is_empty() && result.stderr.is_empty() => None,
+        _ => Some(escape_background_chars(
+            "stdout:\n"
+                .chars()
+                .chain(result.stdout.chars())
+                .chain("\nstderr:\n".chars())
+                .chain(result.stderr.chars()),
+        )),
+    }
+}
+
+fn escape_background_output(source: &str) -> String {
+    escape_background_chars(source.chars())
+}
+
+fn escape_background_chars(characters: impl Iterator<Item = char>) -> String {
+    const MAX_BYTES: usize = 16 * 1024;
+    const MAX_NEWLINES: usize = 256;
+    let mut display = String::from("Process output (local):\n");
+    let mut newlines = 1;
+    let mut omitted = false;
+    for character in characters {
+        if character == '\n' {
+            if newlines >= MAX_NEWLINES || display.len() >= MAX_BYTES {
+                omitted = true;
+                break;
+            }
+            display.push('\n');
+            newlines += 1;
+        } else if character.is_control()
+            || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            let escaped: String = character.escape_unicode().collect();
+            if display.len() + escaped.len() > MAX_BYTES {
+                omitted = true;
+                break;
+            }
+            display.push_str(&escaped);
+        } else {
+            if display.len() + character.len_utf8() > MAX_BYTES {
+                omitted = true;
+                break;
+            }
+            display.push(character);
+        }
+    }
+    if omitted {
+        display.push_str("\n[additional captured output omitted from this display]");
+    }
+    display
+}
+
+fn add_background_settlement(
+    app: &App,
+    transcript: &ScrollBox,
+    presentation: BackgroundSettlementPresentation,
+) {
+    add_process_settlement_line(app, transcript, presentation.label);
+    if let Some(output) = presentation.output {
+        let text = Text::new(app, output)
+            .fg(app.theme().foreground)
+            .wrap(WrapMode::Word)
+            .shrink(0.0);
+        crate::transcript_layout::align_message(app, &text);
+        transcript.add(&text);
+    }
+}
+
+fn background_settlement_label(result: &rejentt::ProcessResult) -> Option<String> {
+    format_settlement_label(
+        result.profile,
+        &result.outcome,
+        result.cleanup_confirmed,
+        result.recovery_hold,
+        result.output_bytes,
+        result.truncated,
+    )
+}
+
+fn format_settlement_label(
+    profile: rejentt::ProcessExecutionProfile,
+    outcome: &rejentt::ProcessOutcome,
+    cleanup_confirmed: bool,
+    recovery_hold: bool,
+    retained_output_bytes: usize,
+    truncated: bool,
+) -> Option<String> {
+    let outcome_label = match outcome {
+        rejentt::ProcessOutcome::Exited(code) => format!("Process exited ({code})"),
+        rejentt::ProcessOutcome::Cancelled => "Process stopped".to_owned(),
+        rejentt::ProcessOutcome::TimedOut => "Process timed out".to_owned(),
+        rejentt::ProcessOutcome::OutcomeUnknown => "Process outcome unknown".to_owned(),
+        rejentt::ProcessOutcome::Running => return None,
+        outcome => format!("Process ended ({outcome:?})"),
+    };
+    let cleanup = if !cleanup_confirmed {
+        "cleanup unconfirmed"
+    } else if profile == rejentt::ProcessExecutionProfile::DangerFullAccessExecCommandV1 {
+        "process group cleanup verified"
+    } else {
+        "cleanup verified"
+    };
+    let recovery = if recovery_hold {
+        " · recovery required"
+    } else {
+        ""
+    };
+    let truncation = if truncated { " (truncated)" } else { "" };
+    Some(format!(
+        "{outcome_label} · {cleanup} · {retained_output_bytes} B captured{truncation}{recovery}"
+    ))
+}
+
+fn add_process_settlement_line(app: &App, transcript: &ScrollBox, label: String) {
+    let note = Text::new(app, label)
+        .fg(crate::RejenttDark::SECONDARY)
+        .height(1)
+        .truncate(true)
+        .shrink(0.0);
+    crate::transcript_layout::align_message(app, &note);
+    transcript.add(&note);
 }
 
 fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
@@ -1599,8 +2030,22 @@ fn safe_text(text: &str) -> String {
 mod tests {
     use super::*;
 
+    // These fixtures construct the real workspace host, which is Linux/macOS-only.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use opentui::testing::TestApp;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_workspace_capture_does_not_enable_local_read() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(LocalReadWorkspace::capture_session(workspace.path()).is_ok());
+        let err = LocalReadWorkspace::capture(workspace.path())
+            .err()
+            .expect("Windows must not silently substitute a workspace backend");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_chat(rows: u16) -> (TestApp, Rc<RefCell<Chat>>) {
         let app = TestApp::new(80, rows);
         let workspace = std::env::current_dir().unwrap();
@@ -1610,6 +2055,7 @@ mod tests {
             shell.clone(),
             Host {
                 workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
+                retained: Arc::default(),
                 route: None,
                 follow_ups: SessionFollowUpQueue::default(),
             },
@@ -1623,6 +2069,7 @@ mod tests {
         (app, chat)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn idle_worker(app: &App, chat: &mut Chat) -> LocalReadCancellation {
         let (_, rx) = mpsc::sync_channel(1);
         let cancellation = LocalReadCancellation::default();
@@ -1646,10 +2093,12 @@ mod tests {
             assistant_blocked: false,
             assistant_decision: None,
             pending_finish: None,
+            checkpoint_warning: false,
         });
         cancellation
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn select_audio_only_fixture(chat: &mut Chat) {
         chat.host.route = Some(SessionModelRoute {
             provider: "gemini".into(),
@@ -1658,6 +2107,7 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn drain_until_idle(app: &App, chat: &Rc<RefCell<Chat>>) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while chat.borrow().running.is_some() {
@@ -1670,6 +2120,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn last_history_slot_is_available_after_real_prestart_rejection() {
         let (app, chat) = test_chat(24);
@@ -1703,6 +2154,7 @@ mod tests {
         assert_eq!(chat.invocations, MAX_INVOCATIONS);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rejected_queued_launch_refunds_last_slot_without_replacing_current_draft() {
         let (app, chat) = test_chat(24);
@@ -1728,6 +2180,7 @@ mod tests {
         assert_eq!(chat.host.follow_ups.preview().unwrap().0, "queued goal");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn failed_event_delivery_or_missing_worker_result_keeps_the_slot_charged() {
         let (app, chat) = test_chat(24);
@@ -1749,6 +2202,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn repeat_rejection_does_not_accumulate_provisional_rows_with_a_newer_draft() {
         let (app, chat) = test_chat(24);
@@ -1776,6 +2230,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn modal_traps_tab_and_backtab_and_preserves_draft_on_escape() {
         let (app, chat) = test_chat(24);
@@ -1791,6 +2246,7 @@ mod tests {
         assert!(chat.borrow().shell.draft.is_focused());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn busy_inline_slash_escape_only_dismisses_until_the_composer() {
         let (app, chat) = test_chat(24);
@@ -1806,6 +2262,7 @@ mod tests {
         assert!(cancellation.requested());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
         let (app, chat) = test_chat(24);
@@ -1829,6 +2286,7 @@ mod tests {
         assert!(cancellation.requested());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn busy_modal_escape_backs_out_without_interrupting_until_the_composer() {
         let (app, chat) = test_chat(24);
@@ -1852,6 +2310,7 @@ mod tests {
         assert!(cancellation.requested());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn zero_option_rows_do_not_move_or_activate_retained_selection() {
         let (app, chat) = test_chat(24);
@@ -1870,6 +2329,7 @@ mod tests {
         assert!(chat.borrow().menu.is_open());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn unmatched_slash_submits_tab_only_completes_and_hidden_popup_does_not_navigate() {
         let (app, chat) = test_chat(24);
@@ -1903,6 +2363,7 @@ mod tests {
         assert_eq!(chat.borrow().shell.draft.text(), "/set");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_slash_inside_the_draft_is_literal_even_after_a_newline_or_whitespace() {
         for (prefix, literal) in [
@@ -1928,6 +2389,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn initial_slash_suggestions_still_activate_on_enter() {
         let (app, chat) = test_chat(24);
@@ -1940,6 +2402,7 @@ mod tests {
         assert!(chat.borrow().shell.draft.text().is_empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn resize_keeps_active_command_row_in_view() {
         let (app, chat) = test_chat(24);
@@ -1955,6 +2418,7 @@ mod tests {
         assert!(app.text().contains("Follow-up behavior"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn active_command_lists_refresh_without_losing_the_query() {
         let (app, chat) = test_chat(24);
@@ -2037,6 +2501,7 @@ mod tests {
         assert!(projection.accept(&outcome("current")));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn worked_duration_keeps_the_first_accepted_start_across_continued_turns() {
         let (app, chat) = test_chat(24);
@@ -2088,6 +2553,7 @@ mod tests {
         assert_eq!(running.started, Some(first));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn worked_line_has_one_blank_row_and_preserves_transcript_inset() {
         let (app, chat) = test_chat(24);
@@ -2133,6 +2599,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn token_labels_use_only_reported_counts_in_workspace_header() {
         assert_eq!(provider_token_label(None, None, None), None);
@@ -2163,6 +2630,7 @@ mod tests {
         assert!(!app.render().text().contains(&split));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn token_header_uses_outer_edge_and_status_keeps_composer_inner_edge() {
         let (app, chat) = test_chat(24);
@@ -2210,6 +2678,7 @@ mod tests {
         assert!(!compact.contains("95 tokens"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn enter_on_blank_drafts_is_a_noop_with_a_configured_model() {
         for rows in [7, 24] {
@@ -2231,6 +2700,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
         use rejentt::cli::{TuiApprovalMode, TuiSandboxScope, TuiWorkMode};
@@ -2283,6 +2753,7 @@ mod tests {
         assert!(!chat.shell.footer.text().contains("Read-only"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn network_command_updates_the_shared_turn_access() {
         use rejentt::cli::{TuiNetworkScope, TuiSandboxScope, TuiWorkMode};
@@ -2303,14 +2774,27 @@ mod tests {
         ));
         chat.activate_menu(&app);
         assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
-        assert_eq!(chat.mode.snapshot().effective_network(), TuiNetworkScope::Enabled);
-        assert_eq!(chat.mode.snapshot().effective_sandbox(), TuiSandboxScope::ReadOnly);
+        assert_eq!(
+            chat.mode.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        assert_eq!(
+            chat.mode.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
 
-        chat.mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess).unwrap();
-        chat.mode.select_build_network(TuiNetworkScope::Restricted).unwrap_err();
+        chat.mode
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        chat.mode
+            .select_build_network(TuiNetworkScope::Restricted)
+            .unwrap_err();
         assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
-        assert_eq!(chat.mode.snapshot().effective_network(), TuiNetworkScope::Enabled);
+        assert_eq!(
+            chat.mode.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
     }
 
     #[test]
@@ -2341,6 +2825,7 @@ mod tests {
         assert_eq!(chat.shell.footer.text(), old_footer);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
         let (app, chat) = test_chat(24);
@@ -2409,6 +2894,84 @@ mod tests {
         chat.drain(&app);
         assert!(chat.running.is_none());
         assert_eq!(chat.shell.transcript.children().len(), baseline);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retained_process_settlement_renders_once_for_the_current_turn() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap()
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        let report =
+            |task_id: &str, turn_id: &str, run_id: &str, outcome| StreamEvent::TaskProcessSettled {
+                task_id: task_id.into(),
+                turn_id: turn_id.into(),
+                run_id: run_id.into(),
+                profile: rejentt::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+                outcome,
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            };
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        send(
+            2,
+            report("foreign", "turn", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        send(
+            3,
+            report("task", "stale", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        send(
+            4,
+            report(
+                "task",
+                "turn",
+                "invalid-id",
+                rejentt::ProcessOutcome::Cancelled,
+            ),
+        );
+        send(
+            5,
+            report("task", "turn", id, rejentt::ProcessOutcome::Running),
+        );
+        send(
+            6,
+            report("task", "turn", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        send(
+            7,
+            report("task", "turn", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+        let frame = app.render().text();
+        assert!(frame.contains("Process stopped"), "{frame}");
+        assert!(frame.contains("process group cleanup verified"), "{frame}");
+        assert!(frame.contains("12 B captured"), "{frame}");
+        assert!(!frame.contains(id));
     }
 
     #[test]
@@ -2541,6 +3104,7 @@ mod tests {
         };
         let host = Host {
             workspace: LocalReadWorkspace::capture(&path).unwrap(),
+            retained: Arc::default(),
             route: Some(route.clone()),
             follow_ups: SessionFollowUpQueue::default(),
         };
@@ -2559,6 +3123,7 @@ mod tests {
             submitted: None,
             projection: Projection::default(),
             pending_finish: None,
+            checkpoint_warning: false,
             assistant: None,
             assistant_visible: false,
             assistant_blocked: false,

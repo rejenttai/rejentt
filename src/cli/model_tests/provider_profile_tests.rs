@@ -287,7 +287,7 @@ fn custom_profile_defaults_are_rejected_from_rejentt_config_overrides() {
         .is::<crate::cli::config::ConfigLoadError>());
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[test]
 fn broken_custom_profile_store_leaves_builtin_session_routes_available() {
     let _lock = lock_environment();
@@ -308,7 +308,7 @@ fn broken_custom_profile_store_leaves_builtin_session_routes_available() {
     );
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 #[test]
 fn unavailable_saved_custom_route_leaves_native_selection_unconfigured() {
     let _lock = lock_environment();
@@ -330,7 +330,7 @@ model = "fixture-model"
     );
 }
 
-#[cfg(all(feature = "tui", unix))]
+#[cfg(all(feature = "interactive-host", unix))]
 #[test]
 fn new_native_catalog_profiles_get_distinct_reviewed_credential_names() {
     use crate::cli::PendingCatalogProfile;
@@ -349,7 +349,10 @@ fn new_native_catalog_profiles_get_distinct_reviewed_credential_names() {
     assert!(second.confirm().unwrap());
 }
 
-#[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "interactive-host",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn native_session_filters_image_models_and_runs_the_selected_text_route() {
     use crate::cli::provider_profiles::catalog_profile_label;
@@ -416,7 +419,7 @@ fn native_session_filters_image_models_and_runs_the_selected_text_route() {
     );
 }
 
-#[cfg(all(feature = "tui", unix))]
+#[cfg(all(feature = "interactive-host", unix))]
 #[test]
 fn native_catalog_admission_pins_the_credential_and_vertex_wire_model() {
     use crate::agent_loop::BoundedDecisionSource;
@@ -507,7 +510,10 @@ fn native_catalog_admission_pins_the_credential_and_vertex_wire_model() {
     );
 }
 
-#[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "interactive-host",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn azure_deployment_confirmed_in_setup_is_pinned_and_used_on_wire() {
     use crate::agent_loop::BoundedDecisionSource;

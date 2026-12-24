@@ -2,9 +2,9 @@
 
 mod activation;
 mod add_profile;
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use add_profile::PendingCatalogProfile;
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub(super) mod first_connection;
 mod input;
 mod local_models;

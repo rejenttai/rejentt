@@ -166,7 +166,7 @@ impl ModelRoutingService {
 
     /// A display-only catalog snapshot. Deliberately avoids evidence stores,
     /// task routing, and any credential transaction recovery.
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub(super) fn configured_model_groups(
         &self,
     ) -> std::io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>>
@@ -719,7 +719,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     #[test]
     fn model_browser_uses_explicit_configuration_without_reading_probe_evidence() {
         use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
@@ -747,7 +747,7 @@ mod tests {
         assert!(!paths.model_evidence.exists());
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     #[test]
     fn session_eligibility_excludes_known_non_text_and_incompatible_rows() {
         let index = crate::catalog_data::embedded_model_index().unwrap();
@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(index.get("digitalocean", "fal-ai/fast-sdxl"), Some(image));
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     #[test]
     fn catalog_profile_models_require_their_own_configured_credential() {
         use crate::cli::provider_profiles::{add_profile, ProfileProtocol, ProviderProfile};
