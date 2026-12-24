@@ -97,19 +97,13 @@ pub(crate) fn exec_policy_commands(
     })
 }
 
-/// Whether one lowered argv segment needs the command-safety approval fallback.
-pub(crate) fn command_requires_approval(
-    command: &[String],
-    platform: DangerousCommandPlatform,
-) -> bool {
-    command_requires_approval_with_origin(command, platform, ExecPolicyCommandOrigin::Generic)
-}
-
-pub(crate) fn command_requires_approval_with_origin(
+/// Keep an actual dangerous match separate from unclassified shell syntax.
+pub(crate) fn command_approval_risk_with_origin(
     command: &[String],
     platform: DangerousCommandPlatform,
     origin: ExecPolicyCommandOrigin,
-) -> bool {
+) -> crate::tools::permission_policy::ExecCommandRisk {
+    use crate::tools::permission_policy::ExecCommandRisk;
     let matched = match origin {
         ExecPolicyCommandOrigin::Generic if platform == DangerousCommandPlatform::host() => {
             dangerous_command_match(command).is_some()
@@ -121,11 +115,12 @@ pub(crate) fn command_requires_approval_with_origin(
             dangerous_powershell_literal_words_match(command, platform).is_some()
         }
     };
+    if matched { return ExecCommandRisk::Dangerous; }
     let unclassified = match origin {
         ExecPolicyCommandOrigin::Generic => shell_invocation_is_unclassified(command, platform),
         ExecPolicyCommandOrigin::PowerShellLiteral => false,
     };
-    matched || unclassified
+    if unclassified { ExecCommandRisk::Unclassified } else { ExecCommandRisk::Ordinary }
 }
 
 /// Return the PowerShell-specific rule matched by a strictly lowered literal command.
@@ -603,11 +598,11 @@ mod tests {
             lowered.commands,
             vec![vec_str(&["Remove-Item", "-Force", "target"])]
         );
-        assert!(command_requires_approval_with_origin(
+        assert_eq!(command_approval_risk_with_origin(
             &lowered.commands[0],
             DangerousCommandPlatform::Windows,
             lowered.origin,
-        ));
+        ), crate::tools::permission_policy::ExecCommandRisk::Dangerous);
     }
 
     #[test]

@@ -446,31 +446,32 @@ fn sandboxed_effect_decision(approval: ApprovalPolicy) -> PermissionDecision {
     }
 }
 
-/// Evaluate a concrete `exec_command` after Codex's source-derived command classifier runs.
-/// Dangerous commands follow Codex's `sandbox_approval` category; `never` forbids them. Ordinary
-/// commands run under the selected sandbox without a per-command prompt. Full Access is a sandbox
-/// choice made by trusted host code, independent from this command-approval decision.
+/// Host-classified command risk, distinct from sandbox escalation and rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecCommandRisk {
+    Ordinary,
+    Dangerous,
+    Unclassified,
+}
+
+/// Evaluate a concrete command using the pinned Codex dangerous command
+/// exception: review of an actual dangerous match is not sandbox escalation
+/// and remains available under every granular configuration. A conservative
+/// unclassified invocation is not proof of that exception; when the sandbox
+/// approval channel is disabled, fail closed rather than allow it.
 pub(crate) fn decide_exec_command_with_execution_policy(
     policy: TaskExecutionPolicy,
-    dangerous_or_unclassified: bool,
+    risk: ExecCommandRisk,
 ) -> PermissionDecision {
-    if dangerous_or_unclassified {
-        return match policy.approval {
-            ApprovalPolicy::Never => PermissionDecision::Deny,
-            ApprovalPolicy::Granular(settings) if !settings.sandbox_approval => {
-                PermissionDecision::Allow
-            }
-            ApprovalPolicy::UnlessTrusted
-            | ApprovalPolicy::OnRequest
-            | ApprovalPolicy::Granular(_) => PermissionDecision::Ask,
-        };
-    }
-
-    match policy.approval {
-        ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
-        ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
-            PermissionDecision::Allow
+    match (risk, policy.approval) {
+        (ExecCommandRisk::Ordinary, approval) => sandboxed_effect_decision(approval),
+        (_, ApprovalPolicy::Never) => PermissionDecision::Deny,
+        (ExecCommandRisk::Unclassified, ApprovalPolicy::Granular(settings))
+            if !settings.sandbox_approval =>
+        {
+            PermissionDecision::Deny
         }
+        (ExecCommandRisk::Dangerous | ExecCommandRisk::Unclassified, _) => PermissionDecision::Ask,
     }
 }
 
@@ -572,6 +573,17 @@ mod tests {
     };
 
     #[test]
+    fn unclassified_shell_is_not_an_actual_dangerous_match() {
+        use super::{decide_exec_command_with_execution_policy, ExecCommandRisk};
+        let policy = TaskExecutionPolicy::danger_full_access(
+            ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+        );
+        assert_eq!(decide_exec_command_with_execution_policy(policy, ExecCommandRisk::Dangerous), PermissionDecision::Ask);
+        assert_eq!(decide_exec_command_with_execution_policy(policy, ExecCommandRisk::Unclassified), PermissionDecision::Deny);
+        assert_eq!(decide_exec_command_with_execution_policy(policy, ExecCommandRisk::Ordinary), PermissionDecision::Allow);
+    }
+
+    #[test]
     fn codex_approval_sandbox_network_and_resource_policy_are_independent_axes() {
         let defaults = TaskExecutionPolicy::default();
         assert_eq!(defaults.approval, ApprovalPolicy::OnRequest);
@@ -658,14 +670,14 @@ mod tests {
         assert_eq!(policy.network, NetworkPolicy::Enabled);
         assert_eq!(policy.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_exec_command_with_execution_policy(policy, false),
+            super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Ordinary),
             PermissionDecision::Allow,
             "the sandbox choice is enforced independently from command approval"
         );
         assert_eq!(
             super::decide_exec_command_with_execution_policy(
                 TaskExecutionPolicy::danger_full_access(ApprovalPolicy::UnlessTrusted),
-                false,
+                super::ExecCommandRisk::Ordinary,
             ),
             PermissionDecision::Ask,
             "untrusted approval continues to prompt under full access"
@@ -700,7 +712,7 @@ mod tests {
             (
                 ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                 PermissionDecision::Allow,
-                PermissionDecision::Allow,
+                PermissionDecision::Ask,
             ),
             (
                 ApprovalPolicy::Never,
@@ -712,12 +724,12 @@ mod tests {
         for (approval, safe_expected, dangerous_expected) in cases {
             let policy = TaskExecutionPolicy::danger_full_access(approval);
             assert_eq!(
-                super::decide_exec_command_with_execution_policy(policy, false),
+                super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Ordinary),
                 safe_expected,
                 "the selected approval policy applies to an ordinary full-access command"
             );
             assert_eq!(
-                super::decide_exec_command_with_execution_policy(policy, true),
+                super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Dangerous),
                 dangerous_expected,
                 "Codex asks to review dangerous commands and forbids them under never"
             );
@@ -733,11 +745,11 @@ mod tests {
         };
 
         assert_eq!(
-            super::decide_exec_command_with_execution_policy(policy, false),
+            super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Ordinary),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_exec_command_with_execution_policy(policy, true),
+            super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Dangerous),
             PermissionDecision::Deny,
             "never forbids a dangerous command without widening the sandbox"
         );
@@ -768,17 +780,14 @@ mod tests {
                 "contained writes are decided by the workspace sandbox"
             );
             assert_eq!(
-                super::decide_exec_command_with_execution_policy(policy, false),
+                super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Ordinary),
                 PermissionDecision::Allow,
                 "ordinary commands run under the selected workspace sandbox"
             );
             assert_eq!(
-                super::decide_exec_command_with_execution_policy(policy, true),
+                super::decide_exec_command_with_execution_policy(policy, super::ExecCommandRisk::Dangerous),
                 if approval == ApprovalPolicy::Never {
                     PermissionDecision::Deny
-                } else if matches!(approval, ApprovalPolicy::Granular(settings) if !settings.sandbox_approval)
-                {
-                    PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask
                 },
@@ -790,7 +799,7 @@ mod tests {
             ..sandbox
         };
         assert_eq!(
-            super::decide_exec_command_with_execution_policy(untrusted, false),
+            super::decide_exec_command_with_execution_policy(untrusted, super::ExecCommandRisk::Ordinary),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -804,7 +813,7 @@ mod tests {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                     ..sandbox
                 },
-                false,
+                super::ExecCommandRisk::Ordinary,
             ),
             PermissionDecision::Allow,
             "ordinary contained commands do not need a sandbox override prompt"
