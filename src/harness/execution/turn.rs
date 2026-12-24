@@ -588,13 +588,24 @@ pub(super) fn finish_turn(
     mut observations: Vec<WorkspaceObservation>,
     mut completion: TurnCompletionData,
 ) -> Result<GoalTurnResult, GoalTurnError> {
-    let (all_succeeded, settled_process_observations) = settle_retained_turn(
-        session,
-        task_id,
-        turn_id,
-        &mut observations,
-        &mut completion.activity,
-    )?;
+    let retain = completion.stop_reason == GoalTurnStopReason::Completed
+        && matches!(completion.outcome, TurnOutcome::Success { .. })
+        && session
+            .retain_completed_turn_processes(task_id, turn_id)
+            .map_err(|action| GoalTurnError::UnsupportedAction {
+                action: action.to_owned(),
+            })?;
+    let (all_succeeded, settled_process_observations) = if retain {
+        (true, 0)
+    } else {
+        settle_retained_turn(
+            session,
+            task_id,
+            turn_id,
+            &mut observations,
+            &mut completion.activity,
+        )?
+    };
     if !all_succeeded && matches!(completion.outcome, TurnOutcome::Success { .. }) {
         completion.stop_reason = GoalTurnStopReason::ActionFailed;
         for event in &mut completion.activity {

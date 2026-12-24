@@ -189,6 +189,7 @@ impl ProcessSessionRegistry {
         };
 
         let process = Arc::new(ManagedProcess {
+            retained_background: AtomicBool::new(false),
             process_id,
             owner,
             profile,
@@ -251,6 +252,15 @@ impl ProcessSessionRegistry {
         request: ProcessSessionPoll<'_>,
         observer: &mut dyn ProcessOutputObserver,
     ) -> Result<ProcessResult, ProcessOutcome> {
+        self.poll_with_interaction_cancellation(request, observer, None)
+    }
+
+    pub(crate) fn poll_with_interaction_cancellation(
+        &self,
+        request: ProcessSessionPoll<'_>,
+        observer: &mut dyn ProcessOutputObserver,
+        interaction_cancelled: Option<&AtomicBool>,
+    ) -> Result<ProcessResult, ProcessOutcome> {
         let ProcessSessionPoll {
             process_id,
             owner,
@@ -293,9 +303,16 @@ impl ProcessSessionRegistry {
             .stdin_writer
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
-        let (stdin_write_queued, stdin_write_rejection) =
-            queue_stdin_input(stdin_writer.as_ref(), input);
-        if close_stdin {
+        // A fresh cross-turn interaction owns its own cancellation scope.
+        // Never queue bytes after that current authorization has been cancelled.
+        let interaction_interrupted =
+            interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
+        let (stdin_write_queued, stdin_write_rejection) = if interaction_interrupted {
+            (input.filter(|bytes| !bytes.is_empty()).map(|_| false), None)
+        } else {
+            queue_stdin_input(stdin_writer.as_ref(), input)
+        };
+        if close_stdin && !interaction_interrupted {
             process.handle.close_stdin();
             stdin_writer.take();
         }
@@ -320,6 +337,11 @@ impl ProcessSessionRegistry {
         let mut output_delivery = ProcessOutputDelivery::new(process.run_id, Some(observer));
         let mut collected = StreamOutputBuffer::new(process.output_limit);
         loop {
+            if interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                && !process.handle.has_exited()
+            {
+                process.request_termination(ProcessOutcome::Cancelled);
+            }
             let mut state = process
                 .state
                 .lock()
@@ -425,6 +447,14 @@ impl ProcessSessionRegistry {
             .filter(|process| process.owner.task_id == task_id && process.owner.turn_id == turn_id)
             .cloned()
             .collect();
+        self.settle_selected(processes)
+            .map(|results| results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    fn settle_selected(
+        &self,
+        processes: Vec<Arc<ManagedProcess>>,
+    ) -> Result<Vec<(ProcessSessionOwner, ProcessResult)>, &'static str> {
         for process in &processes {
             if !process.handle.has_exited() {
                 process.request_termination(ProcessOutcome::Cancelled);
@@ -488,11 +518,90 @@ impl ProcessSessionRegistry {
                 result.diagnostic = Some("closing retained turn could not confirm process cleanup; session held for recovery".into());
             }
             apply_output_token_budget(&mut result, DEFAULT_MAX_OUTPUT_TOKENS);
-            results.push(result);
+            results.push((process.owner, result));
         }
         Ok(results)
     }
 
+    // Retention is an explicit host decision; the immutable original owner and
+    // actual execution profile are never replaced by a subsequent task.
+    pub(crate) fn retain_turn(
+        &self,
+        owner: ProcessSessionOwner,
+        profile: ProcessExecutionProfile,
+    ) -> Result<bool, &'static str> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "process registry unavailable")?;
+        let matching: Vec<_> = sessions
+            .values()
+            .filter(|process| {
+                process.owner.task_id == owner.task_id && process.owner.turn_id == owner.turn_id
+            })
+            .collect();
+        if matching.iter().any(|process| {
+            process.owner != owner
+                || process.profile != profile
+                || process.cancellation.load(Ordering::SeqCst)
+                || !process.can_retain()
+        }) {
+            return Ok(false);
+        }
+        for process in matching {
+            process.retained_background.store(true, Ordering::Release);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn background_state(&self) -> Result<Vec<BackgroundProcessState>, &'static str> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "process registry unavailable")?;
+        let mut entries: Vec<_> = sessions
+            .values()
+            .filter(|process| process.retained_background.load(Ordering::Acquire))
+            .map(|process| BackgroundProcessState {
+                process_id: process.process_id,
+                owner: process.owner,
+                profile: process.profile,
+                exited: process.handle.has_exited(),
+                cleanup_confirmed: process.cleanup_confirmed.load(Ordering::Acquire),
+                interaction_allowed: process.can_retain(),
+            })
+            .collect();
+        entries.sort_unstable_by_key(|entry| entry.process_id);
+        Ok(entries)
+    }
+
+    pub(crate) fn settle_background(
+        &self,
+        process_id: Option<i32>,
+    ) -> Result<Vec<(ProcessSessionOwner, ProcessResult)>, &'static str> {
+        let processes = self
+            .sessions
+            .lock()
+            .map_err(|_| "process registry unavailable")?
+            .values()
+            .filter(|process| {
+                process.retained_background.load(Ordering::Acquire)
+                    && process_id.is_none_or(|id| id == process.process_id)
+            })
+            .cloned()
+            .collect();
+        self.settle_selected(processes)
+    }
+
+    pub(crate) fn has_unsettled_nonbackground(&self) -> bool {
+        self.sessions.lock().map_or(true, |sessions| {
+            sessions.values().any(|process| {
+                !process.retained_background.load(Ordering::Acquire) || !process.can_retain()
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_unsettled(&self) -> bool {
         self.sessions
             .lock()
@@ -615,7 +724,18 @@ fn terminate_unregistered_process(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BackgroundProcessState {
+    pub process_id: i32,
+    pub owner: ProcessSessionOwner,
+    pub profile: ProcessExecutionProfile,
+    pub exited: bool,
+    pub cleanup_confirmed: bool,
+    pub interaction_allowed: bool,
+}
+
 struct ManagedProcess {
+    retained_background: AtomicBool,
     process_id: i32,
     owner: ProcessSessionOwner,
     profile: ProcessExecutionProfile,
@@ -924,6 +1044,12 @@ fn watch_process(process: Arc<ManagedProcess>) {
 }
 
 impl ManagedProcess {
+    fn can_retain(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.forced_outcome.is_none() || self.cleanup_confirmed.load(Ordering::Acquire)
+        })
+    }
+
     fn confirm_cleanup(&self) -> bool {
         if self.cleanup_confirmed.load(Ordering::Acquire) {
             return true;
@@ -1633,6 +1759,7 @@ mod tests {
         let resident = spawn_sleeping_process();
         let resident_handle = Arc::new(resident.session);
         let resident_process = Arc::new(ManagedProcess {
+            retained_background: AtomicBool::new(false),
             process_id: 1,
             owner,
             profile: ProcessExecutionProfile::SandboxedExecCommandV1,

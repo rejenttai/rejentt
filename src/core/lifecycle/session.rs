@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod background;
 mod process_grant_installation;
 mod snapshot;
 mod workspace;
@@ -45,6 +46,9 @@ pub struct TaskSession {
     pub(super) process_sessions: crate::tools::process::ProcessSessionRegistry,
     /// A persistent chat cannot reuse prior task/turn-bound process grants.
     pub(super) close_processes_on_turn_end: bool,
+    /// Host-selected live session background policy, never serialized.
+    pub(super) background_policy: Option<crate::tools::permission_policy::TaskExecutionPolicy>,
+    pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
         std::collections::HashMap<Uuid, std::collections::VecDeque<crate::ProcessResult>>,
@@ -98,6 +102,8 @@ impl TaskSession {
             permission_modes: Arc::new(Mutex::default()),
             process_sessions: Default::default(),
             close_processes_on_turn_end: false,
+            background_policy: None,
+            background_interaction: Mutex::new(None),
             #[cfg(test)]
             test_process_results: Default::default(),
             #[cfg(test)]
@@ -162,7 +168,7 @@ impl TaskSession {
 
     pub(crate) fn retained_process_cleanup_pending(&self) -> bool {
         self.close_processes_on_turn_end
-            && (self.process_sessions.has_unsettled()
+            && (self.process_sessions.has_unsettled_nonbackground()
                 || self.permission_modes.lock().map_or(true, |snapshots| {
                     snapshots
                         .values()
@@ -243,6 +249,14 @@ impl TaskSession {
             return Err("task not found");
         }
         policy.validate()?;
+        if self
+            .background_policy
+            .is_some_and(|selected| selected != policy)
+        {
+            return Err(
+                "close incompatible retained background processes before selecting this policy",
+            );
+        }
         let mut snapshots = self
             .permission_modes
             .lock()
@@ -1502,7 +1516,17 @@ impl TaskSession {
         max_output_tokens: Option<usize>,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let task = self.running_workspace_task(task_id, turn_id)?;
-        let owner = {
+        let background = self.consume_background_interaction(
+            task_id,
+            turn_id,
+            process_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+        );
+        let owner = if let Some((owner, _)) = &background {
+            *owner
+        } else {
             let Ok(snapshots) = self.permission_modes.lock() else {
                 return Ok(crate::ProcessResult::denied_sandbox_exec_command());
             };
@@ -1542,7 +1566,7 @@ impl TaskSession {
         if !self.process_sessions.contains(process_id, owner) {
             return Ok(inactive_session());
         }
-        let mut result = match self.process_sessions.poll(
+        let mut result = match self.process_sessions.poll_with_interaction_cancellation(
             crate::tools::process::ProcessSessionPoll {
                 process_id,
                 owner,
@@ -1554,6 +1578,9 @@ impl TaskSession {
                 empty_poll: chars.is_empty(),
             },
             &mut crate::tools::process::discard_process_output,
+            background
+                .as_ref()
+                .map(|(_, cancellation)| cancellation.as_ref()),
         ) {
             Ok(result) => result,
             // An earlier poll or revocation removed the exact entry while this
@@ -1602,12 +1629,17 @@ impl TaskSession {
         }
         if result.outcome != crate::ProcessOutcome::Running {
             if let Ok(mut snapshots) = self.permission_modes.lock() {
-                if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                if let Some(snapshot) = snapshots.get_mut(&owner.task_id) {
                     snapshot.active_host_cancellation = None;
                     if result.recovery_hold
                         || (process_may_have_changed_workspace(&result.outcome)
                             && !result.cleanup_confirmed)
                     {
+                        snapshot.host_process_recovery_hold = true;
+                    }
+                }
+                if result.recovery_hold || !result.cleanup_confirmed {
+                    if let Some(snapshot) = snapshots.get_mut(&task_id) {
                         snapshot.host_process_recovery_hold = true;
                     }
                 }

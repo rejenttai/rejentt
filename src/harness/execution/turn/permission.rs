@@ -265,16 +265,37 @@ impl<'a> ActionPermissionGate<'a> {
                 .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
             return self.register_interrupt_for_exec_command_grant(session, task_id, operation);
         }
-        if let WorkspaceAction::WriteStdin { session_id, .. } = action {
-            if !session.process_session_is_authorized(task_id, turn_id, *session_id) {
-                return Err(GoalTurnError::PermissionUnavailable {
-                    action: workspace_action_name(action),
-                });
+        if let WorkspaceAction::WriteStdin {
+            session_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+        } = action
+        {
+            let operation = workspace_action_name(action);
+            if session.process_session_is_authorized(task_id, turn_id, *session_id) {
+                // Same-turn actions retain their exact original authorization.
+                return Ok(None);
             }
-            // The active session is already bound to this task, turn, policy generation, and
-            // process grant. A read-only filesystem policy does not revoke a process session or
-            // its stdin channel. Resuming it does not ask for a second shell approval or reclassify
-            // stdin as a new dangerous command.
+            if !session.background_interaction_available(task_id, turn_id, *session_id) {
+                return Err(GoalTurnError::PermissionUnavailable { action: operation });
+            }
+            // A new turn has no original stdin grant. Nonempty input goes
+            // through the current host permission gate; empty polls only
+            // collect already-authorized process output under the same policy.
+            if !chars.is_empty() {
+                self.authorize_decision(task_id, turn_id, action)?;
+            }
+            session
+                .authorize_background_interaction_once(
+                    task_id,
+                    turn_id,
+                    *session_id,
+                    chars,
+                    *yield_time_ms,
+                    *max_output_tokens,
+                )
+                .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
             return Ok(None);
         }
         match action {

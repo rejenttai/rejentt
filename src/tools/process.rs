@@ -34,8 +34,8 @@ pub use self::policy::{OfflineCargoPolicy, OfflineCargoPolicyError};
 #[allow(unused_imports)]
 pub use self::result::ProcessResult;
 pub(crate) use self::session::{
-    ProcessSessionFinalizer, ProcessSessionInsert, ProcessSessionOwner, ProcessSessionPoll,
-    ProcessSessionRegistry,
+    BackgroundProcessState, ProcessSessionFinalizer, ProcessSessionInsert, ProcessSessionOwner,
+    ProcessSessionPoll, ProcessSessionRegistry,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

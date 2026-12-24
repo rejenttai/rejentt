@@ -293,6 +293,18 @@ where
             .as_mut()
             .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
         chat.verify_connection(source)?;
+        // Existing frontend protocol is not yet opted into session-background
+        // lifetime. Drain incompatible live handles before admitting a task.
+        let closed = chat
+            .session_mut()
+            .prepare_retained_background_access(execution_policy, false)
+            .map_err(io::Error::other)?;
+        if closed
+            .iter()
+            .any(|result| !result.cleanup_confirmed || result.recovery_hold)
+        {
+            return Err(io::Error::other(super::super::ChatProcessCleanupPending));
+        }
         let model_goal = if plan_mode {
             format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.\n\nUser request:\n{goal}")
         } else {

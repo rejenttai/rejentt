@@ -801,3 +801,215 @@ fn impact_checked_correction_cannot_skip_the_permission_gate() {
     );
     assert_eq!(prompt_calls.get(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn session_background_uses_fresh_exact_current_turn_authorization() {
+    let (mut session, _workspace, task_id, turn_id) = running_turn();
+    session.close_processes_on_retained_turn_end();
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    assert!(session
+        .prepare_retained_background_access(policy, true)
+        .unwrap()
+        .is_empty());
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'ready'; IFS= read -r value; printf 'accepted:%s' \"$value\"".into(),
+        None,
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .unwrap()
+    .with_yield_time_ms(250);
+    let mut yielded = None;
+    let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+        if observations.is_empty() {
+            WorkspaceAction::ExecCommand {
+                request: request.clone(),
+            }
+        } else {
+            let WorkspaceObservation::ProcessFinished { result } = &observations[0] else {
+                panic!("expected actual background process");
+            };
+            assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+            yielded = result.session_id;
+            WorkspaceAction::Complete {
+                result: "started background process".into(),
+            }
+        }
+    };
+    let mut approval = |_: Uuid, _: Uuid, _: &WorkspaceAction| Ok(true);
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "start background",
+        3,
+        &mut decide,
+        &mut gate,
+    )
+    .unwrap();
+    let id = yielded.expect("actual process ID");
+    assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+    assert_eq!(result.observations().len(), 1);
+    session
+        .get_task_mut(task_id)
+        .unwrap()
+        .transition(TaskState::Succeeded)
+        .unwrap();
+    let entries = session.retained_background_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].process_id, id);
+    assert_eq!(entries[0].owner.task_id, task_id);
+    assert_eq!(entries[0].owner.turn_id, turn_id);
+    assert!(!entries[0].exited);
+    assert!(!session.retained_process_cleanup_pending());
+    assert!(session
+        .prepare_retained_background_access(policy, true)
+        .unwrap()
+        .is_empty());
+
+    let next = session.create_task("collect background").id();
+    let task = session.get_task_mut(next).unwrap();
+    task.transition(TaskState::Running).unwrap();
+    let next_turn = task.create_turn().unwrap();
+    task.transition_turn(next_turn, TurnState::Running).unwrap();
+    session.set_task_execution_policy(next, policy).unwrap();
+    assert!(!session.process_session_is_authorized(next, next_turn, id));
+    assert!(session.background_interaction_available(next, next_turn, id));
+    assert_eq!(
+        session
+            .write_stdin(next, next_turn, id, "forbidden\n", 250, None)
+            .unwrap()
+            .outcome,
+        crate::ProcessOutcome::Denied
+    );
+    session
+        .authorize_background_interaction_once(next, next_turn, id, "approved\n", 250, None)
+        .unwrap();
+    assert_eq!(
+        session
+            .write_stdin(next, next_turn, id, "different\n", 250, None)
+            .unwrap()
+            .outcome,
+        crate::ProcessOutcome::Denied
+    );
+    assert_eq!(
+        session
+            .write_stdin(next, next_turn, id, "approved\n", 250, None)
+            .unwrap()
+            .outcome,
+        crate::ProcessOutcome::Denied,
+        "a mismatched request consumes the one-use host grant"
+    );
+    let mut prompt_count = 0;
+    let mut approval = |task: Uuid, turn: Uuid, action: &WorkspaceAction| {
+        assert_eq!((task, turn), (next, next_turn));
+        assert!(
+            matches!(action, WorkspaceAction::WriteStdin { session_id, chars, .. } if *session_id == id && chars == "approved\n")
+        );
+        prompt_count += 1;
+        Ok(true)
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+    let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+        if observations.is_empty() {
+            WorkspaceAction::WriteStdin {
+                session_id: id,
+                chars: "approved\n".into(),
+                yield_time_ms: 1000,
+                max_output_tokens: None,
+            }
+        } else {
+            WorkspaceAction::Complete {
+                result: "collected background".into(),
+            }
+        }
+    };
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        next,
+        next_turn,
+        "collect background",
+        3,
+        &mut decide,
+        &mut gate,
+    )
+    .unwrap();
+    assert_eq!(prompt_count, 1);
+    assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+    let WorkspaceObservation::ProcessFinished { result: terminal } = &result.observations()[0]
+    else {
+        panic!("expected retained terminal result");
+    };
+    assert_eq!(terminal.outcome, crate::ProcessOutcome::Exited(0));
+    assert!(terminal.cleanup_confirmed, "{terminal:?}");
+    assert_eq!(terminal.stdout, "accepted:approved");
+    assert!(session.retained_background_entries().unwrap().is_empty());
+    assert!(!session.retained_process_cleanup_pending());
+}
+
+#[cfg(unix)]
+#[test]
+fn incompatible_plan_selection_closes_background_before_admission() {
+    use std::time::Duration;
+    let (mut session, workspace, task_id, turn_id) = running_turn();
+    session.close_processes_on_retained_turn_end();
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    session
+        .prepare_retained_background_access(policy, true)
+        .unwrap();
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'ready'; sleep 3; printf late > background-plan-effect.txt".into(),
+        None,
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .unwrap()
+    .with_yield_time_ms(250);
+    let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+        if observations.is_empty() {
+            WorkspaceAction::ExecCommand {
+                request: request.clone(),
+            }
+        } else {
+            let WorkspaceObservation::ProcessFinished { result } = &observations[0] else {
+                panic!("expected actual background process");
+            };
+            assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+            WorkspaceAction::Complete {
+                result: "background running".into(),
+            }
+        }
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None);
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "background for plan boundary",
+        3,
+        &mut decide,
+        &mut gate,
+    )
+    .unwrap();
+    assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+    session
+        .get_task_mut(task_id)
+        .unwrap()
+        .transition(TaskState::Succeeded)
+        .unwrap();
+    assert_eq!(session.retained_background_entries().unwrap().len(), 1);
+    let closed = session
+        .prepare_retained_background_access(TaskExecutionPolicy::default(), false)
+        .unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].outcome, crate::ProcessOutcome::Cancelled);
+    assert!(closed[0].cleanup_confirmed, "{:?}", closed[0]);
+    assert!(session.retained_background_entries().unwrap().is_empty());
+    assert!(!session.retained_process_cleanup_pending());
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!workspace.path().join("background-plan-effect.txt").exists());
+}
