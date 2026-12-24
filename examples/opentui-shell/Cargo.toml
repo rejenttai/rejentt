@@ -13,6 +13,9 @@ resolver = "2"
 
 [features]
 runtime-host = ["dep:rejentt", "dep:time", "dep:crossterm"]
+# Explicitly linked controlled Linux qualification only. Never selected by
+# the default runtime-host package or a production capability.
+linked-approval-fixture = ["runtime-host", "rejentt/explicit-proxy-host-fixture"]
 
 [dependencies]
 opentui = { package = "rejentt-opentui-no-video", path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }
@@ -31,6 +34,14 @@ uuid = { version = "=1.29.3", features = ["v4"] }
 # No Ratatui or secondary renderer is linked.
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "=0.29.0", path = "../../vendor/crossterm-0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"], optional = true }
+
+# This companion is an isolated workspace. Cargo ignores the root workspace
+# patches on a path dependency, so the explicit fixture uses the same three
+# reviewed transport backports, never the superseded vulnerable registry graph.
+[patch.crates-io]
+rama-dns = { path = "../../vendor/rama-alpha4/rama-dns" }
+rama-http = { path = "../../vendor/rama-alpha4/rama-http" }
+rama-http-headers = { path = "../../vendor/rama-alpha4/rama-http-headers" }
 
 [[example]]
 name = "tui_windows_key_probe"
