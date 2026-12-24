@@ -1762,10 +1762,10 @@ impl ProviderMenu {
         use crate::qualified_network_approval::NetworkApprovalProtocol;
         if view.host.is_empty()
             || !view.host.is_ascii()
-            || view.host.bytes().any(|b| b.is_ascii_control())
-            || view.execution_id.is_empty()
-            || !view.execution_id.is_ascii()
-            || view.execution_id.bytes().any(|b| b.is_ascii_control())
+            || view
+                .host
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
             || view.port == 0
         {
             return false;
@@ -1775,11 +1775,26 @@ impl ProviderMenu {
             NetworkApprovalProtocol::HttpsConnect => "HTTPS CONNECT",
             NetworkApprovalProtocol::Socks5Tcp => "SOCKS5 TCP",
         };
+        let target = if view.host.contains(':') {
+            if view.host.parse::<std::net::Ipv6Addr>().is_err() {
+                return false;
+            }
+            format!("[{}]:{}", view.host, view.port)
+        } else {
+            if view.host.contains(['[', ']']) {
+                return false;
+            }
+            format!("{}:{}", view.host, view.port)
+        };
         let id = view.identity;
+        // The execution ID is an internal composite of origin task, turn,
+        // generation and run. The opaque pending object retains it; display
+        // every correlated UUID and the exact destination instead of an
+        // unrenderable or truncated duplicate transport identifier.
         let preview = format!(
-            "{protocol} {}:{}\nSession: {}\nTask: {}\nTurn: {}\nOrigin task: {}\nOrigin turn: {}\nRun: {}\nRequest: {}\nExecution: {}\nOne attempt only; policy unchanged.",
-            view.host, view.port, id.session_id, id.current_task, id.current_turn,
-            id.origin_task, id.origin_turn, id.run_id, id.request_id, view.execution_id,
+            "{protocol} {target}\nSession: {}\nTask: {}\nTurn: {}\nOrigin task: {}\nOrigin turn: {}\nRun: {}\nRequest: {}\nOne attempt only; policy unchanged.",
+            id.session_id, id.current_task, id.current_turn,
+            id.origin_task, id.origin_turn, id.run_id, id.request_id,
         );
         let (cols, rows) = app.size();
         if !qualified_network_preview_fits(&preview, cols, rows) {

@@ -1847,8 +1847,15 @@ impl Chat {
     pub(crate) fn shutdown(&mut self) {
         self.timer.take();
         self.reasoning_pending.take();
-        if let Some(running) = self.running.take() {
+        if let Some(running) = self.running.as_ref() {
             running.cancellation.request();
+        }
+        // Resolve the held response before waiting for its worker. The
+        // native scene has already closed; do not try to dismiss UI here.
+        if let Some(approval) = self.approval.take() {
+            approval.deny();
+        }
+        if let Some(running) = self.running.take() {
             // This executable owns a read-only host worker, not an external
             // process or a persistent agent. Release blocked sends, then
             // bound the wait on exit. A stalled network request may remain
@@ -2244,7 +2251,12 @@ mod tests {
             let pending = PendingNetworkApproval::from_trusted_attempt(
                 NetworkApprovalView {
                     identity,
-                    execution_id: "controlled-run".into(),
+                    // Exact ManagedScope::from_launch format, including a
+                    // real-shaped generation and the original run identity.
+                    execution_id: format!(
+                        "{}:{}:{}:{}",
+                        identity.origin_task, identity.origin_turn, 17, identity.run_id
+                    ),
                     host: host.into(),
                     protocol,
                     port: 443,
@@ -2327,7 +2339,10 @@ mod tests {
                     "unseen identity {exact}: {frame}"
                 );
             }
-            assert!(frame.contains("controlled-run"), "{frame}");
+            assert!(
+                !frame.contains("Execution:"),
+                "internal composite ID is not duplicated in the human prompt: {frame}"
+            );
             assert!(
                 frame.contains("One attempt only; policy unchanged."),
                 "{frame}"
@@ -2396,6 +2411,23 @@ mod tests {
                 app.press("esc");
                 deny_or_disconnected(&mut reply);
             }
+            let next = NetworkApprovalIdentity {
+                request_id: Uuid::new_v4(),
+                ..id
+            };
+            let (pending, mut reply) = controlled_attempt(
+                next,
+                "2001:db8::1",
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(true)),
+            );
+            send_attempt(&app, &chat, &tx, pending);
+            assert!(app
+                .render()
+                .text()
+                .contains("HTTPS CONNECT [2001:db8::1]:443"));
+            app.press("esc");
+            deny_or_disconnected(&mut reply);
         }
 
         #[test]
@@ -2479,6 +2511,7 @@ mod tests {
                 Dismiss,
                 Resize,
                 Disconnect,
+                Shutdown,
             }
             for refusal in [
                 Refusal::Cancel,
@@ -2489,6 +2522,7 @@ mod tests {
                 Refusal::Dismiss,
                 Refusal::Resize,
                 Refusal::Disconnect,
+                Refusal::Shutdown,
             ] {
                 let (app, chat) = test_chat(24);
                 let id = identity();
@@ -2537,6 +2571,13 @@ mod tests {
                         chat.borrow_mut().drain(&app);
                         deny_or_disconnected(&mut reply);
                         assert!(!chat.borrow().menu.is_open());
+                        continue;
+                    }
+                    Refusal::Shutdown => {
+                        chat.borrow_mut().shutdown();
+                        deny_or_disconnected(&mut reply);
+                        assert!(chat.borrow().approval.is_none());
+                        assert!(chat.borrow().running.is_none());
                         continue;
                     }
                 }
