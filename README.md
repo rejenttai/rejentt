@@ -72,7 +72,7 @@ in-place upgrades, signing, or full platform parity. See how to
 [remove a local test bundle](docs/local-cli-binary-smoke.md#remove-a-local-test-bundle-installation)
 after your trial.
 
-**No test bundle?** Install the Rust toolchain described in
+**No test bundle?** Install Rust 1.94.1 or later as described in
 [CONTRIBUTING.md](CONTRIBUTING.md), then build from source:
 
 ```sh

@@ -158,7 +158,7 @@ def qualify_rust(root, work, stage, host):
     target_dir = work / "cargo-target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir),
                REJENTT_OPENTUI_NO_VIDEO_DIR=str(stage), CARGO_BUILD_JOBS="4")
-    cargo = ["cargo", "+1.89.0"]
+    cargo = ["cargo", "+1.94.1"]
     args = ["--locked", "--target", target]
     renderer = [*args, "--manifest-path", manifest, "--features", "runtime-host"]
     run([*cargo, "test", *renderer], cwd=root, env=env)

@@ -17,7 +17,7 @@ provider, and permission boundaries.
 
 ## Toolchain and validation
 
-The minimum supported Rust version is `1.89.0` (`Cargo.toml` is the source of
+The minimum supported Rust version is `1.94.1` (`Cargo.toml` is the source of
 truth). Before opening a pull request that changes Rust code, run:
 
 ```sh

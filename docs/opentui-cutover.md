@@ -10,7 +10,7 @@ under the executable name `rejentt-tui`.
 Use the native host and a **new** output directory. The build scripts download and verify the pinned OpenTUI v0.9.19 source and
 Zig bootstrap toolchain, build the native library with `-Dvideo=false`,
 check the generated header and archive before linking, and retain notices.
-A builder needs Rust, Python 3.12 or later, Git, and the platform's standard
+A builder needs Rust 1.94.1 or later, Python 3.12 or later, Git, and the platform's standard
 build tools (including LLVM tools and Git Bash on Windows). The installed
 binaries do not need Zig, Python or a compiler.
 These are local builds, not a release.
@@ -18,7 +18,7 @@ These are local builds, not a release.
 | Host | Debug build |
 | --- | --- |
 | Linux x86-64 or macOS ARM64 | `bash scripts/build-opentui-bundle.sh /path/to/new-output debug` |
-| Windows x64 MSVC | `rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal`, then `./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory C:\path\to\new-output` |
+| Windows x64 MSVC | `rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal`, then `./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory C:\path\to\new-output` |
 
 Keep the executables and notice files together. Follow the
 [disposable install instructions](local-cli-binary-smoke.md) to test a local

@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
-$toolchain = '+1.89.0-x86_64-pc-windows-msvc'
+$toolchain = '+1.94.1-x86_64-pc-windows-msvc'
 $root = Split-Path -Parent $PSScriptRoot
 $out = [System.IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $out) { throw 'Choose a new output directory.' }
