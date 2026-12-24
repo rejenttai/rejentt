@@ -599,7 +599,17 @@ User request:
     // same workspace identity-bound durable lifetime claim. A new standalone
     // task must not bypass another host's unresolved native effects.
     let standalone_lifetime = if standalone {
-        Some(super::super::chat_session::StandaloneWorkspaceLifetime::acquire(session, task_id)?)
+        use super::super::chat_session::StandaloneWorkspaceLifetime;
+        #[cfg(test)]
+        let lifetime = match host.private_lifetime_directory {
+            Some(directory) => {
+                StandaloneWorkspaceLifetime::acquire_at(session, task_id, directory, directory)
+            }
+            None => StandaloneWorkspaceLifetime::acquire(session, task_id),
+        };
+        #[cfg(not(test))]
+        let lifetime = StandaloneWorkspaceLifetime::acquire(session, task_id);
+        Some(lifetime?)
     } else {
         None
     };
