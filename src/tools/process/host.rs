@@ -51,6 +51,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
+const SESSION_CAPACITY_DIAGNOSTIC: &str =
+    "process session capacity unavailable before spawn; collect or stop existing sessions";
 
 /// Product-owned authorization and workspace revision state transferred to a
 /// yielded process session at its final spawn boundary.
@@ -2366,6 +2368,28 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         session,
     } = prepared;
 
+    let reservation = match session.as_ref() {
+        Some(launch) => match launch.registry.try_reserve(launch.owner) {
+            Some(slot) => Some(slot),
+            None => {
+                return host_result_for_profile(
+                    HostResultDetails::empty(
+                        if cancelled.load(Ordering::SeqCst) {
+                            ProcessOutcome::Cancelled
+                        } else {
+                            ProcessOutcome::HostExecutionUnavailable
+                        },
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic(SESSION_CAPACITY_DIAGNOSTIC),
+                    profile,
+                )
+            }
+        },
+        None => None,
+    };
+
     #[cfg(target_os = "linux")]
     let resumable_native =
         session.is_some() && profile == crate::ProcessExecutionProfile::SandboxedExecCommandV1;
@@ -2530,21 +2554,23 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                 std::thread::sleep(POLL_INTERVAL);
             }
         });
-        let process_id = match session.registry.insert(
-            spawned,
-            super::ProcessSessionInsert {
-                owner: session.owner,
-                profile,
-                run_id,
-                output_limit,
-                timeout: wall_limit,
-                cancelled: Arc::clone(&cancelled),
-                cleanup_probe,
-                finalizer: session.finalizer,
-                sandbox_evidence: session.sandbox_evidence,
-                guard: session.guard,
-            },
-        ) {
+        let process_id = match reservation
+            .expect("session launch reserved its slot")
+            .insert(
+                spawned,
+                super::ProcessSessionInsert {
+                    owner: session.owner,
+                    profile,
+                    run_id,
+                    output_limit,
+                    timeout: wall_limit,
+                    cancelled: Arc::clone(&cancelled),
+                    cleanup_probe,
+                    finalizer: session.finalizer,
+                    sandbox_evidence: session.sandbox_evidence,
+                    guard: session.guard,
+                },
+            ) {
             Ok(process_id) => process_id,
             Err(error) => {
                 let mut result = host_result_for_profile(
@@ -3397,6 +3423,135 @@ mod tests {
         assert_eq!(result.stdout, "accepted:next-turn");
         assert!(result.cleanup_confirmed);
         assert!(registry.background_state().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_session_capacity_refuses_before_spawn_and_releases_failed_launch_slot() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = workspace.path().join("must-not-exist");
+        let request = super::HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf unexpected > must-not-exist".into()],
+            workspace.path().to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let launch = || super::ProcessSessionLaunch {
+            registry: &registry,
+            owner,
+            yield_time: Duration::from_secs(1),
+            max_output_tokens: None,
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: None,
+        };
+        let mut slots: Vec<_> = (0..64)
+            .map(|_| registry.try_reserve(owner).expect("fixture capacity"))
+            .collect();
+        assert!(registry.try_reserve(owner).is_none());
+        let gate_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&gate_calls);
+        let gate = Box::new(move |command, spawn: rejentt_sandbox::SpawnAction| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+        let result = super::run_observed_with_session(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            gate,
+            &mut crate::tools::process::discard_process_output,
+            Some(launch()),
+        );
+        assert_eq!(
+            result.outcome,
+            ProcessOutcome::HostExecutionUnavailable,
+            "{result:?}"
+        );
+        assert!(result.cleanup_confirmed);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 0);
+        assert!(!marker.exists());
+
+        // Give the real launch path exactly one slot, deny its final gate,
+        // then prove the slot is immediately available to a new authorization.
+        drop(slots.pop());
+        let calls = Arc::clone(&gate_calls);
+        let gate = Box::new(move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(rejentt_sandbox::SpawnGateError::Denied)
+        });
+        let denied = super::run_observed_with_session(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            gate,
+            &mut crate::tools::process::discard_process_output,
+            Some(launch()),
+        );
+        assert_eq!(denied.outcome, ProcessOutcome::Denied, "{denied:?}");
+        assert!(denied.cleanup_confirmed);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists());
+        assert!(registry.try_reserve(owner).is_some());
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let gate_cancel = Arc::clone(&cancellation);
+        let calls = Arc::clone(&gate_calls);
+        let gate = Box::new(move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            gate_cancel.store(true, Ordering::SeqCst);
+            Err(rejentt_sandbox::SpawnGateError::Denied)
+        });
+        let cancelled = super::run_observed_with_session(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            cancellation,
+            gate,
+            &mut crate::tools::process::discard_process_output,
+            Some(launch()),
+        );
+        assert_eq!(
+            cancelled.outcome,
+            ProcessOutcome::Cancelled,
+            "{cancelled:?}"
+        );
+        assert!(cancelled.cleanup_confirmed);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 2);
+        assert!(registry.try_reserve(owner).is_some());
+        let calls = Arc::clone(&gate_calls);
+        let gate = Box::new(move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(rejentt_sandbox::SpawnGateError::Spawn(
+                std::io::Error::other("controlled pre-spawn failure"),
+            ))
+        });
+        let failed = super::run_observed_with_session(
+            &request,
+            ProcessResourcePolicy::ReferenceDefaults,
+            Arc::new(AtomicBool::new(false)),
+            gate,
+            &mut crate::tools::process::discard_process_output,
+            Some(launch()),
+        );
+        assert_eq!(failed.outcome, ProcessOutcome::SpawnFailed, "{failed:?}");
+        assert!(failed.cleanup_confirmed);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 3);
+        assert!(registry.try_reserve(owner).is_some());
+        assert!(!marker.exists());
+        assert_eq!(registry.len(), 0);
     }
 
     #[cfg(unix)]

@@ -11,7 +11,7 @@ use rejentt_pty::{ProcessHandle, SpawnedProcess};
 use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream};
 use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -94,6 +94,33 @@ pub(crate) struct ProcessSessionPoll<'a> {
 #[derive(Default)]
 pub(crate) struct ProcessSessionRegistry {
     sessions: Mutex<HashMap<i32, Arc<ManagedProcess>>>,
+    // Reservation admission and conversion into a registered session are
+    // serialized by the sessions mutex; dropping a reservation releases its slot.
+    reserved: AtomicUsize,
+}
+
+/// A host-owned slot obtained immediately before the final spawn gate. It
+/// carries no authority to spawn, and cannot outlive the registry or change owner.
+pub(crate) struct ProcessSessionReservation<'a> {
+    registry: &'a ProcessSessionRegistry,
+    owner: ProcessSessionOwner,
+}
+
+impl ProcessSessionReservation<'_> {
+    pub(crate) fn insert(
+        self,
+        spawned: SpawnedProcess,
+        request: ProcessSessionInsert,
+    ) -> Result<i32, ProcessSessionInsertError> {
+        let registry = self.registry;
+        registry.insert_inner(spawned, request, None, Some(self))
+    }
+}
+
+impl Drop for ProcessSessionReservation<'_> {
+    fn drop(&mut self) {
+        self.registry.reserved.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for ProcessSessionRegistry {
@@ -121,12 +148,30 @@ impl ProcessSessionRegistry {
             .is_some_and(|process| process.owner == owner)
     }
 
+    /// Refuse before the native spawn gate when all slots are registered or
+    /// reserved. Never evict a live process or an uncollected terminal result.
+    pub(crate) fn try_reserve(
+        &self,
+        owner: ProcessSessionOwner,
+    ) -> Option<ProcessSessionReservation<'_>> {
+        let sessions = self.sessions.lock().ok()?;
+        if sessions.len() + self.reserved.load(Ordering::Relaxed) >= MAX_SESSIONS {
+            return None;
+        }
+        self.reserved.fetch_add(1, Ordering::Relaxed);
+        Some(ProcessSessionReservation {
+            registry: self,
+            owner,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert(
         &self,
         spawned: SpawnedProcess,
         request: ProcessSessionInsert,
     ) -> Result<i32, ProcessSessionInsertError> {
-        self.insert_inner(spawned, request, None)
+        self.insert_inner(spawned, request, None, None)
     }
 
     #[cfg(test)]
@@ -136,7 +181,7 @@ impl ProcessSessionRegistry {
         request: ProcessSessionInsert,
         stdin_writer: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> Result<i32, ProcessSessionInsertError> {
-        self.insert_inner(spawned, request, Some(stdin_writer))
+        self.insert_inner(spawned, request, Some(stdin_writer), None)
     }
 
     fn insert_inner(
@@ -144,6 +189,7 @@ impl ProcessSessionRegistry {
         spawned: SpawnedProcess,
         request: ProcessSessionInsert,
         stdin_writer_override: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        reservation: Option<ProcessSessionReservation<'_>>,
     ) -> Result<i32, ProcessSessionInsertError> {
         let ProcessSessionInsert {
             owner,
@@ -170,7 +216,15 @@ impl ProcessSessionRegistry {
                 ));
             }
         };
-        if sessions.len() >= MAX_SESSIONS {
+        // Keep a defensive check for violated ownership or capacity
+        // invariants, including direct test insertion without a reservation.
+        if reservation
+            .as_ref()
+            .is_some_and(|slot| !std::ptr::eq(slot.registry, self) || slot.owner != owner)
+            || sessions.len() >= MAX_SESSIONS
+            || (reservation.is_none()
+                && sessions.len() + self.reserved.load(Ordering::Relaxed) >= MAX_SESSIONS)
+        {
             return Err(terminate_unregistered_process(
                 Arc::clone(&handle),
                 cleanup_probe,
@@ -244,6 +298,9 @@ impl ProcessSessionRegistry {
             ));
         }
         sessions.insert(process_id, process);
+        // Convert the reservation while admission is still locked. Other
+        // launchers can neither consume the slot twice nor observe a gap.
+        drop(reservation);
         Ok(process_id)
     }
 
@@ -1217,6 +1274,45 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn concurrent_reservations_never_oversubscribe_and_release_on_drop() {
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let ready = std::sync::Barrier::new(9);
+        let release = std::sync::Barrier::new(9);
+        let held = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let slots: Vec<_> = (0..MAX_SESSIONS)
+                        .filter_map(|_| registry.try_reserve(owner))
+                        .collect();
+                    held.fetch_add(slots.len(), Ordering::SeqCst);
+                    ready.wait();
+                    release.wait();
+                    drop(slots);
+                });
+            }
+            ready.wait();
+            let total = held.load(Ordering::SeqCst);
+            let unavailable = registry.try_reserve(owner).is_none();
+            // Release workers before asserting, even if the invariant broke.
+            release.wait();
+            assert_eq!(total, MAX_SESSIONS);
+            assert!(unavailable);
+        });
+        let slots: Vec<_> = (0..MAX_SESSIONS)
+            .map(|_| registry.try_reserve(owner).expect("all slots released"))
+            .collect();
+        assert!(registry.try_reserve(owner).is_none());
+        drop(slots);
+        assert!(registry.try_reserve(owner).is_some());
+    }
+
+    #[test]
     fn stdin_queue_reports_accepted_backpressured_and_closed_writes() {
         let (writer, receiver) = tokio::sync::mpsc::channel(1);
         assert_eq!(
@@ -1913,6 +2009,10 @@ mod tests {
             }
         }
 
+        assert!(
+            registry.try_reserve(owner).is_none(),
+            "registered sessions also occupy every slot"
+        );
         let rejected = spawn_sleeping_process();
         let cleanup_checked = Arc::new(AtomicBool::new(false));
         let cleanup_probe = {

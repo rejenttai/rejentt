@@ -418,6 +418,19 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
+    let Some(reservation) = session.registry.try_reserve(session.owner) else {
+        return windows_sandbox_empty_result(
+            if cancelled.load(Ordering::SeqCst) {
+                ProcessOutcome::Cancelled
+            } else {
+                ProcessOutcome::HostExecutionUnavailable
+            },
+            output_limit,
+            started,
+            Some(super::SESSION_CAPACITY_DIAGNOSTIC.into()),
+            true,
+        );
+    };
     let spawned = match spawn_gate(spawn_command, spawn) {
         Ok(spawned) => spawned,
         Err(SpawnGateError::Denied) => {
@@ -453,7 +466,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             .is_none_or(|state| state.load(Ordering::Acquire))
             && caller_cleanup.as_ref().is_none_or(|confirm| confirm())
     });
-    let process_id = match session.registry.insert(
+    let process_id = match reservation.insert(
         spawned,
         crate::tools::process::ProcessSessionInsert {
             owner: session.owner,
@@ -1090,6 +1103,26 @@ pub(super) fn run_with_profile_and_observer(
             )
         }
     };
+    let reservation = match session.as_ref() {
+        Some(launch) => match launch.registry.try_reserve(launch.owner) {
+            Some(slot) => Some(slot),
+            None => {
+                return host_result(
+                    HostResultDetails::empty(
+                        if cancelled.load(Ordering::SeqCst) {
+                            ProcessOutcome::Cancelled
+                        } else {
+                            ProcessOutcome::HostExecutionUnavailable
+                        },
+                        output_limit,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .with_diagnostic(super::SESSION_CAPACITY_DIAGNOSTIC),
+                )
+            }
+        },
+        None => None,
+    };
     let spawn: SpawnAction = Box::new(|mut command| command.spawn());
     let mut child = match spawn_gate(command, spawn) {
         Ok(child) => child,
@@ -1175,21 +1208,23 @@ pub(super) fn run_with_profile_and_observer(
                 .terminate_and_wait(&root_for_probe, CLEANUP_WAIT)
                 .is_ok()
         });
-        let process_id = match session.registry.insert(
-            spawned,
-            crate::tools::process::ProcessSessionInsert {
-                owner: session.owner,
-                profile,
-                run_id,
-                output_limit,
-                timeout: wall_limit,
-                cancelled: Arc::clone(&cancelled),
-                cleanup_probe,
-                finalizer: session.finalizer,
-                sandbox_evidence: session.sandbox_evidence,
-                guard: session.guard,
-            },
-        ) {
+        let process_id = match reservation
+            .expect("session launch reserved its slot")
+            .insert(
+                spawned,
+                crate::tools::process::ProcessSessionInsert {
+                    owner: session.owner,
+                    profile,
+                    run_id,
+                    output_limit,
+                    timeout: wall_limit,
+                    cancelled: Arc::clone(&cancelled),
+                    cleanup_probe,
+                    finalizer: session.finalizer,
+                    sandbox_evidence: session.sandbox_evidence,
+                    guard: session.guard,
+                },
+            ) {
             Ok(process_id) => process_id,
             Err(error) => {
                 let cleanup_confirmed =
