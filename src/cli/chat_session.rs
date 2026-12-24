@@ -884,34 +884,104 @@ fn verify_private_state_outside_workspace(
     if live.identity()? != identity || directory.starts_with(root.path()) {
         return Err(denied());
     }
-    // Resolve the nearest existing ancestor without creating directories.
-    // Also check every existing ancestor's identity to reject a symlink
-    // path through the workspace even when a later link points back out.
-    let mut projected = None;
-    for ancestor in directory.ancestors() {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(_) => {
-                let captured = crate::tools::capture_workspace_root_at(ancestor)
-                    .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
-                if captured.identity()? == identity {
-                    return Err(denied());
-                }
-                if projected.is_none() {
-                    let tail = directory.strip_prefix(ancestor).map_err(io::Error::other)?;
-                    projected = Some(captured.path().join(tail));
-                }
-            }
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
-            Err(cause) => return Err(cause),
-        }
-    }
-    let projected = projected.ok_or_else(denied)?;
+    let projected = resolve_private_state_path(root, directory, 0)?;
     if crate::tools::process::paths_overlap_with_mounts(root.path(), &projected)
         .map_err(io::Error::other)?
     {
         return Err(denied());
     }
     Ok(())
+}
+
+// Resolve every existing directory/link hop before accepting the final path.
+// Canonicalizing the final path alone would miss an outside alias that enters
+// the workspace through one link and exits again through another, leaving a
+// model-writable intermediate link controlling the private state path.
+fn resolve_private_state_path(
+    root: &crate::tools::WorkspaceRoot,
+    directory: &Path,
+    depth: usize,
+) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private process lifetime state must be outside the task workspace",
+        )
+    };
+    if depth > 32 || !directory.is_absolute() {
+        return Err(denied());
+    }
+    let identity = root.identity()?;
+    let mut resolved = PathBuf::new();
+    for component in directory.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return Err(denied());
+                }
+            }
+            Component::Normal(name) => {
+                let next = resolved.join(name);
+                if next.starts_with(root.path()) {
+                    return Err(denied());
+                }
+                let metadata = match std::fs::symlink_metadata(&next) {
+                    Ok(metadata) => metadata,
+                    Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+                        resolved = next;
+                        continue;
+                    }
+                    Err(cause) => return Err(cause),
+                };
+                if is_state_path_link(&metadata) {
+                    // A bind-mounted workspace subdirectory can have a
+                    // different identity from the root; do not follow links
+                    // from an aliased writable directory either.
+                    if !root.path().starts_with(&resolved)
+                        && crate::tools::process::paths_overlap_with_mounts(root.path(), &resolved)
+                            .map_err(io::Error::other)?
+                    {
+                        return Err(denied());
+                    }
+                    let target = std::fs::read_link(&next)?;
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved.join(target)
+                    };
+                    resolved = resolve_private_state_path(root, &target, depth + 1)?;
+                } else {
+                    let captured = crate::tools::capture_workspace_root_at(&next)
+                        .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+                    if captured.identity()? == identity {
+                        return Err(denied());
+                    }
+                    resolved = captured.path().to_owned();
+                }
+            }
+        }
+        if resolved.starts_with(root.path()) {
+            return Err(denied());
+        }
+    }
+    Ok(resolved)
+}
+
+fn is_state_path_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions and other reparse-point directory aliases. If
+        // Windows cannot identify their target with read_link, fail closed.
+        metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 fn process_lifetime_pending(path: &Path) -> io::Result<bool> {

@@ -341,6 +341,20 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
     assert!(String::from_utf8_lossy(&denied.stderr)
         .contains("private process lifetime state must be outside"));
     assert!(!workspace.join("protected.txt").exists());
+    // The final target is outside, but the writable middle link would let
+    // a model retarget the supposedly stable home/claim path.
+    let chooser = workspace.join("chooser");
+    std::os::unix::fs::symlink(&home, &chooser).unwrap();
+    let chained_home = root.path().join("chained-home");
+    std::os::unix::fs::symlink(&chooser, &chained_home).unwrap();
+    let denied = run(&second_config, &chained_home);
+    assert!(
+        !denied.status.success(),
+        "chained HOME path enters workspace"
+    );
+    assert!(String::from_utf8_lossy(&denied.stderr)
+        .contains("private process lifetime state must be outside"));
+    assert!(!workspace.join("protected.txt").exists());
     let success = run(&second_config, &home);
     assert!(
         success.status.success(),
