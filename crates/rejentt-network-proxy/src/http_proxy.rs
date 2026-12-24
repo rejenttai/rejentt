@@ -1,5 +1,5 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
-use crate::attribution::BindConnectionAttribution;
+use crate::attribution::{AttributionRequirement, BindConnectionAttribution};
 use crate::config::NetworkMode;
 use crate::connect_policy::ResolvedTargetsDenied;
 use crate::connect_policy::TargetCheckedTcpConnector;
@@ -82,6 +82,7 @@ use rama_tls_rustls::client::TlsConnectorLayer;
 use serde::Serialize;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::time::Instant;
@@ -117,6 +118,7 @@ pub async fn run_http_proxy(
     run_http_proxy_with_listener(state, listener, policy_decider, environment_id, guard).await
 }
 
+#[cfg(test)]
 pub async fn run_http_proxy_with_std_listener(
     state: Arc<NetworkProxyState>,
     listener: StdTcpListener,
@@ -136,6 +138,25 @@ pub(crate) async fn run_http_proxy_with_listener(
     environment_id: Option<String>,
     guard: ShutdownGuard,
 ) -> Result<()> {
+    run_http_proxy_with_listener_and_attribution(
+        state,
+        listener,
+        policy_decider,
+        environment_id,
+        guard,
+        AttributionRequirement::Optional,
+    )
+    .await
+}
+
+pub(crate) async fn run_http_proxy_with_listener_and_attribution(
+    state: Arc<NetworkProxyState>,
+    listener: TcpListener,
+    policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+    environment_id: Option<String>,
+    guard: ShutdownGuard,
+    attribution: AttributionRequirement,
+) -> Result<()> {
     if let Ok(addr) = listener.local_addr() {
         info!("HTTP proxy listening on {addr}");
     }
@@ -143,16 +164,36 @@ pub(crate) async fn run_http_proxy_with_listener(
     listener
         .serve_graceful(
             guard,
-            CancelOnShutdown::new(http_proxy_service(state, policy_decider, environment_id)),
+            CancelOnShutdown::new(http_proxy_service_with_attribution(
+                state,
+                policy_decider,
+                environment_id,
+                attribution,
+            )),
         )
         .await;
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn http_proxy_service(
     state: Arc<NetworkProxyState>,
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     environment_id: Option<String>,
+) -> BoxService<TcpStream, (), rama_core::error::BoxError> {
+    http_proxy_service_with_attribution(
+        state,
+        policy_decider,
+        environment_id,
+        AttributionRequirement::Optional,
+    )
+}
+
+pub(crate) fn http_proxy_service_with_attribution(
+    state: Arc<NetworkProxyState>,
+    policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+    environment_id: Option<String>,
+    attribution: AttributionRequirement,
 ) -> BoxService<TcpStream, (), rama_core::error::BoxError> {
     ensure_rustls_crypto_provider();
 
@@ -190,7 +231,7 @@ pub(crate) fn http_proxy_service(
             })),
     );
 
-    BindConnectionAttribution::new(http_service, state, environment_id).boxed()
+    BindConnectionAttribution::new(http_service, state, environment_id, attribution).boxed()
 }
 
 async fn http_connect_accept(

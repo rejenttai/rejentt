@@ -1,5 +1,5 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
-use crate::attribution::BindConnectionAttribution;
+use crate::attribution::{AttributionRequirement, BindConnectionAttribution};
 use crate::config::NetworkMode;
 use crate::connect_policy::DialPolicy;
 use crate::connect_policy::TargetCheckedTcpConnector;
@@ -54,6 +54,7 @@ use rama_tcp::client::Request as TcpRequest;
 use rama_tcp::server::TcpListener;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::net::TcpListener as StdTcpListener;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -94,6 +95,7 @@ pub async fn run_socks5(
     .await
 }
 
+#[cfg(test)]
 pub async fn run_socks5_with_std_listener(
     state: Arc<NetworkProxyState>,
     listener: StdTcpListener,
@@ -123,6 +125,27 @@ pub(crate) async fn run_socks5_with_listener(
     enable_socks5_udp: bool,
     guard: ShutdownGuard,
 ) -> Result<()> {
+    run_socks5_with_listener_and_attribution(
+        state,
+        listener,
+        policy_decider,
+        environment_id,
+        enable_socks5_udp,
+        guard,
+        AttributionRequirement::Optional,
+    )
+    .await
+}
+
+pub(crate) async fn run_socks5_with_listener_and_attribution(
+    state: Arc<NetworkProxyState>,
+    listener: TcpListener,
+    policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+    environment_id: Option<String>,
+    enable_socks5_udp: bool,
+    guard: ShutdownGuard,
+    attribution: AttributionRequirement,
+) -> Result<()> {
     if let Ok(addr) = listener.local_addr() {
         info!("SOCKS5 proxy listening on {addr}");
     }
@@ -142,22 +165,40 @@ pub(crate) async fn run_socks5_with_listener(
     listener
         .serve_graceful(
             guard,
-            CancelOnShutdown::new(socks5_proxy_service(
+            CancelOnShutdown::new(socks5_proxy_service_with_attribution(
                 state,
                 policy_decider,
                 environment_id,
                 enable_socks5_udp,
+                attribution,
             )),
         )
         .await;
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn socks5_proxy_service(
     state: Arc<NetworkProxyState>,
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     environment_id: Option<String>,
     enable_socks5_udp: bool,
+) -> BoxService<TcpStream, (), BoxError> {
+    socks5_proxy_service_with_attribution(
+        state,
+        policy_decider,
+        environment_id,
+        enable_socks5_udp,
+        AttributionRequirement::Optional,
+    )
+}
+
+pub(crate) fn socks5_proxy_service_with_attribution(
+    state: Arc<NetworkProxyState>,
+    policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+    environment_id: Option<String>,
+    enable_socks5_udp: bool,
+    attribution: AttributionRequirement,
 ) -> BoxService<TcpStream, (), BoxError> {
     let policy_tcp_connector = service_fn({
         let policy_decider = policy_decider.clone();
@@ -191,9 +232,9 @@ pub(crate) fn socks5_proxy_service(
                 }
             }));
         let socks_acceptor = base.with_udp_associator(udp_relay);
-        BindConnectionAttribution::new(socks_acceptor, state, environment_id).boxed()
+        BindConnectionAttribution::new(socks_acceptor, state, environment_id, attribution).boxed()
     } else {
-        BindConnectionAttribution::new(base, state, environment_id).boxed()
+        BindConnectionAttribution::new(base, state, environment_id, attribution).boxed()
     }
 }
 

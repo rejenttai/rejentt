@@ -14,7 +14,7 @@ pub use explicit_bridge::{ExplicitHostBridge, PreparedExplicitHostBridge};
 #[path = "proxy/managed_routing_tests.rs"]
 mod managed_routing_tests;
 
-use crate::attribution::PROXY_ATTRIBUTION_TOKEN_ENV_KEY;
+use crate::attribution::{AttributionRequirement, PROXY_ATTRIBUTION_TOKEN_ENV_KEY};
 use crate::certs::PlatformRoots;
 use crate::config;
 use crate::connection_lifecycle::ProxyListeners;
@@ -196,6 +196,7 @@ pub struct NetworkProxyBuilder {
     managed_by_codex: bool,
     reserve_listeners: bool,
     managed_proxy_routing: ManagedProxyRouting,
+    strict_execution_attribution: bool,
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     blocked_request_observer: Option<Arc<dyn BlockedRequestObserver>>,
 }
@@ -210,6 +211,7 @@ impl Default for NetworkProxyBuilder {
             managed_by_codex: true,
             reserve_listeners: false,
             managed_proxy_routing: ManagedProxyRouting::default(),
+            strict_execution_attribution: false,
             policy_decider: None,
             blocked_request_observer: None,
         }
@@ -252,6 +254,15 @@ impl NetworkProxyBuilder {
         self
     }
 
+    /// Require the exact live execution token on each dedicated host route.
+    /// Unscoped/base endpoints refuse connections. This is opt-in for trusted
+    /// host-owned fixture transport; it grants no native sandbox permissions.
+    #[doc(hidden)]
+    pub fn require_execution_attribution(mut self) -> Self {
+        self.strict_execution_attribution = true;
+        self
+    }
+
     pub fn policy_decider<D>(mut self, decider: D) -> Self
     where
         D: NetworkPolicyDecider,
@@ -287,6 +298,10 @@ impl NetworkProxyBuilder {
     /// Keep policy and approval callbacks on the controller. Only the executor hosts listeners.
     /// Use [`NetworkProxyState::from_executor_policy`] to avoid loading a CA on the controller.
     pub fn build_for_executor(self) -> Result<NetworkProxy> {
+        anyhow::ensure!(
+            !self.strict_execution_attribution,
+            "strict attribution requires local dedicated listeners"
+        );
         Ok(NetworkProxy {
             state: self.state.context(Self::MISSING_STATE)?,
             policy_decider: self.policy_decider,
@@ -303,6 +318,13 @@ impl NetworkProxyBuilder {
 
     /// Build a local proxy with Codex-managed listeners by default.
     pub async fn build(self) -> Result<NetworkProxy> {
+        anyhow::ensure!(
+            !self.strict_execution_attribution
+                || (cfg!(any(target_os = "linux", target_os = "macos"))
+                    && self.managed_by_codex
+                    && self.managed_proxy_routing == ManagedProxyRouting::DedicatedListeners),
+            "strict attribution requires managed dedicated host listeners"
+        );
         let state = self.state.context(Self::MISSING_STATE)?;
         state
             .set_blocked_request_observer(self.blocked_request_observer.clone())
@@ -415,6 +437,7 @@ impl NetworkProxyBuilder {
         let runtime_settings =
             NetworkProxyRuntimeSettings::from_config(&current_cfg, &self.platform_roots)?;
 
+        let strict_owner_decider = self.policy_decider.clone();
         Ok(NetworkProxy {
             state,
             policy_decider: self.policy_decider,
@@ -427,6 +450,8 @@ impl NetworkProxyBuilder {
                 runtime_settings: RwLock::new(runtime_settings),
                 reserved_listeners,
                 managed_proxy_routing: self.managed_proxy_routing,
+                strict_execution_attribution: self.strict_execution_attribution,
+                strict_owner_decider,
                 environment_proxies: Arc::new(Mutex::new(HashMap::new())),
                 #[cfg(target_os = "windows")]
                 windows_runtime,
@@ -676,6 +701,7 @@ impl From<ManagedNetworkSandboxContext> for PreparedNetworkRoute {
 
 struct EnvironmentProxy {
     addrs: EnvironmentProxyAddrs,
+    attribution: AttributionRequirement,
     // Preserve socket identity for a host-owned explicit bridge even if a
     // listener task fails before its owning handle is drained.
     #[cfg(any(
@@ -760,6 +786,8 @@ pub struct LocalNetworkProxy {
     runtime_settings: RwLock<NetworkProxyRuntimeSettings>,
     reserved_listeners: Option<Arc<ReservedListeners>>,
     managed_proxy_routing: ManagedProxyRouting,
+    strict_execution_attribution: bool,
+    strict_owner_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     environment_proxies: Arc<Mutex<HashMap<String, EnvironmentProxy>>>,
     #[cfg(target_os = "windows")]
     windows_runtime: Option<Arc<WindowsSharedProxyRuntime>>,
@@ -1425,6 +1453,10 @@ impl NetworkProxy {
         environment_id: Option<&str>,
     ) -> Result<PreparedNetworkRoute> {
         let local = self.require_local_runtime()?;
+        anyhow::ensure!(
+            !local.strict_execution_attribution || environment_id.is_some(),
+            "strict managed transport requires a scoped environment"
+        );
         let addrs = match environment_id {
             Some(id) => self.environment_proxy_addrs(local, id, client)?,
             None => EnvironmentProxyAddrs {
@@ -1469,7 +1501,9 @@ impl NetworkProxy {
         let credential_environment_id = environment_id.or(self.credential_environment_id());
         self.state
             .virtualize_child_credentials_for_environment(env, credential_environment_id);
-        if let Some(execution_scope) = self.execution_scope.as_ref() {
+        if local.strict_execution_attribution {
+            env.retain(|key, _| !key.eq_ignore_ascii_case(PROXY_ATTRIBUTION_TOKEN_ENV_KEY));
+        } else if let Some(execution_scope) = self.execution_scope.as_ref() {
             env.insert(
                 PROXY_ATTRIBUTION_TOKEN_ENV_KEY.to_string(),
                 execution_scope.attribution_token.clone(),
@@ -1794,11 +1828,46 @@ impl NetworkProxy {
             );
         }
 
+        let attribution = if local.strict_execution_attribution {
+            let scope = self
+                .execution_scope
+                .as_ref()
+                .context("strict managed route requires an execution scope")?;
+            let same_decider = match (&self.policy_decider, &local.strict_owner_decider) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            };
+            anyhow::ensure!(
+                !local.socks5_udp_enabled && scope.environment_policy.is_none() && same_decider,
+                "strict managed TCP route requires the owner policy without attachment overrides or UDP"
+            );
+            anyhow::ensure!(
+                self.state
+                    .for_execution_token(&scope.attribution_token)
+                    .is_some(),
+                "strict managed route requires a live execution scope"
+            );
+            AttributionRequirement::Execution {
+                token: Arc::from(scope.attribution_token.as_str()),
+                lifetime: scope.lifetime_tx.subscribe(),
+            }
+        } else {
+            AttributionRequirement::Optional
+        };
         let mut proxies = local
             .environment_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(proxy) = proxies.get(environment_id) {
+            if local.strict_execution_attribution {
+                anyhow::ensure!(
+                    self.execution_scope.as_ref().is_some_and(|scope| proxy
+                        .attribution
+                        .matches_execution(&scope.attribution_token)),
+                    "strict managed route belongs to another or revoked execution"
+                );
+            }
             #[cfg(target_os = "windows")]
             let uses_shared_ingress = client == EnvironmentProxyClient::SandboxedProcess
                 && local.windows_runtime.is_some();
@@ -1849,6 +1918,7 @@ impl NetworkProxy {
                 environment_id,
                 EnvironmentProxy {
                     addrs,
+                    attribution: AttributionRequirement::Optional,
                     runtime: ProxyRuntime::SharedIngress { route },
                 },
             );
@@ -1892,13 +1962,15 @@ impl NetworkProxy {
         let http_state = self.state.clone();
         let http_decider = self.policy_decider.clone();
         let http_environment_id = Some(environment_id.clone());
+        let http_attribution = attribution.clone();
         listeners.spawn(move |guard| async move {
-            http_proxy::run_http_proxy_with_std_listener(
+            http_proxy::run_http_proxy_with_listener_and_attribution(
                 http_state,
-                http_listener,
+                TcpListener::try_from(http_listener).context("convert managed HTTP listener")?,
                 http_decider,
                 http_environment_id,
                 guard,
+                http_attribution,
             )
             .await
         });
@@ -1910,14 +1982,16 @@ impl NetworkProxy {
             let socks_decider = self.policy_decider.clone();
             let socks_environment_id = Some(environment_id.clone());
             let socks5_udp_enabled = local.socks5_udp_enabled;
+            let socks_attribution = attribution.clone();
             listeners.spawn(move |guard| async move {
-                socks5::run_socks5_with_std_listener(
+                socks5::run_socks5_with_listener_and_attribution(
                     socks_state,
-                    listener,
+                    TcpListener::try_from(listener).context("convert managed SOCKS listener")?,
                     socks_decider,
                     socks_environment_id,
                     socks5_udp_enabled,
                     guard,
+                    socks_attribution,
                 )
                 .await
             });
@@ -1927,6 +2001,7 @@ impl NetworkProxy {
             environment_id,
             EnvironmentProxy {
                 addrs,
+                attribution,
                 #[cfg(any(
                     target_os = "linux",
                     all(target_os = "macos", feature = "macos-host-fixture")
@@ -2060,19 +2135,32 @@ impl NetworkProxy {
             .transpose()
             .context("convert reserved SOCKS5 proxy listener")?;
 
+        anyhow::ensure!(
+            !local.strict_execution_attribution
+                || (http_listener.is_some()
+                    && (!current_cfg.enable_socks5 || socks_listener.is_some())),
+            "strict managed base listeners must retain their reserved sockets"
+        );
+        let base_attribution = if local.strict_execution_attribution {
+            AttributionRequirement::RejectUnscoped
+        } else {
+            AttributionRequirement::Optional
+        };
         let mut listeners = ProxyListeners::new();
         let http_state = self.state.clone();
         let http_decider = self.policy_decider.clone();
         let http_addr = local.http_addr;
+        let http_attribution = base_attribution.clone();
         listeners.spawn(move |guard| async move {
             match http_listener {
                 Some(listener) => {
-                    http_proxy::run_http_proxy_with_listener(
+                    http_proxy::run_http_proxy_with_listener_and_attribution(
                         http_state,
                         listener,
                         http_decider,
                         /*environment_id*/ None,
                         guard,
+                        http_attribution,
                     )
                     .await
                 }
@@ -2097,13 +2185,14 @@ impl NetworkProxy {
             listeners.spawn(move |guard| async move {
                 match socks_listener {
                     Some(listener) => {
-                        socks5::run_socks5_with_listener(
+                        socks5::run_socks5_with_listener_and_attribution(
                             socks_state,
                             listener,
                             socks_decider,
                             /*environment_id*/ None,
                             enable_socks5_udp,
                             guard,
+                            base_attribution,
                         )
                         .await
                     }

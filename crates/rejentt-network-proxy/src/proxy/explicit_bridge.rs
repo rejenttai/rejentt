@@ -84,7 +84,8 @@ impl NetworkProxy {
         // policy overrides. Reusing an environment listener must not retain
         // a preceding execution's fallback review callback.
         anyhow::ensure!(
-            scope.environment_policy.is_none()
+            local.strict_execution_attribution
+                && scope.environment_policy.is_none()
                 && same_decider(&self.policy_decider, &parent.policy_decider)
                 && !local.socks5_udp_enabled,
             "explicit client-only bridge cannot enforce the selected attachment, review or UDP policy"
@@ -93,12 +94,12 @@ impl NetworkProxy {
         // the caller supplied a conflicting case alias.
         env.retain(|key, _| !key.eq_ignore_ascii_case(PROXY_ATTRIBUTION_TOKEN_ENV_KEY));
         let PreparedManagedNetwork {
-            mut env,
+            env,
             sandbox_context,
         } = self.prepare_for_optional_environment(env, Some(&scope.environment_id))?;
         anyhow::ensure!(
-            env.remove(PROXY_ATTRIBUTION_TOKEN_ENV_KEY).as_deref()
-                == Some(scope.attribution_token.as_str()),
+            !env.keys()
+                .any(|key| key.eq_ignore_ascii_case(PROXY_ATTRIBUTION_TOKEN_ENV_KEY)),
             "managed proxy attribution mismatch"
         );
         let context = sandbox_context.portable;
@@ -409,6 +410,7 @@ mod tests {
         let proxy = NetworkProxy::builder()
             .state(Arc::new(network_proxy_state_for_policy(config)))
             .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
+            .require_execution_attribution()
             .build()
             .await?;
         let handle = proxy.run().await?;
@@ -608,6 +610,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_host_endpoints_refuse_unframed_foreign_and_revoked_tokens() -> Result<()> {
+        let origin = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin_port = origin.local_addr()?.port();
+        let (proxy, owner) = managed_proxy().await?;
+        let parent = owner.proxy().context("running owner")?;
+        let foreign = parent.for_execution(
+            "foreign-env",
+            "foreign-exec",
+            "foreign-token".into(),
+            None,
+            None,
+        )?;
+        let same_env = parent.for_execution(
+            "bridge-test",
+            "other-exec",
+            "same-env-token".into(),
+            None,
+            None,
+        )?;
+        let plan = proxy
+            .prepare_explicit_host_bridge(
+                &owner,
+                HashMap::from([(
+                    "REJENTT_NETWORK_PROXY_ATTRIBUTION".into(),
+                    "must-be-removed".into(),
+                )]),
+            )
+            .await?;
+        let (http, socks) = plan.qualification_http_socks_endpoints()?;
+        let local = parent.local_runtime().context("local runtime")?;
+        let base = (local.http_addr(), local.socks_addr());
+        // No raw execution credential is returned by strict ordinary preparation either.
+        let prepared = proxy.prepare_for_optional_environment(
+            HashMap::from([(
+                "rejentt_network_proxy_attribution".into(),
+                "must-be-removed".into(),
+            )]),
+            Some("bridge-test"),
+        )?;
+        assert!(
+            !prepared
+                .env
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(PROXY_ATTRIBUTION_TOKEN_ENV_KEY))
+        );
+        assert!(
+            same_env
+                .prepare_explicit_host_bridge(&owner, HashMap::new())
+                .await
+                .is_err()
+        );
+
+        let request = format!(
+            "GET http://127.0.0.1:{origin_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        );
+        async fn refused(addr: SocketAddr, token: Option<&str>, payload: &[u8]) -> Result<()> {
+            let mut stream = TcpStream::connect(addr).await?;
+            let mut data = Vec::new();
+            if let Some(token) = token {
+                crate::write_attribution_frame(&mut data, token)?;
+            }
+            data.extend_from_slice(payload);
+            if let Err(error) = stream.write_all(&data).await {
+                assert!(matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted
+                ));
+                return Ok(());
+            }
+            let mut result = [0; 1];
+            assert!(
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(4), stream.read(&mut result)).await?,
+                    Ok(0) | Err(_)
+                ),
+                "unattributed listener returned protocol bytes"
+            );
+            Ok(())
+        }
+        let mut socks_request = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
+        socks_request.extend_from_slice(&origin_port.to_be_bytes());
+        for token in [
+            None,
+            Some("foreign-token"),
+            Some("same-env-token"),
+            Some("unregistered"),
+        ] {
+            refused(http, token, request.as_bytes()).await?;
+            refused(socks, token, &socks_request).await?;
+        }
+        // Unscoped base endpoints are not an alternate ingress, even for a live token.
+        refused(base.0, Some("host-only-test-token"), request.as_bytes()).await?;
+        refused(base.1, Some("host-only-test-token"), &socks_request).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), origin.accept())
+                .await
+                .is_err()
+        );
+        assert!(
+            proxy.state.blocked_snapshot().await?.is_empty(),
+            "invalid attribution reached policy"
+        );
+        // A correctly framed SOCKS connection can exchange application bytes,
+        // but the live accepted service must stop when the scope is dropped.
+        let mut active = TcpStream::connect(socks).await?;
+        let mut frame = Vec::new();
+        crate::write_attribution_frame(&mut frame, "host-only-test-token")?;
+        active.write_all(&frame).await?;
+        active.write_all(&[5, 1, 0]).await?;
+        let mut greeting = [0; 2];
+        tokio::time::timeout(Duration::from_secs(4), active.read_exact(&mut greeting)).await??;
+        assert_eq!(greeting, [5, 0]);
+        active.write_all(&socks_request[3..]).await?;
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(4), origin.accept()).await??;
+        let mut reply = [0; 4];
+        tokio::time::timeout(Duration::from_secs(4), active.read_exact(&mut reply)).await??;
+        assert_eq!(reply[1], 0);
+        let n = match reply[3] {
+            1 => 4,
+            4 => 16,
+            other => panic!("unexpected SOCKS address {other}"),
+        };
+        let mut rest = vec![0; n + 2];
+        active.read_exact(&mut rest).await?;
+        active.write_all(b"ping").await?;
+        let mut data = [0; 4];
+        tokio::time::timeout(Duration::from_secs(4), peer.read_exact(&mut data)).await??;
+        assert_eq!(&data, b"ping");
+        peer.write_all(b"pong").await?;
+        tokio::time::timeout(Duration::from_secs(4), active.read_exact(&mut data)).await??;
+        assert_eq!(&data, b"pong");
+        drop(plan);
+        drop(proxy);
+        let mut after = [0; 1];
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(4), active.read(&mut after)).await?,
+            Ok(0) | Err(_)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(4), peer.read(&mut after)).await?,
+            Ok(0) | Err(_)
+        ));
+
+        assert!(
+            parent
+                .state
+                .for_execution_token("host-only-test-token")
+                .is_none()
+        );
+        refused(http, Some("host-only-test-token"), request.as_bytes()).await?;
+        refused(socks, Some("host-only-test-token"), &socks_request).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), origin.accept())
+                .await
+                .is_err()
+        );
+        drop(foreign);
+        drop(same_env);
+        owner.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn host_bridge_rejects_unowned_alias_and_incomplete_listener_set() -> Result<()> {
         let (proxy, handle) = managed_proxy().await?;
         assert!(
@@ -694,14 +861,17 @@ mod tests {
         );
         // The ordinary local preparation route can predate a host bridge. It
         // must not let an old callback become the new execution's authority.
-        scoped.prepare_for_optional_environment(HashMap::new(), Some("bridge-test"))?;
-        drop(scoped);
         assert!(
-            proxy
-                .prepare_explicit_host_bridge(&handle, HashMap::new())
-                .await
+            scoped
+                .prepare_for_optional_environment(HashMap::new(), Some("bridge-test"))
                 .is_err()
         );
+        drop(scoped);
+        // Rejected preparation must not poison the owner's route.
+        let plan = proxy
+            .prepare_explicit_host_bridge(&handle, HashMap::new())
+            .await?;
+        drop(plan);
         drop(proxy);
         handle.shutdown().await?;
         Ok(())

@@ -191,6 +191,7 @@ async fn qualify(native: bool) -> TestResult {
     let proxy = NetworkProxy::builder()
         .state(Arc::clone(&state))
         .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
+        .require_execution_attribution()
         .build()
         .await?;
     let owner = proxy.run().await?;

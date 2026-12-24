@@ -48,6 +48,7 @@ async fn framed_connection_receives_registered_execution_state() -> Result<(), B
         }),
         state,
         Some("local".to_string()),
+        super::AttributionRequirement::Optional,
     );
     let actual = service
         .serve(RamaTcpStream::new(stream))

@@ -463,6 +463,7 @@ async fn qualify_mode(
     let proxy = NetworkProxy::builder()
         .state(Arc::clone(&state))
         .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
+        .require_execution_attribution()
         .build()
         .await?;
     let owner = proxy.run().await?;

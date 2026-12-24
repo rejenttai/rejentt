@@ -18,10 +18,32 @@ const ATTRIBUTION_FRAME_MAGIC: &[u8; 8] = b"\0CDXPXY1";
 const MAX_ATTRIBUTION_TOKEN_LEN: usize = 128;
 const ATTRIBUTION_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Dedicated host-owned listeners use exact per-execution authority. The base
+/// listener has no execution owner, so it rejects traffic outright. Legacy
+/// listeners retain the original optional preface semantics.
+#[derive(Clone, Default)]
+pub(crate) enum AttributionRequirement {
+    #[default]
+    Optional,
+    RejectUnscoped,
+    Execution {
+        token: Arc<str>,
+        lifetime: tokio::sync::watch::Receiver<()>,
+    },
+}
+
+impl AttributionRequirement {
+    pub(crate) fn matches_execution(&self, expected: &str) -> bool {
+        matches!(self, Self::Execution { token, lifetime }
+            if token.as_ref() == expected && lifetime.has_changed().is_ok())
+    }
+}
+
 pub(crate) struct BindConnectionAttribution<S> {
     inner: S,
     state: Arc<NetworkProxyState>,
     environment_id: Option<String>,
+    requirement: AttributionRequirement,
 }
 
 impl<S> BindConnectionAttribution<S> {
@@ -29,11 +51,13 @@ impl<S> BindConnectionAttribution<S> {
         inner: S,
         state: Arc<NetworkProxyState>,
         environment_id: Option<String>,
+        requirement: AttributionRequirement,
     ) -> Self {
         Self {
             inner,
             state,
             environment_id,
+            requirement,
         }
     }
 }
@@ -47,7 +71,32 @@ where
     type Error = BoxError;
 
     async fn serve(&self, mut stream: TcpStream) -> Result<Self::Output, Self::Error> {
-        let state = match read_attribution_token(&mut stream).await? {
+        let (token, mut lifetime) = match &self.requirement {
+            AttributionRequirement::RejectUnscoped => {
+                return Err(attribution_denied());
+            }
+            AttributionRequirement::Execution { token, lifetime } => {
+                let mut lifetime = lifetime.clone();
+                if lifetime.has_changed().is_err() {
+                    return Err(attribution_denied());
+                }
+                // Bound even an idle socket which never sends the first byte.
+                // Scope expiry cancels both preface processing and later service.
+                let received = tokio::select! {
+                    biased;
+                    _ = lifetime.changed() => return Err(attribution_denied()),
+                    received = tokio::time::timeout(
+                        ATTRIBUTION_FRAME_TIMEOUT, read_attribution_token(&mut stream)
+                    ) => received.map_err(|_| attribution_denied())??,
+                };
+                if received.as_deref() != Some(token.as_ref()) {
+                    return Err(attribution_denied());
+                }
+                (received, Some(lifetime))
+            }
+            AttributionRequirement::Optional => (read_attribution_token(&mut stream).await?, None),
+        };
+        let state = match token {
             Some(token) => self.state.for_execution_token(&token).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -59,9 +108,13 @@ where
                 .for_environment_id(self.environment_id.as_deref()),
         };
         if let Some(expected_environment_id) = self.environment_id.as_deref()
-            && state
-                .environment_id()
-                .is_some_and(|actual| actual != expected_environment_id)
+            && if lifetime.is_some() {
+                state.environment_id() != Some(expected_environment_id)
+            } else {
+                state
+                    .environment_id()
+                    .is_some_and(|actual| actual != expected_environment_id)
+            }
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -70,8 +123,24 @@ where
             .into());
         }
         stream.extensions_mut().insert(Arc::new(state));
-        self.inner.serve(stream).await.map_err(Into::into)
+        if let Some(lifetime) = lifetime.as_mut() {
+            tokio::select! {
+                biased;
+                _ = lifetime.changed() => Err(attribution_denied()),
+                response = self.inner.serve(stream) => response.map_err(Into::into),
+            }
+        } else {
+            self.inner.serve(stream).await.map_err(Into::into)
+        }
     }
+}
+
+fn attribution_denied() -> BoxError {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "network proxy attribution refused",
+    )
+    .into()
 }
 
 async fn read_attribution_token(stream: &mut TcpStream) -> Result<Option<String>, BoxError> {
