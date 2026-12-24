@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 
 const SECCOMP_FD: RawFd = 203;
 const NETWORK_HANDOFF_FD: RawFd = crate::runner_protocol::NETWORK_HANDOFF_FD;
-const FIRST_PINNED_FD: RawFd = 211;
+use crate::runner_contract::FIRST_PINNED_FD;
 const MAX_BPF_INSTRUCTIONS: usize = 4096;
 const BPF_INSTRUCTION_BYTES: usize = 8;
 const MFD_CLOEXEC: libc::c_uint = 0x0001;

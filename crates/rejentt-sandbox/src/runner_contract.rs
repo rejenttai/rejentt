@@ -13,6 +13,9 @@ pub const MAX_TEST_FILTER_BYTES: usize = 256;
 pub const RUNNER_MOUNT_FD: i32 = 206;
 /// Descriptor retained only across the fixed host-side managed-network helper exec.
 pub const MANAGED_CONNECT_BROKER_EXEC_FD: i32 = 210;
+/// Keep pinned source handles above the fixed child dup2 destinations.
+#[cfg(target_os = "linux")]
+pub(crate) const FIRST_PINNED_FD: i32 = MANAGED_CONNECT_BROKER_EXEC_FD + 1;
 pub const RUNNER_MOUNT_PATH: &str = "/run/rejentt-sandbox-runner";
 pub const WORKSPACE_MOUNT: (i32, &str) = (200, "/workspace");
 /// Total tmpfs capacity, including copy overhead and post-copy write headroom.

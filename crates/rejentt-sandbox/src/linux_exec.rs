@@ -23,7 +23,7 @@ const WORKSPACE_FD: RawFd = 200;
 const WORKSPACE_CWD_FD: RawFd = 207;
 const SECCOMP_FD: RawFd = 203;
 const STATUS_FD: RawFd = 209;
-const FIRST_PINNED_FD: RawFd = 211;
+use crate::runner_contract::FIRST_PINNED_FD;
 const BPF_INSTRUCTION_BYTES: usize = 8;
 const MAX_BPF_INSTRUCTIONS: usize = 4096;
 const MFD_CLOEXEC: libc::c_uint = 0x0001;

@@ -218,11 +218,15 @@ fn seal_bundled_bubblewrap_with_limit(
 
     let readonly = File::open(format!("/proc/self/fd/{}", image.as_raw_fd()))?;
     let raw = readonly.as_raw_fd();
-    if raw >= 3 {
+    let minimum = crate::runner_contract::FIRST_PINNED_FD;
+    if raw >= minimum {
         return Ok(readonly);
     }
-    // SAFETY: F_DUPFD_CLOEXEC duplicates the valid read-only memfd above standard descriptors.
-    let duplicate = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+    // Both launchers dup2 fixed descriptors before exec. The executable is
+    // addressed through /proc/self/fd, so pin it above those destinations to
+    // preserve the verified inode until exec, independently of host FD usage.
+    // SAFETY: F_DUPFD_CLOEXEC duplicates the valid read-only memfd.
+    let duplicate = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, minimum) };
     if duplicate < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -634,6 +638,42 @@ mod tests {
         assert!(
             matches!(response, Ok(Err(std::io::ErrorKind::InvalidData))),
             "{response:?}"
+        );
+    }
+
+    #[test]
+    fn bundled_helper_descriptor_cannot_collide_with_fixed_launch_descriptors() {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let root = std::env::temp_dir().join(format!("rejentt-bwrap-fd-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rejentt-bwrap");
+        let bytes = b"verified helper bytes";
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = fs::File::open(&path).unwrap();
+        let expected = Sha256::digest(bytes).into();
+        let mut sealed =
+            super::seal_bundled_bubblewrap_with_limit(&source, &path, expected, Some(1024))
+                .unwrap();
+        let fd = sealed.as_raw_fd();
+        let mut copied = Vec::new();
+        sealed.read_to_end(&mut copied).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(copied, bytes);
+        // Both native launchers install fixed descriptors through 210 in pre_exec.
+        // Keeping the executable above those destinations prevents dup2 from
+        // replacing it after the digest was verified.
+        assert!(
+            fd >= crate::runner_contract::FIRST_PINNED_FD,
+            "bundled helper descriptor {fd} is not pinned above the launch range"
+        );
+        // SAFETY: fd remains owned by sealed, and F_GETFD only reads its flags.
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
         );
     }
 
