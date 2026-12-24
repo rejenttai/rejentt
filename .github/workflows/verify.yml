@@ -268,12 +268,22 @@ jobs:
           shared_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths={r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="rejentt" and "lib" in r.get("target",{}).get("kind",[]) and r.get("profile",{}).get("test") and r.get("executable")}; assert len(paths)==1, paths; print(paths.pop())' "$RUNNER_TEMP/shared-managed-route.jsonl")
           cp "$shared_binary" "$fixture_dir/shared-fixture"
           sha256sum "$fixture_dir/shared-fixture"
+          # Controlled exact per-attempt authorization tests must execute and pass before native proof.
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_deduplicates_only_inflight_exact_execution --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_revokes_on_turn_close_and_route_stop --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_withdrawal_and_policy_generation_fail_closed --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_abandoned_owner_denies_all_pending_duplicates --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_retained_origin_requires_exact_current_host_turn --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::managed_proxy::tests::managed_owner_attempt_decider_keeps_strict_bridge_identity --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::managed_proxy::tests::managed_owner_fixed_allowlist_never_installs_attempt_decider --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_host_route_uses_authorized_spawn_and_cleanup --ignored --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_rejecting_spawn_gate_revokes_route --ignored --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_session_retains_route_through_yield_and_drains --ignored --exact --nocapture
           # Exercise the saved owner rules through the existing TaskSession.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_loads_owner_policy_and_enforces_route --ignored --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_retains_route_across_build_turns --ignored --exact --nocapture
+          # This strict native fixture proves denials/attribution, not successful dynamic forwarding.
+          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::real_linux_managed_tasksession_routes_attempt_approval_to_exact_owner --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
