@@ -4,6 +4,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::executable_name::executable_lookup_key;
 use crate::executable_name::executable_path_lookup_key;
+use crate::network_domains::CompiledNetworkDomains;
 use crate::rule::NetworkRule;
 use crate::rule::NetworkRuleProtocol;
 use crate::rule::PatternToken;
@@ -13,7 +14,6 @@ use crate::rule::RuleMatch;
 use crate::rule::RuleRef;
 use crate::rule::canonical_key;
 use crate::rule::normalize_network_rule_host;
-use crate::rule::validate_network_proxy_host;
 use multimap::MultiMap;
 use rejentt_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
@@ -320,11 +320,14 @@ impl Policy {
     /// proxy's exact-host syntax before they can enter a network policy.
     /// This does not construct a managed proxy or authorize destinations.
     pub fn validate_compiled_network_domains(&self) -> Result<()> {
+        self.compile_network_domain_policy().map(|_| ())
+    }
+
+    /// Compile the effective exact selectors using the pinned static evaluator.
+    /// Its decision has no power to authorize a native process or connection.
+    pub fn compile_network_domain_policy(&self) -> Result<CompiledNetworkDomains> {
         let (allowed, denied) = self.compiled_network_domains();
-        for host in allowed.iter().chain(&denied) {
-            validate_network_proxy_host(host)?;
-        }
-        Ok(())
+        CompiledNetworkDomains::compile(&allowed, &denied)
     }
 
     pub fn check<F>(&self, cmd: &[String], heuristics_fallback: &F) -> Evaluation

@@ -139,6 +139,43 @@ network_rule(host = "fe80::1%25eth0", protocol = "socks5_tcp", decision = "deny"
 }
 
 #[test]
+fn compiled_network_domains_match_pinned_configured_host_decisions() -> Result<()> {
+    use rejentt_execpolicy::ConfiguredDomainDecision::{ConfiguredAllow, ExplicitDeny, NotAllowed};
+    let mut parser = PolicyParser::new();
+    parser.parse(
+        "network.rules",
+        r#"
+network_rule(host = "EXAMPLE.COM.:443", protocol = "https", decision = "allow")
+network_rule(host = "0x08080808", protocol = "https", decision = "allow")
+network_rule(host = "8.8.8.8", protocol = "http", decision = "deny")
+network_rule(host = "fe80::1%25eth0", protocol = "socks5_tcp", decision = "deny")
+network_rule(host = "fe80::1%eth1", protocol = "socks5_tcp", decision = "allow")
+network_rule(host = "prompt-only.example.com", protocol = "https", decision = "prompt")
+network_rule(host = "192.0.2.1", protocol = "https", decision = "allow")
+"#,
+    )?;
+    let policy = parser.build().compile_network_domain_policy()?;
+    for (host, decision) in [
+        ("EXAMPLE.COM.:443", ConfiguredAllow),
+        ("foo.example.com", NotAllowed),
+        ("8.8.8.8", ExplicitDeny),
+        ("0x08080808", ExplicitDeny),
+        ("134744072", ExplicitDeny),
+        ("[::ffff:8.8.8.8]:443", ExplicitDeny),
+        ("64:ff9b::8.8.8.8", ExplicitDeny),
+        ("[fe80::1%25eth0]:443", ExplicitDeny),
+        ("fe80::1%eth1", ConfiguredAllow),
+        ("fe80::1%eth2", NotAllowed),
+        ("prompt-only.example.com", NotAllowed),
+        ("192.0.2.1", ConfiguredAllow),
+        ("[::ffff:192.0.2.1]", NotAllowed),
+    ] {
+        assert_eq!(policy.configured_host_decision(host), decision, "{host}");
+    }
+    Ok(())
+}
+
+#[test]
 fn compiled_network_domains_reject_malformed_proxy_selectors() -> Result<()> {
     for host in ["bad{host", "bad}host", "bad[host", ":443"] {
         for decision in ["allow", "deny"] {

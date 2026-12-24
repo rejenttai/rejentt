@@ -26,7 +26,9 @@ only for the exact `rejentt-bwrap` workspace package version.
 `crates/rejentt-execpolicy` adapt the corresponding Apache-2.0 Rust source from
 [OpenAI Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
 The original policy engine and Starlark parser are retained with local crate
-names and integrated into Rejentt's host-owned authorization path. The source
+names and integrated into Rejentt's host-owned authorization path. The exact saved-network
+selector compiler and static decision are adapted from Codex `network-proxy/src/domain_matcher.rs`,
+`policy.rs` and `runtime.rs`. This does not include the managed proxy transport or grant network access. The source
 is modified; Rejentt does not link to or require Codex at runtime. The root
 [`NOTICE`](../NOTICE) preserves the upstream project attribution. Keep Apache-2.0
 terms and the source attribution with redistributed source or binaries.

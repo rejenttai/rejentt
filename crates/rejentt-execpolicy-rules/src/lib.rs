@@ -6,6 +6,7 @@
 mod decision;
 mod error;
 mod executable_name;
+mod network_domains;
 mod policy;
 pub mod rule;
 
@@ -17,6 +18,7 @@ pub use error::TextPosition;
 pub use error::TextRange;
 pub use executable_name::executable_lookup_key;
 pub use executable_name::executable_path_lookup_key;
+pub use network_domains::{CompiledNetworkDomains, ConfiguredDomainDecision};
 pub use policy::Evaluation;
 pub use policy::MatchOptions;
 pub use policy::Policy;

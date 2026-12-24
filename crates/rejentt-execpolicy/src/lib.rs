@@ -10,7 +10,7 @@ pub use error::Result;
 pub use parser::PolicyParser;
 pub use rejentt_execpolicy_rules::rule;
 pub use rejentt_execpolicy_rules::{
-    Decision, Error as RuleError, ErrorLocation, Evaluation, MatchOptions, NetworkRuleProtocol,
-    PatternToken, Policy, PrefixPattern, PrefixRule, RequirementsExecPolicy, Rule, RuleMatch,
-    RuleRef, TextPosition, TextRange,
+    CompiledNetworkDomains, ConfiguredDomainDecision, Decision, Error as RuleError, ErrorLocation,
+    Evaluation, MatchOptions, NetworkRuleProtocol, PatternToken, Policy, PrefixPattern, PrefixRule,
+    RequirementsExecPolicy, Rule, RuleMatch, RuleRef, TextPosition, TextRange,
 };
