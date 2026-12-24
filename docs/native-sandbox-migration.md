@@ -65,6 +65,19 @@ and a 64-session cap. Resumable output uses a 1 MiB stable head/tail byte cap
 and one combined model-facing token budget. The separate stream fields remain
 available to trusted Rejentt callers. There is no arbitrary chunk-count cap.
 
+Retained CLI/TUI chat and App Server process authority is currently scoped to
+the initiating task, turn and permission generation. A terminal retained turn
+collects completed process results and terminates an uncollected running
+process rather than letting an old grant execute into the next turn; uncertain
+cleanup blocks further submission in that live chat. Premature completion
+does not become a successful outcome merely because a process was stopped.
+This deliberately preserves task-scoped authorization, not full background
+process parity: the pinned Codex process manager stores session-owned
+background processes and permits later interactions through a fresh
+authorization path. Session-level background process ownership and recovery
+in Rejentt remain a separate acceptance gap; do not infer them from
+same-turn yield/resume and cleanup tests.
+
 Linux can select a compatible system or bundled Bubblewrap helper; the
 ordinary sandbox does not require systemd or cgroups. macOS uses the native
 Seatbelt policy. Windows supports `auto`, `mxc`, `elevated`, and `unelevated`

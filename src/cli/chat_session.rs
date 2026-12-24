@@ -139,6 +139,9 @@ impl ChatSession {
                 "expected a bounded chat message",
             ));
         }
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
         let initial = self.session.list_tasks().len() == 1
             && self.session.list_tasks()[0].state() == TaskState::Pending;
         if !initial
@@ -199,6 +202,43 @@ impl ChatSession {
             .filter(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
             .map(|turn| (turn.id(), turn.state()))
             .collect();
+        // A host error may bypass the normal Harness completion seam.
+        // Settle admitted task processes before recording recovery, preserving
+        // terminal process metadata through the same lifecycle codec.
+        for (turn_id, state) in active_turns {
+            if state == TurnState::Running {
+                let results = self
+                    .session
+                    .settle_retained_turn_processes(task_id, turn_id)
+                    .map_err(io::Error::other)?;
+                let activity: Vec<_> = results
+                    .into_iter()
+                    .map(|result| {
+                        crate::contracts::goal_turn::summarize_observation(
+                            &crate::contracts::goal_turn::WorkspaceObservation::ProcessFinished {
+                                result,
+                            },
+                        )
+                    })
+                    .collect();
+                self.session
+                    .complete_turn_with_activity(
+                        task_id,
+                        turn_id,
+                        crate::task_lifecycle::TurnOutcome::Failure {
+                            detail: "Chat host stopped before turn completion".into(),
+                        },
+                        &activity,
+                    )
+                    .map_err(io::Error::other)?;
+            } else {
+                self.session
+                    .get_task_mut(task_id)
+                    .ok_or_else(|| io::Error::other("missing chat task"))?
+                    .transition_turn(turn_id, TurnState::Cancelled)
+                    .map_err(io::Error::other)?;
+            }
+        }
         let task = self
             .session
             .get_task_mut(task_id)
@@ -206,20 +246,6 @@ impl ChatSession {
         if task.state() == TaskState::Pending {
             task.cancel().map_err(io::Error::other)?;
         } else if task.state() == TaskState::Running {
-            for (turn_id, state) in active_turns {
-                if state == TurnState::Running {
-                    task.complete_turn(
-                        turn_id,
-                        crate::task_lifecycle::TurnOutcome::Failure {
-                            detail: "Chat host stopped before turn completion".into(),
-                        },
-                    )
-                    .map_err(io::Error::other)?;
-                } else {
-                    task.transition_turn(turn_id, TurnState::Cancelled)
-                        .map_err(io::Error::other)?;
-                }
-            }
             task.transition(TaskState::Failed)
                 .map_err(io::Error::other)?;
         }
@@ -245,6 +271,7 @@ impl ChatSession {
         mut session: TaskSession,
         directory: &Path,
     ) -> io::Result<Self> {
+        session.close_processes_on_retained_turn_end();
         session.create_task(NEW_CHAT);
         let path = session_path(directory, session.id());
         let lock = acquire_lock(&path, session.id())?;
@@ -270,7 +297,8 @@ impl ChatSession {
     fn resume_at(id: Uuid, workspace: &Path, directory: &Path) -> io::Result<Self> {
         let path = session_path(directory, id);
         let lock = acquire_lock(&path, id)?;
-        let (session, _) = read_saved_session(&path, id, workspace)?;
+        let (mut session, _) = read_saved_session(&path, id, workspace)?;
+        session.close_processes_on_retained_turn_end();
         Ok(Self {
             session,
             path,
@@ -386,6 +414,16 @@ fn read_saved_session(
     }
     Ok((session, metadata.modified().ok()))
 }
+
+/// Admission is blocked because prior process cleanup could not be proven.
+#[derive(Debug)]
+pub struct ChatProcessCleanupPending;
+impl std::fmt::Display for ChatProcessCleanupPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chat has unconfirmed process cleanup; recover it before a new submission")
+    }
+}
+impl std::error::Error for ChatProcessCleanupPending {}
 
 /// The retained conversation is bound to a different or unverifiable connection.
 #[derive(Debug)]

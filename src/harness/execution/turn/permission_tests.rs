@@ -459,6 +459,136 @@ fn shell_command_uses_host_selected_full_access_and_task_session() {
     assert!(workspace.path().is_dir());
 }
 
+#[cfg(unix)]
+#[test]
+fn retained_turn_completion_settles_yielded_process_before_next_plan() {
+    use std::time::Duration;
+    let (mut session, workspace, task_id, turn_id) = running_turn();
+    session.close_processes_on_retained_turn_end();
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'begin'; sleep 2; printf late > delayed-effect.txt".into(),
+        None,
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .unwrap()
+    .with_yield_time_ms(250);
+    let mut yielded = None;
+    let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+        if observations.is_empty() {
+            WorkspaceAction::ExecCommand {
+                request: request.clone(),
+            }
+        } else {
+            let WorkspaceObservation::ProcessFinished { result } = &observations[0] else {
+                panic!("expected yielded process")
+            };
+            assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+            yielded = result.session_id;
+            WorkspaceAction::Complete {
+                result: "premature success".into(),
+            }
+        }
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None);
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "yield then complete",
+        3,
+        &mut decide,
+        &mut gate,
+    )
+    .unwrap();
+    let process_id = yielded.expect("actual yielded process");
+    assert_eq!(result.stop_reason(), GoalTurnStopReason::ActionFailed);
+    let WorkspaceObservation::ProcessFinished { result: cleanup } = &result.observations()[1]
+    else {
+        panic!("expected terminal cleanup evidence")
+    };
+    assert_eq!(cleanup.outcome, crate::ProcessOutcome::Cancelled);
+    assert!(cleanup.cleanup_confirmed, "{cleanup:?}");
+    assert!(!session.retained_process_cleanup_pending());
+    assert!(!session.process_session_is_authorized(task_id, turn_id, process_id));
+    session
+        .get_task_mut(task_id)
+        .unwrap()
+        .transition(TaskState::Failed)
+        .unwrap();
+    let next = session.create_task("next Plan").id();
+    let task = session.get_task_mut(next).unwrap();
+    task.transition(TaskState::Running).unwrap();
+    let next_turn = task.create_turn().unwrap();
+    task.transition_turn(next_turn, TurnState::Running).unwrap();
+    session
+        .set_task_execution_policy(next, TaskExecutionPolicy::default())
+        .unwrap();
+    assert!(!session.process_session_is_authorized(next, next_turn, process_id));
+    let denied = session
+        .write_stdin(next, next_turn, process_id, "unexpected", 250, None)
+        .unwrap();
+    assert_eq!(denied.outcome, crate::ProcessOutcome::Denied);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!workspace.path().join("delayed-effect.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_turn_completion_collects_naturally_exited_process_output() {
+    use std::time::Duration;
+    let (mut session, _workspace, task_id, turn_id) = running_turn();
+    session.close_processes_on_retained_turn_end();
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'begin'; sleep 0.6; printf 'retained-tail'".into(),
+        None,
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .unwrap()
+    .with_yield_time_ms(250);
+    let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+        if observations.is_empty() {
+            WorkspaceAction::ExecCommand {
+                request: request.clone(),
+            }
+        } else {
+            let WorkspaceObservation::ProcessFinished { result } = &observations[0] else {
+                panic!("expected yielded process")
+            };
+            assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+            std::thread::sleep(Duration::from_millis(800));
+            WorkspaceAction::Complete {
+                result: "process completed".into(),
+            }
+        }
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None);
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "yield then naturally exit",
+        3,
+        &mut decide,
+        &mut gate,
+    )
+    .unwrap();
+    assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+    let WorkspaceObservation::ProcessFinished { result: cleanup } = &result.observations()[1]
+    else {
+        panic!("expected retained final process output")
+    };
+    assert_eq!(cleanup.outcome, crate::ProcessOutcome::Exited(0));
+    assert!(cleanup.cleanup_confirmed, "{cleanup:?}");
+    assert_eq!(cleanup.stdout, "retained-tail");
+    assert!(!session.retained_process_cleanup_pending());
+}
+
 #[test]
 fn untrusted_shell_command_requires_approval_and_never_uses_a_host_bypass() {
     use crate::tools::permission_policy::{

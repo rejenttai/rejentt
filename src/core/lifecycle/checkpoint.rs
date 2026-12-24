@@ -796,6 +796,7 @@ impl TaskSession {
             process_grants: Default::default(),
             permission_modes: Arc::new(std::sync::Mutex::default()),
             process_sessions: Default::default(),
+            close_processes_on_turn_end: false,
             #[cfg(test)]
             test_process_results: Default::default(),
             #[cfg(test)]

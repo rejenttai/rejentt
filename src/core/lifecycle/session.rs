@@ -43,6 +43,8 @@ pub struct TaskSession {
         Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
     /// Persistent subprocesses remain owned by the shared runtime until exit and cleanup.
     pub(super) process_sessions: crate::tools::process::ProcessSessionRegistry,
+    /// A persistent chat cannot reuse prior task/turn-bound process grants.
+    pub(super) close_processes_on_turn_end: bool,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
         std::collections::HashMap<Uuid, std::collections::VecDeque<crate::ProcessResult>>,
@@ -95,6 +97,7 @@ impl TaskSession {
             process_grants: Default::default(),
             permission_modes: Arc::new(Mutex::default()),
             process_sessions: Default::default(),
+            close_processes_on_turn_end: false,
             #[cfg(test)]
             test_process_results: Default::default(),
             #[cfg(test)]
@@ -149,6 +152,63 @@ impl TaskSession {
 
     pub(crate) fn history_epoch(&self) -> Uuid {
         self.history_epoch
+    }
+
+    /// Enable the retained host lifecycle contract. This is not a permission
+    /// grant and is never serialized into a checkpoint.
+    pub(crate) fn close_processes_on_retained_turn_end(&mut self) {
+        self.close_processes_on_turn_end = true;
+    }
+
+    pub(crate) fn retained_process_cleanup_pending(&self) -> bool {
+        self.close_processes_on_turn_end
+            && (self.process_sessions.has_unsettled()
+                || self.permission_modes.lock().map_or(true, |snapshots| {
+                    snapshots
+                        .values()
+                        .any(|snapshot| snapshot.host_process_recovery_hold)
+                }))
+    }
+
+    pub(crate) fn settle_retained_turn_processes(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Vec<crate::ProcessResult>, &'static str> {
+        if !self.close_processes_on_turn_end {
+            return Ok(Vec::new());
+        }
+        let mut results = self.process_sessions.settle_turn(task_id, turn_id)?;
+        if results.is_empty() {
+            return Ok(results);
+        }
+        let task = self
+            .get_task(task_id)
+            .ok_or("task missing during process cleanup")?;
+        for result in &mut results {
+            if process_may_have_changed_workspace(&result.outcome)
+                && task.workspace_revision.begin_mutation().is_err()
+            {
+                result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+                result.recovery_hold = true;
+                result.diagnostic = Some("closing retained turn could not advance workspace revision; session held for recovery".into());
+            }
+        }
+        let mut snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task permission state unavailable")?;
+        if let Some(snapshot) = snapshots.get_mut(&task_id) {
+            snapshot.exec_command_grant = None;
+            snapshot.active_host_cancellation = None;
+            if results
+                .iter()
+                .any(|result| result.recovery_hold || !result.cleanup_confirmed)
+            {
+                snapshot.host_process_recovery_hold = true;
+            }
+        }
+        Ok(results)
     }
 
     /// Returns the stable session identifier.

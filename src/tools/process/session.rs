@@ -397,6 +397,98 @@ impl ProcessSessionRegistry {
         }
     }
 
+    /// Finish only the process handles owned by a closing task turn. The
+    /// retained chat cannot transfer a previous task/turn's authorization to
+    /// the next turn. Keep naturally exited results; terminate running handles
+    /// and retain their bounded terminal evidence. A single deadline bounds
+    /// the entire cleanup batch, and unconfirmed entries are never removed.
+    pub(crate) fn settle_turn(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Vec<ProcessResult>, &'static str> {
+        let processes: Vec<_> = self
+            .sessions
+            .lock()
+            .map_err(|_| "process session registry unavailable")?
+            .values()
+            .filter(|process| process.owner.task_id == task_id && process.owner.turn_id == turn_id)
+            .cloned()
+            .collect();
+        for process in &processes {
+            if !process.handle.has_exited() {
+                process.request_termination(ProcessOutcome::Cancelled);
+            }
+        }
+        let deadline = Instant::now() + SESSION_SETUP_CLEANUP_TIMEOUT;
+        let mut results = Vec::with_capacity(processes.len());
+        for process in processes {
+            // Host turn dispatch is synchronous. Still serialize against any
+            // retained interaction rather than draining the same bytes twice.
+            let _interaction = process
+                .poll_lock
+                .lock()
+                .map_err(|_| "process interaction unavailable")?;
+            let mut state = process
+                .state
+                .lock()
+                .map_err(|_| "process output unavailable")?;
+            loop {
+                let exited = process.handle.has_exited();
+                if exited && state.streams_closed == 2 && process.confirm_cleanup() {
+                    break;
+                }
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(POLL_INTERVAL);
+                if wait.is_zero() {
+                    break;
+                }
+                state = process
+                    .changed
+                    .wait_timeout(state, wait)
+                    .map_err(|_| "process cleanup wait unavailable")?
+                    .0;
+            }
+            let pending = std::mem::replace(
+                &mut state.pending,
+                StreamOutputBuffer::new(process.output_limit),
+            );
+            let mut result = process.snapshot(&state, pending, false);
+            drop(state);
+            if result.cleanup_confirmed {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .map_err(|_| "process session registry unavailable")?;
+                if sessions
+                    .get(&process.process_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &process))
+                {
+                    sessions.remove(&process.process_id);
+                }
+            } else {
+                // The previous owner cannot accept input after the turn
+                // closes. Hold the live registry entry and its guard, and
+                // report failure rather than claiming successful completion.
+                process.request_termination(ProcessOutcome::OutcomeUnknown);
+                result.outcome = ProcessOutcome::OutcomeUnknown;
+                result.session_id = None;
+                result.recovery_hold = true;
+                result.diagnostic = Some("closing retained turn could not confirm process cleanup; session held for recovery".into());
+            }
+            apply_output_token_budget(&mut result, DEFAULT_MAX_OUTPUT_TOKENS);
+            results.push(result);
+        }
+        Ok(results)
+    }
+
+    pub(crate) fn has_unsettled(&self) -> bool {
+        self.sessions
+            .lock()
+            .map_or(true, |sessions| !sessions.is_empty())
+    }
+
     pub(crate) fn cancel_task(&self, task_id: Uuid) {
         let sessions = self.sessions.lock().map(|mut sessions| {
             let ids = sessions
@@ -1189,6 +1281,73 @@ mod tests {
         assert!(second.cleanup_confirmed);
         assert!(second.stdout.contains("resumed"));
         assert!(second.stdout.contains("done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_turn_settlement_holds_entry_when_cleanup_cannot_be_confirmed() {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf 'retained-cleanup-evidence'"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn cleanup fixture");
+        let process_group = -(child.id() as i32);
+        // SAFETY: signal only the process group created for this test child.
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || unsafe {
+                libc::kill(process_group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .unwrap();
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(41),
+            turn_id: Uuid::from_u128(42),
+            generation: 43,
+        };
+        let can_verify_cleanup = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&can_verify_cleanup);
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(44),
+                    output_limit: 1_024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(move || probe.load(Ordering::SeqCst)),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let results = registry.settle_turn(owner.task_id, owner.turn_id).unwrap();
+        // Allow the actual watcher to finish regardless of assertion results.
+        can_verify_cleanup.store(true, Ordering::SeqCst);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(!results[0].cleanup_confirmed);
+        assert!(results[0].recovery_hold);
+        assert_eq!(results[0].stdout, "retained-cleanup-evidence");
+        assert!(registry.has_unsettled());
+        assert!(registry.contains(process_id, owner));
+        // Explicit test recovery can collect the same owned entry; no new
+        // process, hidden deletion or fabricated successful terminal result.
+        let recovered = registry.settle_turn(owner.task_id, owner.turn_id).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].cleanup_confirmed);
+        assert_eq!(recovered[0].outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(!registry.has_unsettled());
     }
 
     #[cfg(unix)]

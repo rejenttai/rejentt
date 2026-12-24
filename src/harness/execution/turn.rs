@@ -517,14 +517,43 @@ pub(super) fn cancel_turn(
     )
 }
 
+/// Collect actual terminal process results before the retained task turn loses
+/// its authority. These results remain part of the existing turn observation
+/// and metadata record, never a renderer-owned process or replayable grant.
+fn settle_retained_turn(
+    session: &TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    observations: &mut Vec<WorkspaceObservation>,
+    activity: &mut Vec<CorrelatedTurnActivity>,
+) -> Result<bool, GoalTurnError> {
+    let results = session
+        .settle_retained_turn_processes(task_id, turn_id)
+        .map_err(|message| GoalTurnError::UnsupportedAction {
+            action: message.to_owned(),
+        })?;
+    let all_succeeded = results.iter().all(crate::ProcessResult::succeeded);
+    for result in results {
+        let observation = WorkspaceObservation::ProcessFinished { result };
+        activity.extend(
+            summarize_observation_activity(&observation)
+                .into_iter()
+                .map(CorrelatedTurnActivity::from),
+        );
+        observations.push(observation);
+    }
+    Ok(all_succeeded)
+}
+
 pub(super) fn cancel_turn_with_correlated_activity(
     session: &mut TaskSession,
     task_id: Uuid,
     turn_id: Uuid,
-    observations: Vec<WorkspaceObservation>,
+    mut observations: Vec<WorkspaceObservation>,
     mut activity: Vec<CorrelatedTurnActivity>,
     actions_taken: usize,
 ) -> Result<GoalTurnResult, GoalTurnError> {
+    settle_retained_turn(session, task_id, turn_id, &mut observations, &mut activity)?;
     activity.push(TurnActivitySummary::Cancelled.into());
     session
         .cancel_turn_with_correlated_activity(task_id, turn_id, &activity)
@@ -553,9 +582,30 @@ pub(super) fn finish_turn(
     session: &mut TaskSession,
     task_id: Uuid,
     turn_id: Uuid,
-    observations: Vec<WorkspaceObservation>,
-    completion: TurnCompletionData,
+    mut observations: Vec<WorkspaceObservation>,
+    mut completion: TurnCompletionData,
 ) -> Result<GoalTurnResult, GoalTurnError> {
+    let all_succeeded = settle_retained_turn(
+        session,
+        task_id,
+        turn_id,
+        &mut observations,
+        &mut completion.activity,
+    )?;
+    if !all_succeeded && matches!(completion.outcome, TurnOutcome::Success { .. }) {
+        completion.stop_reason = GoalTurnStopReason::ActionFailed;
+        for event in &mut completion.activity {
+            if matches!(
+                event.summary,
+                TurnActivitySummary::Completed | TurnActivitySummary::Continued
+            ) {
+                event.summary = TurnActivitySummary::ActionFailed {
+                    action: crate::task_lifecycle::TurnActivityAction::ExecCommand,
+                };
+            }
+        }
+        completion.outcome = TurnOutcome::Failure { detail: "task ended before its authorized process completed successfully; terminal process cleanup was attempted".into() };
+    }
     session
         .complete_turn_with_correlated_activity(
             task_id,
