@@ -135,8 +135,21 @@ or duplicate that migration here.
   declare Rust 1.91, and the pinned nonoptional AWS dependency chain selects
   `aws-smithy-types` 1.9.0 (Rust 1.94.1). This is a lower bound for the complete
   pinned graph, not a measured minimum compiler for a final Rejentt feature closure.
-  An MSRV change remains a separate compatibility decision affecting source users
-  and CI. No new dependency version was introduced by the static evaluator slice.
+  No new dependency version was introduced by the static evaluator slice.
+  The approved shared source-build minimum is now Rust 1.94.1 (existing
+  editions retained). In an isolated workspace derived from the pinned Codex
+  lock, Cargo 1.94.1 resolved 388 packages, including 381 registry packages and
+  seven original path packages, without selecting different versions or
+  checksums. The highest declared requirement was `aws-smithy-types` 1.9.0:
+  Rust 1.94.1. The original source required a newer standard-library API
+  (`Vec::push_mut` in model-facing ID binding); the existing stable push/index
+  semantics enabled a locked offline check of the original proxy library and
+  binaries on Rust 1.94.1. The Product's focused first-party all-target check
+  with App Server and TUI features also passed on Linux at this compiler with
+  the existing locks. This establishes compiler compatibility for these
+  measured slices, not the final integrated proxy dependency closure,
+  enforcement or native cross-platform acceptance. Source builders and CI
+  require the higher compiler; already-built binaries do not.
 
 The base-to-`e2b626f` root lock grew from 249 to 496 package-version entries.
 The current Linux normal/build graph selects 324 entries; the exact hosted

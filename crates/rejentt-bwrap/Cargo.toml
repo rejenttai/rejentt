@@ -3,7 +3,7 @@
 name = "rejentt-bwrap"
 version.workspace = true
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.94.1"
 license = "Apache-2.0 AND LGPL-2.0-or-later"
 publish = false
 build = "build.rs"

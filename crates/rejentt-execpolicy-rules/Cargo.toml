@@ -2,6 +2,7 @@
 name = "rejentt-execpolicy-rules"
 version.workspace = true
 edition = "2024"
+rust-version = "1.94.1"
 license = "Apache-2.0"
 publish = false
 
