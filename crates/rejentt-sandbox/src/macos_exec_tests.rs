@@ -189,7 +189,8 @@ fn managed_proxy_profile_grants_only_host_listener_ports() {
     use super::macos_exec::{build_macos_exec_arguments_for_managed_proxy, MacosManagedProxyRoute};
 
     let route = MacosManagedProxyRoute::from_host_listener_addresses(
-        ["[::1]:48081", "127.0.0.1:43128", "[::1]:43128"].map(|address| address.parse().unwrap()),
+        ["127.0.0.1:48081", "127.0.0.1:43128", "127.0.0.1:43128"]
+            .map(|address| address.parse().unwrap()),
     )
     .expect("nonzero loopback listeners");
     let payload = [OsString::from("/bin/true")];
@@ -220,8 +221,8 @@ fn managed_proxy_profile_grants_only_host_listener_ports() {
         .unwrap();
         let managed_profile = profile(&managed);
         let grants = [
-            "(allow network-outbound (remote ip \"localhost:43128\"))",
-            "(allow network-outbound (remote ip \"localhost:48081\"))",
+            "(allow network-outbound (remote tcp4 \"localhost:43128\"))",
+            "(allow network-outbound (remote tcp4 \"localhost:48081\"))",
             "(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\"))",
         ];
         for grant in grants {
@@ -231,6 +232,10 @@ fn managed_proxy_profile_grants_only_host_listener_ports() {
         assert!(!managed_profile.contains("(allow network-inbound"));
         assert!(!managed_profile.contains("(allow network-bind"));
         assert!(!managed_profile.contains("localhost:*"));
+        assert!(!managed_profile.contains("(remote ip \"localhost:"));
+        assert!(!managed_profile.contains("(remote tcp \"localhost:"));
+        assert!(!managed_profile.contains("(remote tcp6 \"localhost:"));
+        assert!(!managed_profile.contains("(remote udp"));
         assert!(!managed_profile.contains("*:53"));
         assert!(!managed_profile.contains("unix-socket"));
 
@@ -247,12 +252,14 @@ fn managed_proxy_profile_grants_only_host_listener_ports() {
 }
 
 #[test]
-fn managed_proxy_route_rejects_missing_unbound_or_non_loopback_listeners() {
+fn managed_proxy_route_rejects_missing_unbound_or_noncanonical_ipv4_listeners() {
     use super::macos_exec::MacosManagedProxyRoute;
 
     for invalid in [
         "127.0.0.1:0",
         "[::1]:0",
+        "[::1]:43128",
+        "127.0.0.2:43128",
         "0.0.0.0:43128",
         "[::]:43128",
         "192.0.2.1:43128",

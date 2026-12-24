@@ -8,7 +8,7 @@ use crate::{ExecFilesystemAccess, ExecNetworkAccess};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::Path;
 
@@ -44,10 +44,10 @@ impl MacosManagedProxyRoute {
     ) -> io::Result<Self> {
         let mut ports = BTreeSet::new();
         for address in addresses {
-            if !address.ip().is_loopback() {
+            if address.ip() != Ipv4Addr::LOCALHOST {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "managed Seatbelt proxy listener must be loopback",
+                    "managed Seatbelt proxy listener must be canonical IPv4 loopback",
                 ));
             }
             let port = NonZeroU16::new(address.port()).ok_or_else(|| {
@@ -124,7 +124,7 @@ pub fn build_macos_exec_arguments_with_protected_paths(
     )
 }
 
-/// Build the pinned managed proxy profile without activating the route.
+/// Build the staged managed proxy profile without activating the route.
 /// A native host must independently establish the listener and authorization;
 /// never select this builder from child-supplied proxy environment variables.
 ///
@@ -168,7 +168,7 @@ pub fn build_macos_managed_proxy_fixture(
     if addresses[0] == addresses[1]
         || addresses
             .iter()
-            .any(|address| address.ip() != std::net::Ipv4Addr::LOCALHOST)
+            .any(|address| address.ip() != Ipv4Addr::LOCALHOST)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -373,14 +373,17 @@ fn seatbelt_profile(
         }
         SeatbeltNetwork::Direct(ExecNetworkAccess::Restricted) => {}
         SeatbeltNetwork::Managed(route) => {
-            // The pinned Codex rule is IP/port-specific, not protocol-specific.
-            // Native qualification must prove the held listener identities,
-            // including alternate-address-family and UDP same-port behavior,
-            // before any production code may select this path. No general
-            // local binding, inbound traffic or Unix socket grant is added.
+            // Pinned Codex uses `remote ip`, which native qualification showed
+            // permits IPv6 TCP and UDP at the same port. The narrower `tcp4`
+            // filter is used in Harn's macOS policy generator and real socket
+            // fixture (58bbc227361b65bc02ecbd77a12a4ddf8254eb1e,
+            // crates/harn-vm/src/stdlib/sandbox/macos.rs). It is only staged
+            // for qualification here: Seatbelt's `localhost` can match other
+            // local IPv4 addresses, not a literal 127.0.0.1 or an owned peer.
+            // No general local binding, inbound or Unix socket grant is added.
             for port in &route.ports {
                 sections.push(format!(
-                    "(allow network-outbound (remote ip \"localhost:{port}\"))"
+                    "(allow network-outbound (remote tcp4 \"localhost:{port}\"))"
                 ));
             }
             sections.push(SEATBELT_MANAGED_TLS_TRUST_POLICY.to_owned());
