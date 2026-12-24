@@ -181,6 +181,7 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --features macos-host-fixture --lib -- proxy::explicit_bridge::tests::macos_qualification_allocates_scoped_host_relays_and_drains --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_aggregates_both_mode_failures --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- darwin_interface_address_requires_complete_header_and_ipv4_record --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
