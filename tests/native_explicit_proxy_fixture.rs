@@ -83,13 +83,23 @@ fn native_explicit_proxy_inner_routes_only_to_host_owned_endpoint() {
     let _cleanup = Cleanup(workspace.clone());
     let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint_addr = endpoint.local_addr().unwrap();
+    // Two distinct actual host listeners remain open until the payload exits.
+    // A private netns can independently allocate the same numeric proxy port
+    // as one of them, so the payload chooses whichever is not that port.
+    let negative_a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let negative_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let negative_ports = [
+        negative_a.local_addr().unwrap().port(),
+        negative_b.local_addr().unwrap().port(),
+    ];
+    assert_ne!(negative_ports[0], negative_ports[1]);
     let (mut status_reader, status_writer) = status_pipe();
     // The payload is literal argv and checks actual network/FD/filesystem behavior.
     let payload = r#"
 import errno, os, socket, sys
 port = int(os.environ["REJENTT_EXPLICIT_PROXY_FIXTURE_PORT"])
-outer_port = int(sys.argv[1])
-assert port != outer_port
+negative_ports = [int(value) for value in sys.argv[1:]]
+outer_port = next(value for value in negative_ports if value != port)
 with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
     conn.sendall(b"ping")
     assert conn.recv(4, socket.MSG_WAITALL) == b"pong"
@@ -122,7 +132,8 @@ print("PRIVATE_ROUTE_OK", flush=True)
             arguments: vec![
                 "-c".into(),
                 payload.into(),
-                endpoint_addr.port().to_string().into(),
+                negative_ports[0].to_string().into(),
+                negative_ports[1].to_string().into(),
             ],
             workspace_fd: File::open(&workspace).unwrap(),
             working_directory_fd: None,
@@ -191,13 +202,35 @@ print("PRIVATE_ROUTE_OK", flush=True)
     );
     relay.expect("private listener relay");
     server.expect("actual host endpoint request");
+    for listener in [negative_a, negative_b] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "unexpected connection reached a host-only negative endpoint"
+        );
+    }
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "PRIVATE_ROUTE_OK"
     );
     assert!(!workspace.join("should-not-exist").exists());
+    let records = status
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
     assert!(
-        !status.is_empty(),
-        "missing native Bubblewrap status evidence"
+        records.iter().any(|record| record
+            .get("child-pid")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|pid| pid > 0)),
+        "missing native Bubblewrap child identity"
     );
+    assert!(
+        records
+            .iter()
+            .any(|record| record.get("exit-code").and_then(serde_json::Value::as_i64) == Some(0)),
+        "missing confirmed native Bubblewrap exit status"
+    );
+    println!("PRIVATE_ROUTE_OK: actual echo exchange, direct host endpoint denied, standalone AF_UNIX denied, bootstrap descriptors closed, read-only workspace preserved; Bubblewrap status={status}");
 }
