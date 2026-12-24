@@ -626,10 +626,14 @@ async fn qualify_mode(
             .iter()
             .filter(|entry| entry.host == host)
             .collect::<Vec<_>>();
-        assert!(
-            denials.len() >= 2,
-            "missing actual managed HTTP/SOCKS denial: {host}"
-        );
+        for protocol in ["http", "socks5"] {
+            assert!(
+                denials.iter().any(|entry| entry.protocol == protocol
+                    && entry.port == Some(blocked_port)
+                    && entry.execution_id.as_deref() == Some(EXECUTION)),
+                "missing attributed denied {protocol} request for {host}:{blocked_port}"
+            );
+        }
         assert!(denials
             .iter()
             .all(|entry| entry.execution_id.as_deref() == Some(EXECUTION)));
