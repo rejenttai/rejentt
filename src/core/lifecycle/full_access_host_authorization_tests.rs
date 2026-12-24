@@ -154,6 +154,234 @@ fn changing_task_mode_cancels_and_invalidates_the_active_host_authorization() {
         .is_some_and(|active| Arc::ptr_eq(active, &cancellation)));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retained_policy_replacement_preserves_live_owner_output_and_cleanup_lease() {
+    use crate::tools::process::{HostProcessRequest, ProcessSessionInsert, ProcessSessionOwner};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut session = super::TaskSession::new_in_workspace(workspace.path()).unwrap();
+    session.close_processes_on_retained_turn_end();
+    let task_id = session.create_task("revoked retained process").id();
+    let turn_id = {
+        let task = session.get_task_mut(task_id).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let turn = task.create_turn().unwrap();
+        task.transition_turn(turn, TurnState::Running).unwrap();
+        turn
+    };
+    let original_policy = danger_full_access_policy();
+    session
+        .set_task_execution_policy(task_id, original_policy)
+        .unwrap();
+    let (owner, cancellation) = {
+        let mut snapshots = session.permission_modes.lock().unwrap();
+        let snapshot = snapshots.get_mut(&task_id).unwrap();
+        let cancellation = Arc::clone(&snapshot.task_cancellation);
+        snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
+        (
+            ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation: snapshot.generation,
+            },
+            cancellation,
+        )
+    };
+    let lease = session
+        .get_task(task_id)
+        .unwrap()
+        .workspace_revision
+        .begin_process_session()
+        .unwrap();
+    // Real harmless process and pipe transport. The explicit cleanup witness
+    // deliberately stays false after cancellation until the test releases it.
+    let child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf retained-before-revocation; : > ready; IFS= read -r unused",
+        ])
+        .current_dir(workspace.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = -(child.id() as i32);
+    let spawned = rejentt_pty::spawn_from_std_child_blocking(
+        child,
+        Box::new(move || {
+            // SAFETY: signal only the process group created by this fixture.
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    let cleanup_witness = Arc::new(AtomicBool::new(false));
+    let witness = Arc::clone(&cleanup_witness);
+    let process_id = session
+        .process_sessions
+        .insert(
+            spawned,
+            ProcessSessionInsert {
+                owner,
+                profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+                run_id: Uuid::new_v4(),
+                output_limit: 1024,
+                timeout: Some(Duration::from_secs(30)),
+                cancelled: Arc::clone(&cancellation),
+                cleanup_probe: Arc::new(move || {
+                    if !witness.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    // SAFETY: signal 0 queries the fixture's own process group.
+                    (unsafe { libc::kill(group, 0) == -1 })
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                }),
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: Some(Box::new(lease)),
+            },
+        )
+        .unwrap();
+    let ready = workspace.path().join("ready");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready.exists(),
+        "controlled child emitted output before revocation"
+    );
+    let next_policy = TaskExecutionPolicy::default();
+    session
+        .set_task_execution_policy(task_id, next_policy)
+        .unwrap();
+    assert!(cancellation.load(Ordering::SeqCst));
+    assert!(
+        session.process_sessions.contains(process_id, owner),
+        "revocation must not discard the old owner"
+    );
+    assert!(session.retained_process_cleanup_pending());
+    assert!(session.unresolved_retained_process_lifetime());
+    assert!(!session.process_session_is_authorized(task_id, turn_id, process_id));
+    assert_eq!(
+        session
+            .write_stdin(
+                task_id, turn_id, process_id, "stale
+", 250, None
+            )
+            .unwrap()
+            .outcome,
+        crate::ProcessOutcome::Denied
+    );
+    assert!(
+        session
+            .get_task(task_id)
+            .unwrap()
+            .workspace_revision
+            .begin_mutation()
+            .is_err(),
+        "old cleanup lease must remain"
+    );
+    let request = HostProcessRequest::new(
+        "/bin/true".into(),
+        Vec::new(),
+        workspace.path().to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    assert!(session
+        .authorize_exec_command_once(task_id, turn_id, request, false, Duration::from_secs(1))
+        .is_err());
+    let next_task = session.create_task("fresh retained admission").id();
+    assert!(
+        session
+            .set_task_execution_policy(next_task, next_policy)
+            .is_err(),
+        "previous lifetime must settle first"
+    );
+
+    cleanup_witness.store(true, Ordering::SeqCst);
+    let results = session
+        .settle_retained_turn_processes(task_id, turn_id)
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(
+        result.outcome,
+        crate::ProcessOutcome::Cancelled,
+        "{result:?}"
+    );
+    assert!(result.cleanup_confirmed, "{result:?}");
+    assert_eq!(result.stdout, "retained-before-revocation");
+    assert!(!result.recovery_hold);
+    assert!(!session.process_sessions.contains(process_id, owner));
+    assert!(!session.retained_process_cleanup_pending());
+    assert!(!session.unresolved_retained_process_lifetime());
+    assert!(session
+        .get_task(task_id)
+        .unwrap()
+        .workspace_revision
+        .begin_mutation()
+        .is_ok());
+    session
+        .set_task_execution_policy(next_task, next_policy)
+        .expect("verified settlement releases next admission");
+}
+
+#[test]
+fn policy_replacement_without_spawn_does_not_create_a_retained_cleanup_hold() {
+    let mut session = super::TaskSession::new();
+    session.close_processes_on_retained_turn_end();
+    let task = session.create_task("no host process").id();
+    session
+        .set_task_execution_policy(task, danger_full_access_policy())
+        .unwrap();
+    session
+        .set_task_execution_policy(task, TaskExecutionPolicy::default())
+        .unwrap();
+    assert!(!session.retained_process_cleanup_pending());
+    assert!(!session.unresolved_retained_process_lifetime());
+    let next_task = session.create_task("next retained admission").id();
+    session
+        .set_task_execution_policy(next_task, TaskExecutionPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn revoked_in_flight_host_token_blocks_new_retained_admission_without_a_registered_handle() {
+    let mut session = super::TaskSession::new();
+    session.close_processes_on_retained_turn_end();
+    let task = session.create_task("native gate is returning").id();
+    session
+        .set_task_execution_policy(task, danger_full_access_policy())
+        .unwrap();
+    let cancellation = {
+        let mut snapshots = session.permission_modes.lock().unwrap();
+        let snapshot = snapshots.get_mut(&task).unwrap();
+        let cancellation = Arc::clone(&snapshot.task_cancellation);
+        snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
+        cancellation
+    };
+    session
+        .set_task_execution_policy(task, TaskExecutionPolicy::default())
+        .unwrap();
+    assert!(cancellation.load(Ordering::SeqCst));
+    assert_eq!(session.process_sessions.len(), 0);
+    assert!(session.retained_process_cleanup_pending());
+    assert!(session.unresolved_retained_process_lifetime());
+    let next_task = session.create_task("must wait for native gate").id();
+    assert!(session
+        .set_task_execution_policy(next_task, TaskExecutionPolicy::default())
+        .is_err());
+}
+
 #[test]
 fn danger_full_access_is_a_host_selected_sandbox_policy() {
     let mut session = super::TaskSession::new();

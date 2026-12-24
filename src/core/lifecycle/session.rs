@@ -115,6 +115,18 @@ impl PartialEq for QualifiedExecAuthority {
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 impl Eq for QualifiedExecAuthority {}
 
+impl TaskPermissionSnapshot {
+    /// A revoked in-flight host operation remains unsettled even during the
+    /// interval between the final spawn gate and registry insertion.
+    fn host_cleanup_pending(&self) -> bool {
+        self.host_process_recovery_hold
+            || self
+                .active_host_cancellation
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
 struct ConsumedExecAuthorization {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
@@ -222,7 +234,7 @@ impl TaskSession {
                     || self.permission_modes.lock().map_or(true, |snapshots| {
                         snapshots
                             .values()
-                            .any(|snapshot| snapshot.host_process_recovery_hold)
+                            .any(TaskPermissionSnapshot::host_cleanup_pending)
                     })))
     }
 
@@ -235,7 +247,7 @@ impl TaskSession {
                     || self.permission_modes.lock().map_or(true, |snapshots| {
                         snapshots
                             .values()
-                            .any(|snapshot| snapshot.host_process_recovery_hold)
+                            .any(TaskPermissionSnapshot::host_cleanup_pending)
                     })))
     }
 
@@ -499,6 +511,19 @@ impl TaskSession {
             .permission_modes
             .lock()
             .map_err(|_| "task permission state is unavailable")?;
+        // A retained host may replace an existing task policy to revoke it,
+        // but cannot install a new task while the preceding lifetime is
+        // unsettled. Match the existing retained chat admission contract.
+        if self.close_processes_on_turn_end
+            && !snapshots.contains_key(&task_id)
+            && (self.recovered_process_cleanup_pending
+                || self.process_sessions.has_unsettled_nonbackground()
+                || snapshots
+                    .values()
+                    .any(TaskPermissionSnapshot::host_cleanup_pending))
+        {
+            return Err("previous retained process cleanup is pending");
+        }
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         let managed_network = managed_update.unwrap_or_else(|| {
             snapshots
@@ -533,11 +558,6 @@ impl TaskSession {
         {
             return Err("managed network policy requires restricted native sandbox");
         }
-        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-        let preserve_process_results = managed_network.is_some()
-            || snapshots
-                .get(&task_id)
-                .is_some_and(|snapshot| snapshot.managed_network.is_some());
         let changed = snapshots
             .get(&task_id)
             .is_none_or(|snapshot| snapshot.policy != policy);
@@ -582,20 +602,12 @@ impl TaskSession {
         }
         drop(snapshots);
         if changed {
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-            if preserve_process_results {
-                self.process_sessions
-                    .cancel_task_preserving_results(task_id)?;
-                self.revoke_offline_cargo_tests(task_id)?;
-            } else {
-                self.revoke_offline_cargo_tests(task_id)?;
-                self.process_sessions.cancel_task(task_id);
-            }
-            #[cfg(not(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture")))]
-            {
-                self.revoke_offline_cargo_tests(task_id)?;
-                self.process_sessions.cancel_task(task_id);
-            }
+            // Revocation is not evidence of termination. All backends retain
+            // the original process owner, output and cleanup lease until the
+            // existing host settlement path confirms the actual lifetime.
+            self.process_sessions
+                .cancel_task_preserving_results(task_id)?;
+            self.revoke_offline_cargo_tests(task_id)?;
         }
         Ok(())
     }
