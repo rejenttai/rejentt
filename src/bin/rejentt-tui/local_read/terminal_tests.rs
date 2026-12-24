@@ -169,6 +169,26 @@ fn local_read_fixture_does_not_inherit_unsettled_workspace_state() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(std::fs::read(&marker).unwrap(), pending);
+        if probe == "fresh" {
+            let fresh_marker = fresh
+                .path()
+                .join("home/.config/rejentt/sessions")
+                .join(marker.file_name().unwrap());
+            assert_eq!(
+                std::fs::read(&fresh_marker).unwrap(),
+                b"REJENTT_PROCESS_LIFETIME_CLEAR_V1\n"
+            );
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fresh_marker.with_extension("process-workspace-lock"))
+                .unwrap();
+            assert_eq!(lock.metadata().unwrap().len(), 0);
+            // The lock file is intentionally retained, but the actual owner
+            // must have released its exclusive admission lock after settling.
+            fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+            fs2::FileExt::unlock(&lock).unwrap();
+        }
     }
 }
 
@@ -313,10 +333,11 @@ fn exercise_local_control(name: &str, control: LocalControl) {
         .unwrap();
     let result = (|| -> io::Result<()> {
         wait_for_bytes(&mut master, b"local")?;
-        assert!(
-            private_state.path().is_dir(),
-            "private state must outlive the live PTY child"
-        );
+        if !private_state.path().is_dir() {
+            return Err(io::Error::other(
+                "private state must outlive the live PTY child",
+            ));
+        }
         if control == LocalControl::Scrollback {
             for name in WARMUP_PATHS {
                 write!(master, "{name}\r")?;
