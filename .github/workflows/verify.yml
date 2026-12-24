@@ -184,6 +184,7 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --features macos-host-fixture --lib -- proxy::explicit_bridge::tests::macos_qualification_allocates_scoped_host_relays_and_drains --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_aggregates_both_mode_failures --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- darwin_interface_address_requires_complete_header_and_ipv4_record --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
@@ -795,10 +796,25 @@ jobs:
           if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Preprovisioned managed runner retry fixture did not run exactly once and pass.'
           }
+      - name: Prebuild the exact native Windows App Server tests
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state
-        timeout-minutes: 8
-        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The host-state step is successful only if the exact pre-effect
+          # state still matches. Failed admission cannot schedule native cleanup.
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action VerifyPreEffect
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise persistent App Server through native MXC on Windows
         id: app-server
         continue-on-error: true
