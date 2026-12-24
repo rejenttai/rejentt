@@ -50,6 +50,20 @@ fn check_live(pending: &PendingNetworkApproval, cancelled: &AtomicBool) -> io::R
     Ok(())
 }
 
+/// The host owns the terminal description for this whole scope. Discard
+/// trailing/partial input before returning it to the ordinary prompt owner.
+struct FlushApprovalInput(libc::c_int);
+
+impl Drop for FlushApprovalInput {
+    fn drop(&mut self) {
+        // SAFETY: the terminal File remains borrowed by the caller until
+        // after this local guard drops; this only flushes input.
+        unsafe {
+            libc::tcflush(self.0, libc::TCIFLUSH);
+        }
+    }
+}
+
 impl OfflinePermissionPrompter {
     /// The caller owns an idle, separate open file description for its
     /// controlling terminal. Requiring `&mut self` serializes this prompt
@@ -107,6 +121,7 @@ impl OfflinePermissionPrompter {
         if unsafe { libc::tcflush(fd, libc::TCIFLUSH) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        let _flush_input = FlushApprovalInput(fd);
         check_live(&pending, cancelled)?;
         let view = pending.view();
         let protocol = match view.protocol {
@@ -135,10 +150,16 @@ impl OfflinePermissionPrompter {
             terminal,
             "This answer does not change the network policy or authorize future attempts."
         )?;
-        write!(terminal, "Type yes to approve this attempt only: ")?;
+        // A delayed reply to an earlier prompt must not approve a different
+        // request, even if no other reader owns this terminal.
+        let exact_reply = format!("yes {}", identity.request_id);
+        write!(
+            terminal,
+            "Type {exact_reply} to approve this attempt only: "
+        )?;
         terminal.flush()?;
 
-        let mut answer = Vec::with_capacity(4);
+        let mut answer = Vec::with_capacity(exact_reply.len());
         let mut byte = [0_u8];
         let approved = loop {
             check_live(&pending, cancelled)?;
@@ -175,11 +196,13 @@ impl OfflinePermissionPrompter {
                         "network approval terminal closed",
                     ))
                 }
-                Ok(_) if byte[0] == b'\n' => break answer.eq_ignore_ascii_case(b"yes"),
+                Ok(_) if byte[0] == b'\n' => {
+                    break answer.eq_ignore_ascii_case(exact_reply.as_bytes())
+                }
                 Ok(_) if byte[0] == b'\r' => continue,
                 Ok(_) => {
                     answer.push(byte[0]);
-                    if answer.len() >= 16 {
+                    if answer.len() > exact_reply.len() {
                         break false;
                     }
                 }
