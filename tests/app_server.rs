@@ -760,16 +760,16 @@ fn verify_native_sandbox(background: bool) {
         }
         Err(cause) => panic!("cannot verify fixture config: {cause}"),
     }
-    let provider = TcpListener::bind(("127.0.0.1", 11434))
-        .expect("the local model fixture needs the configured Ollama port");
+    let provider = bind_native_model_fixture();
     provider.set_nonblocking(true).unwrap();
     let (stop_provider, stop_receiver) = mpsc::channel::<()>();
     let provider_workspace = workspace.clone();
+    let (launch_evidence, launched) = mpsc::channel::<(NativeGoal, i64)>();
     let provider_thread = std::thread::spawn(move || {
         let mut requests = Vec::new();
         let mut paths = Vec::new();
         let mut task_requests = 0;
-        let mut retained_id = None;
+        let mut native_model = NativeModelFixture::default();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match stop_receiver.try_recv() {
@@ -800,43 +800,18 @@ fn verify_native_sandbox(background: bool) {
                     assert_eq!(path, "/api/chat");
                     requests.push(request);
                     let response = if requests.last().is_some_and(|request| {
-                        request.get("tools").and_then(Value::as_array).is_some()
+                        request
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .is_some_and(|tools| !tools.is_empty())
                     }) {
                         task_requests += 1;
-                        let (name, arguments) = match (background, task_requests) {
-                            (_, 1) | (true, 5) => {
-                                ("exec_command", process_action(&provider_workspace))
-                            }
-                            (true, 2) => {
-                                retained_id = find_session_id(requests.last().unwrap());
-                                assert!(
-                                    retained_id.is_some(),
-                                    "actual yielded background ID must reach Runtime"
-                                );
-                                ("complete_task", json!({"result":"background retained"}))
-                            }
-                            (true, 3) => {
-                                let id = retained_id.expect("actual prior turn session ID");
-                                assert!(
-                                    contains_text(
-                                        requests.last().unwrap(),
-                                        &format!("{id}: Running")
-                                    ),
-                                    "retained process projection missing"
-                                );
-                                (
-                                    "write_stdin",
-                                    json!({"session_id":id,"chars":"app-server-input\n","yield_time_ms":1000,"max_output_tokens":1000}),
-                                )
-                            }
-                            (false, 2) => {
-                                ("write_stdin", write_stdin_action(requests.last().unwrap()))
-                            }
-                            _ => (
-                                "complete_task",
-                                json!({"result":"sandboxed process checked"}),
-                            ),
-                        };
+                        let (name, arguments) = native_model.action(
+                            background,
+                            &provider_workspace,
+                            requests.last().unwrap(),
+                            &launch_evidence,
+                        );
                         json!({
                             "message": {
                                 "role": "assistant",
@@ -867,6 +842,12 @@ fn verify_native_sandbox(background: bool) {
         }
         (requests, paths)
     });
+    // Keep the listener owned until its worker has actually exited, even if
+    // a native assertion panics. The lock above is held through this drop.
+    let mut provider_worker = NativeProviderWorker {
+        stop: stop_provider,
+        worker: Some(provider_thread),
+    };
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_rejentt-app-server"));
     command
@@ -971,7 +952,7 @@ fn verify_native_sandbox(background: bool) {
         json!({
             "request_id": 3,
             "method": "turn/start",
-            "params": {"threadId": thread_id, "message": "Run the requested process check."}
+            "params": {"threadId": thread_id, "message": FIRST_NATIVE_GOAL}
         }),
     );
 
@@ -1036,6 +1017,11 @@ fn verify_native_sandbox(background: bool) {
             );
         }
         let process_id = list["data"][0]["processId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            launched.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (NativeGoal::Start, process_id.parse::<i64>().unwrap()),
+            "list must expose the exact process that yielded in the first turn"
+        );
         write_frame(
             &mut stdin,
             json!({"request_id":6,"method":"thread/backgroundTerminals/list","params":{"threadId":thread_id,"cursor":process_id}}),
@@ -1043,7 +1029,7 @@ fn verify_native_sandbox(background: bool) {
         assert_eq!(next_message(&line_receiver, &mut child)["data"], json!([]));
         write_frame(
             &mut stdin,
-            json!({"request_id":7,"method":"turn/start","params":{"threadId":thread_id,"message":"Collect the retained process."}}),
+            json!({"request_id":7,"method":"turn/start","params":{"threadId":thread_id,"message":COLLECT_NATIVE_GOAL}}),
         );
         let mut fresh_approval = false;
         let second = loop {
@@ -1066,6 +1052,10 @@ fn verify_native_sandbox(background: bool) {
                 _ => {}
             }
         };
+        assert_eq!(
+            second["params"]["result"]["status"], "completed",
+            "actual retained collection: {second}"
+        );
         assert!(
             fresh_approval,
             "retained process input was freshly authorized"
@@ -1085,12 +1075,22 @@ fn verify_native_sandbox(background: bool) {
         );
         write_frame(
             &mut stdin,
-            json!({"request_id":11,"method":"turn/start","params":{"threadId":thread_id,"message":"Start another process to terminate."}}),
+            json!({"request_id":11,"method":"turn/start","params":{"threadId":thread_id,"message":TERMINATE_NATIVE_GOAL}}),
         );
+        let mut third_approval = false;
+        let mut third_events = Vec::new();
         loop {
             let message = next_message(&line_receiver, &mut child);
+            if message["method"] == "turn/event" {
+                third_events.push(message["params"]["event"].clone());
+            }
             match message["method"].as_str() {
                 Some("approval/requested") => {
+                    assert!(
+                        !third_approval,
+                        "one new native launch must receive one fresh approval"
+                    );
+                    third_approval = true;
                     write_frame(
                         &mut stdin,
                         json!({"request_id":12,"method":"approval/respond","params":{"approvalId":message["params"]["approvalId"],"approved":true}}),
@@ -1100,7 +1100,7 @@ fn verify_native_sandbox(background: bool) {
                 Some("turn/completed") => {
                     assert_eq!(
                         message["params"]["result"]["status"], "completed",
-                        "second background process: {message}"
+                        "second background process: {message}; events={third_events:?}"
                     );
                     break;
                 }
@@ -1112,7 +1112,21 @@ fn verify_native_sandbox(background: bool) {
             json!({"request_id":13,"method":"thread/backgroundTerminals/list","params":{"threadId":thread_id}}),
         );
         let list = next_message(&line_receiver, &mut child);
-        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+        assert!(
+            third_approval,
+            "third turn did not request a native launch approval; events={third_events:?}"
+        );
+        let (goal, expected_id) = launched.recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|cause| panic!("third turn never returned real Running evidence: {cause}; list={list}; events={third_events:?}"));
+        assert_eq!(goal, NativeGoal::Terminate);
+        assert_ne!(
+            expected_id.to_string(),
+            process_id,
+            "the new native process has its own ID"
+        );
+        assert_eq!(list["data"].as_array().unwrap().len(), 1, "actual second retained native process missing: {list}; id={expected_id}; events={third_events:?}");
+        assert_eq!(list["data"][0]["processId"], expected_id.to_string());
+        assert_eq!(list["data"][0]["exited"], false);
         write_frame(
             &mut stdin,
             json!({"request_id":14,"method":"thread/backgroundTerminals/terminate","params":{"threadId":thread_id,"processId":list["data"][0]["processId"]}}),
@@ -1139,8 +1153,7 @@ fn verify_native_sandbox(background: bool) {
     drop(stdin);
     let output = child.wait_with_output();
     reader.join().unwrap();
-    stop_provider.send(()).unwrap();
-    let (requests, provider_paths) = provider_thread.join().unwrap();
+    let (requests, provider_paths) = provider_worker.finish();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let advertised_tools_by_request: Vec<Vec<String>> = requests
         .iter()
@@ -1226,14 +1239,320 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn process_action(workspace: &std::path::Path) -> Value {
+const FIRST_NATIVE_GOAL: &str = "Run the requested process check.";
+const COLLECT_NATIVE_GOAL: &str = "Collect the retained process.";
+const TERMINATE_NATIVE_GOAL: &str = "Start another process to terminate.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeGoal {
+    Start,
+    Collect,
+    Terminate,
+}
+
+// The built-in App Server provider uses the exact built-in loopback endpoint.
+// Wait only for actual AddrInUse, including prior connection TIME_WAIT; never
+// contact an existing listener or switch to an unverified provider.
+fn bind_native_model_fixture() -> TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(70);
+    loop {
+        match TcpListener::bind(("127.0.0.1", 11434)) {
+            Ok(listener) => return listener,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("cannot exclusively bind built-in local model fixture: {error}"),
+        }
+    }
+}
+
+type NativeProviderRecording = (Vec<Value>, Vec<String>);
+struct NativeProviderWorker {
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<NativeProviderRecording>>,
+}
+
+impl NativeProviderWorker {
+    fn finish(&mut self) -> NativeProviderRecording {
+        let _ = self.stop.send(());
+        self.worker
+            .take()
+            .unwrap()
+            .join()
+            .expect("native model fixture worker must complete")
+    }
+}
+
+impl Drop for NativeProviderWorker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            // Unwinding must still close the listener before releasing the
+            // shared fixture mutex. Do not mask the original panic.
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct NativeModelFixture {
+    retained_id: Option<i64>,
+    termination_id: Option<i64>,
+}
+
+fn current_native_goal_and_observations(request: &Value) -> (NativeGoal, Vec<Value>, String) {
+    let prompt = request
+        .pointer("/messages/1/content")
+        .and_then(Value::as_str)
+        .expect("native task request must contain its current prompt");
+    let (goal, rest) = prompt
+        .strip_prefix("Task goal:\n")
+        .unwrap()
+        .split_once("\n\nAction slots remaining,")
+        .expect("native task goal and action budget");
+    let current = if let Some((_, current)) = goal.rsplit_once("Current user message (JSON):\n") {
+        serde_json::from_str::<String>(current).expect("current retained user message JSON")
+    } else {
+        goal.to_owned()
+    };
+    let goal = if current.ends_with(FIRST_NATIVE_GOAL) {
+        NativeGoal::Start
+    } else if current.ends_with(COLLECT_NATIVE_GOAL) {
+        NativeGoal::Collect
+    } else if current.ends_with(TERMINATE_NATIVE_GOAL) {
+        NativeGoal::Terminate
+    } else {
+        panic!("unexpected current native fixture goal: {current}");
+    };
+    let (_, observations) = rest
+        .split_once("Prior workspace observations (JSON):\n")
+        .expect("actual current-turn observations missing");
+    let observations = serde_json::from_str::<Vec<Value>>(observations.lines().next().unwrap())
+        .expect("current native observations JSON");
+    (goal, observations, current)
+}
+
+fn native_process_result(observations: &[Value]) -> &Value {
+    let observation = observations
+        .last()
+        .expect("actual native process observation");
+    assert_eq!(
+        observation["type"], "process_finished",
+        "unexpected current observation: {observation}"
+    );
+    let result = &observation["result"];
+    assert_eq!(
+        result["profile"], "sandboxed_exec_command_v1",
+        "actual native process profile: {result}"
+    );
+    result
+}
+
+fn native_running_id(observations: &[Value]) -> i64 {
+    let result = native_process_result(observations);
+    assert_eq!(
+        result["outcome"], "running",
+        "native process did not yield: {result}"
+    );
+    result["session_id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .expect("actual native yielded session ID")
+}
+
+fn require_native_collection(observations: &[Value]) {
+    let result = native_process_result(observations);
+    assert_eq!(
+        result["outcome"],
+        json!({"exited":0}),
+        "native input process did not exit successfully: {result}"
+    );
+    assert_eq!(
+        result["cleanup_confirmed"], true,
+        "native process cleanup not confirmed: {result}"
+    );
+    assert!(
+        contains_text(result, "app-server-native-app-server-input"),
+        "native input result missing: {result}"
+    );
+}
+
+impl NativeModelFixture {
+    fn action(
+        &mut self,
+        background: bool,
+        workspace: &std::path::Path,
+        request: &Value,
+        launched: &mpsc::Sender<(NativeGoal, i64)>,
+    ) -> (&'static str, Value) {
+        let (goal, observations, current) = current_native_goal_and_observations(request);
+        let complete = || {
+            (
+                "complete_task",
+                json!({"result":"sandboxed process checked"}),
+            )
+        };
+        match (background, goal, observations.len()) {
+            (_, NativeGoal::Start, 0) => ("exec_command", process_action(workspace, false)),
+            (true, NativeGoal::Start, 1) => {
+                let id = native_running_id(&observations);
+                assert!(self.retained_id.replace(id).is_none());
+                launched.send((goal, id)).unwrap();
+                complete()
+            }
+            (false, NativeGoal::Start, 1) => {
+                let id = native_running_id(&observations);
+                ("write_stdin", write_stdin_action(id))
+            }
+            (false, NativeGoal::Start, 2) => {
+                require_native_collection(&observations);
+                complete()
+            }
+            (true, NativeGoal::Collect, 0) => {
+                let id = self.retained_id.expect("actual first-turn process ID");
+                assert!(current.contains(&format!("{id}: Running")), "actual retained process projection missing: {current}");
+                ("write_stdin", write_stdin_action(id))
+            }
+            (true, NativeGoal::Collect, 1) => {
+                require_native_collection(&observations);
+                complete()
+            }
+            (true, NativeGoal::Terminate, 0) => ("exec_command", process_action(workspace, true)),
+            (true, NativeGoal::Terminate, 1) => {
+                let id = native_running_id(&observations);
+                assert_ne!(Some(id), self.retained_id, "new launch must not reuse first process ID");
+                assert!(self.termination_id.replace(id).is_none());
+                launched.send((goal, id)).unwrap();
+                complete()
+            }
+            _ => panic!("unexpected native fixture model request: goal={goal:?}, observations={observations:?}"),
+        }
+    }
+}
+
+// Controlled request-shape regression only; this is not native sandbox proof.
+#[test]
+fn native_fixture_uses_current_goal_and_actual_process_observation_not_request_count() {
+    let root = tempfile::tempdir().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let mut model = NativeModelFixture::default();
+    let request = |goal: &str, observations: Value, retained: bool| {
+        let goal = if retained {
+            format!("Earlier exchanges (JSON):\n[{{\"user\":\"{}\",\"assistant\":\"old session_id 99\"}}]\n\nCurrent user message (JSON):\n{}", FIRST_NATIVE_GOAL, json!(goal))
+        } else {
+            goal.to_owned()
+        };
+        json!({"messages":[{"role":"system","content":"fixture"},{"role":"user","content":format!("Task goal:\n{goal}\n\nAction slots remaining, including this decision: 2.\n\nPrior workspace observations (JSON):\n{observations}")}],"tools":[{}]})
+    };
+    let running = |id| json!([{"type":"process_finished","result":{"profile":"sandboxed_exec_command_v1","outcome":"running","session_id":id}}]);
+    let collected = json!([{"type":"process_finished","result":{"profile":"sandboxed_exec_command_v1","outcome":{"exited":0},"cleanup_confirmed":true,"output":"app-server-native-app-server-input"}}]);
+    assert_eq!(
+        model
+            .action(
+                true,
+                root.path(),
+                &request(FIRST_NATIVE_GOAL, json!([]), false),
+                &sender
+            )
+            .0,
+        "exec_command"
+    );
+    assert_eq!(
+        model
+            .action(
+                true,
+                root.path(),
+                &request(FIRST_NATIVE_GOAL, running(42), false),
+                &sender
+            )
+            .0,
+        "complete_task"
+    );
+    assert_eq!(receiver.recv().unwrap(), (NativeGoal::Start, 42));
+    let collect_goal =
+        format!("Live session process state:\n42: Running\nUser request:\n{COLLECT_NATIVE_GOAL}");
+    let collect = model.action(
+        true,
+        root.path(),
+        &request(&collect_goal, json!([]), true),
+        &sender,
+    );
+    assert_eq!(collect.0, "write_stdin");
+    assert_eq!(collect.1["session_id"], 42);
+    assert_eq!(
+        model
+            .action(
+                true,
+                root.path(),
+                &request(&collect_goal, collected, true),
+                &sender
+            )
+            .0,
+        "complete_task"
+    );
+    let next = request(TERMINATE_NATIVE_GOAL, json!([]), true);
+    assert_eq!(
+        model.action(true, root.path(), &next, &sender).0,
+        "exec_command"
+    );
+    // Simulates a retried model request before the current action advances.
+    assert_eq!(
+        model.action(true, root.path(), &next, &sender).0,
+        "exec_command"
+    );
+    assert_eq!(
+        model
+            .action(
+                true,
+                root.path(),
+                &request(TERMINATE_NATIVE_GOAL, running(73), true),
+                &sender
+            )
+            .0,
+        "complete_task"
+    );
+    assert_eq!(receiver.recv().unwrap(), (NativeGoal::Terminate, 73));
+}
+
+#[test]
+fn native_fixture_worker_joins_before_listener_can_be_rebound_on_unwind() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, receiver) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        receiver.recv().unwrap();
+        drop(listener);
+        (Vec::new(), Vec::new())
+    });
+    // The controlled worker is moved into its RAII guard and not reused
+    // after unwind; the listener must have been released by joining it.
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = NativeProviderWorker {
+            stop,
+            worker: Some(worker),
+        };
+        panic!("controlled native fixture failure before normal join");
+    }));
+    assert!(failed.is_err());
+    // No process, native privilege or fixed Ollama port is used here.
+    assert!(TcpListener::bind(address).is_ok());
+}
+
+fn process_action(workspace: &std::path::Path, terminate: bool) -> Value {
     #[cfg(windows)]
     let (executable, argv) = (
         "cmd.exe",
         vec![
             "/V:ON".to_owned(),
             "/C".to_owned(),
-            "set /p value= & echo app-server-native-!value!".to_owned(),
+            if terminate {
+                "echo app-server-termination-ready & set /p value= & echo app-server-native-!value!"
+            } else {
+                "set /p value= & echo app-server-native-!value!"
+            }
+            .to_owned(),
         ],
     );
     #[cfg(not(windows))]
@@ -1241,7 +1560,7 @@ fn process_action(workspace: &std::path::Path) -> Value {
         "/bin/sh",
         vec![
             "-c".to_owned(),
-            "IFS= read -r value; printf 'app-server-native-%s' \"$value\"".to_owned(),
+            if terminate { "printf 'app-server-termination-ready'; IFS= read -r value; printf 'app-server-native-%s' \"$value\"" } else { "IFS= read -r value; printf 'app-server-native-%s' \"$value\"" }.to_owned(),
         ],
     );
     json!({
@@ -1252,43 +1571,13 @@ fn process_action(workspace: &std::path::Path) -> Value {
     })
 }
 
-fn write_stdin_action(request: &Value) -> Value {
-    let session_id = find_session_id(request).unwrap_or_else(|| {
-        eprintln!("App Server follow-up messages: {}", request["messages"]);
-        panic!("yielded exec_command returned a session ID")
-    });
+fn write_stdin_action(session_id: i64) -> Value {
     json!({
         "session_id": session_id,
         "chars": "app-server-input\n",
         "yield_time_ms": 1_000,
         "max_output_tokens": 1_000
     })
-}
-
-fn find_session_id(value: &Value) -> Option<i64> {
-    match value {
-        Value::Object(object) => object
-            .get("session_id")
-            .and_then(Value::as_i64)
-            .or_else(|| object.values().find_map(find_session_id)),
-        Value::Array(values) => values.iter().find_map(find_session_id),
-        Value::String(contents) => serde_json::from_str::<Value>(contents)
-            .ok()
-            .and_then(|value| find_session_id(&value))
-            .or_else(|| {
-                contents
-                    .match_indices("\"session_id\":")
-                    .find_map(|(index, _)| {
-                        let digits: String = contents[index + 13..]
-                            .trim_start()
-                            .chars()
-                            .take_while(char::is_ascii_digit)
-                            .collect();
-                        digits.parse().ok()
-                    })
-            }),
-        _ => None,
-    }
 }
 
 fn contains_text(value: &Value, needle: &str) -> bool {
