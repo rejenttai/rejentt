@@ -1,4 +1,5 @@
 //! Offline loopback blocks in the Codex sublayer, independent of Defender's permits.
+// Modified by Rejentt: explicit client scope applies the port complement at all connect destinations.
 
 use super::UserMatchCondition;
 use super::add_filter;
@@ -12,6 +13,7 @@ pub(super) fn install(
     engine: HANDLE,
     user: &UserMatchCondition,
     blocked_tcp: Option<&[(u16, u16)]>,
+    strict_managed_client: bool,
 ) -> Result<usize> {
     let Some(blocked_tcp) = blocked_tcp else {
         return Ok(0);
@@ -33,7 +35,14 @@ pub(super) fn install(
             },
         },
     };
-    let mut tcp_scope = vec![loopback];
+    let mut tcp_scope = if strict_managed_client {
+        // The strict IPv4 destination filter separately denies every address
+        // except the canonical proxy host. Do not rely on a loopback flag to
+        // apply the port complement on that host.
+        Vec::new()
+    } else {
+        vec![loopback]
+    };
     // Consecutive remote port conditions match any of these ranges. Keep the backing
     // range storage stable until Windows has copied both TCP filters.
     tcp_scope.extend(ranges.iter_mut().map(|range| wfp::FWPM_FILTER_CONDITION0 {

@@ -374,6 +374,7 @@ pub(crate) fn run_setup_refresh_inner(
         deny_write_paths,
         proxy_ports: offline_proxy_settings.proxy_ports,
         allow_local_binding: offline_proxy_settings.allow_local_binding,
+        strict_managed_client: false,
         real_user: crate::runtime_ownership::current_setup_user()?,
         user_profile: std::env::var_os("USERPROFILE")
             .filter(|value| !value.is_empty())
@@ -472,6 +473,8 @@ pub struct SetupMarker {
     pub proxy_ports: Vec<u16>,
     #[serde(default)]
     pub allow_local_binding: bool,
+    #[serde(default)]
+    pub strict_managed_client: bool,
 }
 
 impl SetupMarker {
@@ -744,6 +747,7 @@ struct ElevationPayload {
     proxy_ports: Vec<u16>,
     #[serde(default)]
     allow_local_binding: bool,
+    strict_managed_client: bool,
     real_user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_profile: Option<PathBuf>,
@@ -1115,7 +1119,9 @@ fn run_setup_exe_payload(
 }
 
 pub fn run_elevated_setup(request: SandboxSetupRequest<'_>) -> Result<()> {
-    run_elevated_setup_inner(request, /*offline_proxy_settings_override*/ None)
+    run_elevated_setup_inner(
+        request, /*offline_proxy_settings_override*/ None, false,
+    )
 }
 
 pub(crate) fn run_elevated_setup_with_proxy_settings(
@@ -1151,12 +1157,29 @@ pub(crate) fn run_elevated_setup_with_proxy_settings(
         );
         return Ok(());
     }
-    run_elevated_setup_inner(request, Some(offline_proxy_settings))
+    run_elevated_setup_inner(request, Some(offline_proxy_settings), false)
+}
+
+#[cfg(feature = "managed-proxy-host-fixture")]
+pub(crate) fn run_elevated_strict_managed_client_setup(
+    request: SandboxSetupRequest<'_>,
+    settings: &OfflineProxySettings,
+) -> Result<()> {
+    anyhow::ensure!(
+        request.proxy_enforced
+            && !settings.allow_local_binding
+            && settings.proxy_ports.len() == 2
+            && settings.proxy_ports[0] != 0
+            && settings.proxy_ports[0] < settings.proxy_ports[1],
+        "strict managed client requires host-owned port-restricted policy"
+    );
+    run_elevated_setup_inner(request, Some(settings), true)
 }
 
 fn run_elevated_setup_inner(
     request: SandboxSetupRequest<'_>,
     offline_proxy_settings_override: Option<&OfflineProxySettings>,
+    strict_managed_client: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         !registered_core_requested(),
@@ -1173,11 +1196,12 @@ fn run_elevated_setup_inner(
             format!("failed to create sandbox dir {}: {err}", sbx_dir.display()),
         )
     })?;
-    let payload = elevated_provisioning_payload(
+    let mut payload = elevated_provisioning_payload(
         &request,
         offline_proxy_settings_override,
         crate::runtime_ownership::current_setup_user()?,
     );
+    payload.strict_managed_client = strict_managed_client;
     let needs_elevation = !is_elevated().map_err(|err| {
         failure(
             SetupErrorCode::OrchestratorElevationCheckFailed,
@@ -1206,6 +1230,7 @@ fn elevated_provisioning_payload(
         deny_write_paths: Vec::new(),
         proxy_ports: offline_proxy_settings.proxy_ports,
         allow_local_binding: offline_proxy_settings.allow_local_binding,
+        strict_managed_client: false,
         real_user,
         user_profile: None,
         allow_profile_listing: false,
@@ -1287,6 +1312,7 @@ pub fn run_elevated_provisioning_setup_with_retained_handles(
         deny_write_paths: Vec::new(),
         proxy_ports: settings.proxy_ports,
         allow_local_binding: settings.allow_local_binding,
+        strict_managed_client: false,
         real_user: real_user.to_string(),
         user_profile: std::env::var_os("USERPROFILE")
             .filter(|value| !value.is_empty())
@@ -2197,6 +2223,7 @@ mod tests {
             created_at: None,
             proxy_ports: vec![3128],
             allow_local_binding: false,
+            strict_managed_client: false,
         };
         let desired = super::OfflineProxySettings {
             proxy_ports: vec![1081, 8080],
@@ -2218,6 +2245,7 @@ mod tests {
             created_at: None,
             proxy_ports: vec![3128],
             allow_local_binding: false,
+            strict_managed_client: false,
         };
         let desired = super::OfflineProxySettings {
             proxy_ports: vec![1081, 8080],
