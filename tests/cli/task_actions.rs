@@ -166,25 +166,19 @@ fn task_composes_actions_from_the_observed_search_location_interactively() {
     )
     .unwrap();
 
-    let mut child = KillOnDrop(
-        command(
-            Some(directory.path()),
-            &[
-                "task",
-                "--goal",
-                "Derive a result from a matching line",
-                "--max-actions",
-                "6",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start interactive Rejentt task"),
-    );
-    let mut stdin = child.0.stdin.take().expect("piped stdin");
-    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.0);
+    let mut child = KillOnDrop::spawn(command(
+        Some(directory.path()),
+        &[
+            "task",
+            "--goal",
+            "Derive a result from a matching line",
+            "--max-actions",
+            "6",
+        ],
+    ))
+    .expect("start interactive Rejentt task");
+    let mut stdin = child.child.stdin.take().expect("piped stdin");
+    let (receiver, reader_threads) = spawn_task_cli_output_readers(&mut child.child);
 
     let mut output = Vec::new();
     let mut error = Vec::new();
@@ -263,7 +257,7 @@ fn task_composes_actions_from_the_observed_search_location_interactively() {
     stdin.flush().unwrap();
     drop(stdin);
 
-    let status = child.0.wait().expect("wait for interactive task");
+    let status = child.child.wait().expect("wait for interactive task");
     for message in receiver {
         match message {
             TaskCliOutput::Stdout(bytes) => output.extend(bytes),

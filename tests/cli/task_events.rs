@@ -5,29 +5,24 @@ use base64::Engine;
 #[test]
 fn task_json_history_events_advance_through_a_live_invocations_turns() {
     let workspace = TempDir::new();
-    let mut child = KillOnDrop(
-        command(
-            Some(workspace.path()),
-            &[
-                "task",
-                "--json",
-                "--task-history-events",
-                "--task-outcome-events",
-                "--no-config",
-                "--goal",
-                "private-history-goal",
-                "--max-actions",
-                "4",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start live Rejentt task"),
-    );
-    let mut input = child.0.stdin.take().expect("piped task input");
-    let (receiver, readers) = spawn_task_cli_output_readers(&mut child.0);
+    let mut child = KillOnDrop::spawn(command(
+        Some(workspace.path()),
+        &[
+            "task",
+            "--json",
+            "--task-history-events",
+            "--task-outcome-events",
+            "--no-config",
+            "--goal",
+            "private-history-goal",
+            "--max-actions",
+            "4",
+        ],
+    ))
+    .expect("start live Rejentt task");
+    let config_root = child._config_root.path().to_owned();
+    let mut input = child.child.stdin.take().expect("piped task input");
+    let (receiver, readers) = spawn_task_cli_output_readers(&mut child.child);
     let mut output = Vec::new();
     let mut error = Vec::new();
     input
@@ -40,13 +35,17 @@ fn task_json_history_events_advance_through_a_live_invocations_turns() {
         "task_activity_recorded",
     );
     assert!(
-        child.0.try_wait().unwrap().is_none(),
+        child.child.try_wait().unwrap().is_none(),
         "first page must be live"
+    );
+    assert!(
+        config_root.is_dir(),
+        "private state owner must outlive the live child"
     );
     input.write_all(b"read first.txt\ncomplete done\n").unwrap();
     drop(input);
     read_task_cli_until_stdout_contains(&receiver, &mut output, &mut error, "task_outcome");
-    let status = child.0.wait().expect("reap completed Rejentt task");
+    let status = child.child.wait().expect("reap completed Rejentt task");
     for message in receiver {
         match message {
             TaskCliOutput::Stdout(bytes) => output.extend(bytes),
@@ -57,6 +56,15 @@ fn task_json_history_events_advance_through_a_live_invocations_turns() {
         reader.join().expect("join CLI output reader");
     }
     assert!(status.success(), "{}", String::from_utf8_lossy(&error));
+    assert!(
+        config_root.is_dir(),
+        "private state remains owned through actual child settlement"
+    );
+    drop(child);
+    assert!(
+        !config_root.exists(),
+        "reaped interactive fixture removes its private state"
+    );
     let raw = String::from_utf8(output).unwrap();
     assert!(!raw.contains("private-history"));
     assert!(!raw.contains("first.txt"));
