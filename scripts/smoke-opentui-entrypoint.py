@@ -291,7 +291,11 @@ def smoke_model_composer(binary, workspace, env):
                     provider.cancel_before_reply = cancel_provider_request
                 provider.step(1)
                 if case != "read":
-                    read_until(fd, data, b"Cancelled" if case == "cancelled" else b"Task result unavailable")
+                    # The shared runtime now supplies an authoritative failed
+                    # terminal outcome on this denied write. An unavailable
+                    # result is not proof that the denied task actually ended.
+                    read_until(fd, data, b"Cancelled" if case == "cancelled" else b"Failed")
+                    assert b"Task result unavailable" not in data
                     assert set(workspace.iterdir()) == original_files
                     assert not select.select([provider.socket], [], [], 0.15)[0]
                     draft_and_submit("fixture followup", "fixture fresh")

@@ -11,7 +11,7 @@ Use the native host and a **new** output directory. The build scripts download a
 Zig bootstrap toolchain, build the native library with `-Dvideo=false`,
 check the generated header and archive before linking, and retain notices.
 A builder needs Rust 1.94.1 or later, Python 3.12 or later, Git, and the platform's standard
-build tools (including LLVM tools and Git Bash on Windows). The installed
+build tools (including libcap development headers on Linux, LLVM tools and Git Bash on Windows). The installed
 binaries do not need Zig, Python or a compiler.
 These are local builds, not a release.
 
@@ -32,9 +32,7 @@ archive rather than modifying an existing installation.
   offline preview, or `--take-terminal --pick-model` to inspect available
   model choices without connecting to a provider.
 - **Windows:** Run installed `rejentt-tui.exe --take-terminal` for the offline
-  preview. Native workspace chat, model picker and event viewers are not
-  available. Input uses the existing verified Win32 keyboard decoder; the
-  screen is rendered by OpenTUI.
+  preview. The integration candidate also routes explicit workspace chat through the shared native command host and the existing Win32 keyboard decoder. Native Windows chat verification is pending. The standalone model picker, descriptor-relative local-read and event viewers remain unavailable on Windows. The screen is rendered by OpenTUI.
 
 On Linux and macOS, the companion also supports bounded read-only workflows:
 
@@ -57,3 +55,13 @@ Explicit CLI commands also remain available in the bundle; redirected input
 does not start the TUI. Saved checkpoints and per-user settings are not
 owned by the renderer and do not require a migration when switching
 between terminal and headless commands.
+
+## Integration verification limits
+
+The native no-video companion and native sandbox are separately qualified on
+prior revisions. Combined exact-revision verification is required before
+accepting the cutover. The root runtime retains its stored ChatSession API,
+but the companion's existing interactive access/streaming adapter has not
+yet been reconciled with retained-chat history and connection-bound context
+across all modes and provider routes. Do not interpret a successful
+compiler, dependency graph or preview test as retained-chat parity.

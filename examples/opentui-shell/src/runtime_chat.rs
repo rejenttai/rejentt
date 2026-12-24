@@ -14,7 +14,7 @@ use opentui::prelude::*;
 use rejentt::cli::{
     run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
     tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
-    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
+    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiSandboxScope, TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -47,7 +47,7 @@ impl Host {
             SessionModelDefault::Unconfigured | SessionModelDefault::Automatic => None,
         };
         Ok(Self {
-            workspace: LocalReadWorkspace::capture(workspace)?,
+            workspace: LocalReadWorkspace::capture_session(workspace)?,
             route,
             follow_ups: SessionFollowUpQueue::default(),
         })
@@ -246,7 +246,7 @@ fn phase_label(phase: &TaskPhase) -> &'static str {
 }
 
 // Decline if the entire effect cannot be presented. Do not truncate the
-// path or content and ask the user to approve an unseen change.
+// command, path or content and ask the user to approve an unseen change.
 fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> Option<String> {
     use rejentt::agent_loop::WorkspaceAction;
     let preview = match action {
@@ -265,6 +265,7 @@ fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> 
             )
         }
         WorkspaceAction::ApplyPatch { path, patch } => format!("Patch {:?}: {:?}", path, patch),
+        WorkspaceAction::ExecCommand { request } => request.approval_summary(),
         _ => return None,
     };
     // Escape Unicode and control characters so terminal width and the
@@ -281,6 +282,41 @@ fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> 
         }
     }
     Some(visible)
+}
+
+#[cfg(test)]
+mod approval_preview_tests {
+    use super::workspace_approval_preview;
+    use rejentt::agent_loop::WorkspaceAction;
+    use rejentt::HostProcessRequest;
+
+    #[test]
+    fn process_approval_shows_the_complete_command_or_declines_unrenderable_intent() {
+        let request = HostProcessRequest::new_shell(
+            "printf 'hello world'".into(),
+            Some("workspace/subdir".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap();
+        let preview = workspace_approval_preview(&WorkspaceAction::ExecCommand { request })
+            .expect("bounded command intent should be shown");
+        assert!(preview.contains("printf 'hello world'"));
+        assert!(preview.contains("workspace/subdir"));
+        assert!(preview.contains("login: false"));
+
+        let oversized = HostProcessRequest::new_shell(
+            format!("printf '{}'", "x".repeat(128)),
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(
+            workspace_approval_preview(&WorkspaceAction::ExecCommand { request: oversized })
+                .is_none()
+        );
+    }
 }
 
 enum ReasoningReply {
@@ -344,8 +380,12 @@ impl Chat {
             chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
-            let permission = chat.mode.build_approval();
-            chat.menu.set_build_permission(permission);
+            let approval = chat.mode.build_approval();
+            let sandbox = chat.mode.build_sandbox();
+            let network = chat.mode.build_network();
+            chat.menu.set_build_approval(approval);
+            chat.menu.set_build_sandbox(sandbox);
+            chat.menu.set_build_network(network);
             chat.refresh_full_access_availability();
             chat.refresh_access_display();
         }
@@ -524,6 +564,12 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().cancel(cx.app());
+            } else if cfg!(windows) && key.matches("esc") {
+                // Preserve the native Windows session's idle Escape exit.
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().title.set(cx.app(), TitleMode::Idle);
+                cx.app().quit();
             }
         });
         state
@@ -541,11 +587,11 @@ impl Chat {
                 if self.running.is_none() {
                     if self.host.route.as_ref() != Some(&route) {
                         self.full_access_session.revoke();
-                        if self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
-                            let _ = self
-                                .mode
-                                .select_build_approval(TuiWorkspacePermission::Ask, true);
-                            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+                        if self.mode.build_sandbox() == TuiSandboxScope::DangerFullAccess {
+                            self.mode
+                                .select_build_sandbox(TuiSandboxScope::Workspace)
+                                .expect("workspace scope permits the current network policy");
+                            self.menu.set_build_sandbox(self.mode.build_sandbox());
                         }
                         self.reasoning.clear();
                         self.shown_reasoning = None;
@@ -568,32 +614,59 @@ impl Chat {
                     }
                 }
             }
-            MenuAction::SetWorkspacePermission(permission) => {
+            MenuAction::SetApprovalMode(approval) => {
                 if self.running.is_some()
-                    || (permission == TuiWorkspacePermission::FullAccess
-                        && !self.full_access_available())
+                    || self.mode.select_build_approval(approval, true).is_err()
                 {
                     return;
                 }
-                let previous = self.mode.build_approval();
-                if self.mode.select_build_approval(permission, true).is_err() {
+                self.menu.set_build_approval(approval);
+                self.close_menu(app);
+                self.refresh_access_display();
+            }
+            MenuAction::SetSandboxScope(scope) => {
+                if self.running.is_some()
+                    || (scope == TuiSandboxScope::DangerFullAccess && !self.full_access_available())
+                {
                     return;
                 }
-                if permission == TuiWorkspacePermission::FullAccess {
+                let previous_sandbox = self.mode.build_sandbox();
+                if let Err(error) = self.mode.select_build_sandbox(scope) {
+                    self.notice(app, error.to_string());
+                    return;
+                }
+                if scope == TuiSandboxScope::DangerFullAccess {
                     let granted = self.host.route.as_ref().is_some_and(|route| {
                         self.full_access_session
-                            .confirm(&self.host.workspace, route, self.mode.snapshot())
+                            .authorize_selection(&self.host.workspace, route, self.mode.snapshot())
                             .is_ok()
                     });
                     if !granted {
-                        let _ = self.mode.select_build_approval(previous, true);
-                        self.notice(app, "Full Access could not be granted for this session");
+                        self.mode
+                            .select_build_sandbox(previous_sandbox)
+                            .expect("restoring the previous sandbox scope is valid");
+                        self.notice(
+                            app,
+                            "danger-full-access could not be granted for this session",
+                        );
                         return;
                     }
-                } else {
+                } else if previous_sandbox == TuiSandboxScope::DangerFullAccess {
                     self.full_access_session.revoke();
                 }
-                self.menu.set_build_permission(permission);
+                self.menu.set_build_sandbox(scope);
+                self.close_menu(app);
+                self.refresh_access_display();
+            }
+            MenuAction::SetNetworkScope(network) => {
+                if self.running.is_some() {
+                    return;
+                }
+                if let Err(error) = self.mode.select_build_network(network) {
+                    self.notice(app, error.to_string());
+                    return;
+                }
+                self.menu.set_build_network(network);
                 self.close_menu(app);
                 self.refresh_access_display();
             }
@@ -644,19 +717,19 @@ impl Chat {
     fn refresh_full_access_availability(&mut self) {
         let available = self.full_access_available();
         self.menu.set_full_access_available(available);
-        if !available && self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
-            let _ = self
-                .mode
-                .select_build_approval(TuiWorkspacePermission::Ask, true);
-            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+        if !available && self.mode.build_sandbox() == TuiSandboxScope::DangerFullAccess {
+            self.mode
+                .select_build_sandbox(TuiSandboxScope::Workspace)
+                .expect("workspace scope permits the current network policy");
+            self.full_access_session.revoke();
+            self.menu.set_build_sandbox(self.mode.build_sandbox());
         }
     }
 
     fn refresh_access_display(&self) {
         let mode = self.mode.selected();
-        let permission = self.mode.snapshot().effective_permission();
-        self.shell
-            .set_work_mode(Some(mode.label()), Some(permission));
+        let sandbox = self.mode.snapshot().effective_sandbox();
+        self.shell.set_work_mode(Some(mode.label()), Some(sandbox));
         self.idle_footer();
     }
 
@@ -925,21 +998,22 @@ impl Chat {
         }
         let workspace = chat.host.workspace.clone();
         let access = chat.mode.snapshot();
-        let confirmation = if access.effective_permission() == TuiWorkspacePermission::FullAccess {
-            let Ok(proof) = chat
-                .full_access_session
-                .prepare_turn(&workspace, &route, &goal, access)
-            else {
-                chat.notice(
-                    app,
-                    "Select Full in Permissions for this session · draft retained",
-                );
-                return false;
+        let authorization =
+            if access.effective_sandbox() == rejentt::cli::TuiSandboxScope::DangerFullAccess {
+                let Ok(proof) = chat
+                    .full_access_session
+                    .prepare_turn(&workspace, &route, &goal, access)
+                else {
+                    chat.notice(
+                        app,
+                        "Select Danger Full Access in Sandbox for this session · draft retained",
+                    );
+                    return false;
+                };
+                Some(proof)
+            } else {
+                None
             };
-            Some(proof)
-        } else {
-            None
-        };
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
@@ -949,7 +1023,7 @@ impl Chat {
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
-                let approve: &mut rejentt::cli::TuiBuildApproval<'_> =
+                let approve: &mut rejentt::cli::TuiActionApproval<'_> =
                     &mut |task_id, turn_id, action| {
                         let Some(preview) = workspace_approval_preview(action) else {
                             return Ok(false);
@@ -990,7 +1064,7 @@ impl Chat {
                     reasoning,
                     &worker_control,
                     Some(approve),
-                    confirmation,
+                    authorization,
                     &mut |event| {
                         tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -1537,8 +1611,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_runtime_workspace_is_explicitly_unsupported() {
+    fn windows_runtime_workspace_capture_does_not_enable_local_read() {
         let workspace = tempfile::tempdir().unwrap();
+        assert!(LocalReadWorkspace::capture_session(workspace.path()).is_ok());
         let err = LocalReadWorkspace::capture(workspace.path())
             .err()
             .expect("Windows must not silently substitute a workspace backend");
@@ -2201,7 +2276,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
-        use rejentt::cli::{TuiWorkMode, TuiWorkspacePermission};
+        use rejentt::cli::{TuiApprovalMode, TuiSandboxScope, TuiWorkMode};
         let (app, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
         chat.host.route = Some(SessionModelRoute {
@@ -2210,17 +2285,21 @@ mod tests {
             connection_binding: None,
         });
         chat.shell
-            .set_work_mode(Some("Build"), Some(TuiWorkspacePermission::Ask));
+            .set_work_mode(Some("Build"), Some(TuiSandboxScope::Workspace));
         chat.shown_reasoning = Some(TuiReasoning::Thinking);
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
-        for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
+        for choice in [
+            TuiApprovalMode::Untrusted,
+            TuiApprovalMode::OnRequest,
+            TuiApprovalMode::Granular,
+            TuiApprovalMode::Never,
+        ] {
             chat.mode.select_build_approval(choice, true).unwrap();
+            chat.menu.set_build_approval(choice);
             chat.refresh_access_display();
             assert_eq!(chat.shell.footer.text(), "Ctrl+P commands");
-            assert!(app
-                .render()
-                .text()
-                .contains(&format!("{} • Build", choice.label())));
+            assert!(app.render().text().contains("Write • Build"));
+            assert_eq!(chat.mode.snapshot().effective_approval(), choice);
             let frame = app.render();
             assert!(!frame.text().contains("Build · Thinking"));
             assert!(frame.text().contains("qwen3:0.6b · Thinking"));
@@ -2243,11 +2322,54 @@ mod tests {
         assert!(app.render().text().contains("Read • Plan"));
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
         chat.refresh_access_display();
-        assert!(app.render().text().contains("Auto • Build"));
+        assert!(app.render().text().contains("Write • Build"));
         assert!(!chat.shell.footer.text().contains("Read-only"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn network_command_updates_the_shared_turn_access() {
+        use rejentt::cli::{TuiNetworkScope, TuiSandboxScope, TuiWorkMode};
+
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        assert!(chat.menu.open_command(
+            &app,
+            Command::Network,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        ));
+        chat.menu.navigate_list(&app, "end");
+        assert!(matches!(
+            chat.menu.activate(&app),
+            MenuAction::SetNetworkScope(TuiNetworkScope::Enabled)
+        ));
+        chat.activate_menu(&app);
+        assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
+        assert_eq!(
+            chat.mode.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        assert_eq!(
+            chat.mode.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
+
+        chat.mode
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        chat.mode
+            .select_build_network(TuiNetworkScope::Restricted)
+            .unwrap_err();
+        assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(
+            chat.mode.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+    }
+
     #[test]
     fn above_composer_notice_does_not_replace_route_footer_or_menu_hint() {
         let (app, chat) = test_chat(24);

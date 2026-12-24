@@ -14,9 +14,7 @@ impl RejenttDark {
     #[cfg(feature = "runtime-host")]
     pub(super) const REASONING_LABEL: Color = Color::hex(0xffffff);
     #[cfg(feature = "runtime-host")]
-    pub(super) const ASK_PERMISSION_LABEL: Color = Color::hex(0x22c55e);
-    #[cfg(feature = "runtime-host")]
-    pub(super) const AUTO_PERMISSION_LABEL: Color = Color::hex(0xffc107);
+    pub(super) const WORKSPACE_PERMISSION_LABEL: Color = Color::hex(0xffc107);
     #[cfg(feature = "runtime-host")]
     pub(super) const FULL_PERMISSION_LABEL: Color = Color::hex(0xff7133);
 

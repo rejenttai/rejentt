@@ -1,12 +1,12 @@
 //! Read-only presentation of one explicitly selected, recorded event stream.
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crate::streaming::JsonlEventReader;
 use crate::streaming::TaskInvocationOutcome;
 use crate::streaming::{StreamEnvelope, StreamEvent, TaskLifecycleTransition};
 use crate::task_lifecycle::{TaskActivityKind, TaskState};
 use std::io;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use uuid::Uuid;
@@ -16,7 +16,7 @@ mod status;
 pub use status::EventStatus;
 use status::TokenReport;
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 const MAX_EVENTS: u64 = 1024;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -96,7 +96,7 @@ impl EventCapture {
         }
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES {
             return Err(invalid("invalid event capture size"));
@@ -113,7 +113,7 @@ impl EventCapture {
         Ok(capture)
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn decode_recovering_tail(bytes: &[u8]) -> io::Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES || bytes.ends_with(b"\n") {
             return Self::decode(bytes);

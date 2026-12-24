@@ -43,7 +43,7 @@ mod transcript_layout;
 use appearance::RejenttDark;
 use opentui::prelude::*;
 #[cfg(feature = "runtime-host")]
-use rejentt::cli::TuiWorkspacePermission;
+use rejentt::cli::TuiSandboxScope;
 use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
@@ -75,7 +75,7 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     work_mode: Rc<Cell<Option<&'static str>>>,
     #[cfg(feature = "runtime-host")]
-    mode_permission: Rc<Cell<Option<TuiWorkspacePermission>>>,
+    mode_sandbox: Rc<Cell<Option<TuiSandboxScope>>>,
     #[cfg(feature = "runtime-host")]
     mode_border_focused: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
@@ -199,7 +199,7 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             work_mode: Rc::new(Cell::new(None)),
             #[cfg(feature = "runtime-host")]
-            mode_permission: Rc::new(Cell::new(None)),
+            mode_sandbox: Rc::new(Cell::new(None)),
             #[cfg(feature = "runtime-host")]
             mode_border_focused: Rc::new(Cell::new(false)),
             #[cfg(feature = "runtime-host")]
@@ -283,21 +283,17 @@ impl Shell {
     }
 
     #[cfg(feature = "runtime-host")]
-    fn set_work_mode(
-        &self,
-        label: Option<&'static str>,
-        permission: Option<TuiWorkspacePermission>,
-    ) {
+    fn set_work_mode(&self, label: Option<&'static str>, sandbox: Option<TuiSandboxScope>) {
         self.work_mode.set(label);
-        self.mode_permission.set(permission);
+        self.mode_sandbox.set(sandbox);
         self.layout_work_mode();
     }
 
     #[cfg(feature = "runtime-host")]
     fn layout_work_mode(&self) {
         let mode = self.work_mode.get().filter(|_| self.mode_room.get());
-        let permission = self
-            .mode_permission
+        let sandbox = self
+            .mode_sandbox
             .get()
             .filter(|_| self.permission_room.get());
         if let Some(mode) = mode {
@@ -309,13 +305,15 @@ impl Shell {
                 RejenttDark::COMPOSER_BORDER
             };
             let mode_style = Style::new().fg(RejenttDark::WORK_MODE_LABEL).bold();
-            let (title, spans) = if let Some(permission) = permission {
-                let (label, label_color) = match permission {
-                    TuiWorkspacePermission::ReadOnly => ("Read", border_color),
-                    TuiWorkspacePermission::Ask => ("Ask", RejenttDark::ASK_PERMISSION_LABEL),
-                    TuiWorkspacePermission::Auto => ("Auto", RejenttDark::AUTO_PERMISSION_LABEL),
-                    TuiWorkspacePermission::FullAccess => {
-                        ("Full", RejenttDark::FULL_PERMISSION_LABEL)
+            let (title, spans) = if let Some(sandbox) = sandbox {
+                let (label, label_color) = match sandbox {
+                    TuiSandboxScope::ReadOnly => ("Read", border_color),
+                    TuiSandboxScope::Workspace => {
+                        ("Write", RejenttDark::WORKSPACE_PERMISSION_LABEL)
+                    }
+                    TuiSandboxScope::ExternalSandbox => ("Outer", Color::hex(0x5bc0eb)),
+                    TuiSandboxScope::DangerFullAccess => {
+                        ("Danger", RejenttDark::FULL_PERMISSION_LABEL)
                     }
                 };
                 (
@@ -561,6 +559,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 "Set REJENTT_TUI_REDUCED_MOTION=1 to hide the local working dot ",
                 "while keeping the task status visible."
             ));
+            #[cfg(windows)]
+            println!("  rejentt-tui --take-terminal --chat WORKSPACE");
             println!("Without a mode, --take-terminal opens a scripted preview that does not connect a model.");
             return Ok(());
         }
@@ -604,11 +604,24 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return windows_preview::run();
         }
         [flag] if flag == "--runtime-chat" => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "interactive chat is not available on this platform",
-            )
-            .into());
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "chat needs an interactive terminal",
+                )
+                .into());
+            }
+            return open_shell(std::env::current_dir()?, true);
+        }
+        [flag, mode, workspace] if flag == "--take-terminal" && mode == "--chat" => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "chat needs an interactive terminal",
+                )
+                .into());
+            }
+            return open_shell(PathBuf::from(workspace), true);
         }
         [flag, mode, ..] if flag == "--take-terminal" => {
             let reason = if mode == "--read-local" {
@@ -690,6 +703,13 @@ fn open_shell(
     } else {
         None
     };
+    #[cfg(all(feature = "runtime-host", windows))]
+    let (app, transport) = {
+        let console = windows_console::Console::open()?;
+        let (app, link) = console.app(AppOptions::default().with_theme(RejenttDark::theme()))?;
+        (app, (console, link))
+    };
+    #[cfg(not(all(feature = "runtime-host", windows)))]
     let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
@@ -704,6 +724,9 @@ fn open_shell(
             chat.borrow().resize_menu(_cx.app(), cols, rows);
         }
     });
+    #[cfg(all(feature = "runtime-host", windows))]
+    let result = transport.0.run(app, transport.1);
+    #[cfg(not(all(feature = "runtime-host", windows)))]
     let result = app.run();
     #[cfg(feature = "runtime-host")]
     if let Some(chat) = chat {
@@ -793,12 +816,13 @@ mod tests {
         assert_eq!(edge.symbol, "─");
         assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
         assert!(!edge.attributes.contains(Attributes::BOLD));
-        for (permission, label) in [
-            (TuiWorkspacePermission::Ask, "Ask"),
-            (TuiWorkspacePermission::Auto, "Auto"),
-            (TuiWorkspacePermission::FullAccess, "Full"),
+        for (sandbox, label) in [
+            (TuiSandboxScope::ReadOnly, "Read"),
+            (TuiSandboxScope::Workspace, "Write"),
+            (TuiSandboxScope::ExternalSandbox, "Outer"),
+            (TuiSandboxScope::DangerFullAccess, "Danger"),
         ] {
-            shell.set_work_mode(Some("Build"), Some(permission));
+            shell.set_work_mode(Some("Build"), Some(sandbox));
             let frame = app.render();
             let bottom = frame.row(row);
             assert!(bottom.contains(&format!("{label} • Build")));
@@ -806,11 +830,14 @@ mod tests {
             let start = bottom[..start].chars().count() as u32;
             for column in start..start + label.chars().count() as u32 {
                 let cell = frame.cell(column, row).unwrap();
-                let color = match permission {
-                    TuiWorkspacePermission::Ask => Color::hex(0x22c55e),
-                    TuiWorkspacePermission::Auto => Color::hex(0xffc107),
-                    TuiWorkspacePermission::FullAccess => Color::hex(0xff7133),
-                    _ => RejenttDark::WORK_MODE_LABEL,
+                let color = match sandbox {
+                    TuiSandboxScope::ReadOnly if shell.draft.is_focused() => {
+                        RejenttDark::COMPOSER_FOCUSED_BORDER
+                    }
+                    TuiSandboxScope::ReadOnly => RejenttDark::COMPOSER_BORDER,
+                    TuiSandboxScope::Workspace => Color::hex(0xffc107),
+                    TuiSandboxScope::ExternalSandbox => Color::hex(0x5bc0eb),
+                    TuiSandboxScope::DangerFullAccess => Color::hex(0xff7133),
                 };
                 assert_eq!(cell.fg, color);
                 assert!(!cell.attributes.contains(Attributes::BOLD));
@@ -824,7 +851,7 @@ mod tests {
                 .attributes
                 .contains(Attributes::BOLD));
         }
-        shell.set_work_mode(Some("Plan"), Some(TuiWorkspacePermission::ReadOnly));
+        shell.set_work_mode(Some("Plan"), Some(TuiSandboxScope::ReadOnly));
         for focused in [true, false, true] {
             if focused {
                 shell.draft.focus();
