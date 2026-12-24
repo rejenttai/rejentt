@@ -9,8 +9,13 @@ use std::path::{Path, PathBuf};
 
 use super::super::syscalls::{OpenRequest, RenameFileError};
 use super::super::types::{CreateMode, DirHandle, FileIdentity, FileKind, FileStatus};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT,
+};
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    RtlNtStatusToDosError, ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, INVALID_HANDLE_VALUE,
     OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -204,39 +209,6 @@ fn unavailable() -> io::Error {
 // pinned Codex 68d847b07bcc38a7ca8cbf623f74bb0abefcf962,
 // windows-sandbox/src/no_reparse_dir.rs (Apache-2.0). Keep this read-only
 // workspace boundary separate from native sandbox provisioning/mutation.
-const FILE_OPEN: u32 = 1;
-const FILE_DIRECTORY_FILE: u32 = 1;
-const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
-const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-#[repr(C)]
-struct ObjectAttributes {
-    length: u32,
-    root_directory: HANDLE,
-    object_name: *const UNICODE_STRING,
-    attributes: u32,
-    security_descriptor: *const c_void,
-    security_quality_of_service: *const c_void,
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtCreateFile(
-        file_handle: *mut HANDLE,
-        desired_access: u32,
-        object_attributes: *const ObjectAttributes,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        allocation_size: *const i64,
-        file_attributes: u32,
-        share_access: u32,
-        create_disposition: u32,
-        create_options: u32,
-        ea_buffer: *const c_void,
-        ea_length: u32,
-    ) -> NTSTATUS;
-}
-
 fn open_relative_read_only(
     parent: &DirHandle,
     name: &OsStr,
@@ -277,13 +249,13 @@ fn open_relative_read_only(
             "workspace parent is not a directory",
         ));
     }
-    let attributes = ObjectAttributes {
-        length: std::mem::size_of::<ObjectAttributes>() as u32,
-        root_directory: parent.file().as_raw_handle().cast::<c_void>(),
-        object_name: &object_name,
-        attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        security_descriptor: std::ptr::null(),
-        security_quality_of_service: std::ptr::null(),
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.file().as_raw_handle().cast::<c_void>(),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
     };
     let mut io_status = IO_STATUS_BLOCK {
         Anonymous: IO_STATUS_BLOCK_0 { Status: 0 },
