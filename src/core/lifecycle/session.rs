@@ -85,7 +85,31 @@ struct ExecCommandGrant {
     consumed: bool,
 }
 
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[derive(Clone)]
+pub(crate) struct QualifiedExecAuthority {
+    session_id: Uuid,
+    task_id: Uuid,
+    turn_id: Uuid,
+    generation: u64,
+    managed_network: Arc<crate::tools::process::ManagedPolicySnapshot>,
+}
+
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+impl PartialEq for QualifiedExecAuthority {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.task_id == other.task_id
+            && self.turn_id == other.turn_id
+            && self.generation == other.generation
+            && Arc::ptr_eq(&self.managed_network, &other.managed_network)
+    }
+}
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+impl Eq for QualifiedExecAuthority {}
+
 struct ConsumedExecAuthorization {
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
     cancellation: Arc<AtomicBool>,
     sandbox_bypass: bool,
@@ -296,38 +320,45 @@ impl TaskSession {
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
         config_path: &std::path::Path,
     ) -> Result<rejentt_execpolicy::Policy, &'static str> {
-        // Never transfer a background process from a different policy authority.
-        if !self.retained_background_entries()?.is_empty() {
-            return Err("close retained background processes before setting a managed controller");
+        if self.get_task(task_id).is_none() {
+            return Err("task not found");
         }
-        let workspace = self
-            .task_workspace_root(task_id)
-            .map_err(|_| "task workspace unavailable")?;
-        let (rules, controller) = match crate::cli::load_qualified_network_policy(
-            config_path,
-            Some(workspace.path()),
-            policy,
-            rejentt_network_proxy::Platform::native(),
-        ) {
-            Ok(loaded) => loaded,
-            Err(_) => {
-                self.invalidate_qualified_network_authority(task_id)?;
-                return Err("qualified network controller unavailable");
+        let result = (|| {
+            policy.validate()?;
+            // Never transfer a background process from a different policy authority.
+            if !self.retained_background_entries()?.is_empty() {
+                return Err(
+                    "close retained background processes before setting a managed controller",
+                );
             }
-        };
-        let snapshot = controller
-            .map(|config| {
-                crate::tools::process::ManagedPolicySnapshot::compile(
-                    &rules,
-                    config,
-                    rejentt_network_proxy::NetworkProxyConstraints::default(),
-                )
-            })
-            .transpose()
-            .map_err(|_| "qualified managed network snapshot unavailable")?
-            .map(Arc::new);
-        self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
-        Ok(rules)
+            let workspace = self
+                .task_workspace_root(task_id)
+                .map_err(|_| "task workspace unavailable")?;
+            let (rules, controller) = crate::cli::load_qualified_network_policy(
+                config_path,
+                Some(workspace.path()),
+                policy,
+                rejentt_network_proxy::Platform::native(),
+            )
+            .map_err(|_| "qualified network controller unavailable")?;
+            let snapshot = controller
+                .map(|config| {
+                    crate::tools::process::ManagedPolicySnapshot::compile(
+                        &rules,
+                        config,
+                        rejentt_network_proxy::NetworkProxyConstraints::default(),
+                    )
+                })
+                .transpose()
+                .map_err(|_| "qualified managed network snapshot unavailable")?
+                .map(Arc::new);
+            self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
+            Ok(rules)
+        })();
+        if result.is_err() {
+            self.invalidate_qualified_network_authority(task_id)?;
+        }
+        result
     }
 
     #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -369,13 +400,20 @@ impl TaskSession {
     pub(crate) fn task_qualified_network_rules(
         &self,
         task_id: Uuid,
-    ) -> Option<(u64, rejentt_execpolicy::Policy)> {
+        turn_id: Uuid,
+    ) -> Option<(QualifiedExecAuthority, rejentt_execpolicy::Policy)> {
+        self.running_workspace_task(task_id, turn_id).ok()?;
         let snapshots = self.permission_modes.lock().ok()?;
         let snapshot = snapshots.get(&task_id)?;
-        Some((
-            snapshot.generation,
-            snapshot.managed_network.as_ref()?.command_rules().clone(),
-        ))
+        let managed = snapshot.managed_network.as_ref()?;
+        let authority = QualifiedExecAuthority {
+            session_id: self.id,
+            task_id,
+            turn_id,
+            generation: snapshot.generation,
+            managed_network: Arc::clone(managed),
+        };
+        Some((authority, managed.command_rules().clone()))
     }
 
     fn install_task_execution_policy(
@@ -586,7 +624,7 @@ impl TaskSession {
         turn_id: Uuid,
         request: crate::tools::process::HostProcessRequest,
         lifetime: Duration,
-        generation: u64,
+        authority: &QualifiedExecAuthority,
     ) -> Result<(), &'static str> {
         self.authorize_exec_command_once_inner(
             task_id,
@@ -594,7 +632,7 @@ impl TaskSession {
             request,
             false,
             lifetime,
-            Some(generation),
+            Some(authority),
         )
     }
 
@@ -606,7 +644,7 @@ impl TaskSession {
         sandbox_bypass: bool,
         lifetime: Duration,
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-        qualified_generation: Option<u64>,
+        qualified_authority: Option<&QualifiedExecAuthority>,
     ) -> Result<(), &'static str> {
         if lifetime.is_zero() || lifetime > Duration::from_secs(60) {
             return Err("exec command grant lifetime is outside the supported range");
@@ -646,11 +684,18 @@ impl TaskSession {
             return Err("exec command authorization is unavailable for this task state");
         }
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-        if (snapshot.managed_network.is_some()
-            && (sandbox_bypass || qualified_generation != Some(snapshot.generation)))
-            || (snapshot.managed_network.is_none() && qualified_generation.is_some())
-        {
-            return Err("managed network authorization is stale, missing, or attempts a bypass");
+        match (&snapshot.managed_network, qualified_authority) {
+            (Some(managed), Some(authority))
+                if !sandbox_bypass
+                    && authority.session_id == self.id
+                    && authority.task_id == task_id
+                    && authority.turn_id == turn_id
+                    && authority.generation == snapshot.generation
+                    && Arc::ptr_eq(managed, &authority.managed_network) => {}
+            (None, None) => {}
+            _ => {
+                return Err("managed network authorization is stale, missing, or attempts a bypass")
+            }
         }
         snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
@@ -750,6 +795,7 @@ impl TaskSession {
         let cancellation = Arc::clone(&snapshot.task_cancellation);
         snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
         Ok(ConsumedExecAuthorization {
+            policy: snapshot.policy,
             generation,
             cancellation,
             sandbox_bypass,
@@ -1644,6 +1690,7 @@ impl TaskSession {
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let ConsumedExecAuthorization {
+            policy,
             generation,
             cancellation,
             sandbox_bypass,
@@ -1664,6 +1711,9 @@ impl TaskSession {
             task_id,
             turn_id,
             generation,
+            expected_policy: policy,
+            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            managed_network: managed_network.clone(),
             request: request.clone(),
             sandbox_bypass,
             workspace_identity,
@@ -2206,6 +2256,10 @@ struct ExecCommandSpawnGateContext {
     task_id: Uuid,
     turn_id: Uuid,
     generation: u64,
+    expected_policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
+
     request: crate::tools::process::HostProcessRequest,
     sandbox_bypass: bool,
     workspace_identity: crate::tools::FileIdentity,
@@ -2221,6 +2275,10 @@ fn exec_command_spawn_gate<T: 'static>(
         task_id,
         turn_id,
         generation,
+        expected_policy,
+        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        managed_network,
+
         request,
         sandbox_bypass,
         workspace_identity,
@@ -2233,10 +2291,21 @@ fn exec_command_spawn_gate<T: 'static>(
         };
         let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
             #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-            if snapshot.managed_network.is_some() && sandbox_bypass {
+            if snapshot.managed_network != managed_network
+                || (snapshot.managed_network.is_some()
+                    && (sandbox_bypass
+                        || expected_policy.network
+                            != crate::tools::permission_policy::NetworkPolicy::Restricted
+                        || !matches!(
+                            expected_policy.sandbox,
+                            crate::tools::permission_policy::SandboxMode::ReadOnly
+                                | crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                        )))
+            {
                 return false;
             }
             snapshot.generation == generation
+                && snapshot.policy == expected_policy
                 && snapshot.policy.sandbox
                     != crate::tools::permission_policy::SandboxMode::DangerFullAccess
                 && !snapshot.task_cancellation.load(Ordering::SeqCst)
