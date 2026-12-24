@@ -1322,11 +1322,16 @@ def smoke_live_events(binary, cli):
                     reap(capture)
                     reap(producer)
 
+        # Standalone admission records must live outside the task workspace.
+        # Give each real host invocation a sibling disposable home; paused
+        # and resumed calls in the same case deliberately share that home.
         for detach_key, viewer_exit in ((None, 0), (b"\x1b", 0), (b"\x03", 130)):
             detach_early = detach_key is not None
             rows = 9 if detach_early else 11
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 32, 0, 0))
-            with tempfile.TemporaryDirectory() as directory:
+            with (tempfile.TemporaryDirectory() as directory,
+                  tempfile.TemporaryDirectory() as home,
+                  tempfile.TemporaryFile() as producer_stderr):
                 Path(directory, "sample.txt").write_text("SYNTHETIC_ONLY", encoding="utf-8")
                 if not detach_early:
                     listing = Path(directory, "SYNTHETIC_ONLY-existing")
@@ -1336,8 +1341,8 @@ def smoke_live_events(binary, cli):
                     [str(cli), "task", "--no-config", "--json", "--task-outcome-events",
                      "--task-history-events", "--max-actions", "4" if detach_early else "10",
                      "--goal", "live event smoke"],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    cwd=directory, env={"HOME": directory, "PATH": os.defpath},
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=producer_stderr,
+                    cwd=directory, env={"HOME": home, "XDG_CONFIG_HOME": str(Path(home) / ".config"), "PATH": os.defpath},
                 )
                 fd, writer = os.pipe()
                 try:
@@ -1413,12 +1418,21 @@ def smoke_live_events(binary, cli):
                         wait_for(master, b"\x1b[?1049l")
                         if capture.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
                             raise RuntimeError("live view failed to restore terminal")
+                except BrokenPipeError as error:
+                    # The disposable scripted producer has no user credentials;
+                    # retain only a bounded diagnostic tail on premature exit.
+                    producer_stderr.seek(0, os.SEEK_END)
+                    producer_stderr.seek(max(0, producer_stderr.tell() - 4096))
+                    diagnostic = producer_stderr.read(4096).decode("utf-8", "replace")
+                    raise RuntimeError(
+                        f"scripted live producer closed stdin (status {producer.poll()}): {diagnostic}"
+                    ) from error
                 finally:
                     reap(capture)
                     reap(producer)
                     relay.join(timeout=5)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
             path = Path(directory, "SYNTHETIC_ONLY-existing.txt")
             path.write_text("original", encoding="utf-8")
             fd, writer = os.pipe()
@@ -1432,7 +1446,7 @@ def smoke_live_events(binary, cli):
                      "--task-history-events", "--max-actions", "2", "--goal", "expected local failure"],
                     input=b"replace SYNTHETIC_ONLY-existing.txt SYNTHETIC_ONLY-NO-MATCH => notwritten\n",
                     stdout=writer, stderr=subprocess.DEVNULL, cwd=directory,
-                    env={"HOME": directory, "PATH": os.defpath}, timeout=5, check=False,
+                    env={"HOME": home, "XDG_CONFIG_HOME": str(Path(home) / ".config"), "PATH": os.defpath}, timeout=5, check=False,
                 )
                 if result.returncode != 1 or path.read_text(encoding="utf-8") != "original":
                     raise RuntimeError("the real CLI did not reproduce the expected safe action failure")
@@ -1449,7 +1463,7 @@ def smoke_live_events(binary, cli):
 
         # A host cancellation is an invocation outcome, unlike a key that
         # only detaches the read-only viewer.
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
             fixture = Path(directory, "SYNTHETIC_ONLY-cancel.txt")
             fixture.write_text("unchanged", encoding="utf-8")
             unexpected = Path(directory, "SYNTHETIC_ONLY-unexpected.txt")
@@ -1465,7 +1479,7 @@ def smoke_live_events(binary, cli):
                     input=b"read SYNTHETIC_ONLY-cancel.txt\ncancel\n"
                           b"create SYNTHETIC_ONLY-unexpected.txt should-not-run\n",
                     stdout=writer, stderr=subprocess.DEVNULL, cwd=directory,
-                    env={"HOME": directory, "PATH": os.defpath}, timeout=5, check=False,
+                    env={"HOME": home, "XDG_CONFIG_HOME": str(Path(home) / ".config"), "PATH": os.defpath}, timeout=5, check=False,
                 )
                 if result.returncode != 130:
                     raise RuntimeError("the host CLI did not report cancellation")
@@ -1486,7 +1500,7 @@ def smoke_live_events(binary, cli):
                 if writer is not None:
                     os.close(writer)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
             Path(directory, "SYNTHETIC_ONLY-budget.txt").write_text("fixture", encoding="utf-8")
             fd, writer = os.pipe()
             try:
@@ -1499,7 +1513,7 @@ def smoke_live_events(binary, cli):
                      "--task-history-events", "--max-actions", "1", "--goal", "budget smoke"],
                     input=b"read SYNTHETIC_ONLY-budget.txt\n",
                     stdout=writer, stderr=subprocess.DEVNULL, cwd=directory,
-                    env={"HOME": directory, "PATH": os.defpath}, timeout=5, check=False,
+                    env={"HOME": home, "XDG_CONFIG_HOME": str(Path(home) / ".config"), "PATH": os.defpath}, timeout=5, check=False,
                 )
                 if result.returncode != 1:
                     raise RuntimeError("CLI did not stop after its single allowed action")
@@ -1516,7 +1530,7 @@ def smoke_live_events(binary, cli):
                 os.close(fd)
                 os.close(writer)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
             fixture = Path(directory, "SYNTHETIC_ONLY-pause.txt")
             fixture.write_text("original", encoding="utf-8")
             checkpoint = Path(directory, "SYNTHETIC_ONLY-saved.json")
@@ -1532,7 +1546,7 @@ def smoke_live_events(binary, cli):
                      "--checkpoint-out", str(checkpoint)],
                     input=b"read SYNTHETIC_ONLY-pause.txt\ncontinue\n",
                     stdout=writer, stderr=subprocess.DEVNULL, cwd=directory,
-                    env={"HOME": directory, "PATH": os.defpath}, timeout=5, check=False,
+                    env={"HOME": home, "XDG_CONFIG_HOME": str(Path(home) / ".config"), "PATH": os.defpath}, timeout=5, check=False,
                 )
                 if result.returncode != 0 or not checkpoint.is_file():
                     raise RuntimeError("the real CLI did not save the fixture pause")
@@ -1556,13 +1570,13 @@ def smoke_live_events(binary, cli):
 
         # The host explicitly resumes a saved invocation; the viewer observes
         # the host stream (including saved history) and has no resume authority.
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
             previous = Path(directory, "SYNTHETIC_ONLY-before.txt")
             created = Path(directory, "SYNTHETIC_ONLY-after.txt")
             checkpoint = Path(directory, "SYNTHETIC_ONLY-resume.json")
             common = [str(cli), "task", "--no-config", "--json", "--task-outcome-events",
                       "--task-history-events", "--max-actions", "3"]
-            isolated = {"cwd": directory, "env": {"HOME": directory, "PATH": os.defpath}}
+            isolated = {"cwd": directory, "env": {"HOME": home, "XDG_CONFIG_HOME": str(Path(home) / ".config"), "PATH": os.defpath}}
             stopped = subprocess.run(
                 [*common, "--goal", "resume live view fixture", "--checkpoint-out", str(checkpoint)],
                 input=b"create SYNTHETIC_ONLY-before.txt original\ncontinue\n",
