@@ -63,7 +63,7 @@ enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
     CheckpointWarning,
-    BackgroundSettlements(Vec<String>),
+    BackgroundSettlements(Vec<BackgroundSettlementPresentation>),
     Approval {
         task_id: String,
         turn_id: String,
@@ -305,6 +305,21 @@ fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> 
         }
     }
     Some(visible)
+}
+
+#[cfg(test)]
+mod background_output_tests {
+    use super::*;
+    #[test]
+    fn background_output_is_bounded_and_escapes_controls() {
+        let visible = escape_background_output("tail\n\x1b[31munsafe\u{202e}direction\r");
+        assert!(visible.contains("tail\n"));
+        assert!(visible.contains(r"\u{1b}[31munsafe\u{202e}direction\u{d}"));
+        assert!(!visible.contains('\x1b'));
+        let bounded = escape_background_output(&"a\n".repeat(10_000));
+        assert!(bounded.ends_with("[additional captured output omitted from this display]"));
+        assert!(bounded.lines().count() <= 258);
+    }
 }
 
 #[cfg(test)]
@@ -653,8 +668,8 @@ impl Chat {
             Ok((results, healthy, saved)) => {
                 let matched = !results.is_empty();
                 for settlement in results {
-                    if let Some(label) = background_settlement_label(&settlement) {
-                        add_process_settlement_line(app, &self.shell.transcript, label);
+                    if let Some(presentation) = background_settlement_presentation(&settlement) {
+                        add_background_settlement(app, &self.shell.transcript, presentation);
                     }
                 }
                 self.shell.resize(app.size().0, app.size().1);
@@ -1228,7 +1243,7 @@ impl Chat {
                     let settled: Vec<_> = session
                         .take_background_settlements()
                         .iter()
-                        .filter_map(background_settlement_label)
+                        .filter_map(background_settlement_presentation)
                         .collect();
                     if !settled.is_empty() {
                         tx.send(Update::BackgroundSettlements(settled))
@@ -1471,9 +1486,9 @@ impl Chat {
                         let _ = response.try_send(false);
                     }
                 }
-                Ok(Update::BackgroundSettlements(labels)) => {
-                    for label in labels {
-                        add_process_settlement_line(app, &self.shell.transcript, label);
+                Ok(Update::BackgroundSettlements(presentations)) => {
+                    for presentation in presentations {
+                        add_background_settlement(app, &self.shell.transcript, presentation);
                     }
                     self.shell.resize(app.size().0, app.size().1);
                 }
@@ -1804,6 +1819,95 @@ fn process_settlement_label(event: &StreamEvent) -> Option<String> {
         *retained_output_bytes,
         *truncated,
     )
+}
+
+struct BackgroundSettlementPresentation {
+    label: String,
+    output: Option<String>,
+}
+
+fn background_settlement_presentation(
+    result: &rejentt::ProcessResult,
+) -> Option<BackgroundSettlementPresentation> {
+    Some(BackgroundSettlementPresentation {
+        label: background_settlement_label(result)?,
+        output: local_background_output(result),
+    })
+}
+
+// Actual retained process bytes stay local to the user-facing transcript.
+// Escape terminal/control/bidi sequences, preserve ordinary newlines,
+// and bound independent rendering work even for a very long line or many
+// short lines. No raw content is placed in stream events or checkpoints.
+fn local_background_output(result: &rejentt::ProcessResult) -> Option<String> {
+    match result.combined_output.as_deref() {
+        Some(output) if !output.is_empty() => Some(escape_background_output(output)),
+        _ if result.stdout.is_empty() && result.stderr.is_empty() => None,
+        _ => Some(escape_background_chars(
+            "stdout:\n"
+                .chars()
+                .chain(result.stdout.chars())
+                .chain("\nstderr:\n".chars())
+                .chain(result.stderr.chars()),
+        )),
+    }
+}
+
+fn escape_background_output(source: &str) -> String {
+    escape_background_chars(source.chars())
+}
+
+fn escape_background_chars(characters: impl Iterator<Item = char>) -> String {
+    const MAX_BYTES: usize = 16 * 1024;
+    const MAX_NEWLINES: usize = 256;
+    let mut display = String::from("Process output (local):\n");
+    let mut newlines = 1;
+    let mut omitted = false;
+    for character in characters {
+        if character == '\n' {
+            if newlines >= MAX_NEWLINES || display.len() >= MAX_BYTES {
+                omitted = true;
+                break;
+            }
+            display.push('\n');
+            newlines += 1;
+        } else if character.is_control()
+            || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            let escaped: String = character.escape_unicode().collect();
+            if display.len() + escaped.len() > MAX_BYTES {
+                omitted = true;
+                break;
+            }
+            display.push_str(&escaped);
+        } else {
+            if display.len() + character.len_utf8() > MAX_BYTES {
+                omitted = true;
+                break;
+            }
+            display.push(character);
+        }
+    }
+    if omitted {
+        display.push_str("\n[additional captured output omitted from this display]");
+    }
+    display
+}
+
+fn add_background_settlement(
+    app: &App,
+    transcript: &ScrollBox,
+    presentation: BackgroundSettlementPresentation,
+) {
+    add_process_settlement_line(app, transcript, presentation.label);
+    if let Some(output) = presentation.output {
+        let text = Text::new(app, output)
+            .fg(app.theme().foreground)
+            .wrap(WrapMode::Word)
+            .shrink(0.0);
+        crate::transcript_layout::align_message(app, &text);
+        transcript.add(&text);
+    }
 }
 
 fn background_settlement_label(result: &rejentt::ProcessResult) -> Option<String> {

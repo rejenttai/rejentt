@@ -359,13 +359,15 @@ def smoke_background_lifetime(binary, workspace, env):
             complete("Background retained first"),
             ("write_stdin", {"session_id": 1000, "chars": "approved\n", "yield_time_ms": 1000}),
             complete("Background collected first"),
-            command("sleep 8; printf late > stopped-effect.txt"),
+            command("sleep 1; printf remaining-collect-tail"),
+            complete("Background retained collect"),
+            command("sleep 1; echo stop-tail; sleep 8; touch stopped-effect.txt"),
             complete("Background retained second"),
             command("sleep 8; printf late > plan-effect.txt"),
             complete("Background retained third"),
         ]
         expected = [(), (), ("Live session process state", "1000: Running"),
-                    ("done:approved", "stdin_write_queued"), (), (), (), ()]
+                    ("done:approved", "stdin_write_queued"), (), (), (), (), (), ()]
 
         with OllamaFixture(replies, port=11434, expected_messages=expected) as provider:
             with native_terminal(binary, [], str(work), env, (provider.fileno(),)) as fd:
@@ -421,11 +423,17 @@ def smoke_background_lifetime(binary, workspace, env):
 
                 def read_verified_cleanup():
                     # Native rendering emits individual styled words at
-                    # coordinates, not one contiguous byte string.
-                    read_until(fd, data, b"verified")
-                    plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
-                    assert re.search(rb"Process\s*stopped", plain), bytes(plain[-500:])
-                    assert re.search(rb"process\s*group\s*cleanup\s*verified", plain), bytes(plain[-500:])
+                    # coordinates; an earlier collected/exited result may
+                    # also be re-rendered while a new stop is being applied.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
+                        if re.search(rb"Process\s*stopped\s*\xc2\xb7\s*process\s*group\s*cleanup\s*verified", plain):
+                            return
+                        if select.select([fd], [], [], 0.1)[0]:
+                            data.extend(os.read(fd, 65536))
+                        assert len(data) <= 2 * 1024 * 1024
+                    raise AssertionError(f"missing verified stop: {bytes(plain[-500:])!r}")
 
                 def submit(goal, first_step, final_text, pending, approval_preview=None):
                     data.clear()
@@ -477,18 +485,32 @@ def smoke_background_lifetime(binary, workspace, env):
                        b"Input to retained process #1000")
                 wait_marker_clear(marker)
 
-                submit("start background second", 5, "Background retained second", True)
+                submit("start background collect", 5, "Background retained collect", True)
+                time.sleep(1.2)
                 menu("/background", b"Search background processes")
-                read_until(fd, data, b"Stop #1001")
+                read_until(fd, data, b"Collect #1001")
                 data.clear()
                 os.write(fd, b"\r")
-                read_verified_cleanup()
+                read_until(fd, data, b"remaining-collect-tail")
                 read_until(fd, data, b"No retained processes")
                 wait_marker_clear(marker)
                 os.write(fd, b"\x1b")
                 time.sleep(0.15)
 
-                submit("start background third", 7, "Background retained third", True)
+                submit("start background second", 7, "Background retained second", True)
+                time.sleep(1.2)
+                menu("/background", b"Search background processes")
+                read_until(fd, data, b"Stop #1002")
+                data.clear()
+                os.write(fd, b"\r")
+                read_verified_cleanup()
+                read_until(fd, data, b"stop-tail")
+                read_until(fd, data, b"No retained processes")
+                wait_marker_clear(marker)
+                os.write(fd, b"\x1b")
+                time.sleep(0.15)
+
+                submit("start background third", 9, "Background retained third", True)
                 menu("/mode", b"Search modes")
                 data.clear()
                 os.write(fd, b"\x1b[B")
@@ -507,7 +529,7 @@ def smoke_background_lifetime(binary, workspace, env):
                 data.clear()
                 os.write(fd, b"\x03")
                 read_until(fd, data, b"\x1b[?1049l")
-    print("PASS: actual retained native background list, fresh approval, explicit close, Plan cleanup, durable marker and terminal restoration")
+    print("PASS: actual retained native background list, fresh approval, Collect/Stop remaining output, Plan cleanup, durable marker and terminal restoration")
 
 
 def main():
