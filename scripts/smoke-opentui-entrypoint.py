@@ -548,14 +548,17 @@ def smoke_background_lifetime(binary, workspace, env):
 
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
-    with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
+    # Local reads use the shared task host, whose durable admission state
+    # must remain outside the workspace even for read-only invocations.
+    with (tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace,
+          tempfile.TemporaryDirectory(prefix="rejentt-pty-home-") as home):
         env = {
             "PATH": "/usr/bin:/bin",
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "LANG": "C.UTF-8",
-            "HOME": workspace,
-            "XDG_CONFIG_HOME": workspace,
+            "HOME": home,
+            "XDG_CONFIG_HOME": str(Path(home) / ".config"),
         }
         result = subprocess.run(
             [binary, "--help"], cwd=workspace, env=env, capture_output=True, timeout=10
