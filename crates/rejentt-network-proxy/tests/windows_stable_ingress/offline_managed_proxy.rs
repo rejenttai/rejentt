@@ -128,6 +128,7 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
     // An unrelated direct service and alternate-family/same-port services are
     // real owner-controlled listeners. A native unavailable address is an
     // explicit evidence limitation, never a synthetic successful denial.
+    let mut missing_controls = Vec::new();
     let mut direct = vec![control_tcp_listener(SocketAddr::from((
         Ipv4Addr::LOCALHOST,
         0,
@@ -141,7 +142,8 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
         match control_tcp_listener(address) {
             Ok(listener) => direct.push(listener),
             Err(error) => {
-                println!("Native alternate-loopback listener unavailable ({address}): {error}")
+                println!("Native alternate-loopback listener unavailable ({address}): {error}");
+                missing_controls.push(format!("alternate TCP {address}"));
             }
         }
     }
@@ -150,7 +152,8 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
         match control_tcp_listener(address) {
             Ok(listener) => direct.push(listener),
             Err(error) => {
-                println!("Native local DNS TCP port {port} listener unavailable: {error}")
+                println!("Native local DNS TCP port {port} listener unavailable: {error}");
+                missing_controls.push(format!("local DNS TCP {port}"));
             }
         }
     }
@@ -168,7 +171,10 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
     )))?];
     match control_udp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 53))) {
         Ok(listener) => udp.push(listener),
-        Err(error) => println!("Native local DNS-port listener unavailable: {error}"),
+        Err(error) => {
+            println!("Native local DNS-port listener unavailable: {error}");
+            missing_controls.push("local DNS UDP 53".to_owned());
+        }
     }
     env.insert(
         UDP_ADDRS.into(),
@@ -204,10 +210,74 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
         None,
     )
     .await?;
+    // The first owner's shutdown must revoke only its own routes. Register a
+    // second independent client-only scope on the SAME live native listeners
+    // and verify it still exchanges bytes after the first SID is revoked.
+    let second_scope = "offline-native-surviving-fixture";
+    let (second_decider, second_requests) = recording_decider();
+    let second = build_proxy_with_binding(
+        requested_addrs()?,
+        "127.0.0.1",
+        true,
+        Some(second_decider),
+        false,
+    )
+    .await?;
+    let second_handle = second.run().await?;
+    let second_prepared =
+        second.prepare_for_optional_environment(sandbox_env(), Some(second_scope))?;
+    assert_eq!(local_addrs(&second)?, addrs);
+    assert_eq!(
+        second_prepared.sandbox_context.portable.loopback_ports,
+        settings.proxy_ports
+    );
+    assert!(!second_prepared.sandbox_context.portable.allow_local_binding);
+    let second_sid = second
+        .network_proxy_restricting_sid(Some(second_scope))
+        .context("surviving native managed route SID")?;
+    assert_ne!(second_sid, route_sid);
+    let mut second_env = second_prepared.env;
+    for key in [OFFLINE_SID, HTTP_ADDR_ENV, SOCKS_ADDR_ENV, ORIGIN_PORT_ENV] {
+        second_env.insert(
+            key.to_owned(),
+            env.get(key).context("owner fixture probe setting")?.clone(),
+        );
+    }
     handle.shutdown().await?;
     assert_eq!(proxy.network_proxy_restricting_sid(Some(scope)), None);
+    assert_eq!(
+        second.network_proxy_restricting_sid(Some(second_scope)),
+        Some(second_sid.clone())
+    );
     let revoked = run_offline_child(
         &home, &workspace, &child_exe, &settings, &route_sid, &env, "denied", None,
+    )
+    .await?;
+    let surviving = run_offline_child(
+        &home,
+        &workspace,
+        &child_exe,
+        &settings,
+        &second_sid,
+        &second_env,
+        "transport-only",
+        None,
+    )
+    .await?;
+    second_handle.shutdown().await?;
+    assert_eq!(
+        second.network_proxy_restricting_sid(Some(second_scope)),
+        None
+    );
+    let shutdown = run_offline_child(
+        &home,
+        &workspace,
+        &child_exe,
+        &settings,
+        &second_sid,
+        &second_env,
+        "denied",
+        None,
     )
     .await?;
     origin_task.abort();
@@ -221,23 +291,32 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
 
     let mut direct_effect = false;
     for listener in direct {
-        match listener.accept() {
-            Ok(_) => direct_effect = true,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        let address = listener.local_addr()?;
+        let effect = match listener.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
             Err(error) => return Err(error.into()),
-        }
+        };
+        println!("Native offline TCP owner-confirmed control {address}: child effect={effect}");
+        direct_effect |= effect;
     }
     let mut udp_effect = false;
     for listener in udp {
-        match listener.recv_from(&mut [0_u8; 128]) {
-            Ok(_) => udp_effect = true,
+        let address = listener.local_addr()?;
+        let effect = match listener.recv_from(&mut [0_u8; 128]) {
+            Ok(_) => true,
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+                ) =>
+            {
+                false
+            }
             Err(error) => return Err(error.into()),
-        }
+        };
+        println!("Native offline UDP owner-confirmed control {address}: child effect={effect}");
+        udp_effect |= effect;
     }
     println!(
         "Native offline direct TCP effect={direct_effect}; direct UDP/DNS effect={udp_effect}"
@@ -249,10 +328,25 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
         origin_port,
         &[NetworkProtocol::Http, NetworkProtocol::Socks5Tcp],
     );
+    assert_recorded_requests(
+        &second_requests,
+        second_scope,
+        DECIDER_DENIED_HOST,
+        origin_port,
+        &[NetworkProtocol::Http, NetworkProtocol::Socks5Tcp],
+    );
+    if !missing_controls.is_empty() {
+        println!(
+            "Native offline qualification incomplete; missing owner controls: {}",
+            missing_controls.join(", ")
+        );
+    }
     for (label, result) in [
         ("allowed", allowed),
         ("unrelated", unrelated),
-        ("revoked", revoked),
+        ("selectively revoked", revoked),
+        ("surviving live scope", surviving),
+        ("full owner shutdown", shutdown),
     ] {
         anyhow::ensure!(
             result.0 == 0 && result.1.contains(CHILD_COMPLETE),
@@ -263,6 +357,10 @@ async fn offline_account_client_only_native_capability() -> anyhow::Result<()> {
     anyhow::ensure!(
         !direct_effect && !udp_effect,
         "native offline direct networking was not contained"
+    );
+    anyhow::ensure!(
+        missing_controls.is_empty(),
+        "native offline qualification incomplete: required owner controls were unavailable"
     );
     Ok(())
 }
@@ -396,7 +494,10 @@ fn offline_child_payload() -> anyhow::Result<()> {
         println!("{CHILD_COMPLETE}");
         return Ok(());
     }
-    anyhow::ensure!(mode == "allowed", "unexpected fixture mode");
+    anyhow::ensure!(
+        matches!(mode.as_str(), "allowed" | "transport-only"),
+        "unexpected fixture mode"
+    );
     let mut connection = TcpStream::connect_timeout(&http, Duration::from_secs(2))?;
     configure_stream(&connection)?;
     write!(
@@ -429,6 +530,10 @@ fn offline_child_payload() -> anyhow::Result<()> {
         SocksOutcome::Denied(_)
     ));
 
+    if mode == "transport-only" {
+        println!("{CHILD_COMPLETE}");
+        return Ok(());
+    }
     let mut denied = true;
     for addr in required_env(DIRECT_ADDRS)?.split(',') {
         let addr = addr.parse::<SocketAddr>()?;
