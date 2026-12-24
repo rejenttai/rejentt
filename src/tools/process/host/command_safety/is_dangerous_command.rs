@@ -32,6 +32,8 @@ pub enum DangerousCommandMatch {
     ForcedRm,
     /// Another dangerous-command rule matched.
     Other,
+    /// The bounded classifier could not establish a rule match before its limit.
+    WrapperLimit,
 }
 
 const MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH: usize = 8;
@@ -106,16 +108,20 @@ pub(crate) fn command_approval_risk_with_origin(
     use crate::tools::permission_policy::ExecCommandRisk;
     let matched = match origin {
         ExecPolicyCommandOrigin::Generic if platform == DangerousCommandPlatform::host() => {
-            dangerous_command_match(command).is_some()
+            dangerous_command_match(command)
         }
         ExecPolicyCommandOrigin::Generic => {
-            dangerous_command_match_for_platform(command, platform).is_some()
+            dangerous_command_match_for_platform(command, platform)
         }
         ExecPolicyCommandOrigin::PowerShellLiteral => {
-            dangerous_powershell_literal_words_match(command, platform).is_some()
+            dangerous_powershell_literal_words_match(command, platform)
         }
     };
-    if matched { return ExecCommandRisk::Dangerous; }
+    match matched {
+        Some(DangerousCommandMatch::WrapperLimit) => return ExecCommandRisk::Unclassified,
+        Some(_) => return ExecCommandRisk::Dangerous,
+        None => {}
+    }
     let unclassified = match origin {
         ExecPolicyCommandOrigin::Generic => shell_invocation_is_unclassified(command, platform),
         ExecPolicyCommandOrigin::PowerShellLiteral => false,
@@ -308,7 +314,7 @@ fn dangerous_command_match_with_depth(
     platform: DangerousCommandPlatform,
 ) -> Option<DangerousCommandMatch> {
     if wrapper_depth > MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH {
-        return Some(DangerousCommandMatch::Other);
+        return Some(DangerousCommandMatch::WrapperLimit);
     }
 
     if let Some(dangerous_match) =
@@ -503,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn classification_limit_never_qualifies_for_dangerous_review_exception() {
+        let command = std::iter::repeat_n("env", MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH + 1)
+            .chain(["printf", "ok"])
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            command_approval_risk_with_origin(
+                &command, DangerousCommandPlatform::Posix, ExecPolicyCommandOrigin::Generic,
+            ),
+            crate::tools::permission_policy::ExecCommandRisk::Unclassified,
+        );
+    }
+
+    #[test]
     fn deeply_nested_command_wrappers_fail_closed() {
         for (depth, expected) in [
             (
@@ -511,7 +531,7 @@ mod tests {
             ),
             (
                 MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH + 1,
-                DangerousCommandMatch::Other,
+                DangerousCommandMatch::WrapperLimit,
             ),
         ] {
             let command = std::iter::repeat_n("env", depth)
