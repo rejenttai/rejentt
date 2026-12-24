@@ -17,24 +17,7 @@ pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
     config_path: &Path,
     workspace_path: Option<&Path>,
 ) -> io::Result<Policy> {
-    let user_rules_dir = config_path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?
-        .join(RULES_DIRECTORY);
-    let mut parser = PolicyParser::new();
-    if let Some(paths) = load_rule_paths(&user_rules_dir, true)? {
-        parse_rule_paths(&mut parser, paths, true)?;
-    }
-    if let Some(workspace_path) = workspace_path {
-        if let Some(project_root) = trusted_project_root(config_path, workspace_path)? {
-            for rules_dir in project_rule_directories(&project_root, workspace_path)? {
-                if let Some(paths) = load_rule_paths(&rules_dir, false)? {
-                    parse_rule_paths(&mut parser, paths, false)?;
-                }
-            }
-        }
-    }
-    let policy = parser.build();
+    let policy = load_policy(config_path, workspace_path, trusted_project_root)?;
     if !policy.network_rules().is_empty() {
         policy
             .validate_compiled_network_domains()
@@ -44,6 +27,101 @@ pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
         ));
     }
     Ok(policy)
+}
+
+fn load_policy(
+    config_path: &Path,
+    workspace_path: Option<&Path>,
+    project_root: impl FnOnce(&Path, &Path) -> io::Result<Option<PathBuf>>,
+) -> io::Result<Policy> {
+    let user_rules_dir = config_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?
+        .join(RULES_DIRECTORY);
+    let mut parser = PolicyParser::new();
+    if let Some(paths) = load_rule_paths(&user_rules_dir, true)? {
+        parse_rule_paths(&mut parser, paths, true)?;
+    }
+    if let Some(workspace_path) = workspace_path {
+        if let Some(project_root) = project_root(config_path, workspace_path)? {
+            for rules_dir in project_rule_directories(&project_root, workspace_path)? {
+                if let Some(paths) = load_rule_paths(&rules_dir, false)? {
+                    parse_rule_paths(&mut parser, paths, false)?;
+                }
+            }
+        }
+    }
+    Ok(parser.build())
+}
+
+#[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
+fn load_qualified_network_policy(
+    config_path: &Path,
+    workspace_path: Option<&Path>,
+    execution: crate::tools::permission_policy::TaskExecutionPolicy,
+    platform: rejentt_network_proxy::Platform,
+) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
+    use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
+    use rejentt_network_proxy::{compile_saved_domain_policy, NetworkProxyConstraints, Platform};
+
+    // Same ordinary owner settings path and permissions as the existing trust
+    // source. No project or REJENTT_CONFIG override supplies controller authority.
+    let (parsed, controller) = match open_private_file(config_path) {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::other("network controller is not a regular file"));
+            }
+            ensure_private_permissions_with_source(config_path, &metadata, "user config")
+                .map_err(|_| io::Error::other("unsafe network controller config"))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_CONFIG_BYTES {
+                return Err(io::Error::other("network controller config too large"));
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| io::Error::other("invalid network controller config"))?;
+            crate::cli::config::parse_qualified_network_controller(text)
+                .map_err(|_| io::Error::other("invalid or unsupported network controller config"))?
+        }
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => (Default::default(), None),
+        Err(cause) => return Err(cause),
+    };
+    let policy = load_policy(config_path, workspace_path, |_, workspace| {
+        trusted_project_root_from_config(parsed, workspace)
+    })?;
+    policy
+        .validate_compiled_network_domains()
+        .map_err(io::Error::other)?;
+    let Some(controller) = controller.filter(|config| config.enabled) else {
+        if policy.network_rules().is_empty() {
+            return Ok((policy, None));
+        }
+        return Err(io::Error::other(
+            "network rules require an enabled trusted controller",
+        ));
+    };
+    if platform != Platform::Linux
+        || execution.network != NetworkPolicy::Restricted
+        || !matches!(
+            execution.sandbox,
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
+        )
+    {
+        return Err(io::Error::other(
+            "managed network controller is not qualified for the selected native route",
+        ));
+    }
+    let (allowed, denied) = policy.compiled_network_domains();
+    let effective = compile_saved_domain_policy(
+        controller,
+        &NetworkProxyConstraints::default(),
+        allowed,
+        &denied,
+        platform,
+    )
+    .map_err(io::Error::other)?;
+    Ok((policy, Some(effective)))
 }
 
 fn load_rule_paths(directory: &Path, private: bool) -> io::Result<Option<Vec<PathBuf>>> {
@@ -170,6 +248,13 @@ fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result
     let Ok(parsed) = parse_config(&text) else {
         return Ok(None);
     };
+    trusted_project_root_from_config(parsed, workspace_path)
+}
+
+fn trusted_project_root_from_config(
+    parsed: crate::cli::config::ParsedConfig,
+    workspace_path: &Path,
+) -> io::Result<Option<PathBuf>> {
     if !parsed
         .project_trust
         .values()
@@ -329,6 +414,108 @@ mod tests {
         let rules = workspace.join(".codex/rules");
         fs::create_dir_all(&rules).unwrap();
         fs::write(rules.join("default.rules"), body).unwrap();
+    }
+
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[test]
+    fn qualified_controller_requires_explicit_private_config_and_native_route() {
+        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
+        use rejentt_network_proxy::Platform;
+        let root = private_tempdir();
+        let path = root.path().join("config.toml");
+        let execution = TaskExecutionPolicy::default();
+        let load = |execution, platform| {
+            super::load_qualified_network_policy(&path, None, execution, platform)
+        };
+        assert!(load(execution, Platform::Linux).unwrap().1.is_none());
+        write_rule(
+            &path,
+            "network.rules",
+            r#"network_rule(host = "1.1.1.1", protocol = "https", decision = "allow")"#,
+        );
+        assert!(load(execution, Platform::Linux).is_err());
+        write_private_config(&path, "[features.network_proxy]\nenabled = false\n");
+        assert!(load(execution, Platform::Linux).is_err());
+        write_private_config(&path, "[features.network_proxy]\nenabled = true\n");
+        assert!(load_exec_policy_rules_for_workspace(&path, None).is_err());
+        assert!(load(execution, Platform::Linux).unwrap().1.is_some());
+        for sandbox in [SandboxMode::DangerFullAccess, SandboxMode::ExternalSandbox] {
+            assert!(load(
+                TaskExecutionPolicy {
+                    sandbox,
+                    ..execution
+                },
+                Platform::Linux
+            )
+            .is_err());
+        }
+        assert!(load(
+            TaskExecutionPolicy {
+                network: NetworkPolicy::Enabled,
+                ..execution
+            },
+            Platform::Linux
+        )
+        .is_err());
+        for platform in [Platform::Macos, Platform::Windows, Platform::Unknown] {
+            assert!(load(execution, platform).is_err());
+        }
+        for body in [
+            "[features.network_proxy]\nenabled = true\nenabled = false\n",
+            "[features.network_proxy]\nenabled = true\nunknown = true\n",
+            "[features.network_proxy]\nenabled = true\nallow_upstream_proxy = true\n",
+            "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'allow', '1.1.1.1' = 'deny' }\n",
+        ] {
+            write_private_config(&path, body);
+            assert!(load(execution, Platform::Linux).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write_private_config(&path, "[features.network_proxy]\nenabled = true\n");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load(execution, Platform::Linux).is_err());
+        }
+    }
+
+    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[test]
+    fn qualified_controller_merges_saved_rules_without_granting_prompt_or_overwriting_denial() {
+        use crate::tools::permission_policy::TaskExecutionPolicy;
+        use rejentt_network_proxy::Platform;
+        let root = private_tempdir();
+        let path = root.path().join("config.toml");
+        write_private_config(
+            &path,
+            "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'deny' }\n",
+        );
+        write_rule(
+            &path,
+            "network.rules",
+            r#"network_rule(host = "1.1.1.1", protocol = "https", decision = "allow")
+network_rule(host = "8.8.8.8", protocol = "https", decision = "allow")
+network_rule(host = "9.9.9.9", protocol = "https", decision = "prompt")
+network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
+        );
+        let (policy, config) = super::load_qualified_network_policy(
+            &path,
+            None,
+            TaskExecutionPolicy::default(),
+            Platform::Linux,
+        )
+        .unwrap();
+        let config = config.unwrap();
+        assert_eq!(policy.network_rules().len(), 4);
+        assert_eq!(
+            config.allowed_domains().unwrap(),
+            vec!["8.8.8.8".to_owned()]
+        );
+        let denied = config.denied_domains().unwrap();
+        assert!(denied.contains(&"1.1.1.1".to_owned()));
+        assert!(denied.contains(&"8.8.4.4".to_owned()));
+        assert!(!config.enable_socks5_udp);
+        assert!(!config.allow_upstream_proxy);
+        assert!(!config.allow_local_binding());
     }
 
     #[test]
