@@ -1,0 +1,7 @@
+# Relevant upstream Codex lint configuration for this adapted crate.
+# Keep the audited async-lock exception active; do not discard the check.
+await-holding-invalid-types = [
+    "tokio::sync::MutexGuard",
+    "tokio::sync::RwLockReadGuard",
+    "tokio::sync::RwLockWriteGuard",
+]

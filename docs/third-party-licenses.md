@@ -28,10 +28,30 @@ only for the exact `rejentt-bwrap` workspace package version.
 The original policy engine and Starlark parser are retained with local crate
 names and integrated into Rejentt's host-owned authorization path. The exact saved-network
 selector compiler and static decision are adapted from Codex `network-proxy/src/domain_matcher.rs`,
-`policy.rs` and `runtime.rs`. This does not include the managed proxy transport or grant network access. The source
-is modified; Rejentt does not link to or require Codex at runtime. The root
+`policy.rs` and `runtime.rs`. The embedded transport source in
+`crates/rejentt-network-proxy` adapts the corresponding pinned proxy library,
+network-policy types and TLS-provider utility, reusing existing Rejentt path
+helpers. The source-derived saved-policy adapter maps
+`core/src/config/network_proxy_spec.rs::with_exec_policy_network_rules` to
+`src/saved_rules.rs`, retaining controller denials and failing closed on
+invalid batches. The new library is a workspace-only package, not a linked
+runtime dependency or grant of network access. See its
+[provenance, license and verification record](../crates/rejentt-network-proxy/UPSTREAM.md).
+The source is modified; Rejentt does not link to or require Codex at runtime. The root
 [`NOTICE`](../NOTICE) preserves the upstream project attribution. Keep Apache-2.0
 terms and the source attribution with redistributed source or binaries.
+
+## Localized Rama dependency security backports
+
+The internal network proxy uses version-specific local copies of
+`rama-dns`, `rama-http`, and `rama-http-headers` 0.3.0-alpha.4 with
+upstream dependency compatibility migrations. Original registry archives,
+MIT OR Apache-2.0 notices, exact package identities, source changes, and
+the official patched Hickory/Jiff dependency graph are documented in
+[`vendor/rama-alpha4/UPSTREAM.md`](../vendor/rama-alpha4/UPSTREAM.md).
+The actual graph's license and advisory checks remain active; a separate
+source and original registry-identity verification guards the local patches.
+The backports do not relabel a vulnerable dependency or suppress an advisory.
 
 ## Rust dependencies
 

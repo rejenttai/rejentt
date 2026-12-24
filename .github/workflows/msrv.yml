@@ -46,5 +46,7 @@ jobs:
         run: bash scripts/check-opentui-shell.sh
       - name: Test Linux sandbox crate with the minimum supported Rust version
         run: cargo test -p rejentt-sandbox --all-targets --locked
+      - name: Test managed network transport with the minimum supported Rust version
+        run: cargo test -p rejentt-network-proxy --all-targets --locked -- --test-threads=1
       - name: Test documentation examples with the minimum supported Rust version
         run: cargo test --doc --locked

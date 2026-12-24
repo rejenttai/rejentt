@@ -94,6 +94,10 @@ jobs:
       - name: Lint Linux sandbox crate with Clippy
         if: runner.os == 'Linux'
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
+      - name: Check and lint adapted managed network transport
+        run: cargo clippy -p rejentt-network-proxy --all-targets --locked -- -D warnings
+      - name: Test adapted managed network transport
+        run: cargo test -p rejentt-network-proxy --all-targets --locked -- --test-threads=1
       - name: Build Rust targets
         if: runner.os != 'Windows'
         run: cargo build --all-targets --locked

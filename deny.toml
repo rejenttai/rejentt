@@ -35,6 +35,19 @@ name = "foldhash"
 version = "=0.2.0"
 allow = ["Zlib"]
 
+# Required by the pinned managed proxy Rama HTTP dependency graph. These
+# source archives and their original Zlib notices were independently reviewed;
+# only the exact approved packages/versions are covered.
+[[licenses.exceptions]]
+name = "const_format"
+version = "=0.2.35"
+allow = ["Zlib"]
+
+[[licenses.exceptions]]
+name = "const_format_proc_macros"
+version = "=0.2.34"
+allow = ["Zlib"]
+
 # Codex-derived Linux Bubblewrap helper; the full upstream source and license are retained.
 [[licenses.exceptions]]
 name = "rejentt-bwrap"

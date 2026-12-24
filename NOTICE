@@ -7,3 +7,14 @@ Copyright 2025 OpenAI
 This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
 Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers
+
+The source workspace includes the managed proxy dependencies const_format 0.2.35
+and const_format_proc_macros 0.2.34, Zlib license, Copyright (c) 2020 Matias Rodriguez.
+Original license texts: crates/rejentt-network-proxy/notices/. The proxy remains
+unlinked from the shipped Product runtime until managed routing is qualified.
+
+Rejentt includes localized dependency-security backports derived from Rama
+(https://github.com/plabayo/rama/tree/4733273a10a791762e2b7727850032b0c9b8536d).
+Copyright (c) 2022-2025 Glen Henri J. De Cauwsemaecker.
+The upstream MIT OR Apache-2.0 license texts and documented changes are
+retained in vendor/rama-alpha4.

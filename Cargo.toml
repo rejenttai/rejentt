@@ -18,6 +18,7 @@ members = [
     "crates/rejentt-bwrap",
     "crates/rejentt-execpolicy-rules",
     "crates/rejentt-execpolicy",
+    "crates/rejentt-network-proxy",
     "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox",
 ]
 resolver = "2"
@@ -134,6 +135,11 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [patch.crates-io]
+# Localized upstream compatibility backports to keep the pinned Rama API while
+# removing vulnerable Hickory 0.25 and unmaintained chrono from the transport graph.
+rama-dns = { path = "vendor/rama-alpha4/rama-dns" }
+rama-http = { path = "vendor/rama-alpha4/rama-http" }
+rama-http-headers = { path = "vendor/rama-alpha4/rama-http-headers" }
 # Remove after the registry release passes the native Windows input regression.
 crossterm = { path = "vendor/crossterm-0.29.0" }
 

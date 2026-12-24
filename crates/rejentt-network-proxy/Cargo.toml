@@ -1,0 +1,72 @@
+# Adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
+[package]
+name = "rejentt-network-proxy"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow = { version = "1" }
+aws-credential-types = { version = "1" }
+aws-sigv4 = { version = "1" }
+base64 = { version = "0.22.1" }
+globset = { version = "0.4" }
+jsonwebtoken = { version = "9.3.1" }
+opentelemetry = { version = "0.31.0" }
+rand = { version = "0.9" }
+rand_regex = { version = "0.18.1" }
+regex = { version = "1.12.3" }
+regex-automata = { version = "0.4.13", default-features = false, features = ["std", "syntax", "unicode", "nfa-pikevm"] }
+regex-syntax = { version = "0.8.8" }
+schemars = { version = "0.8.22" }
+serde = { version = "1", features = ["rc", "derive"] }
+serde_ignored = { version = "0.1.14" }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+serde_with = { version = "3.17" }
+tempfile = { version = "3.23.0" }
+thiserror = { version = "2.0.17" }
+time = { version = "0.3.47", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tracing = { version = "0.1.44" }
+url = { version = "2" }
+rama-core = { version = "=0.3.0-alpha.4" }
+rama-http = { version = "=0.3.0-alpha.4" }
+rama-http-backend = { version = "=0.3.0-alpha.4", features = ["tls"] }
+rama-net = { version = "=0.3.0-alpha.4", features = ["http", "tls"] }
+rama-socks5 = { version = "=0.3.0-alpha.4" }
+rama-tcp = { version = "=0.3.0-alpha.4", features = ["http"] }
+rama-tls-rustls = { version = "=0.3.0-alpha.4", features = ["http"] }
+rustls-native-certs = { version = "0.8.3" }
+sha2 = { version = "0.10" }
+rejentt-absolute-path = { version = "=0.0.0-dev.1", path = "../rejentt-sandbox/vendor/windows/rejentt-absolute-path" }
+rejentt-path-uri = { version = "=0.0.0-dev.1", path = "../rejentt-sandbox/vendor/windows/rejentt-path-uri" }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[dev-dependencies]
+rama-dns = { version = "=0.3.0-alpha.4" }
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+pretty_assertions = { version = "1.4.1" }
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(target_family = "unix")'.dependencies]
+libc = { version = "0.2.182" }
+rama-unix = { version = "=0.3.0-alpha.4" }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+rama-dns = { version = "=0.3.0-alpha.4" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+rejentt-windows-sandbox = { version = "=0.0.0-dev.1", path = "../rejentt-sandbox/vendor/windows/rejentt-windows-sandbox" }
