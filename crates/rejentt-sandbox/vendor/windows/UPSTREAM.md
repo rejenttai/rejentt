@@ -35,6 +35,14 @@ locations. ACL parsing, provisioning metadata comparison, and the token test
 helper use a checked ACL/ACE view that validates the returned ACE extent and
 embedded SID before typed reads or SID comparisons; malformed entries fail
 closed instead of being dereferenced unchecked.
+The dedicated managed-proxy qualification account uses an explicit provisioning
+scope and marker, with transactional account-scoped WFP filters for canonical
+IPv4/TCP destinations, approved port complement, listen and new inbound flows.
+This is narrower than the pinned source's port-only loopback complement after
+native disposable-runner tests demonstrated alternate-address and inbound effects.
+Ordinary inherited proxy settings remain unchanged; the strict qualification
+scope is not a production managed grant. Native effect and host cleanup evidence
+remain required.
 The offline local account name is shortened to fit the 20-character limit
 enforced by Windows local-user provisioning APIs.
 Sandbox teardown retains the upstream process and logon checks but extends the
