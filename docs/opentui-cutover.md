@@ -60,8 +60,20 @@ between terminal and headless commands.
 
 The native no-video companion and native sandbox are separately qualified on
 prior revisions. Combined exact-revision verification is required before
-accepting the cutover. The root runtime retains its stored ChatSession API,
-but the companion's existing interactive access/streaming adapter has not
-yet been reconciled with retained-chat history and connection-bound context
-across all modes and provider routes. Do not interpret a successful
-compiler, dependency graph or preview test as retained-chat parity.
+accepting the cutover. The companion now creates a retained ChatSession
+through the same host used by App Server, from the exact captured workspace
+capability. Subsequent submissions retain canonical task history, use the
+existing connection-bound context projection, and keep native approval,
+reasoning and Full Access proof checks. A changed or unverified connection
+cannot receive earlier exchanges: select the original connection or restart
+the companion to begin an empty thread. The native renderer still has no
+thread list/resume or generated-title consumer; the durable first-message
+title fallback is available without issuing a separate metadata request.
+
+Linux loopback PTY verifies same-connection history, stored canonical
+exchanges, rejected writes, cancellation and fresh submissions. This is
+not full retained-chat parity across every provider, permission or native
+platform. In particular, native catalog profile and Full Access execution,
+macOS/Windows qualification, and a dedicated new-thread/resume UX remain
+to be verified. Do not infer acceptance from a successful compiler,
+dependency graph, preview or loopback test alone.

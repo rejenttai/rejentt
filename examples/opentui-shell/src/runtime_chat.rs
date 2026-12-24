@@ -1,6 +1,6 @@
 //! Opt-in local chat pilot. All task effects stay in the existing authorized
 //! host; the UI receives its typed metadata and correlated canonical answer.
-//! This is not multi-turn model memory, raw provider preview or a second loop.
+//! Retained conversation and task effects are owned by the shared host.
 
 use crate::motion::title::{TitleMode, TitleStatus};
 use crate::{
@@ -12,9 +12,10 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
-    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiSandboxScope, TuiWorkModeState,
+    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
+    tui_reasoning_options, ChatSession, LocalReadCancellation, LocalReadWorkspace,
+    TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiSandboxScope,
+    TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -24,6 +25,7 @@ use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Host {
     workspace: LocalReadWorkspace,
+    retained: Arc<Mutex<Option<ChatSession>>>,
     route: Option<SessionModelRoute>,
     follow_ups: SessionFollowUpQueue,
 }
@@ -48,6 +51,7 @@ impl Host {
         };
         Ok(Self {
             workspace: LocalReadWorkspace::capture_session(workspace)?,
+            retained: Arc::default(),
             route,
             follow_ups: SessionFollowUpQueue::default(),
         })
@@ -57,6 +61,7 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
+    CheckpointWarning,
     Approval {
         task_id: String,
         turn_id: String,
@@ -82,6 +87,7 @@ struct Running {
     assistant_blocked: bool,
     assistant_decision: Option<u64>,
     pending_finish: Option<io::Result<TuiMessageTurn>>,
+    checkpoint_warning: bool,
 }
 
 #[derive(Default)]
@@ -997,6 +1003,7 @@ impl Chat {
             return false;
         }
         let workspace = chat.host.workspace.clone();
+        let retained = Arc::clone(&chat.host.retained);
         let access = chat.mode.snapshot();
         let authorization =
             if access.effective_sandbox() == rejentt::cli::TuiSandboxScope::DangerFullAccess {
@@ -1056,20 +1063,40 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_access_streaming_message_events(
-                    &workspace,
-                    &worker_route,
-                    &worker_goal,
-                    access,
-                    reasoning,
-                    &worker_control,
-                    Some(approve),
-                    authorization,
-                    &mut |event| {
-                        tx.send(Update::Event(event, Instant::now()))
-                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-                    },
-                );
+                let result = (|| {
+                    // One shared TaskSession is owned by this worker for each
+                    // submission, never by renderer widgets. An uncertain
+                    // worker panic poisons the host instead of replaying work.
+                    let mut retained = retained
+                        .lock()
+                        .map_err(|_| io::Error::other("retained chat worker failed"))?;
+                    if retained.is_none() {
+                        *retained = Some(workspace.new_chat()?);
+                    }
+                    let session = retained.as_mut().expect("initialized retained chat");
+                    let outcome = run_retained_tui_streaming_message_events(
+                        &workspace,
+                        session,
+                        &worker_route,
+                        &worker_goal,
+                        access,
+                        reasoning,
+                        &worker_control,
+                        Some(approve),
+                        authorization,
+                        &mut |event| {
+                            tx.send(Update::Event(event, Instant::now()))
+                                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                        },
+                    )?;
+                    // Checkpoint failure is separate from live terminal outcome:
+                    // never obscure completed actions or automatically retry.
+                    if outcome.save_error.is_some() {
+                        tx.send(Update::CheckpointWarning)
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                    }
+                    Ok(outcome.turn)
+                })();
                 let _ = tx.send(Update::Finished(result));
             });
         let Ok(worker) = worker else {
@@ -1094,6 +1121,7 @@ impl Chat {
             cancellation,
             worker,
             pending_finish: None,
+            checkpoint_warning: false,
             prompt,
             prompt_time: time,
             submitted: Some(goal),
@@ -1291,6 +1319,9 @@ impl Chat {
                         let _ = response.try_send(false);
                     }
                 }
+                Ok(Update::CheckpointWarning) => {
+                    running.checkpoint_warning = true;
+                }
                 Ok(Update::Finished(result)) => {
                     // Keep an already accepted burst on the same native
                     // pacing path instead of jumping immediately to the final
@@ -1375,6 +1406,12 @@ impl Chat {
         let mut label = "Task result unavailable";
         let mut paused = false;
         let mut verified_reply = false;
+        let history_connection_refused = joined
+            && result
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .and_then(io::Error::get_ref)
+                .is_some_and(|error| error.is::<rejentt::cli::ChatConnectionRefused>());
         let connection_changed = joined
             && result.as_ref().is_some_and(|result| {
                 result
@@ -1464,7 +1501,9 @@ impl Chat {
                     // The queue owns recovery for this text; do not leave a
                     // duplicate in history or overwrite the current draft.
                     running.prompt.detach();
-                    label = if connection_changed {
+                    label = if history_connection_refused {
+                        "History connection mismatch · select original connection or restart"
+                    } else if connection_changed {
                         "Connection changed · reselect in /model"
                     } else {
                         "Queued request not started · check model connection"
@@ -1472,7 +1511,9 @@ impl Chat {
                 } else if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
-                    label = if connection_changed {
+                    label = if history_connection_refused {
+                        "History connection mismatch · select original connection or restart · draft restored"
+                    } else if connection_changed {
                         "Connection changed · reselect in /model · draft restored"
                     } else {
                         "Task not started · check model connection · draft restored"
@@ -1483,7 +1524,9 @@ impl Chat {
                     if let Some(previous) = self.last_unstarted_prompt.replace(running.prompt) {
                         previous.detach();
                     }
-                    label = if connection_changed {
+                    label = if history_connection_refused {
+                        "History connection mismatch · select original connection or restart · submitted text in history"
+                    } else if connection_changed {
                         "Connection changed · reselect in /model · submitted text in history"
                     } else {
                         "Task not started · check model connection · submitted text in history"
@@ -1492,6 +1535,12 @@ impl Chat {
             }
         }
         let mut summary = label.to_owned();
+        if running.checkpoint_warning {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            summary.push_str("Chat checkpoint could not be saved");
+        }
         if delivery_incomplete {
             if !summary.is_empty() {
                 summary.push_str(" · ");
@@ -1630,6 +1679,7 @@ mod tests {
             shell.clone(),
             Host {
                 workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
+                retained: Arc::default(),
                 route: None,
                 follow_ups: SessionFollowUpQueue::default(),
             },
@@ -1667,6 +1717,7 @@ mod tests {
             assistant_blocked: false,
             assistant_decision: None,
             pending_finish: None,
+            checkpoint_warning: false,
         });
         cancellation
     }
@@ -2599,6 +2650,7 @@ mod tests {
         };
         let host = Host {
             workspace: LocalReadWorkspace::capture(&path).unwrap(),
+            retained: Arc::default(),
             route: Some(route.clone()),
             follow_ups: SessionFollowUpQueue::default(),
         };
@@ -2617,6 +2669,7 @@ mod tests {
             submitted: None,
             projection: Projection::default(),
             pending_finish: None,
+            checkpoint_warning: false,
             assistant: None,
             assistant_visible: false,
             assistant_blocked: false,

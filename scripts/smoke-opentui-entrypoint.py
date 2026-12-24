@@ -258,8 +258,12 @@ def smoke_model_composer(binary, workspace, env):
     complete = ("complete_task", {"result": "Native model fixture succeeded"})
     read = ("read_file", {"path": document.name})
     write = ("create_file", {"path": denied_name, "contents": "must not be written"})
+    # Retained checkpoints use a separate private user-state location; workspace
+    # mutation assertions remain exact.
+    state_root = tempfile.TemporaryDirectory(prefix="rejentt-retained-state-")
+    env = dict(env, HOME=state_root.name, XDG_CONFIG_HOME=state_root.name)
     for case, replies in (
-        ("read", [read, complete]),
+        ("read", [read, complete, ("complete_task", {"result": "Native retained followup succeeded"})]),
         ("denied", [write, read, complete]),
         ("cancelled", [read, read, complete]),
     ):
@@ -299,15 +303,37 @@ def smoke_model_composer(binary, workspace, env):
                     assert set(workspace.iterdir()) == original_files
                     assert not select.select([provider.socket], [], [], 0.15)[0]
                     draft_and_submit("fixture followup", "fixture fresh")
+                    # Current multiline input is now inside a JSON projection of
+                    # retained exchanges. Require the decoded literal JSON, not
+                    # an unescaped newline in the provider message.
+                    provider.literal_goal = "fixture followup\\nfixture fresh"
                     provider.step(2)
                 provider.step(2 if case == "read" else 3)
                 read_until(fd, data, complete[1]["result"].encode())
+                if case == "read":
+                    draft_and_submit("fixture retained", "fixture second")
+                    provider.literal_goal = "fixture retained\\nfixture second"
+                    provider.expected_messages = [[], [], [
+                        "fixture alpha", "fixture beta",
+                        complete[1]["result"], "fixture retained", "fixture second",
+                    ]]
+                    provider.step(3)
+                    read_until(fd, data, b"Native retained followup succeeded")
+                    checkpoints = list(Path(state_root.name).glob("**/sessions/*.json"))
+                    assert len(checkpoints) == 1, "retained turns must share one stored chat"
+                    # Checkpoint codec shape may change; require canonical
+                    # exchanges in the same private checkpoint, not UI text.
+                    checkpoint = checkpoints[0].read_text(encoding="utf-8")
+                    for value in ("fixture alpha", "fixture beta", complete[1]["result"],
+                                  "fixture retained", "fixture second", "Native retained followup succeeded"):
+                        assert value in checkpoint, "missing retained canonical exchange"
                 assert config.read_text(encoding="utf-8") == settings
                 assert document.read_bytes() == b"disposable read fixture"
                 assert set(workspace.iterdir()) == original_files
                 os.write(fd, b"\x03")
                 read_until(fd, data, b"\x1b[?1049l")
-    print("PASS: native OpenTUI multiline model submission, workspace write denial, cancellation and fresh submission")
+    state_root.cleanup()
+    print("PASS: native OpenTUI multiline model submission, retained Core conversation, workspace write denial, cancellation and fresh submission")
 
 
 def main():
