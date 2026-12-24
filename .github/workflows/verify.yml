@@ -10,6 +10,10 @@ on:
         description: 'Run all three platforms (required for release qualification)'
         type: boolean
         default: false
+      measure_performance:
+        description: 'Opt-in Unix release-profile native wrapper timing (requires full platforms)'
+        type: boolean
+        default: false
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
 concurrency:
@@ -33,6 +37,7 @@ jobs:
           # reviewed change once native macOS capacity is reliable again.
           MACOS_CI_PAUSED: 'true'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
+          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -42,6 +47,10 @@ jobs:
             true|false) ;;
             *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
           esac
+          if [[ "$MEASURE_PERFORMANCE" == true && "$FULL_PLATFORMS" != true ]]; then
+            echo "::error::release-profile performance measurement requires full_platforms."
+            exit 1
+          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FULL_PLATFORMS" == true ]]; then
             echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
             echo 'scope=full' >> "$GITHUB_OUTPUT"
@@ -63,7 +72,7 @@ jobs:
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && matrix.os != 'windows-latest' && 120 || 45 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && matrix.os != 'windows-latest' && (inputs.measure_performance && 240 || 120) || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -484,11 +493,12 @@ jobs:
           --ignored --exact --show-output
       - name: Build the pinned Codex reference for the Unix comparison
         if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: 70
+        timeout-minutes: ${{ inputs.measure_performance && 150 || 70 }}
         shell: bash
         env:
           CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
         run: |
           set -euo pipefail
           reference="$RUNNER_TEMP/codex-native-reference"
@@ -499,25 +509,33 @@ jobs:
           cd "$reference/codex-rs"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
           export CARGO_PROFILE_DEV_DEBUG=0
+          profile=debug
+          build_profile=()
+          if [[ "$MEASURE_PERFORMANCE" == true ]]; then
+            profile=release
+            build_profile+=(--release)
+          fi
           if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo build --locked -p codex-bwrap --bin bwrap
-            install -D -m 0755 "$CARGO_TARGET_DIR/debug/bwrap" "$CARGO_TARGET_DIR/debug/codex-resources/bwrap"
-            "$CARGO_TARGET_DIR/debug/codex-resources/bwrap" --version
+            cargo build --locked "${build_profile[@]}" -p codex-bwrap --bin bwrap
+            install -D -m 0755 "$CARGO_TARGET_DIR/$profile/bwrap" "$CARGO_TARGET_DIR/$profile/codex-resources/bwrap"
+            "$CARGO_TARGET_DIR/$profile/codex-resources/bwrap" --version
             # The pinned launcher reads this digest at compilation, not at runtime.
-            CODEX_BWRAP_SHA256=$(sha256sum "$CARGO_TARGET_DIR/debug/codex-resources/bwrap" | cut -d' ' -f1)
+            CODEX_BWRAP_SHA256=$(sha256sum "$CARGO_TARGET_DIR/$profile/codex-resources/bwrap" | cut -d' ' -f1)
             [[ "$CODEX_BWRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
             export CODEX_BWRAP_SHA256
             printf 'Pinned Codex bundled helper SHA-256: %s\n' "$CODEX_BWRAP_SHA256" >> "$GITHUB_STEP_SUMMARY"
           fi
-          cargo build --locked -p codex-cli --bin codex
-          test -x "$CARGO_TARGET_DIR/debug/codex"
-          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/debug/codex" >> "$GITHUB_ENV"
+          cargo build --locked "${build_profile[@]}" -p codex-cli --bin codex
+          test -x "$CARGO_TARGET_DIR/$profile/codex"
+          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/$profile/codex" >> "$GITHUB_ENV"
           printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
         env:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
+          REJENTT_MEASURE_PACKAGE: '1'
+          REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh target/release
       - name: Compare native distribution Bubblewrap with pinned Codex
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
@@ -567,7 +585,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP on Windows
         if: runner.os == 'Windows'
-        timeout-minutes: 1
+        timeout-minutes: 2
+        env:
+          REJENTT_MEASURE_PACKAGE: '1'
         run: >-
           python scripts/smoke-portable-bundle.py target/release/rejentt.exe
           target/release/rejentt-tui.exe
@@ -576,17 +596,20 @@ jobs:
           --check-workspace-unavailable
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
+        env:
+          REJENTT_MEASURE_PACKAGE: '1'
         run: >-
           python3 scripts/smoke-portable-bundle.py target/release/rejentt
           target/release/rejentt-tui --native-pty
       - name: Compare native macOS Seatbelt effects with pinned Codex
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: 15
+        timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
         env:
           REJENTT_REQUIRE_CODEX_REFERENCE: '1'
         run: >-
           python3 -B scripts/smoke-installed-native-sandbox.py
           target/release/rejentt
+          --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked
