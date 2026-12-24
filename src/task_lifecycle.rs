@@ -1,5 +1,7 @@
 //! Compatibility facade for the relocated Core lifecycle implementation.
 
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use crate::core::lifecycle::CoreApprovalProbe;
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use crate::core::lifecycle::QualifiedExecAuthority;
 pub(crate) use crate::core::task::CorrelatedTurnActivity;

@@ -1,7 +1,7 @@
 //! Explicit Linux qualification-only linked frontend boundary. No production
 //! capability negotiation, native route, arbitrary destination, process grant,
 //! provider action or public pending-approval constructor is exposed here.
-use crate::core::lifecycle::CoreApprovalProbe;
+use crate::task_lifecycle::CoreApprovalProbe;
 use std::io;
 use uuid::Uuid;
 
