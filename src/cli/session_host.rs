@@ -28,6 +28,23 @@ impl LocalReadWorkspace {
                 "local frontend tasks require a supported workspace backend",
             ));
         }
+        Self::capture_session(path)
+    }
+
+    /// Capture a chat workspace identity before terminal takeover. A Windows
+    /// session may run native commands, but this does not enable unsupported
+    /// descriptor-relative file tools or bypass their per-action checks.
+    pub fn capture_session(path: &Path) -> io::Result<Self> {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native chat requires a supported host",
+            ));
+        }
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1795,10 +1812,34 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(all(
-        feature = "tui",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn native_chat_capture_preserves_descriptor_relative_read_boundary() {
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-native-chat-capture-");
+        let native = LocalReadWorkspace::capture_session(dir.path()).unwrap();
+        let reference = capture_workspace_root_at(dir.path()).unwrap();
+        assert_eq!(native.0.identity().unwrap(), reference.identity().unwrap());
+        assert!(LocalReadWorkspace::capture_session(Path::new("relative-workspace")).is_err());
+        #[cfg(windows)]
+        assert_eq!(
+            LocalReadWorkspace::capture(dir.path())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            LocalReadWorkspace::capture(dir.path())
+                .unwrap()
+                .0
+                .identity()
+                .unwrap(),
+            native.0.identity().unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
     fn native_retained_chat_rejects_other_capture_and_unconfirmed_full_access() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-native-retained-");
@@ -1867,10 +1908,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(
-        feature = "tui",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
     fn native_retained_chat_refuses_new_connection_before_admission() {
         use crate::brain::ModelProvider;
         use crate::frontend::session_model::SessionModelRoute;
