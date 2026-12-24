@@ -885,36 +885,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $testJson = @(cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-network-proxy --features windows-host-fixture --test windows_stable_ingress --no-run --message-format=json)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          function ExactExecutable($lines, $name, $kind, $isTest) {
-            $matches = @($lines | ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object {
-              $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq $name -and
-              $_.target.kind -contains $kind -and $_.profile.test -eq $isTest -and $_.executable
-            } | ForEach-Object { $_.executable } | Sort-Object -Unique)
-            if ($matches.Count -ne 1) { throw "Expected exactly one Cargo executable for $name." }
-            $item = Get-Item -LiteralPath $matches[0] -ErrorAction Stop
-            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-              throw "Refusing non-regular Cargo executable: $name"
-            }
-            return $item.FullName
-          }
-          $stage = Join-Path $env:RUNNER_TEMP ('rejentt-managed-proxy-binaries-' + [Guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
-          $probe = Join-Path $stage 'windows_stable_ingress.exe'
-          $sources = @(
-            @{ Path = (ExactExecutable $helperJson 'rejentt-windows-sandbox-setup' 'bin' $false); Destination = (Join-Path $stage 'rejentt-windows-sandbox-setup.exe') },
-            @{ Path = (ExactExecutable $helperJson 'rejentt-command-runner' 'bin' $false); Destination = (Join-Path $stage 'rejentt-command-runner.exe') },
-            @{ Path = (ExactExecutable $testJson 'windows_stable_ingress' 'test' $true); Destination = $probe }
-          )
-          foreach ($entry in $sources) {
-            Copy-Item -LiteralPath $entry.Path -Destination $entry.Destination -ErrorAction Stop
-            $digest = (Get-FileHash -LiteralPath $entry.Path -Algorithm SHA256).Hash
-            if ($digest -cne (Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash) {
-              throw "Managed proxy qualification binary hash mismatch: $($entry.Destination)"
-            }
-            Write-Host "Staged $($entry.Destination): SHA256 $digest"
-          }
-          "REJENTT_MANAGED_PROXY_TEST_BINARY=$probe" >> $env:GITHUB_ENV
-          "REJENTT_MANAGED_PROXY_TEST_SHA256=$((Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash)" >> $env:GITHUB_ENV
+          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
+          $manifest = Stage-NativeCargoFixture $helperJson $testJson 'rejentt-windows-sandbox-setup' 'rejentt-command-runner' 'windows_stable_ingress'
+          "REJENTT_MANAGED_PROXY_TEST_MANIFEST=$($manifest.Path)" >> $env:GITHUB_ENV
+          "REJENTT_MANAGED_PROXY_TEST_MANIFEST_SHA256=$($manifest.Sha256)" >> $env:GITHUB_ENV
       - name: Capture fresh Windows host state for the managed proxy fixture
         id: managed-proxy-capture
         if: always() && steps.managed-proxy-build.outcome == 'success'
@@ -936,11 +910,9 @@ jobs:
           REJENTT_WINDOWS_MANAGED_PROXY_FIXTURE: '1'
         shell: pwsh
         run: |
-          if (!$env:REJENTT_MANAGED_PROXY_TEST_BINARY -or !$env:REJENTT_MANAGED_PROXY_TEST_SHA256 -or
-              (Get-FileHash -LiteralPath $env:REJENTT_MANAGED_PROXY_TEST_BINARY -Algorithm SHA256).Hash -cne $env:REJENTT_MANAGED_PROXY_TEST_SHA256) {
-            throw 'Exact staged managed proxy test binary missing or changed.'
-          }
-          $output = & $env:REJENTT_MANAGED_PROXY_TEST_BINARY offline_managed_proxy::offline_account_client_only_native_capability --ignored --exact --nocapture
+          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
+          $probe = Get-VerifiedNativeCargoFixture $env:REJENTT_MANAGED_PROXY_TEST_MANIFEST $env:REJENTT_MANAGED_PROXY_TEST_MANIFEST_SHA256 'rejentt-windows-sandbox-setup' 'rejentt-command-runner' 'windows_stable_ingress'
+          $output = & $probe offline_managed_proxy::offline_account_client_only_native_capability --ignored --exact --nocapture
           $testExit = $LASTEXITCODE
           $output
           if ($testExit -ne 0) { exit $testExit }
@@ -1033,9 +1005,16 @@ jobs:
           $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
           Set-Location (Join-Path $reference 'codex-rs')
-          cargo build --locked --target x86_64-pc-windows-msvc -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner
+          $helperJson = @(cargo build --locked --target x86_64-pc-windows-msvc -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner --message-format=json)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $output = cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox managed_proxy_reference::reference_file_cleanup_retains_marker_for_refused_paths -- --exact --nocapture
+          $testJson = @(cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
+          $manifest = Stage-NativeCargoFixture $helperJson $testJson 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
+          "CODEX_MANAGED_PROXY_TEST_MANIFEST=$($manifest.Path)" >> $env:GITHUB_ENV
+          "CODEX_MANAGED_PROXY_TEST_MANIFEST_SHA256=$($manifest.Sha256)" >> $env:GITHUB_ENV
+          $probe = Get-VerifiedNativeCargoFixture $manifest.Path $manifest.Sha256 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
+          $output = & $probe managed_proxy_reference::reference_file_cleanup_retains_marker_for_refused_paths --exact --nocapture
           $testExit = $LASTEXITCODE
           $output
           if ($testExit -ne 0) { exit $testExit }
@@ -1071,7 +1050,9 @@ jobs:
           $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
           Set-Location (Join-Path $env:RUNNER_TEMP 'codex-native-reference\codex-rs')
-          $output = cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox managed_proxy_reference::pinned_core_elevated_managed_proxy_capability -- --ignored --exact --nocapture
+          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
+          $probe = Get-VerifiedNativeCargoFixture $env:CODEX_MANAGED_PROXY_TEST_MANIFEST $env:CODEX_MANAGED_PROXY_TEST_MANIFEST_SHA256 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
+          $output = & $probe managed_proxy_reference::pinned_core_elevated_managed_proxy_capability --ignored --exact --nocapture
           $testExit = $LASTEXITCODE
           $output
           if ($testExit -ne 0) { exit $testExit }
@@ -1110,7 +1091,9 @@ jobs:
             $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
             $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
             Set-Location (Join-Path $env:RUNNER_TEMP 'codex-native-reference\codex-rs')
-            $output = cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox managed_proxy_reference::clean_up_owned_reference_fixture -- --ignored --exact --nocapture
+            . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
+            $probe = Get-VerifiedNativeCargoFixture $env:CODEX_MANAGED_PROXY_TEST_MANIFEST $env:CODEX_MANAGED_PROXY_TEST_MANIFEST_SHA256 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
+            $output = & $probe managed_proxy_reference::clean_up_owned_reference_fixture --ignored --exact --nocapture
             $cleanupExit = $LASTEXITCODE
             $output
             if ($cleanupExit -ne 0) { exit $cleanupExit }
