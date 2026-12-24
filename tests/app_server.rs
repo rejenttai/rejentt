@@ -541,31 +541,225 @@ fn background_terminals_use_the_same_native_sandbox_across_turns() {
     verify_native_sandbox(true);
 }
 
+// Both ignored Windows native fixtures may provision host state. They
+// must run only under the exact captured disposable Windows CI authority,
+// never a developer's ordinary `cargo test -- --ignored` or temp fallback.
+struct WindowsFixtureCapture {
+    real: bool,
+    actions: bool,
+    hosted: bool,
+    runner_temp: Option<std::path::PathBuf>,
+    test_root: Option<std::path::PathBuf>,
+    state_dir: Option<std::path::PathBuf>,
+}
+
+impl WindowsFixtureCapture {
+    fn required_root(self) -> Result<std::path::PathBuf, &'static str> {
+        if !self.real || !self.actions || !self.hosted {
+            return Err("native Windows App Server requires REJENTT_REAL_SANDBOX=1 on the disposable GitHub-hosted runner");
+        }
+        let temp = self
+            .runner_temp
+            .filter(|path| path.is_absolute())
+            .ok_or("missing absolute RUNNER_TEMP")?;
+        let root = temp.join("rejentt-native-mxc-sandbox");
+        let state = temp.join("rejentt-native-mxc-host-state");
+        if self.test_root.as_deref() != Some(root.as_path())
+            || self.state_dir.as_deref() != Some(state.as_path())
+        {
+            return Err("native Windows App Server fixture root does not match captured host-state authority");
+        }
+        verify_fixture_directory(&temp, true)?;
+        verify_fixture_directory(&state, true)?;
+        verify_fixture_directory(&root, false)?;
+        let canonical_temp =
+            std::fs::canonicalize(&temp).map_err(|_| "runner temp cannot be verified")?;
+        if std::fs::canonicalize(&state)
+            .map_err(|_| "captured host-state directory cannot be verified")?
+            != canonical_temp.join("rejentt-native-mxc-host-state")
+        {
+            return Err("captured host-state directory aliases a different path");
+        }
+        if root.exists()
+            && std::fs::canonicalize(&root)
+                .map_err(|_| "captured fixture root cannot be verified")?
+                != canonical_temp.join("rejentt-native-mxc-sandbox")
+        {
+            return Err("captured fixture root aliases a different path");
+        }
+        for name in [
+            "accounts-before.json",
+            "temp-acl-before.json",
+            "firewall-profiles-before.json",
+            "firewall-rules-before.json",
+            "wfp-policy-before.sha256",
+            "wfp-policy-before.count",
+            "wfp-policy-before.categories.json",
+            "wfp-policy-before.identities.json",
+        ] {
+            let path = state.join(name);
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|_| "native Windows host-state capture baseline is incomplete")?;
+            if !metadata.is_file() || fixture_path_is_link(&metadata) || metadata.len() == 0 {
+                return Err("native Windows host-state capture baseline is invalid");
+            }
+        }
+        Ok(root)
+    }
+}
+
+fn fixture_path_is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn verify_fixture_directory(path: &std::path::Path, must_exist: bool) -> Result<(), &'static str> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !fixture_path_is_link(&metadata) => Ok(()),
+        Err(cause) if !must_exist && cause.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("native Windows fixture directory is missing or aliases a different path"),
+    }
+}
+
+#[test]
+fn windows_native_app_server_fixture_gate_refuses_uncaptured_host_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("rejentt-native-mxc-sandbox");
+    let state = temp.path().join("rejentt-native-mxc-host-state");
+    let capture = |real, actions, hosted, test_root| WindowsFixtureCapture {
+        real,
+        actions,
+        hosted,
+        runner_temp: Some(temp.path().to_path_buf()),
+        test_root,
+        state_dir: Some(state.clone()),
+    };
+    assert!(capture(false, true, true, Some(root.clone()))
+        .required_root()
+        .is_err());
+    assert!(capture(true, false, true, Some(root.clone()))
+        .required_root()
+        .is_err());
+    assert!(capture(true, true, false, Some(root.clone()))
+        .required_root()
+        .is_err());
+    assert!(capture(true, true, true, None).required_root().is_err());
+    assert!(capture(true, true, true, Some(temp.path().join("other")))
+        .required_root()
+        .is_err());
+    assert!(capture(true, true, true, Some(root.clone()))
+        .required_root()
+        .is_err());
+    std::fs::create_dir(&state).unwrap();
+    assert!(capture(true, true, true, Some(root.clone()))
+        .required_root()
+        .is_err());
+    assert!(
+        !root.exists(),
+        "pure refusal must not create or provision fixture state"
+    );
+    // This is only a pure filesystem gate regression, not a native capture
+    // or an authorization to launch/provision. The real CI capture tool
+    // independently verifies actual account/ACL/firewall/WFP snapshots.
+    for name in [
+        "accounts-before.json",
+        "temp-acl-before.json",
+        "firewall-profiles-before.json",
+        "firewall-rules-before.json",
+        "wfp-policy-before.sha256",
+        "wfp-policy-before.count",
+        "wfp-policy-before.categories.json",
+        "wfp-policy-before.identities.json",
+    ] {
+        std::fs::write(state.join(name), "path-only gate fixture").unwrap();
+    }
+    assert_eq!(
+        capture(true, true, true, Some(root.clone()))
+            .required_root()
+            .unwrap(),
+        root
+    );
+    assert!(!root.exists());
+}
+
 fn verify_native_sandbox(background: bool) {
     static FIXTURE_PORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _port = FIXTURE_PORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(windows)]
+    let root = WindowsFixtureCapture {
+        real: std::env::var("REJENTT_REAL_SANDBOX").as_deref() == Ok("1"),
+        actions: std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true"),
+        hosted: std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"),
+        runner_temp: std::env::var_os("RUNNER_TEMP").map(std::path::PathBuf::from),
+        test_root: std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
+            .map(std::path::PathBuf::from),
+        state_dir: std::env::var_os("REJENTT_WINDOWS_SANDBOX_STATE_DIR")
+            .map(std::path::PathBuf::from),
+    }
+    .required_root()
+    .expect("refusing native Windows App Server launch without exact captured cleanup authority");
+    #[cfg(not(windows))]
     let temporary_root = tempfile::tempdir().unwrap();
-    let root = std::env::var_os("REJENTT_WINDOWS_SANDBOX_TEST_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| temporary_root.path().to_path_buf());
-    let root = if background {
-        root.join("background-app-server")
+    #[cfg(not(windows))]
+    let root = temporary_root.path().to_path_buf();
+    let workspace = root.join(if background {
+        "app-server-background-workspace"
     } else {
-        root
-    };
-    let workspace = root.join("app-server-workspace");
+        "app-server-workspace"
+    });
+    // Existing verified cleanup removes the root/config/rejentt native state
+    // used by all captured fixtures. Do not provision a second config root.
     let config_home = root.join("config");
-    let home = root.join("home");
+    let home = root.join(if background {
+        "app-server-background-home"
+    } else {
+        "home"
+    });
+    #[cfg(windows)]
+    {
+        assert!(
+            !workspace.exists() && !home.exists(),
+            "refusing to reuse native Windows App Server fixture workspace/home"
+        );
+        verify_fixture_directory(&config_home, false).unwrap();
+        verify_fixture_directory(&config_home.join("rejentt"), false).unwrap();
+    }
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(config_home.join("rejentt")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        config_home.join("rejentt/config.toml"),
-        "provider = \"ollama\"\nmodel = \"qwen3\"\n",
-    )
-    .unwrap();
+    let config_path = config_home.join("rejentt/config.toml");
+    let model_config = b"provider = \"ollama\"\nmodel = \"qwen3\"\n";
+    match std::fs::symlink_metadata(&config_path) {
+        Ok(metadata) => {
+            assert!(metadata.is_file() && !fixture_path_is_link(&metadata));
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                model_config,
+                "refusing to overwrite non-fixture settings"
+            );
+        }
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&config_path)
+                .unwrap()
+                .write_all(model_config)
+                .unwrap();
+        }
+        Err(cause) => panic!("cannot verify fixture config: {cause}"),
+    }
     let provider = TcpListener::bind(("127.0.0.1", 11434))
         .expect("the local model fixture needs the configured Ollama port");
     provider.set_nonblocking(true).unwrap();
