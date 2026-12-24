@@ -775,6 +775,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_http_connect_tunnel_revokes_both_peers_with_owner_live() -> Result<()> {
+        let origin = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = origin.local_addr()?.port();
+        let (proxy, owner) = managed_proxy().await?;
+        let parent = owner.proxy().context("running owner")?;
+        let plan = proxy
+            .prepare_explicit_host_bridge(&owner, HashMap::new())
+            .await?;
+        let (http, _) = plan.qualification_http_socks_endpoints()?;
+        let (mut client, mut peer) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = TcpStream::connect(http).await?;
+            let mut frame = Vec::new();
+            crate::write_attribution_frame(&mut frame, "host-only-test-token")?;
+            client.write_all(&frame).await?;
+            client
+                .write_all(
+                    format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await?;
+            let mut response = Vec::new();
+            loop {
+                anyhow::ensure!(response.len() < 8192, "CONNECT response header too large");
+                response.push(client.read_u8().await?);
+                if response.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            anyhow::ensure!(
+                response.split(|b| *b == b' ').nth(1) == Some(b"200"),
+                "CONNECT did not succeed"
+            );
+            let (mut peer, _) = origin.accept().await?;
+            let mut data = [0; 4];
+            client.write_all(b"ping").await?;
+            peer.read_exact(&mut data).await?;
+            assert_eq!(&data, b"ping");
+            peer.write_all(b"pong").await?;
+            client.read_exact(&mut data).await?;
+            assert_eq!(&data, b"pong");
+            Ok::<_, anyhow::Error>((client, peer))
+        })
+        .await??;
+        // Rama's CONNECT upgrade is deliberately detached from the parent HTTP
+        // future. Both sockets must close by scope revocation alone, not by
+        // stopping the listener owner or the Tokio runtime.
+        drop(plan);
+        drop(proxy);
+        assert!(
+            parent
+                .state
+                .for_execution_token("host-only-test-token")
+                .is_none()
+        );
+        let mut end = [0; 1];
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(4), client.read(&mut end)).await?,
+            Ok(0) | Err(_)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(4), peer.read(&mut end)).await?,
+            Ok(0) | Err(_)
+        ));
+        assert!(
+            TcpStream::connect(http).await.is_ok(),
+            "owner did not remain live through scope revocation"
+        );
+        owner.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn host_bridge_rejects_unowned_alias_and_incomplete_listener_set() -> Result<()> {
         let (proxy, handle) = managed_proxy().await?;
         assert!(

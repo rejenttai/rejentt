@@ -360,6 +360,12 @@ where
         upstream,
     });
 
+    // Preserve scope cancellation explicitly across TLS termination and
+    // inner HTTP requests; a nested upgrade has its own detached relay.
+    let execution_lifetime = stream
+        .extensions()
+        .get::<crate::attribution::ExecutionLifetime>()
+        .cloned();
     let executor = stream
         .extensions()
         .get::<Executor>()
@@ -371,8 +377,11 @@ where
             .then(RemoveResponseHeaderLayer::hop_by_hop)
             .into_layer(service_fn({
                 let request_ctx = request_ctx.clone();
-                move |req| {
+                move |mut req: Request| {
                     let request_ctx = request_ctx.clone();
+                    if let Some(lifetime) = &execution_lifetime {
+                        req.extensions_mut().insert(lifetime.clone());
+                    }
                     async move { handle_mitm_request(req, request_ctx).await }
                 }
             })),

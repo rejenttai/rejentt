@@ -546,3 +546,104 @@ async fn limited_plaintext_tunnels_allow_reads_but_reject_writes_and_opaque_traf
         );
     }
 }
+
+#[tokio::test]
+async fn strict_nested_http_upgrade_stops_when_execution_expires() -> anyhow::Result<()> {
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target_addr = target.local_addr()?;
+    let mut config = NetworkProxyConfig {
+        enabled: true,
+        mode: NetworkMode::Full,
+        mitm: true,
+        credential_broker: true,
+        allow_local_binding: Some(false),
+        allow_upstream_proxy: false,
+        enable_socks5_udp: false,
+        credential_providers: BTreeMap::from([(
+            "local".to_string(),
+            CredentialProviderConfig {
+                env: vec!["LOCAL_TOKEN".to_string()],
+                patterns: vec!["^local_[a-z]{32}$".to_string()],
+                url_prefixes: vec![format!("http://{target_addr}/v1")],
+                ..CredentialProviderConfig::default()
+            },
+        )]),
+        ..NetworkProxyConfig::default()
+    };
+    config.set_allowed_domains(vec!["127.0.0.1".to_string()]);
+    let config_state = ConfigState::new(
+        config,
+        NetworkProxyConstraints::default(),
+        crate::Platform::native(),
+    )?;
+    let state = Arc::new(NetworkProxyState::with_reloader(
+        config_state.clone(),
+        Arc::new(StaticReloader(config_state)),
+    ));
+    const ENV: &str = "nested-upgrade-environment";
+    const ATTR: &str = "nested-upgrade-test-attribution";
+    state.register_execution(ATTR, ENV, "nested-upgrade-execution")?;
+    let mut env = HashMap::from([("LOCAL_TOKEN".to_string(), TOKEN.to_string())]);
+    state.virtualize_snapshot_credentials(&mut env, Some(ENV));
+    let dummy = env.remove("LOCAL_TOKEN").unwrap();
+    assert_ne!(dummy, TOKEN);
+
+    let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let (scope, lifetime) = tokio::sync::watch::channel(());
+    let mut listeners = ProxyListeners::new();
+    let listener_state = Arc::clone(&state);
+    listeners.spawn(move |guard| async move {
+        crate::http_proxy::run_http_proxy_with_listener_and_attribution(
+            listener_state,
+            rama_tcp::server::TcpListener::try_from(listener)?,
+            None,
+            Some(ENV.into()),
+            guard,
+            crate::attribution::AttributionRequirement::Execution {
+                token: Arc::from(ATTR),
+                lifetime,
+            },
+        )
+        .await
+    });
+    let (mut client, mut upstream) = timeout(Duration::from_secs(5), async {
+        let mut client = TcpStream::connect(addr).await?;
+        let mut frame = Vec::new();
+        crate::write_attribution_frame(&mut frame, ATTR)?;
+        client.write_all(&frame).await?;
+        client.write_all(format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n\r\n").as_bytes()).await?;
+        assert!(read_headers(&mut client).await.starts_with("HTTP/1.1 200"));
+        client.write_all(format!("GET /v1 HTTP/1.1\r\nHost: {target_addr}\r\nAuthorization: Bearer {dummy}\r\nConnection: upgrade\r\nUpgrade: test-echo\r\n\r\n").as_bytes()).await?;
+        let (mut upstream, _) = target.accept().await?;
+        let request = read_headers(&mut upstream).await;
+        assert!(request.lines().any(|line| line.eq_ignore_ascii_case(&format!("Authorization: Bearer {TOKEN}"))));
+        upstream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: test-echo\r\n\r\n").await?;
+        assert!(read_headers(&mut client).await.starts_with("HTTP/1.1 101"));
+        client.write_all(b"PING").await?;
+        let mut data = [0; 4];
+        upstream.read_exact(&mut data).await?;
+        assert_eq!(&data, b"PING");
+        upstream.write_all(b"PONG").await?;
+        client.read_exact(&mut data).await?;
+        assert_eq!(&data, b"PONG");
+        Ok::<_, anyhow::Error>((client, upstream))
+    }).await??;
+    state.unregister_execution(ATTR);
+    drop(scope);
+    let mut end = [0; 1];
+    assert!(matches!(
+        timeout(Duration::from_secs(4), client.read(&mut end)).await?,
+        Ok(0) | Err(_)
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(4), upstream.read(&mut end)).await?,
+        Ok(0) | Err(_)
+    ));
+    assert!(
+        TcpStream::connect(addr).await.is_ok(),
+        "listener owner stopped before scope check"
+    );
+    listeners.shutdown().await;
+    Ok(())
+}

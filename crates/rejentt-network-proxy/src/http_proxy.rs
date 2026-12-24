@@ -1,5 +1,5 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
-use crate::attribution::{AttributionRequirement, BindConnectionAttribution};
+use crate::attribution::{AttributionRequirement, BindConnectionAttribution, ExecutionLifetime};
 use crate::config::NetworkMode;
 use crate::connect_policy::ResolvedTargetsDenied;
 use crate::connect_policy::TargetCheckedTcpConnector;
@@ -196,6 +196,7 @@ pub(crate) fn http_proxy_service_with_attribution(
     attribution: AttributionRequirement,
 ) -> BoxService<TcpStream, (), rama_core::error::BoxError> {
     ensure_rustls_crypto_provider();
+    let strict_lifetime = matches!(&attribution, AttributionRequirement::Execution { .. });
 
     // This proxy listener only needs HTTP/1 proxy semantics. Using Rama's auto builder
     // forces every accepted socket through the HTTP version sniffing pre-read path before proxy
@@ -208,10 +209,18 @@ pub(crate) fn http_proxy_service_with_attribution(
                 service_fn({
                     let policy_decider = policy_decider.clone();
                     let environment_id = environment_id.clone();
-                    move |req| {
+                    move |req: Request| {
                         let policy_decider = policy_decider.clone();
                         let environment_id = environment_id.clone();
                         async move {
+                            if strict_lifetime
+                                && req.extensions().get::<ExecutionLifetime>().is_none()
+                            {
+                                return Err(text_response(
+                                    StatusCode::FORBIDDEN,
+                                    "missing managed execution lifetime",
+                                ));
+                            }
                             // Rama UpgradeLayer requires its wire Response as the
                             // error type. Keep the large response boxed internally.
                             http_connect_accept(policy_decider, environment_id, req)
@@ -220,7 +229,9 @@ pub(crate) fn http_proxy_service_with_attribution(
                         }
                     }
                 }),
-                CancelOnShutdown::new(service_fn(http_connect_proxy)),
+                CancelOnShutdown::new(service_fn(move |upgraded| {
+                    http_connect_proxy(upgraded, strict_lifetime)
+                })),
             ),
             RemoveResponseHeaderLayer::hop_by_hop(),
         )
@@ -479,7 +490,21 @@ pub(crate) async fn enforce_https_decision(
     Err(Box::new(blocked_text_with_details(&reason, &details)))
 }
 
-async fn http_connect_proxy(upgraded: Upgraded) -> Result<(), Infallible> {
+async fn http_connect_proxy(upgraded: Upgraded, strict_lifetime: bool) -> Result<(), Infallible> {
+    // Rama detaches the upgrade task after the original request completes.
+    // Reuse the exact host-owned execution lifetime carried through the
+    // accepted request, rather than only observing global owner shutdown.
+    let lifetime = upgraded.extensions().get::<ExecutionLifetime>().cloned();
+    if strict_lifetime && lifetime.is_none() {
+        // Do not silently fall back if a future HTTP backend drops extensions.
+        return Ok(());
+    }
+    ExecutionLifetime::while_live(lifetime, http_connect_proxy_inner(upgraded))
+        .await
+        .unwrap_or(Ok(()))
+}
+
+async fn http_connect_proxy_inner(upgraded: Upgraded) -> Result<(), Infallible> {
     let mode = upgraded
         .extensions()
         .get::<NetworkMode>()

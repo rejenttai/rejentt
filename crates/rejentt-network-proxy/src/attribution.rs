@@ -39,6 +39,30 @@ impl AttributionRequirement {
     }
 }
 
+/// Host execution lifetime carried as an internal stream/request extension.
+/// Upgrade handlers may outlive the original HTTP service future; they must
+/// independently observe this receiver before and during forwarding.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutionLifetime(tokio::sync::watch::Receiver<()>);
+
+impl ExecutionLifetime {
+    pub(crate) async fn while_live<F: std::future::Future>(
+        lifetime: Option<Self>,
+        future: F,
+    ) -> Option<F::Output> {
+        match lifetime {
+            Some(Self(mut lifetime)) => {
+                tokio::select! {
+                    biased;
+                    _ = lifetime.changed() => None,
+                    response = future => Some(response),
+                }
+            }
+            None => Some(future.await),
+        }
+    }
+}
+
 pub(crate) struct BindConnectionAttribution<S> {
     inner: S,
     state: Arc<NetworkProxyState>,
@@ -71,7 +95,7 @@ where
     type Error = BoxError;
 
     async fn serve(&self, mut stream: TcpStream) -> Result<Self::Output, Self::Error> {
-        let (token, mut lifetime) = match &self.requirement {
+        let (token, lifetime) = match &self.requirement {
             AttributionRequirement::RejectUnscoped => {
                 return Err(attribution_denied());
             }
@@ -123,15 +147,14 @@ where
             .into());
         }
         stream.extensions_mut().insert(Arc::new(state));
-        if let Some(lifetime) = lifetime.as_mut() {
-            tokio::select! {
-                biased;
-                _ = lifetime.changed() => Err(attribution_denied()),
-                response = self.inner.serve(stream) => response.map_err(Into::into),
-            }
-        } else {
-            self.inner.serve(stream).await.map_err(Into::into)
+        let lifetime = lifetime.map(ExecutionLifetime);
+        if let Some(lifetime) = &lifetime {
+            stream.extensions_mut().insert(lifetime.clone());
         }
+        ExecutionLifetime::while_live(lifetime, self.inner.serve(stream))
+            .await
+            .ok_or_else(attribution_denied)?
+            .map_err(Into::into)
     }
 }
 

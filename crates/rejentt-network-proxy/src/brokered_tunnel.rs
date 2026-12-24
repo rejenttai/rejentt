@@ -130,6 +130,18 @@ pub(crate) async fn forward_http_request(
         })
     });
     let downstream_upgrade = req.extensions().get::<OnUpgrade>().cloned();
+    let execution_lifetime = req
+        .extensions()
+        .get::<crate::attribution::ExecutionLifetime>()
+        .cloned();
+    // Nested strict upgrades must not outlive either the execution or its
+    // listener owner. Existing optional transport keeps the original behavior.
+    let strict_owner_guard = execution_lifetime.as_ref().and_then(|_| {
+        req.extensions()
+            .get::<rama_core::rt::Executor>()
+            .and_then(rama_core::rt::Executor::guard)
+            .cloned()
+    });
     let h2c_settings = if upgrade.as_ref().is_some_and(|value| {
         value.to_str().is_ok_and(|value| {
             value
@@ -186,14 +198,27 @@ pub(crate) async fn forward_http_request(
             .get::<OnUpgrade>()
             .cloned()
             .context("missing upstream HTTP upgrade")?;
+        anyhow::ensure!(
+            execution_lifetime.is_none() || strict_owner_guard.is_some(),
+            "strict managed HTTP upgrade lacks its listener shutdown guard"
+        );
         tokio::spawn(async move {
-            let result = async {
-                let (mut downstream, mut upstream) = tokio::try_join!(downstream, upstream)?;
-                tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await?;
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(err) = result {
+            let relay =
+                crate::attribution::ExecutionLifetime::while_live(execution_lifetime, async {
+                    let (mut downstream, mut upstream) = tokio::try_join!(downstream, upstream)?;
+                    tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await?;
+                    anyhow::Ok(())
+                });
+            let result = if let Some(guard) = strict_owner_guard {
+                tokio::select! {
+                    biased;
+                    _ = guard.cancelled() => None,
+                    result = relay => result,
+                }
+            } else {
+                relay.await
+            };
+            if let Some(Err(err)) = result {
                 tracing::warn!("HTTP tunnel upgrade failed: {err}");
             }
         });
