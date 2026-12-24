@@ -326,6 +326,16 @@ impl TryFrom<&str> for AbsolutePathBuf {
     }
 }
 
+// Keep the pinned source's TryFrom conversion and its validation semantics.
+// The standard parsing trait also supports existing callers on newer Clippy.
+impl std::str::FromStr for AbsolutePathBuf {
+    type Err = std::io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<String> for AbsolutePathBuf {
     type Error = std::io::Error;
 
@@ -423,6 +433,20 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn string_parse_preserves_existing_try_from_normalization() {
+        let path = test_path_buf("/tmp/parent/../child.txt");
+        let text = path.to_str().expect("ASCII fixture path");
+        let parsed = text
+            .parse::<AbsolutePathBuf>()
+            .expect("parse absolute path");
+        assert_eq!(
+            parsed,
+            AbsolutePathBuf::try_from(text).expect("convert absolute path")
+        );
+        assert_eq!(parsed.as_path(), test_path_buf("/tmp/child.txt"));
+    }
 
     #[test]
     fn create_with_absolute_path_ignores_base_path() {
