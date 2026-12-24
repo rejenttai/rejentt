@@ -75,6 +75,8 @@ mod landlock;
 mod macos_exec;
 mod managed_connect;
 mod process_output;
+#[cfg(target_os = "linux")]
+mod proxy_lifecycle;
 #[doc(hidden)]
 pub use macos_exec::{
     build_macos_exec_arguments, build_macos_exec_arguments_with_protected_paths,
@@ -130,14 +132,16 @@ pub fn run_managed_connect_broker(hostname: &str, port: u16) -> io::Result<()> {
     managed_connect::run_broker_from_stdin(hostname, port)
 }
 
-/// Transfer the fixed runner's namespace-local loopback listener to its host-side broker.
+/// Activate the existing fixed runner's namespace-local loopback listener and
+/// transfer ownership to its host-side broker. The runner supplies an owned
+/// inherited control descriptor after namespace and confinement verification.
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
-pub fn hand_managed_connect_listener(
-    handoff_fd: std::os::fd::RawFd,
-    listener: &std::net::TcpListener,
+pub fn activate_managed_connect_listener(
+    handoff: File,
 ) -> io::Result<runner_protocol::BrokerReady> {
-    managed_connect::hand_listener_to_broker(handoff_fd, listener)
+    use std::os::fd::OwnedFd;
+    managed_connect::activate_listener(std::os::unix::net::UnixStream::from(OwnedFd::from(handoff)))
 }
 
 /// A caller's choice about the optional filesystem-write restriction.

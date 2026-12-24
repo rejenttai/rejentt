@@ -279,7 +279,7 @@ pub fn run_broker_from_stdin(hostname: &str, port: u16) -> std::io::Result<()> {
     let mut handoff = unsafe { UnixStream::from_raw_fd(0) };
     handoff.set_read_timeout(Some(BROKER_READY_TIMEOUT))?;
     handoff.set_write_timeout(Some(BROKER_READY_TIMEOUT))?;
-    let listener = receive_listener(&handoff)?;
+    let listener = crate::proxy_lifecycle::receive_listener(&handoff)?;
     let local = listener.local_addr()?;
     if local.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || local.port() == 0 {
         return Err(std::io::Error::new(
@@ -323,41 +323,31 @@ fn close_nonstandard_descriptors() -> std::io::Result<()> {
     }
 }
 
+/// Trusted inner activation: establish the IPv4 loopback listener only after
+/// runner namespace and confinement verification. Both the listener and control
+/// close before success is returned, leaving the receiver as sole listener
+/// owner. Adapted from pinned Codex proxy_routing.rs; keep the existing strict
+/// Rejentt readiness frame rather than replacing it with a one-byte ACK.
 #[cfg(target_os = "linux")]
-pub(crate) fn hand_listener_to_broker(
-    handoff_fd: std::os::fd::RawFd,
+pub(crate) fn activate_listener(
+    handoff: std::os::unix::net::UnixStream,
+) -> std::io::Result<crate::runner_protocol::BrokerReady> {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    hand_listener_to_broker(handoff, &listener)
+}
+
+#[cfg(target_os = "linux")]
+fn hand_listener_to_broker(
+    mut handoff: std::os::unix::net::UnixStream,
     listener: &std::net::TcpListener,
 ) -> std::io::Result<crate::runner_protocol::BrokerReady> {
-    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-    use std::io::{IoSlice, Read};
-    use std::mem::MaybeUninit;
-    use std::os::fd::{AsFd, FromRawFd};
-    use std::os::unix::net::UnixStream;
+    use std::io::Read;
     use std::time::Duration;
 
     const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
-    // SAFETY: the fixed runner owns descriptor `handoff_fd` and transfers it to this stream.
-    let mut handoff = unsafe { UnixStream::from_raw_fd(handoff_fd) };
     handoff.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
     handoff.set_write_timeout(Some(HANDOFF_TIMEOUT))?;
-    let marker = *b"L";
-    let iov = [IoSlice::new(&marker)];
-    let listener_fds = [listener.as_fd()];
-    let mut send_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut send_space);
-    if !control.push(SendAncillaryMessage::ScmRights(&listener_fds)) {
-        return Err(std::io::Error::other(
-            "managed listener descriptor frame overflow",
-        ));
-    }
-    let sent =
-        sendmsg(&handoff, &iov, &mut control, SendFlags::empty()).map_err(std::io::Error::from)?;
-    if sent != marker.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WriteZero,
-            "managed listener handoff was incomplete",
-        ));
-    }
+    crate::proxy_lifecycle::send_listener(&handoff, listener)?;
     let mut frame = [0u8; crate::runner_protocol::BROKER_READY_FRAME_LEN];
     handoff.read_exact(&mut frame)?;
     let ready = crate::runner_protocol::decode_broker_ready(&frame)?;
@@ -375,55 +365,6 @@ pub(crate) fn hand_listener_to_broker(
         ));
     }
     Ok(ready)
-}
-
-#[cfg(target_os = "linux")]
-fn receive_listener(
-    handoff: &std::os::unix::net::UnixStream,
-) -> std::io::Result<std::net::TcpListener> {
-    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
-    use std::io::IoSliceMut;
-    use std::mem::MaybeUninit;
-    use std::os::fd::FromRawFd;
-    use std::os::fd::IntoRawFd;
-
-    let mut marker = [0u8; 1];
-    let mut iov = [IoSliceMut::new(&mut marker)];
-    let mut recv_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = RecvAncillaryBuffer::new(&mut recv_space);
-    let message = recvmsg(handoff, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC)
-        .map_err(std::io::Error::from)?;
-    let mut descriptors = Vec::with_capacity(1);
-    let mut unexpected_ancillary = false;
-    for ancillary in control.drain() {
-        match ancillary {
-            RecvAncillaryMessage::ScmRights(received) => descriptors.extend(received),
-            _ => unexpected_ancillary = true,
-        }
-    }
-    if message.bytes != 1
-        || marker != *b"L"
-        || message.flags.contains(ReturnFlags::CTRUNC)
-        || message.flags.contains(ReturnFlags::TRUNC)
-        || unexpected_ancillary
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "managed listener handoff frame is malformed",
-        ));
-    }
-    if descriptors.len() != 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "managed listener handoff must contain exactly one descriptor",
-        ));
-    }
-    let descriptor = descriptors.pop().expect("one descriptor was checked");
-    // SAFETY: the descriptor came from exactly one SCM_RIGHTS message and is validated as the
-    // only transferred descriptor; TcpListener takes unique ownership and verifies its type via
-    // local_addr before the broker signals readiness.
-    let listener = unsafe { std::net::TcpListener::from_raw_fd(descriptor.into_raw_fd()) };
-    Ok(listener)
 }
 
 #[cfg(target_os = "linux")]
@@ -721,8 +662,8 @@ fn reserve_relay_bytes(
 mod tests {
     use super::{
         absolute_dns_name, hand_listener_to_broker, handle_connect_with, is_public_address,
-        parse_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
-        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError,
+        parse_connect_request, reserve_relay_bytes, resolve_authorized_addresses, ConnectBackend,
+        ManagedConnectPolicy, ManagedConnectPolicyError,
     };
     use crate::runner_protocol::{encode_broker_ready, BrokerReady};
     use std::io::{Read, Write};
@@ -877,14 +818,13 @@ mod tests {
 
     #[test]
     fn broker_handoff_transfers_listener_and_validates_readiness_evidence() {
-        use std::os::fd::IntoRawFd;
         use std::os::unix::net::UnixStream;
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (runner, mut broker) = UnixStream::pair().unwrap();
         let receiver = std::thread::spawn(move || {
-            let listener = receive_listener(&broker).unwrap();
+            let listener = crate::proxy_lifecycle::receive_listener(&broker).unwrap();
             assert_eq!(listener.local_addr().unwrap().port(), port);
             broker
                 .write_all(&encode_broker_ready(BrokerReady {
@@ -897,7 +837,7 @@ mod tests {
             listener
         });
 
-        let ready = hand_listener_to_broker(runner.into_raw_fd(), &listener).unwrap();
+        let ready = hand_listener_to_broker(runner, &listener).unwrap();
         assert_eq!(ready.landlock_abi, 3);
         assert!(ready.filesystem_confined);
         assert!(ready.seccomp_applied);
@@ -909,11 +849,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inner_activation_leaves_only_receiver_listener_and_closes_bootstrap() {
+        let (runner, mut broker) = crate::proxy_lifecycle::private_control_pair().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let listener = crate::proxy_lifecycle::receive_listener(&broker).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            broker
+                .write_all(&encode_broker_ready(BrokerReady {
+                    landlock_abi: 3,
+                    filesystem_confined: true,
+                    seccomp_applied: true,
+                    proxy_port: port,
+                }))
+                .unwrap();
+            broker.shutdown(std::net::Shutdown::Write).unwrap();
+            broker
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            assert_eq!(broker.read(&mut [0]).unwrap(), 0);
+            listener
+        });
+
+        let ready = super::activate_listener(runner).unwrap();
+        let listener = receiver.join().unwrap();
+        // Confirm the actual socket remains usable after the inner owner and
+        // bootstrap are closed (do not use a potentially recycled fd number).
+        assert_eq!(listener.local_addr().unwrap().port(), ready.proxy_port);
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(b"after-handoff").unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        let mut received = [0u8; 13];
+        accepted.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"after-handoff");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn broker_handoff_fails_closed_on_malformed_or_missing_readiness() {
         use std::net::Shutdown;
-        use std::os::fd::IntoRawFd;
         use std::os::unix::net::UnixStream;
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -952,13 +926,13 @@ mod tests {
         ] {
             let (runner, mut broker) = UnixStream::pair().unwrap();
             let receiver = std::thread::spawn(move || {
-                let _listener = receive_listener(&broker).unwrap();
+                let _listener = crate::proxy_lifecycle::receive_listener(&broker).unwrap();
                 if let Some(response) = response {
                     broker.write_all(&response).unwrap();
                 }
                 broker.shutdown(Shutdown::Write).unwrap();
             });
-            assert!(hand_listener_to_broker(runner.into_raw_fd(), &listener).is_err());
+            assert!(hand_listener_to_broker(runner, &listener).is_err());
             receiver.join().unwrap();
         }
     }

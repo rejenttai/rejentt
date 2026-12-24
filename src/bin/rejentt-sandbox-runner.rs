@@ -124,14 +124,11 @@ mod linux {
         let mut status = runner_status_after_landlock_setup(policy_result, bounded_copy);
         if invocation.managed_connect {
             if let RunnerStatus::Applied { abi } = status {
-                let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                    Ok(listener) => listener,
-                    Err(error) => return report_failure(error.raw_os_error().unwrap_or(libc::EIO)),
+                let Some(handoff) = take_fd(NETWORK_HANDOFF_FD) else {
+                    return report_failure(libc::EBADF);
                 };
-                let broker_ready = match rejentt_sandbox::hand_managed_connect_listener(
-                    NETWORK_HANDOFF_FD,
-                    &listener,
-                ) {
+                let broker_ready = match rejentt_sandbox::activate_managed_connect_listener(handoff)
+                {
                     Ok(ready) => ready,
                     Err(error) => return report_failure(error.raw_os_error().unwrap_or(libc::EIO)),
                 };

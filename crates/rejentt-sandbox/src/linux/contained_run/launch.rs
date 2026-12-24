@@ -109,7 +109,7 @@ fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
         ..
     } = &mut active.prepared;
     let (network_handoff, broker_stream) = if requirements.uses_managed_connect() {
-        let (runner_stream, broker_stream) = std::os::unix::net::UnixStream::pair()?;
+        let (runner_stream, broker_stream) = crate::proxy_lifecycle::private_control_pair()?;
         (Some(runner_stream), Some(broker_stream))
     } else {
         (None, None)
