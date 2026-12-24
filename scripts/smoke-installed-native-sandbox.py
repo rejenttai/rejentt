@@ -162,12 +162,40 @@ def verify_reference(codex, workspace, root, writable):
         # A nonzero launcher result alone does not establish a native denial.
         passed = (
             result.returncode == 1 and not effect.exists()
-            and any(line.startswith(("touch:", "/usr/bin/touch:")) and OUTPUT_NAME in line
-                    for line in result.stderr.splitlines())
+            and read_only_payload_denial(result.stderr)
         )
     if not passed:
         raise RuntimeError(f"pinned Codex {profile} boundary failed\n{result.stdout}\n{result.stderr}")
     print(f"Pinned Codex {profile} and installed Rejentt matched on the same host.", flush=True)
+
+
+def read_only_payload_denial(output):
+    return any(
+        line.startswith(("touch:", "/usr/bin/touch:"))
+        and OUTPUT_NAME in line
+        and line.endswith(("Read-only file system", "Permission denied", "Operation not permitted"))
+        for line in output.splitlines()
+    )
+
+
+def read_only_effect_verified(returncode, effect_exists, stdout):
+    if (
+        returncode != 1 or effect_exists
+        or "sandboxed command Exited(1); cleanup=true recovery_hold=false" not in stdout
+    ):
+        return False
+    # A Bubblewrap/Seatbelt setup error may also leave the workspace unchanged
+    # and exit nonzero. Require the actual known touch payload's diagnostic
+    # in its quoted ASCII observation, not arbitrary CLI status or text.
+    for line in stdout.splitlines():
+        if line.startswith(("output: ", "stderr: ")):
+            try:
+                output = json.loads(line.split(": ", 1)[1])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(output, str) and read_only_payload_denial(output):
+                return True
+    return False
 
 
 def verify_mode(cli, mode, bundle_only, codex):
@@ -222,10 +250,7 @@ def verify_mode(cli, mode, bundle_only, codex):
             else:
                 # Require the payload to have exited. Approval denial, missing sandbox or
                 # setup failure can also leave the file absent and must fail this probe.
-                passed = (
-                    child.returncode == 1 and not effect.exists()
-                    and "sandboxed command Exited(1); cleanup=true recovery_hold=false" in stdout
-                )
+                passed = read_only_effect_verified(child.returncode, effect.exists(), stdout)
             if not passed:
                 raise RuntimeError(f"installed {mode} boundary failed\n{stdout}\n{stderr}")
             print(f"Installed CLI enforced the native {mode} filesystem boundary.", flush=True)
