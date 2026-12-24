@@ -3,7 +3,9 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "smoke-installed-native-sandbox.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -39,3 +41,40 @@ class InstalledNativeSandboxEvidenceTest(unittest.TestCase):
     def test_marker_in_unrelated_cli_text_is_not_payload_evidence(self):
         text = self.observation("unexpected failure") + f"touch: {SMOKE.OUTPUT_NAME}\n"
         self.assertFalse(SMOKE.read_only_effect_verified(1, False, text))
+
+
+    def test_bundled_reference_uses_private_empty_search_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = SMOKE.reference_environment(root, root / "home", True)
+            path = Path(env["PATH"])
+            self.assertEqual(path.parent, root)
+            self.assertTrue(path.is_dir())
+            self.assertEqual(list(path.iterdir()), [])
+            self.assertNotEqual(env["PATH"], SMOKE.os.defpath)
+
+    def test_reference_pin_check_requires_digest_specific_payload_denial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "codex"
+            binary.write_bytes(b"reference")
+            resources = root / "codex-resources"
+            resources.mkdir()
+            helper = resources / "bwrap"
+            helper.write_bytes(b"original")
+
+            def run(args, **kwargs):
+                self.assertNotEqual(Path(args[0]), binary)
+                private = Path(args[0]).parent / "codex-resources" / "bwrap"
+                self.assertEqual(private.read_bytes(), b"original\0")
+                self.assertEqual(list(Path(kwargs["env"]["PATH"]).iterdir()), [])
+                return SMOKE.subprocess.CompletedProcess(args, 8, "", "bundled bubblewrap digest mismatch")
+
+            with patch.object(SMOKE.subprocess, "run", side_effect=run):
+                SMOKE.verify_bundled_reference_pin(binary)
+            self.assertEqual(helper.read_bytes(), b"original")
+            for code, diagnostic in ((1, "Permission denied"), (1, "bundled bubblewrap digest mismatch"),
+                                     (0, "bundled bubblewrap digest mismatch")):
+                with patch.object(SMOKE.subprocess, "run", return_value=SMOKE.subprocess.CompletedProcess([], code, "", diagnostic)):
+                    with self.assertRaisesRegex(RuntimeError, "not rejected"):
+                        SMOKE.verify_bundled_reference_pin(binary)

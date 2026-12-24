@@ -439,13 +439,18 @@ jobs:
           cd "$reference/codex-rs"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
           export CARGO_PROFILE_DEV_DEBUG=0
-          cargo build --locked -p codex-cli --bin codex
-          test -x "$CARGO_TARGET_DIR/debug/codex"
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo build --locked -p codex-bwrap --bin bwrap
             install -D -m 0755 "$CARGO_TARGET_DIR/debug/bwrap" "$CARGO_TARGET_DIR/debug/codex-resources/bwrap"
             "$CARGO_TARGET_DIR/debug/codex-resources/bwrap" --version
+            # The pinned launcher reads this digest at compilation, not at runtime.
+            CODEX_BWRAP_SHA256=$(sha256sum "$CARGO_TARGET_DIR/debug/codex-resources/bwrap" | cut -d' ' -f1)
+            [[ "$CODEX_BWRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            export CODEX_BWRAP_SHA256
+            printf 'Pinned Codex bundled helper SHA-256: %s\n' "$CODEX_BWRAP_SHA256" >> "$GITHUB_STEP_SUMMARY"
           fi
+          cargo build --locked -p codex-cli --bin codex
+          test -x "$CARGO_TARGET_DIR/debug/codex"
           printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/debug/codex" >> "$GITHUB_ENV"
           printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux

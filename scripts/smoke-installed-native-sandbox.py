@@ -143,7 +143,60 @@ class LoopbackProbe:
             return
 
 
-def verify_reference(codex, workspace, root, writable):
+def reference_environment(root, codex_home, bundle_only):
+    # Pinned Codex searches only PATH for system bwrap. Use an actual empty
+    # directory (not an empty PATH entry, which denotes the working directory).
+    path = os.defpath
+    if bundle_only:
+        empty = root / "no-system-helper"
+        empty.mkdir(mode=0o700)
+        path = str(empty)
+    return {"HOME": str(root), "CODEX_HOME": str(codex_home),
+            "PATH": path, "LC_ALL": "C"}
+
+
+def verify_bundled_reference_pin(codex):
+    # Isolate a private copy of the reference pair. A genuine helper with a
+    # changed trailing byte must be rejected by the pinned reference before the
+    # harmless workspace-write payload executes. Never modify the real helper.
+    helper = codex.parent / "codex-resources" / "bwrap"
+    if not helper.is_file():
+        raise RuntimeError("pinned Codex bundled helper is missing")
+    with tempfile.TemporaryDirectory(prefix="codex-bwrap-pin-control-") as directory:
+        root = Path(directory).resolve()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        codex_home = root / "codex-home"
+        codex_home.mkdir(mode=0o700)
+        isolated = root / "reference"
+        isolated.mkdir(mode=0o700)
+        binary = isolated / "codex"
+        try:
+            os.link(codex, binary)
+        except OSError:
+            shutil.copy2(codex, binary)
+        resources = isolated / "codex-resources"
+        resources.mkdir(mode=0o700)
+        changed = resources / "bwrap"
+        shutil.copy2(helper, changed)
+        with changed.open("ab") as file:
+            file.write(b"\0")
+        result = subprocess.run(
+            [str(binary), "sandbox", "-P", ":workspace", "--cd", str(workspace),
+             "--", "/usr/bin/touch", OUTPUT_NAME],
+            cwd=workspace, env=reference_environment(root, codex_home, True),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        if (result.returncode != 8 or (workspace / OUTPUT_NAME).exists()
+                or "bundled bubblewrap digest mismatch" not in result.stderr):
+            raise RuntimeError(
+                "pinned Codex bundled helper mismatch was not rejected before payload execution"
+                f"\n{result.stdout}\n{result.stderr}"
+            )
+    print("Pinned Codex bundle digest rejection verified with no system helper on PATH.", flush=True)
+
+
+def verify_reference(codex, workspace, root, writable, bundle_only):
     profile = ":workspace" if writable else ":read-only"
     codex_home = root / "codex-reference"
     codex_home.mkdir(mode=0o700)
@@ -151,10 +204,8 @@ def verify_reference(codex, workspace, root, writable):
     result = subprocess.run(
         [str(codex), "sandbox", "-P", profile, "--cd", str(workspace),
          "--", "/usr/bin/touch", OUTPUT_NAME],
-        cwd=workspace, env={
-            "HOME": str(root), "CODEX_HOME": str(codex_home),
-            "PATH": os.defpath, "LC_ALL": "C",
-        }, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        cwd=workspace, env=reference_environment(root, codex_home, bundle_only),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
     )
     if writable:
         passed = result.returncode == 0 and effect.is_file()
@@ -257,7 +308,7 @@ def verify_mode(cli, mode, bundle_only, codex):
             if codex is not None:
                 if writable:
                     effect.unlink()
-                verify_reference(codex, workspace, root, writable)
+                verify_reference(codex, workspace, root, writable, bundle_only)
 
 
 def verify_process_session(cli, bundle_only, codex):
@@ -403,12 +454,7 @@ def verify_process_session(cli, bundle_only, codex):
                 PROCESS_SESSION_COMMAND,
             ],
             cwd=workspace,
-            env={
-                "HOME": str(root),
-                "CODEX_HOME": str(codex_home),
-                "PATH": os.defpath,
-                "LC_ALL": "C",
-            },
+            env=reference_environment(root, codex_home, bundle_only),
             input="process-session-input\n",
             capture_output=True,
             text=True,
@@ -595,12 +641,7 @@ def verify_network_policy(
             result = subprocess.run(
                 codex_command,
                 cwd=workspace,
-                env={
-                    "HOME": str(root),
-                    "CODEX_HOME": str(codex_home),
-                    "PATH": os.defpath,
-                    "LC_ALL": "C",
-                },
+                env=reference_environment(root, codex_home, bundle_only),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -671,6 +712,8 @@ def main():
     if os.environ.get("REJENTT_REQUIRE_CODEX_REFERENCE") == "1" and not reference:
         parser.error("this full-platform comparison requires the pinned Codex reference binary")
     codex = Path(reference).resolve(strict=True) if reference else None
+    if codex is not None and args.bundled_bwrap:
+        verify_bundled_reference_pin(codex)
     failures = []
     rustc = shutil.which("rustc")
     if not rustc:
