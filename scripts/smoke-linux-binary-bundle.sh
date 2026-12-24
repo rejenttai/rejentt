@@ -154,6 +154,8 @@ printf '%s\n' 'Standalone locked Bubblewrap source rebuild and version verified'
 check_bundle_target "$extracted/bin"
 if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
   mkdir "$work/quickstart-home" "$work/quickstart-workspace"
+  "$python3_path" "$checkout/scripts/verify_clean_task_state.py" \
+    "$work/quickstart-home" "$work/quickstart-workspace" --capture > "$work/quickstart-roots.json"
   (
     cd "$work/quickstart-workspace"
     printf '%s\n' 'complete Hello from Rejentt' |
@@ -163,11 +165,8 @@ if [[ "${REJENTT_SMOKE_INSTALL_LOCAL_PREFIX:-0}" == 1 ]]; then
   ) > "$work/local-install-quickstart"
   grep -Fx 'Turn outcome: success: Hello from Rejentt' "$work/local-install-quickstart"
   grep -Fx 'Task outcome: succeeded' "$work/local-install-quickstart"
-  (
-    shopt -s nullglob dotglob
-    files=("$work/quickstart-home"/* "$work/quickstart-workspace"/*)
-    test "${#files[@]}" -eq 0
-  )
+  "$python3_path" "$checkout/scripts/verify_clean_task_state.py" \
+    "$work/quickstart-home" "$work/quickstart-workspace" --expected-file "$work/quickstart-roots.json"
   printf '%s\n' 'Local installation Quickstart succeeded directly through its isolated PATH'
 
   mkdir "$work/resume-home" "$work/resume-workspace"
