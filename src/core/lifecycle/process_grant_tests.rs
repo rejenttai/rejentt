@@ -1551,6 +1551,25 @@ fn yielded_process_session_blocks_revision_changes_until_cleanup_releases_lease(
     assert_eq!(fence.current_revision(), 1);
 }
 
+#[test]
+fn recording_terminal_process_effect_keeps_other_process_mutation_fences() {
+    let fence = Arc::new(WorkspaceRevisionFence::default());
+    let first = fence.begin_process_session().unwrap();
+    let second = fence.begin_process_session().unwrap();
+    drop(first);
+    fence.record_terminal_process_effect().unwrap();
+    assert_eq!(fence.current_revision(), 1);
+    assert!(
+        fence.begin_mutation().is_err(),
+        "the second live lease still fences file mutations"
+    );
+    drop(second);
+    fence.record_terminal_process_effect().unwrap();
+    assert_eq!(fence.current_revision(), 2);
+    let _mutation = fence.begin_mutation().unwrap();
+    assert_eq!(fence.current_revision(), 3);
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_command_session_rejects_unknown_session_without_revoking_the_active_process() {

@@ -845,10 +845,24 @@ impl WorkspaceRevisionFence {
         if self.active_process_sessions.load(Ordering::Acquire) != 0 {
             return Err(());
         }
+        self.advance_revision()?;
+        Ok(guard)
+    }
+
+    /// Record an already-observed terminal process effect under the same
+    /// revision lock. This is not permission to mutate files: other live
+    /// process leases continue to fence every Product-managed mutation.
+    /// The caller must have confirmed this exact process's native cleanup.
+    pub(super) fn record_terminal_process_effect(&self) -> Result<(), ()> {
+        let _guard = self.lock.write().map_err(|_| ())?;
+        self.advance_revision()
+    }
+
+    fn advance_revision(&self) -> Result<(), ()> {
         let revision = self.revision.load(Ordering::Relaxed);
         let next = revision.checked_add(1).ok_or(())?;
         self.revision.store(next, Ordering::Release);
-        Ok(guard)
+        Ok(())
     }
 
     #[cfg(test)]

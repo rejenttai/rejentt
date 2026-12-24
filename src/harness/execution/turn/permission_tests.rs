@@ -1013,3 +1013,169 @@ fn incompatible_plan_selection_closes_background_before_admission() {
     std::thread::sleep(Duration::from_secs(3));
     assert!(!workspace.path().join("background-plan-effect.txt").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn two_background_processes_settle_independently_without_releasing_other_mutation_lease() {
+    use std::path::Path;
+    let (mut session, workspace, first_task, first_turn) = running_turn();
+    session.close_processes_on_retained_turn_end();
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    session
+        .prepare_retained_background_access(policy, true)
+        .unwrap();
+
+    fn next_turn(session: &mut TaskSession, goal: &str) -> (Uuid, Uuid) {
+        let task_id = session.create_task(goal).id();
+        let task = session.get_task_mut(task_id).unwrap();
+        task.transition(TaskState::Running).unwrap();
+        let turn_id = task.create_turn().unwrap();
+        task.transition_turn(turn_id, TurnState::Running).unwrap();
+        (task_id, turn_id)
+    }
+
+    let mut ids = Vec::new();
+    let mut current = (first_task, first_turn);
+    for index in 0..2 {
+        if index > 0 {
+            assert!(session
+                .prepare_retained_background_access(policy, true)
+                .unwrap()
+                .is_empty());
+            current = next_turn(&mut session, "second process");
+        }
+        let (task_id, turn_id) = current;
+        session.set_task_execution_policy(task_id, policy).unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            format!(
+                "printf 'ready:{index}'; IFS= read -r line; printf 'done:{index}:%s' \"$line\""
+            ),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_yield_time_ms(250);
+        let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+            if observations.is_empty() {
+                WorkspaceAction::ExecCommand {
+                    request: request.clone(),
+                }
+            } else {
+                let WorkspaceObservation::ProcessFinished { result } = &observations[0] else {
+                    panic!("expected actual yielded process");
+                };
+                assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+                ids.push(result.session_id.unwrap());
+                WorkspaceAction::Complete {
+                    result: "background started".into(),
+                }
+            }
+        };
+        let mut approval = |_: Uuid, _: Uuid, _: &WorkspaceAction| Ok(true);
+        let mut gate =
+            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+        let result = run_goal_turn_with_budget_and_permission_gate(
+            &mut session,
+            task_id,
+            turn_id,
+            "start",
+            3,
+            &mut decide,
+            &mut gate,
+        )
+        .unwrap();
+        assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+        session
+            .get_task_mut(task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(session.retained_background_entries().unwrap().len(), 2);
+    assert!(session
+        .prepare_retained_background_access(policy, true)
+        .unwrap()
+        .is_empty());
+    let (task_id, turn_id) = next_turn(&mut session, "collect first");
+    session.set_task_execution_policy(task_id, policy).unwrap();
+
+    // The first process's successful result must not be relabeled unknown
+    // solely because a different process still owns its workspace lease.
+    let mut approval = |_: Uuid, _: Uuid, _: &WorkspaceAction| Ok(true);
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+    let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
+        if observations.is_empty() {
+            WorkspaceAction::WriteStdin {
+                session_id: ids[0],
+                chars: "first\n".into(),
+                yield_time_ms: 1000,
+                max_output_tokens: None,
+            }
+        } else {
+            WorkspaceAction::Complete {
+                result: "first collected".into(),
+            }
+        }
+    };
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "collect first",
+        3,
+        &mut decide,
+        &mut gate,
+    )
+    .unwrap();
+    let WorkspaceObservation::ProcessFinished { result: terminal } = &result.observations()[0]
+    else {
+        panic!("expected first terminal result");
+    };
+    assert_eq!(terminal.outcome, crate::ProcessOutcome::Exited(0));
+    assert!(terminal.cleanup_confirmed);
+    assert!(!terminal.recovery_hold);
+    assert_eq!(terminal.stdout, "done:0:first");
+    let remaining = session.retained_background_entries().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].process_id, ids[1]);
+    assert!(!remaining[0].exited);
+    assert!(!session.retained_process_cleanup_pending());
+    session
+        .get_task_mut(task_id)
+        .unwrap()
+        .transition(TaskState::Succeeded)
+        .unwrap();
+
+    let (task_id, turn_id) = next_turn(&mut session, "managed write fenced");
+    assert!(session
+        .create_workspace_file(
+            task_id,
+            turn_id,
+            Path::new("independent.txt"),
+            "must not write"
+        )
+        .is_err());
+    assert!(!workspace.path().join("independent.txt").exists());
+
+    let closed = session.close_retained_background(Some(ids[1])).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].outcome, crate::ProcessOutcome::Cancelled);
+    assert!(closed[0].cleanup_confirmed);
+    assert!(!closed[0].recovery_hold);
+    assert!(session.retained_background_entries().unwrap().is_empty());
+    assert!(!session.retained_process_cleanup_pending());
+    session
+        .create_workspace_file(
+            task_id,
+            turn_id,
+            Path::new("independent.txt"),
+            "verified write",
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("independent.txt")).unwrap(),
+        "verified write"
+    );
+}

@@ -193,7 +193,11 @@ impl TaskSession {
             .ok_or("task missing during process cleanup")?;
         for result in &mut results {
             if process_may_have_changed_workspace(&result.outcome)
-                && task.workspace_revision.begin_mutation().is_err()
+                && (!result.cleanup_confirmed
+                    || task
+                        .workspace_revision
+                        .record_terminal_process_effect()
+                        .is_err())
             {
                 result.outcome = crate::ProcessOutcome::OutcomeUnknown;
                 result.recovery_hold = true;
@@ -1288,10 +1292,13 @@ impl TaskSession {
         );
         if result.outcome != crate::ProcessOutcome::Running
             && process_may_have_changed_workspace(&result.outcome)
-            && task.workspace_revision.begin_mutation().is_err()
+            && (!result.cleanup_confirmed
+                || task
+                    .workspace_revision
+                    .record_terminal_process_effect()
+                    .is_err())
         {
             result.outcome = crate::ProcessOutcome::OutcomeUnknown;
-            result.cleanup_confirmed = false;
             result.recovery_hold = true;
             result.diagnostic = Some(
                 "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
@@ -1473,10 +1480,13 @@ impl TaskSession {
 
         if result.outcome != crate::ProcessOutcome::Running
             && process_may_have_changed_workspace(&result.outcome)
-            && task.workspace_revision.begin_mutation().is_err()
+            && (!result.cleanup_confirmed
+                || task
+                    .workspace_revision
+                    .record_terminal_process_effect()
+                    .is_err())
         {
             result.outcome = crate::ProcessOutcome::OutcomeUnknown;
-            result.cleanup_confirmed = false;
             result.recovery_hold = true;
             result.diagnostic = Some(
                 "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
@@ -1618,10 +1628,13 @@ impl TaskSession {
 
         if result.outcome != crate::ProcessOutcome::Running
             && process_may_have_changed_workspace(&result.outcome)
-            && task.workspace_revision.begin_mutation().is_err()
+            && (!result.cleanup_confirmed
+                || task
+                    .workspace_revision
+                    .record_terminal_process_effect()
+                    .is_err())
         {
             result.outcome = crate::ProcessOutcome::OutcomeUnknown;
-            result.cleanup_confirmed = false;
             result.recovery_hold = true;
             result.diagnostic = Some(
                 "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),

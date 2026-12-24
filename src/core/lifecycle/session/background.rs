@@ -98,7 +98,11 @@ impl TaskSession {
                 .get_task(owner.task_id)
                 .ok_or("background origin task missing")?;
             if process_may_have_changed_workspace(&result.outcome)
-                && task.workspace_revision.begin_mutation().is_err()
+                && (!result.cleanup_confirmed
+                    || task
+                        .workspace_revision
+                        .record_terminal_process_effect()
+                        .is_err())
             {
                 result.outcome = crate::ProcessOutcome::OutcomeUnknown;
                 result.recovery_hold = true;
