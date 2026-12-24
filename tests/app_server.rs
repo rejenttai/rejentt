@@ -736,6 +736,15 @@ fn verify_native_sandbox(background: bool) {
         verify_fixture_directory(&config_home.join("rejentt"), false).unwrap();
     }
     std::fs::create_dir_all(&workspace).unwrap();
+    // WorkspaceWrite must actually load the pinned root guidance through the
+    // shared runtime. ReadOnly must preserve its no-implicit-read contract.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(workspace.join("AGENTS.md"))
+        .unwrap()
+        .write_all(NATIVE_GUIDANCE_MARKER.as_bytes())
+        .unwrap();
     std::fs::create_dir_all(config_home.join("rejentt")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     let config_path = config_home.join("rejentt/config.toml");
@@ -765,6 +774,8 @@ fn verify_native_sandbox(background: bool) {
     let (stop_provider, stop_receiver) = mpsc::channel::<()>();
     let provider_workspace = workspace.clone();
     let (launch_evidence, launched) = mpsc::channel::<(NativeGoal, i64)>();
+    let provider_trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let trace = std::sync::Arc::clone(&provider_trace);
     let provider_thread = std::thread::spawn(move || {
         let mut requests = Vec::new();
         let mut paths = Vec::new();
@@ -785,8 +796,18 @@ fn verify_native_sandbox(background: bool) {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .expect("bound provider fixture reads");
+                    trace
+                        .lock()
+                        .unwrap()
+                        .push("accepted local model connection");
                     let (path, request) = read_provider_request(&mut stream).unwrap();
                     paths.push(path.clone());
+                    trace.lock().unwrap().push(match path.as_str() {
+                        "/api/tags" => "model catalog request",
+                        "/api/show" => "model capability request",
+                        "/api/chat" => "model chat request",
+                        _ => "unexpected local model path",
+                    });
                     if path == "/api/tags" {
                         let response = json!({"models":[{"name":"qwen3"}]}).to_string();
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
@@ -806,6 +827,17 @@ fn verify_native_sandbox(background: bool) {
                             .is_some_and(|tools| !tools.is_empty())
                     }) {
                         task_requests += 1;
+                        let has_guidance =
+                            contains_text(requests.last().unwrap(), NATIVE_GUIDANCE_MARKER);
+                        trace.lock().unwrap().push(if has_guidance {
+                            "task request with fixture root guidance"
+                        } else {
+                            "task request without fixture root guidance"
+                        });
+                        assert_eq!(
+                            has_guidance, background,
+                            "native fixture root guidance must be present only for WorkspaceWrite"
+                        );
                         let (name, arguments) = native_model.action(
                             background,
                             &provider_workspace,
@@ -823,6 +855,7 @@ fn verify_native_sandbox(background: bool) {
                             "done": true
                         })
                     } else {
+                        trace.lock().unwrap().push("tool-free metadata request");
                         json!({
                             "message": {
                                 "role": "assistant",
@@ -994,7 +1027,8 @@ fn verify_native_sandbox(background: bool) {
     let completed = if background {
         assert_eq!(
             completed["params"]["result"]["status"], "completed",
-            "first background turn: {completed}; observed phases={observed_phases:?}; observed events={observed_events:?}"
+            "first background turn: {completed}; observed phases={observed_phases:?}; observed events={observed_events:?}; provider trace={:?}",
+            provider_trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         );
         write_frame(
             &mut stdin,
@@ -1239,6 +1273,7 @@ impl Drop for KillOnDrop {
     }
 }
 
+const NATIVE_GUIDANCE_MARKER: &str = "Native fixture root guidance marker.";
 const FIRST_NATIVE_GOAL: &str = "Run the requested process check.";
 const COLLECT_NATIVE_GOAL: &str = "Collect the retained process.";
 const TERMINATE_NATIVE_GOAL: &str = "Start another process to terminate.";
