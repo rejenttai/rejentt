@@ -94,8 +94,19 @@ fn native_managed_http_socks_routes_enforce_policy_and_attribution() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(qualify())
+        .block_on(qualify(true))
         .expect("strict managed native qualification");
+}
+
+#[test]
+fn host_transport_exercises_saved_rules_without_native_namespace_claim() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(qualify(false))
+        .expect("host-only evaluator to actual managed HTTP/SOCKS transport");
 }
 
 fn compile_fixture_policy() -> Result<NetworkProxyConfig, Box<dyn std::error::Error>> {
@@ -151,7 +162,7 @@ fn managed_fixture_compiles_saved_rules_and_preserves_controller_denial() {
     assert!(!allowed.contains(&"127.0.0.4".into()));
 }
 
-async fn qualify() -> TestResult {
+async fn qualify(native: bool) -> TestResult {
     let workspace = tempfile::tempdir()?;
     // Actual allowed and explicitly denied origins, including a bound denial canary.
     let origin = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -196,7 +207,7 @@ async fn qualify() -> TestResult {
         .await?;
     let (http_endpoint, socks_endpoint) = plan.qualification_http_socks_endpoints()?;
 
-    let script = r#"
+    let transport_script = r#"
 import errno, os, socket, struct, sys, urllib.parse
 origin, denied, controller, prompted = (int(v) for v in sys.argv[1:5])
 http = urllib.parse.urlparse(os.environ["HTTP_PROXY"])
@@ -244,6 +255,8 @@ def socks_request(address,port,allow):
 socks_request("127.0.0.1",origin,True)
 for address, port in negative_rules:
     socks_request(address,port,False)
+"#;
+    let native_script = r#"
 direct = next(int(v) for v in sys.argv[5:] if int(v) not in [http.port,socks.port])
 try:
     socket.create_connection(("127.0.0.1",direct),timeout=1)
@@ -266,10 +279,14 @@ try:
     raise AssertionError("read-only workspace was writable")
 except OSError:
     pass
-print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
 "#;
-    let (mut status_reader, status_writer) = status_pipe();
-    let mut args = vec![
+    let script = [
+        transport_script,
+        if native { native_script } else { "" },
+        r#"print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)"#,
+    ]
+    .concat();
+    let mut args: Vec<std::ffi::OsString> = vec![
         "-c".into(),
         script.into(),
         origin_port.to_string().into(),
@@ -282,47 +299,60 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
             .iter()
             .map(|port| std::ffi::OsString::from(port.to_string())),
     );
-    let (mut command, host) = build_linux_managed_proxy_fixture(
-        LinuxExecCommandSpec {
-            executable: "/usr/bin/python3".into(),
-            arguments: args,
-            workspace_fd: File::open(workspace.path())?,
-            working_directory_fd: None,
-            status_fd: status_writer,
-            working_directory: ".".into(),
-            read_only_paths: Vec::new(),
-            filesystem: LinuxExecFilesystemAccess::ReadOnly,
-            network: LinuxExecNetworkAccess::Restricted,
-        },
-        http_endpoint,
-        socks_endpoint,
-    )?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = ChildGuard(Some(command.spawn()?));
-    drop(command);
+    let (listeners, ready, child, mut status_reader) = if native {
+        let (mut status_reader, status_writer) = status_pipe();
+        let (mut command, host) = build_linux_managed_proxy_fixture(
+            LinuxExecCommandSpec {
+                executable: "/usr/bin/python3".into(),
+                arguments: args.clone(),
+                workspace_fd: File::open(workspace.path())?,
+                working_directory_fd: None,
+                status_fd: status_writer,
+                working_directory: ".".into(),
+                read_only_paths: Vec::new(),
+                filesystem: LinuxExecFilesystemAccess::ReadOnly,
+                network: LinuxExecNetworkAccess::Restricted,
+            },
+            http_endpoint,
+            socks_endpoint,
+        )?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = ChildGuard(Some(command.spawn()?));
+        drop(command);
 
-    // Both native SCM_RIGHTS handoffs arrive before the actual transport owns
-    // them. No ACK is sent before successful activation of the entire set.
-    let receive = tokio::task::spawn_blocking(move || host.receive()).await?;
-    let (listeners, ready) = match receive {
-        Ok(value) => value,
-        Err(error) => {
-            let output = child.finish().await?;
-            let mut status = String::new();
-            status_reader.read_to_string(&mut status)?;
-            drop(plan);
-            drop(execution);
-            drop(proxy);
-            owner.shutdown().await?;
-            return Err(format!(
-                "native managed handoff failed: {error}; status={status:?}; stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
+        // Both native SCM_RIGHTS handoffs arrive before the actual transport owns
+        // them. No ACK is sent before successful activation of the entire set.
+        let receive = tokio::task::spawn_blocking(move || host.receive()).await?;
+        let (listeners, ready) = match receive {
+            Ok(value) => value,
+            Err(error) => {
+                let output = child.finish().await?;
+                let mut status = String::new();
+                status_reader.read_to_string(&mut status)?;
+                drop(plan);
+                drop(execution);
+                drop(proxy);
+                owner.shutdown().await?;
+                return Err(format!(
+                    "native managed handoff failed: {error}; status={status:?}; stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .into());
+            }
+        };
+        (listeners, Some(ready), Some(child), Some(status_reader))
+    } else {
+        // Same real scoped transport and saved-rule behavior, but these listeners
+        // originate on the host. This deliberately makes no namespace claim.
+        let listeners = plan
+            .endpoints()
+            .into_iter()
+            .map(|endpoint| Ok((endpoint, TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)))
+            .collect::<io::Result<_>>()?;
+        (listeners, None, None, None)
     };
     let (environment, bridge) = plan.activate(listeners)?;
     // Scope and attribution stay entirely in the host bridge.
@@ -335,38 +365,70 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
     let origin_task = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(20), async move {
             let (mut stream, _) = origin.accept().await?;
-            let mut request = [0u8; 5];
-            stream.read_exact(&mut request).await?;
-            assert_eq!(&request, b"GET /");
+            let mut request = Vec::new();
+            loop {
+                if request.len() >= 8192 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP fixture header exceeded bounded size",
+                    ));
+                }
+                request.push(stream.read_u8().await?);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(request.starts_with(b"GET /"));
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
             drop(stream);
             let (mut stream, _) = origin.accept().await?;
             let mut payload = [0u8; 4];
             stream.read_exact(&mut payload).await?;
             assert_eq!(&payload, b"ping");
             stream.write_all(b"pong").await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
             Ok::<(), io::Error>(())
         })
         .await
         .map_err(io::Error::other)?
     });
-    let output = match ready.acknowledge() {
-        Ok(()) => child.finish().await,
-        Err(error) => {
-            drop(child);
-            Err(error)
+    let output = match (ready, child) {
+        (Some(ready), Some(child)) => match ready.acknowledge() {
+            Ok(()) => child.finish().await,
+            Err(error) => {
+                drop(child);
+                Err(error)
+            }
+        },
+        (None, None) if !native => {
+            // Reuse the same real request script, but omit native-only checks.
+            let child = Command::new("/usr/bin/python3")
+                .env_clear()
+                .envs(&environment)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            ChildGuard(Some(child)).finish().await
         }
+        _ => Err(io::Error::other("incomplete qualification child state")),
     };
     // Always drain the actual bridge after child cleanup, before owner shutdown.
     tokio::time::timeout(Duration::from_secs(5), bridge.shutdown()).await?;
     let output = output?;
     let mut status = String::new();
-    status_reader.read_to_string(&mut status)?;
+    if let Some(reader) = status_reader.as_mut() {
+        reader.read_to_string(&mut status)?;
+    }
     assert!(
         output.status.success(),
-        "native managed payload failed: status={status:?}, stderr={}",
+        "managed payload failed: status={status:?}, stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
     origin_task.await??;
@@ -408,18 +470,31 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
             "unexpected direct/denied host connection"
         );
     }
-    let records = status
-        .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert!(records.iter().any(|r| r
-        .get("child-pid")
-        .and_then(serde_json::Value::as_u64)
-        .is_some_and(|pid| pid > 0)));
-    assert!(records
-        .iter()
-        .any(|r| r.get("exit-code").and_then(serde_json::Value::as_i64) == Some(0)));
-    assert!(!workspace.path().join("should-not-exist").exists());
+    if native {
+        let records = status
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(records.iter().any(|r| r
+            .get("child-pid")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|pid| pid > 0)));
+        assert!(records
+            .iter()
+            .any(|r| r.get("exit-code").and_then(serde_json::Value::as_i64) == Some(0)));
+        assert!(!workspace.path().join("should-not-exist").exists());
+    } else {
+        for port in [http_port, socks_port] {
+            assert!(
+                std::net::TcpStream::connect_timeout(
+                    &(Ipv4Addr::LOCALHOST, port).into(),
+                    Duration::from_secs(1)
+                )
+                .is_err(),
+                "host-only bridge listener still open"
+            );
+        }
+    }
     drop(execution);
     drop(proxy);
     owner.shutdown().await?;
@@ -431,6 +506,10 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
             "host managed endpoint remained open after owner shutdown"
         );
     }
-    println!("MANAGED_PROXY_OK: saved rules HTTP 200/403, SOCKS allow/deny, controller denial precedence, prompt default closed, execution attribution, denied direct host access, bootstrap FD cleanup, read-only workspace; status={status}");
+    if native {
+        println!("MANAGED_PROXY_OK: saved rules HTTP 200/403, SOCKS allow/deny, controller denial precedence, prompt default closed, execution attribution, denied direct host access, bootstrap FD cleanup, read-only workspace; status={status}");
+    } else {
+        println!("HOST_TRANSPORT_OK: saved rules HTTP 200/403, SOCKS allow/deny, controller denial precedence, prompt default closed, execution attribution and bridge/owner shutdown; no native namespace qualification");
+    }
     Ok(())
 }

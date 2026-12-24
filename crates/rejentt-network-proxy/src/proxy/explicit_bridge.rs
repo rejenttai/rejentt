@@ -385,18 +385,28 @@ mod tests {
         let origin_port = origin.local_addr()?.port();
         let origin_task = tokio::spawn(async move {
             let (mut stream, _) = origin.accept().await?;
-            let mut request = [0; 5];
-            stream.read_exact(&mut request).await?;
-            assert_eq!(&request, b"GET /");
+            let mut request = Vec::new();
+            loop {
+                anyhow::ensure!(request.len() < 8192, "HTTP fixture header too large");
+                request.push(stream.read_u8().await?);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(request.starts_with(b"GET /"));
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
             drop(stream);
             let (mut stream, _) = origin.accept().await?;
             let mut payload = [0; 4];
             stream.read_exact(&mut payload).await?;
             assert_eq!(&payload, b"ping");
             stream.write_all(b"pong").await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
             Ok::<(), anyhow::Error>(())
         });
         let (proxy, handle) = managed_proxy().await?;

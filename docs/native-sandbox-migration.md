@@ -154,6 +154,11 @@ cargo test --locked --features explicit-proxy-host-fixture --test native_managed
 cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture -- --ignored --exact native_managed_http_socks_routes_enforce_policy_and_attribution --nocapture
 ```
 
+The ordinary feature test also runs the same saved-rule request script through
+the complete host-owned HTTP/SOCKS bridge on loopback, with fully drained HTTP
+request headers and bounded response shutdown. It verifies policy/attribution
+and host transport cleanup without claiming native namespace isolation.
+
 The proxy transport is an optional Linux dependency of this qualification
 feature only; the ordinary product link and policy selector remain unchanged.
 A managed fixture pass does not establish actual TaskSession/frontend
