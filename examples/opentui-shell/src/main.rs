@@ -22,15 +22,21 @@ mod event_viewer;
 mod local_read_view;
 #[allow(dead_code)]
 mod motion;
-// The isolated companion is a separate Cargo package, so the product
-// library's cfg(test) approval producer is not linked. Reuse the exact
-// neutral contract source only for controlled renderer tests; no native
-// controller, public fixture constructor or production capability is exposed.
+// The separately built companion consumes the opaque real Core handle only
+// during explicit Linux qualification tests. Other renderer tests retain the
+// shared source-only malformed/negative fixtures. Neither path installs a
+// native controller or a production capability.
 #[cfg(feature = "runtime-host")]
 mod provider_menu;
-#[cfg(all(test, feature = "runtime-host"))]
+#[cfg(all(
+    test,
+    feature = "runtime-host",
+    not(all(target_os = "linux", feature = "linked-approval-fixture"))
+))]
 #[path = "../../../src/contracts/network_approval.rs"]
 mod qualified_network_approval;
+#[cfg(all(test, target_os = "linux", feature = "linked-approval-fixture"))]
+use rejentt::frontend::network_approval_qualification as qualified_network_approval;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
 #[cfg(all(feature = "runtime-host", windows))]

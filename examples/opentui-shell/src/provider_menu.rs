@@ -1767,8 +1767,14 @@ impl ProviderMenu {
                 .bytes()
                 .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
             || view.port == 0
-            || view.execution_id.is_empty()
         {
+            return false;
+        }
+        // The opaque linked view does not expose the internal execution ID;
+        // Core checks its attribution before delivering the held request.
+        // Detached malformed-view fixtures retain the original local guard.
+        #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+        if view.execution_id.is_empty() {
             return false;
         }
         let protocol = match view.protocol {

@@ -110,8 +110,8 @@ fn qualified_network_current(
     pending: &crate::qualified_network_approval::PendingNetworkApproval,
 ) -> bool {
     let identity = pending.view().identity;
-    // Controlled host scope is bound separately from the held request.
-    // The actual Core-origin event transport is not linked by this test.
+    // The independently trusted host scope is bound separately from the held
+    // request; linked qualification obtains it directly from the Core probe.
     running.projection.qualified_network_session == Some(identity.session_id)
         && running.projection.task.as_deref() == Some(identity.current_task.to_string().as_str())
         && running.projection.turn.as_deref() == Some(identity.current_turn.to_string().as_str())
@@ -2203,6 +2203,41 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn qualification_host(
+        app: &App,
+        chat: &Rc<RefCell<Chat>>,
+        context: (uuid::Uuid, uuid::Uuid, uuid::Uuid),
+    ) -> (SyncSender<Update>, LocalReadCancellation) {
+        let mut chat = chat.borrow_mut();
+        let cancellation = idle_worker(app, &mut chat);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let running = chat.running.as_mut().unwrap();
+        running.rx = rx;
+        // Independently bound host scope, not copied from an incoming
+        // request event. The linked test gets this from the actual Core.
+        running.projection.qualified_network_session = Some(context.0);
+        running.projection.task = Some(context.1.to_string());
+        running.projection.turn = Some(context.2.to_string());
+        (tx, cancellation)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn send_attempt(
+        app: &App,
+        chat: &Rc<RefCell<Chat>>,
+        tx: &SyncSender<Update>,
+        pending: crate::qualified_network_approval::PendingNetworkApproval,
+    ) {
+        assert!(
+            tx.try_send(Update::QualifiedNetworkApproval(pending))
+                .is_ok(),
+            "controlled host queue"
+        );
+        chat.borrow_mut().drain(app);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
     mod qualified_network_presentation {
         use super::*;
         use crate::qualified_network_approval::{
@@ -2268,38 +2303,6 @@ mod tests {
             (pending, response)
         }
 
-        fn controlled_host(
-            app: &App,
-            chat: &Rc<RefCell<Chat>>,
-            identity: NetworkApprovalIdentity,
-        ) -> (SyncSender<Update>, LocalReadCancellation) {
-            let mut chat = chat.borrow_mut();
-            let cancellation = idle_worker(app, &mut chat);
-            let (tx, rx) = mpsc::sync_channel(4);
-            let running = chat.running.as_mut().unwrap();
-            running.rx = rx;
-            // Independently bound fixture host scope, not copied from an
-            // incoming request event. No Core producer is linked in this test.
-            running.projection.qualified_network_session = Some(identity.session_id);
-            running.projection.task = Some(identity.current_task.to_string());
-            running.projection.turn = Some(identity.current_turn.to_string());
-            (tx, cancellation)
-        }
-
-        fn send_attempt(
-            app: &App,
-            chat: &Rc<RefCell<Chat>>,
-            tx: &SyncSender<Update>,
-            pending: PendingNetworkApproval,
-        ) {
-            assert!(
-                tx.try_send(Update::QualifiedNetworkApproval(pending))
-                    .is_ok(),
-                "controlled host queue"
-            );
-            chat.borrow_mut().drain(app);
-        }
-
         fn deny_or_disconnected(reply: &mut oneshot::Receiver<bool>) {
             assert!(matches!(
                 reply.try_recv(),
@@ -2311,7 +2314,11 @@ mod tests {
         fn exact_typed_network_dialog_shows_full_scope_and_uses_existing_one_shot_interaction() {
             let (app, chat) = test_chat(24);
             let id = identity();
-            let (tx, _) = controlled_host(&app, &chat, id);
+            let (tx, _) = qualification_host(
+                &app,
+                &chat,
+                (id.session_id, id.current_task, id.current_turn),
+            );
             let (pending, mut response) = controlled_attempt(
                 id,
                 "example.invalid",
@@ -2434,7 +2441,11 @@ mod tests {
         fn typed_network_approval_refuses_stale_scope_unseen_content_and_busy_action_slot() {
             let (app, chat) = test_chat(24);
             let id = identity();
-            let (tx, _) = controlled_host(&app, &chat, id);
+            let (tx, _) = qualification_host(
+                &app,
+                &chat,
+                (id.session_id, id.current_task, id.current_turn),
+            );
             for wrong in [
                 NetworkApprovalIdentity {
                     session_id: Uuid::new_v4(),
@@ -2542,7 +2553,11 @@ mod tests {
             ] {
                 let (app, chat) = test_chat(24);
                 let id = identity();
-                let (tx, cancellation) = controlled_host(&app, &chat, id);
+                let (tx, cancellation) = qualification_host(
+                    &app,
+                    &chat,
+                    (id.session_id, id.current_task, id.current_turn),
+                );
                 let live = Arc::new(AtomicBool::new(true));
                 let deadline = match refusal {
                     Refusal::Expire => Instant::now() - Duration::from_millis(1),
@@ -2599,6 +2614,176 @@ mod tests {
                 }
                 deny_or_disconnected(&mut reply);
                 assert!(!chat.borrow().menu.is_open());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+    mod linked_network_presentation {
+        use super::*;
+        use crate::qualified_network_approval::ControlledApprovalProbe;
+        use uuid::Uuid;
+
+        #[test]
+        fn linked_core_request_uses_complete_native_dialog_and_exact_one_shot() {
+            let mut previous_request = None;
+            for approve in [true, false] {
+                let (app, chat) = test_chat(24);
+                let mut probe = ControlledApprovalProbe::start().unwrap();
+                let (tx, _) = qualification_host(&app, &chat, probe.context());
+                let pending = probe.take_pending().unwrap();
+                let id = pending.view().identity;
+                assert!(pending.is_live());
+                send_attempt(&app, &chat, &tx, pending);
+                assert!(chat.borrow().menu.is_open());
+                let frame = app.render().text();
+                assert!(
+                    frame.contains("HTTPS CONNECT example.invalid:443"),
+                    "{frame}"
+                );
+                for field in [
+                    id.session_id,
+                    id.current_task,
+                    id.current_turn,
+                    id.origin_task,
+                    id.origin_turn,
+                    id.run_id,
+                    id.request_id,
+                ] {
+                    assert!(
+                        frame.contains(&field.to_string()),
+                        "unseen identity {field}: {frame}"
+                    );
+                }
+                assert!(!frame.contains("Execution:"));
+                assert!(frame.contains("One attempt only; policy unchanged."));
+                let challenge = if approve {
+                    id.request_id
+                } else {
+                    let prior = previous_request.unwrap();
+                    assert_ne!(prior, id.request_id);
+                    prior
+                };
+                app.type_text(&format!("approve {challenge}"));
+                app.press("enter");
+                assert!(!chat.borrow().menu.is_open());
+                assert!(chat.borrow().approval.is_none());
+                // Read the actual Core evaluator result, not a fabricated
+                // or renderer-owned reply channel.
+                assert_eq!(probe.finish().unwrap(), approve);
+                previous_request = Some(id.request_id);
+            }
+        }
+
+        #[test]
+        fn linked_core_request_is_denied_by_stale_scope_or_terminal_disconnection() {
+            #[derive(Clone, Copy, Debug)]
+            enum Refusal {
+                StaleSession,
+                StaleTask,
+                ChangedTurn,
+                Cancel,
+                Dismiss,
+                Resize,
+                Disconnect,
+                Shutdown,
+                CoreRevoked,
+                BusyActionSlot,
+            }
+            for refusal in [
+                Refusal::StaleSession,
+                Refusal::StaleTask,
+                Refusal::ChangedTurn,
+                Refusal::Cancel,
+                Refusal::Dismiss,
+                Refusal::Resize,
+                Refusal::Disconnect,
+                Refusal::Shutdown,
+                Refusal::CoreRevoked,
+                Refusal::BusyActionSlot,
+            ] {
+                let (app, chat) = test_chat(24);
+                let mut probe = ControlledApprovalProbe::start().unwrap();
+                let mut context = probe.context();
+                match refusal {
+                    Refusal::StaleSession => context.0 = Uuid::new_v4(),
+                    Refusal::StaleTask => context.1 = Uuid::new_v4(),
+                    _ => {}
+                }
+                let (tx, cancellation) = qualification_host(&app, &chat, context);
+                let pending = probe.take_pending().unwrap();
+                let id = pending.view().identity;
+                if matches!(refusal, Refusal::BusyActionSlot) {
+                    let (response, ordinary_reply) = mpsc::sync_channel(1);
+                    assert!(tx
+                        .try_send(Update::Approval {
+                            task_id: id.current_task.to_string(),
+                            turn_id: id.current_turn.to_string(),
+                            preview: "Create fixture.txt".into(),
+                            expires_at: Instant::now() + Duration::from_secs(5),
+                            response,
+                        })
+                        .is_ok());
+                    chat.borrow_mut().drain(&app);
+                    send_attempt(&app, &chat, &tx, pending);
+                    assert!(app.render().text().contains("Create fixture.txt"));
+                    assert!(!probe.finish().unwrap());
+                    app.type_text("approve");
+                    app.press("enter");
+                    assert_eq!(ordinary_reply.try_recv(), Ok(true));
+                    continue;
+                }
+                send_attempt(&app, &chat, &tx, pending);
+                match refusal {
+                    Refusal::StaleSession | Refusal::StaleTask => {
+                        assert!(!chat.borrow().menu.is_open());
+                    }
+                    Refusal::CoreRevoked => {
+                        assert!(chat.borrow().menu.is_open());
+                        // Core Drop revokes the actual registration. A rendered
+                        // handle cannot authorize after the host has gone.
+                        drop(probe);
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                        assert!(chat.borrow().approval.is_none());
+                        assert!(!chat.borrow().menu.is_open());
+                        continue;
+                    }
+                    Refusal::ChangedTurn => {
+                        chat.borrow_mut().running.as_mut().unwrap().projection.turn =
+                            Some(Uuid::new_v4().to_string());
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                    }
+                    Refusal::Cancel => {
+                        cancellation.request();
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                    }
+                    Refusal::Dismiss => app.press("esc"),
+                    Refusal::Resize => {
+                        app.resize(40, 14);
+                        app.type_text(&format!("approve {}", id.request_id));
+                        app.press("enter");
+                    }
+                    Refusal::Disconnect => {
+                        drop(tx);
+                        chat.borrow_mut().drain(&app);
+                    }
+                    Refusal::Shutdown => {
+                        chat.borrow_mut().shutdown();
+                        // The actual scene has already closed in shutdown;
+                        // assert release of the slot and worker, not a UI redraw.
+                        assert!(chat.borrow().approval.is_none());
+                        assert!(chat.borrow().running.is_none());
+                        assert!(!probe.finish().unwrap());
+                        continue;
+                    }
+                    Refusal::BusyActionSlot => unreachable!(),
+                }
+                assert!(chat.borrow().approval.is_none(), "{refusal:?}");
+                assert!(!chat.borrow().menu.is_open(), "{refusal:?}");
+                assert!(!probe.finish().unwrap(), "{refusal:?}");
             }
         }
     }
