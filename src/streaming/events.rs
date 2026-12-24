@@ -189,51 +189,6 @@ impl StreamEvent {
     }
 }
 
-#[cfg(test)]
-mod usage_tests {
-    use super::*;
-
-    #[test]
-    fn final_usage_preserves_route_attempt_and_unknown_counts() {
-        let mut event = StreamEvent::TaskModelUsageFinal {
-            task_id: "task".into(),
-            turn_id: "turn".into(),
-            decision: 2,
-            attempt: 3,
-            provider: "fixture".into(),
-            model: "model".into(),
-            prompt_tokens: None,
-            completion_tokens: None,
-            total_tokens: None,
-            cached_prompt_tokens: Some(4),
-            reasoning_completion_tokens: Some(2),
-        };
-        let usage = event.final_model_usage().unwrap();
-        assert_eq!((usage.task_id, usage.turn_id), ("task", "turn"));
-        assert_eq!((usage.provider, usage.model), ("fixture", "model"));
-        assert_eq!((usage.decision, usage.attempt), (2, 3));
-        assert_eq!(usage.cached_prompt_tokens, Some(4));
-        assert_eq!(usage.reasoning_completion_tokens, Some(2));
-        assert_eq!(usage.total_tokens, None);
-        assert!(!usage.has_aggregate_counts());
-
-        if let StreamEvent::TaskModelUsageFinal { prompt_tokens, .. } = &mut event {
-            *prompt_tokens = Some(0);
-        }
-        let usage = event.final_model_usage().unwrap();
-        assert!(usage.has_aggregate_counts());
-        assert_eq!(usage.prompt_tokens, Some(0));
-        assert_eq!(usage.total_tokens, None);
-        assert_eq!(
-            StreamEvent::StreamError {
-                code: "fixture".into()
-            }
-            .final_model_usage(),
-            None
-        );
-    }
-}
-
 /// Host-observed model decision boundaries. A selected action is only a
 /// proposal: it is not authorization, dispatch, or evidence of completion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,4 +233,49 @@ pub enum TaskInvocationOutcome {
     Succeeded,
     Failed,
     Cancelled,
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn final_usage_preserves_route_attempt_and_unknown_counts() {
+        let mut event = StreamEvent::TaskModelUsageFinal {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 2,
+            attempt: 3,
+            provider: "fixture".into(),
+            model: "model".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_prompt_tokens: Some(4),
+            reasoning_completion_tokens: Some(2),
+        };
+        let usage = event.final_model_usage().unwrap();
+        assert_eq!((usage.task_id, usage.turn_id), ("task", "turn"));
+        assert_eq!((usage.provider, usage.model), ("fixture", "model"));
+        assert_eq!((usage.decision, usage.attempt), (2, 3));
+        assert_eq!(usage.cached_prompt_tokens, Some(4));
+        assert_eq!(usage.reasoning_completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, None);
+        assert!(!usage.has_aggregate_counts());
+
+        if let StreamEvent::TaskModelUsageFinal { prompt_tokens, .. } = &mut event {
+            *prompt_tokens = Some(0);
+        }
+        let usage = event.final_model_usage().unwrap();
+        assert!(usage.has_aggregate_counts());
+        assert_eq!(usage.prompt_tokens, Some(0));
+        assert_eq!(usage.total_tokens, None);
+        assert_eq!(
+            StreamEvent::StreamError {
+                code: "fixture".into()
+            }
+            .final_model_usage(),
+            None
+        );
+    }
 }

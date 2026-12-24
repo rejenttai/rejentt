@@ -73,6 +73,14 @@ impl CloudflareAccountId {
     }
 }
 
+impl std::str::FromStr for CloudflareAccountId {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for CloudflareAccountId {
     type Error = &'static str;
 
@@ -97,6 +105,14 @@ pub(crate) struct CloudflareGatewayId(String);
 impl CloudflareGatewayId {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl std::str::FromStr for CloudflareGatewayId {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 
