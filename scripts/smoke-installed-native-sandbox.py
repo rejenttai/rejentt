@@ -804,8 +804,11 @@ def main():
                                  "p95_ms": sorted(ms)[math.ceil(len(ms) * .95) - 1]}
             measurements[mode] = results
         def binary_digest(binary):
+            digest = hashlib.sha256()
             with binary.open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").hexdigest()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            return digest.hexdigest()
 
         print("NATIVE_WRAPPER_TIMING " + json.dumps({
             "platform": platform.platform(), "machine": platform.machine(),
