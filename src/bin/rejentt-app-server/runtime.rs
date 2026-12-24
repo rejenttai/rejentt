@@ -121,7 +121,7 @@ enum ServerEvent {
         request_id: u32,
         thread_id: Uuid,
         chat: HostOwnedChat,
-        result: Result<FinishedTurn, io::ErrorKind>,
+        result: Result<FinishedTurn, TurnFailure>,
     },
 }
 
@@ -133,6 +133,22 @@ struct ApprovalRequest {
     summary: String,
     cancellation: LocalReadCancellation,
     reply: Sender<bool>,
+}
+
+struct TurnFailure {
+    kind: io::ErrorKind,
+    workspace_cleanup_pending: bool,
+}
+
+impl From<io::Error> for TurnFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            workspace_cleanup_pending: error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<cli::ChatProcessCleanupPending>()),
+        }
+    }
 }
 
 struct FinishedTurn {
@@ -545,8 +561,11 @@ impl Server<'_> {
                 }))
                 .map_err(|_| {
                     // Panic recovery never treats a lost worker as native cleanup.
-                    let _ = chat.0.recover_after_host_failure();
-                    io::ErrorKind::Other
+                    let recovery = chat.0.recover_after_host_failure();
+                    TurnFailure {
+                        kind: io::ErrorKind::Other,
+                        workspace_cleanup_pending: recovery.is_err(),
+                    }
                 })
                 .and_then(|result| {
                     result
@@ -556,7 +575,7 @@ impl Server<'_> {
                             save_failed: turn.save_error.is_some(),
                             event_delivery_failed: turn.turn.event_delivery_error.is_some(),
                         })
-                        .map_err(|error| error.kind())
+                        .map_err(TurnFailure::from)
                 });
                 let _ = worker_events.send(ServerEvent::TurnFinished {
                     request_id,
@@ -666,7 +685,7 @@ impl Server<'_> {
         request_id: u32,
         thread_id: Uuid,
         mut chat: HostOwnedChat,
-        result: Result<FinishedTurn, io::ErrorKind>,
+        result: Result<FinishedTurn, TurnFailure>,
     ) -> io::Result<()> {
         if self
             .active
@@ -681,7 +700,11 @@ impl Server<'_> {
         let _ = active.worker.join();
         let route = active.route;
         let settlements = chat.0.take_background_settlements();
-        let cleanup_pending = chat.0.background_cleanup_pending();
+        let cleanup_pending = chat.0.background_cleanup_pending()
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.workspace_cleanup_pending);
         self.threads.insert(thread_id, HostedThread { chat, route });
         let result = match result {
             Ok(result)
@@ -704,7 +727,13 @@ impl Server<'_> {
                 "saveFailed": result.save_failed,
                 "eventDeliveryFailed": result.event_delivery_failed,
             }),
-            Err(kind) => json!({"status":"failed","errorKind":kind.to_string()}),
+            Err(failure) => {
+                let mut result = json!({"status":"failed","errorKind":failure.kind.to_string()});
+                if failure.workspace_cleanup_pending {
+                    result["code"] = json!("workspace_process_cleanup_pending");
+                }
+                result
+            }
         };
         let mut result = result;
         if self

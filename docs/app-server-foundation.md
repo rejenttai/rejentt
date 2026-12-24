@@ -54,9 +54,16 @@ and bounded outcome metadata; unknown IDs are not reported as terminated.
 The server refuses controls on the active turn, and refuses admission to a
 different thread while another thread holds retained process lifetimes or
 unresolved cleanup in its shared workspace. This conservative boundary is
-not a claim of Codex's fully concurrent thread behavior. Disconnect or a lost
+not a claim of Codex's fully concurrent thread behavior. The same durable
+workspace-identity admission claim is used by standalone CLI, native TUI and
+App Server hosts, including across independent host processes. It is written
+before effect admission, under the existing private-file transaction lock, and
+cleared only by its live owner after verified settlement. Disconnect or a lost
 worker drains actual process lifetimes before the marker is cleared; unknown
-cleanup remains held for recovery. The `turn/completed` result also reports
+cleanup remains held for recovery, also after restart. A retained thread or a
+standalone CLI task cannot bypass another host's unresolved workspace lifetime.
+The server reports `workspace_process_cleanup_pending` rather than admitting
+such a turn. The `turn/completed` result also reports
 actual background settlement metadata and any pending cleanup when negotiated.
 
 `exec_command`, `write_stdin`, PTY, input/output, yield/resume, timeout,

@@ -241,6 +241,163 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn restarted_app_server_cannot_bypass_persisted_workspace_lifetime() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let config = root.path().join("config");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(config.join("rejentt")).unwrap();
+    std::fs::write(
+        config.join("rejentt/config.toml"),
+        "provider = \"ollama\"\nmodel = \"qwen3\"\n",
+    )
+    .unwrap();
+    let open = || {
+        let mut child = KillOnDrop(Some(
+            Command::new(env!("CARGO_BIN_EXE_rejentt-app-server"))
+                .args([
+                    "--sandbox-mode",
+                    "workspace-write",
+                    "--approval-policy",
+                    "untrusted",
+                ])
+                .current_dir(&workspace)
+                .env_clear()
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &config)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let mut stdin = child.0.as_mut().unwrap().stdin.take().unwrap();
+        let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line.ok().is_none_or(|line| tx.send(line).is_err()) {
+                    break;
+                }
+            }
+        });
+        write_frame(
+            &mut stdin,
+            json!({"request_id":1,"method":"initialize","version":1,"required_capabilities":["rejentt.task-execution.v1","rejentt.background-terminals.v1"]}),
+        );
+        assert_eq!(next_message(&rx, &mut child)["status"], "ok");
+        write_frame(
+            &mut stdin,
+            json!({"request_id":2,"method":"thread/start","params":{}}),
+        );
+        let thread = next_message(&rx, &mut child)["thread"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (child, stdin, rx, reader, thread)
+    };
+    let (mut first, first_input, _, first_reader, old_thread) = open();
+    drop(first_input);
+    assert!(first.wait_with_output().status.success());
+    first_reader.join().unwrap();
+    // A previous process could have crashed after its legacy per-thread
+    // write-ahead record. Do not fabricate a process handle or clear it.
+    let marker = config
+        .join("rejentt/sessions")
+        .join(format!("{old_thread}.process-lifetime"));
+    assert!(marker.with_extension("json").is_file());
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&marker)
+        .unwrap()
+        .write_all(b"REJENTT_PROCESS_LIFETIME_PENDING_V1\n")
+        .unwrap();
+    let (mut second, mut second_input, rx, second_reader, new_thread) = open();
+    assert_ne!(new_thread, old_thread);
+    write_frame(
+        &mut second_input,
+        json!({"request_id":3,"method":"turn/start","params":{"threadId":new_thread,"message":"must not admit with unknown cleanup"}}),
+    );
+    assert_eq!(next_message(&rx, &mut second)["accepted"], true);
+    let completion = next_message(&rx, &mut second);
+    assert_eq!(
+        completion["method"], "turn/completed",
+        "new turn must not begin: {completion}"
+    );
+    assert_eq!(completion["params"]["result"]["status"], "failed");
+    assert_eq!(
+        completion["params"]["result"]["code"],
+        "workspace_process_cleanup_pending"
+    );
+    assert_eq!(
+        completion["params"]["result"]["backgroundCleanupPending"],
+        true
+    );
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"REJENTT_PROCESS_LIFETIME_PENDING_V1\n"
+    );
+    let run_cli = |directory: &std::path::Path| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+            .args([
+                "task",
+                "--no-config",
+                "--goal",
+                "workspace guard fixture",
+                "--max-actions",
+                "2",
+            ])
+            .current_dir(directory)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(
+                b"create guard-proof.txt native guard fixture\ncomplete fixture complete\n",
+            );
+        }
+        child.wait_with_output().unwrap()
+    };
+    let denied = run_cli(&workspace);
+    assert!(
+        !denied.status.success(),
+        "standalone CLI bypassed prior retained claim"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("unconfirmed process cleanup"),
+        "actual CLI denial: {:?}",
+        denied
+    );
+    assert!(!workspace.join("guard-proof.txt").exists());
+    let other_workspace = root.path().join("other-workspace");
+    std::fs::create_dir_all(&other_workspace).unwrap();
+    let allowed = run_cli(&other_workspace);
+    assert!(
+        allowed.status.success(),
+        "different workspace CLI denied: {:?}",
+        allowed
+    );
+    assert_eq!(
+        std::fs::read_to_string(other_workspace.join("guard-proof.txt")).unwrap(),
+        "native guard fixture"
+    );
+    drop(second_input);
+    assert!(second.wait_with_output().status.success());
+    second_reader.join().unwrap();
+}
+
 #[test]
 #[cfg_attr(
     windows,

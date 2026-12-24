@@ -269,6 +269,7 @@ where
     let mut owned_session;
     let mut pending_chat_context = None;
     let retained = host.retained_chat;
+    let standalone = retained.is_none();
     let (session, task_id, turn_id, goal, history_start) = if let Some(retained) = retained {
         let super::RetainedChat {
             chat,
@@ -594,14 +595,15 @@ User request:
             "danger-full-access: explicitly selected by the host; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
         )?;
     }
-    let TaskTurnRun {
-        turn_id,
-        turn_results,
-        verified_report,
-        paused_checkpoint,
-        actions_taken,
-        usage_delivery_error,
-    } = run_task_turns(
+    // All standalone and retained CLI/TUI/App Server admissions use the
+    // same workspace identity-bound durable lifetime claim. A new standalone
+    // task must not bypass another host's unresolved native effects.
+    let standalone_lifetime = if standalone {
+        Some(super::super::chat_session::StandaloneWorkspaceLifetime::acquire(session, task_id)?)
+    } else {
+        None
+    };
+    let turn_run = run_task_turns(
         session,
         reader,
         &mut writers,
@@ -637,7 +639,18 @@ User request:
                 .as_ref()
                 .map(|resolution| resolution.selection.clone()),
         },
-    )?;
+    );
+    if let Some(lifetime) = standalone_lifetime {
+        lifetime.settle(session)?;
+    }
+    let TaskTurnRun {
+        turn_id,
+        turn_results,
+        verified_report,
+        paused_checkpoint,
+        actions_taken,
+        usage_delivery_error,
+    } = turn_run?;
 
     let task_state = write_task_report(
         writers.human(),
