@@ -13,6 +13,7 @@ doctest = false
 
 [features]
 macos-host-fixture = []
+windows-host-fixture = ["rejentt-windows-sandbox/managed-proxy-host-fixture"]
 
 [dependencies]
 anyhow = { version = "1" }

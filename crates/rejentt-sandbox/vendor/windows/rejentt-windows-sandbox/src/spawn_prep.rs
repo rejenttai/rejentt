@@ -16,7 +16,7 @@ use crate::env::ensure_non_interactive_pager;
 use crate::env::inherit_path_env;
 use crate::env::normalize_null_device_env;
 use crate::identity::SandboxCreds;
-use crate::identity::require_logon_sandbox_creds;
+use crate::identity::{SandboxAccountAdmission, require_logon_sandbox_creds_with_admission};
 use crate::logging::log_start;
 use crate::path_normalization::canonicalize_path;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
@@ -359,7 +359,7 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
     deny_read_paths_override: &[PathBuf],
     deny_write_paths_override: &[PathBuf],
     proxy_enforced: bool,
-    proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+    admission: SandboxAccountAdmission,
 ) -> Result<ElevatedSpawnContext> {
     normalize_null_device_env(env_map);
     ensure_non_interactive_pager(env_map);
@@ -400,7 +400,7 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
     } else {
         write_roots_override
     };
-    let sandbox_creds = require_logon_sandbox_creds(
+    let sandbox_creds = require_logon_sandbox_creds_with_admission(
         &permissions,
         cwd,
         env_map,
@@ -415,7 +415,7 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
             deny_write_paths_override
         },
         proxy_enforced,
-        proxy_settings_mode,
+        admission,
     )?;
     let caps = load_or_create_cap_sids(rejentt_home)?;
     let (psid_to_use, cap_sids) = if uses_write_capabilities {

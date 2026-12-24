@@ -522,6 +522,11 @@ pub use unified_exec::spawn_windows_sandbox_session_elevated_for_permission_prof
 pub use unified_exec::spawn_windows_sandbox_session_for_level;
 #[cfg(target_os = "windows")]
 pub use unified_exec::spawn_windows_sandbox_session_legacy;
+#[cfg(all(target_os = "windows", feature = "managed-proxy-host-fixture"))]
+#[doc(hidden)]
+pub use unified_exec::{
+    provision_managed_proxy_host_fixture, spawn_preprovisioned_managed_proxy_host_fixture,
+};
 #[cfg(target_os = "windows")]
 pub use uninstall_windows::PreparedWindowsSandboxCleanup;
 #[cfg(target_os = "windows")]

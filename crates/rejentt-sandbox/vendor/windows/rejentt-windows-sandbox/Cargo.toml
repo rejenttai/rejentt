@@ -8,6 +8,9 @@ publish = false
 build = "build.rs"
 autotests = false
 
+[features]
+managed-proxy-host-fixture = []
+
 [lib]
 name = "rejentt_windows_sandbox"
 path = "src/lib.rs"

@@ -263,6 +263,42 @@ fn select_identity(
     }))
 }
 
+pub(crate) struct SandboxAccountAdmission {
+    mode: crate::WindowsSandboxProxySettingsMode,
+    #[cfg(feature = "managed-proxy-host-fixture")]
+    preprovisioned: Option<OfflineProxySettings>,
+}
+
+impl SandboxAccountAdmission {
+    pub(crate) fn automatic(mode: crate::WindowsSandboxProxySettingsMode) -> Self {
+        Self {
+            mode,
+            #[cfg(feature = "managed-proxy-host-fixture")]
+            preprovisioned: None,
+        }
+    }
+
+    #[cfg(feature = "managed-proxy-host-fixture")]
+    pub(crate) fn preprovisioned_managed(settings: OfflineProxySettings) -> Self {
+        Self {
+            mode: crate::WindowsSandboxProxySettingsMode::Preserve,
+            preprovisioned: Some(settings),
+        }
+    }
+
+    pub(crate) fn mode(&self) -> crate::WindowsSandboxProxySettingsMode {
+        self.mode
+    }
+
+    pub(crate) fn allows_credential_refresh(&self) -> bool {
+        #[cfg(feature = "managed-proxy-host-fixture")]
+        if self.preprovisioned.is_some() {
+            return false;
+        }
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn require_logon_sandbox_creds(
     permissions: &ResolvedWindowsSandboxPermissions,
@@ -277,6 +313,35 @@ pub fn require_logon_sandbox_creds(
     proxy_enforced: bool,
     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
 ) -> Result<SandboxCreds> {
+    require_logon_sandbox_creds_with_admission(
+        permissions,
+        command_cwd,
+        env_map,
+        rejentt_home,
+        read_roots_override,
+        read_roots_include_platform_defaults,
+        write_roots_override,
+        deny_read_paths_override,
+        deny_write_paths_override,
+        proxy_enforced,
+        SandboxAccountAdmission::automatic(proxy_settings_mode),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn require_logon_sandbox_creds_with_admission(
+    permissions: &ResolvedWindowsSandboxPermissions,
+    command_cwd: &Path,
+    env_map: &HashMap<String, String>,
+    rejentt_home: &Path,
+    read_roots_override: Option<&[PathBuf]>,
+    read_roots_include_platform_defaults: bool,
+    write_roots_override: Option<&[PathBuf]>,
+    deny_read_paths_override: &[PathBuf],
+    deny_write_paths_override: &[PathBuf],
+    proxy_enforced: bool,
+    admission: SandboxAccountAdmission,
+) -> Result<SandboxCreds> {
     let runtime = crate::setup::current_setup_runtime();
     let request = SandboxSetupRequest {
         permissions,
@@ -285,7 +350,23 @@ pub fn require_logon_sandbox_creds(
         rejentt_home,
         proxy_enforced,
     };
-    let (creds, offline_proxy_settings) = require_sandbox_account(&request, proxy_settings_mode)?;
+    #[cfg(feature = "managed-proxy-host-fixture")]
+    let (creds, offline_proxy_settings) = if let Some(settings) = admission.preprovisioned {
+        let creds = require_preprovisioned_managed_account_with_checks(
+            &request,
+            &settings,
+            local_user_flags,
+            |home| {
+                crate::registered_core_requested()
+                    && !crate::app_package::registered_setup_is_ready(home).unwrap_or(false)
+            },
+        )?;
+        (creds, settings)
+    } else {
+        require_sandbox_account(&request, admission.mode)?
+    };
+    #[cfg(not(feature = "managed-proxy-host-fixture"))]
+    let (creds, offline_proxy_settings) = require_sandbox_account(&request, admission.mode)?;
     run_setup_refresh_inner(
         request,
         crate::setup::SetupRootOverrides {
@@ -325,7 +406,7 @@ pub(crate) fn require_sandbox_account(
 // do not provision, repair, or broaden local binding to admit a managed route.
 // Only tests call this stage until the host holds the route and provisioning
 // exclusion through the actual native launch and cleanup.
-#[cfg(test)]
+#[cfg(any(test, feature = "managed-proxy-host-fixture"))]
 pub(crate) fn require_preprovisioned_managed_account_with_checks(
     request: &SandboxSetupRequest<'_>,
     expected: &OfflineProxySettings,

@@ -151,6 +151,7 @@ fn retry_uses_original_unified_exec_request_and_stops_after_second_failure() {
                 windows_error_code: Some(ERROR_NO_SUCH_LOGON_SESSION),
             })))
         },
+        true,
         |permissions,
          cwd,
          env_map,
@@ -258,6 +259,7 @@ fn unified_exec_logon_1056_retries_original_request_and_runs_command_once() {
                 .current_dir(&spawn_request.cwd)
                 .status()?)
         },
+        true,
         |_, _, _, _, _, _, _, _, _, _, _| panic!("1056 must never refresh credentials"),
     )
     .expect("unified exec should recover from runner logon 1056");

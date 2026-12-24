@@ -5,8 +5,8 @@ use super::windows_common::start_runner_pipe_writer;
 use super::windows_common::start_runner_stdin_writer;
 use super::windows_common::start_runner_stdout_reader_with_cleanup;
 use crate::desktop::DesktopPolicy;
-use crate::identity::SandboxCreds;
 use crate::identity::refresh_logon_sandbox_creds;
+use crate::identity::{SandboxAccountAdmission, SandboxCreds};
 use crate::ipc_framed::EmptyPayload;
 use crate::ipc_framed::FramedMessage;
 use crate::ipc_framed::IPC_PROTOCOL_VERSION;
@@ -49,6 +49,7 @@ fn spawn_runner_transport_with_retry<T>(
     sandbox_creds: SandboxCreds,
     request: &RunnerTransportRequest,
     mut spawn: impl FnMut(&Path, &Path, &SandboxCreds, Option<&Path>, SpawnRequest) -> Result<T>,
+    allow_credential_refresh: bool,
     refresh: impl FnOnce(
         &ResolvedWindowsSandboxPermissions,
         &Path,
@@ -76,6 +77,10 @@ fn spawn_runner_transport_with_retry<T>(
             )
         },
         || {
+            anyhow::ensure!(
+                allow_credential_refresh,
+                "preprovisioned managed runner credentials cannot be refreshed automatically"
+            );
             refresh(
                 &request.permissions,
                 &request.cwd,
@@ -134,14 +139,21 @@ fn spawn_preprovisioned_managed_runner_for_qualification<T>(
         read_local_user_flags,
         registration_required,
     )?;
-    spawn_runner_transport_with_retry(creds, request, spawn, |_, _, _, _, _, _, _, _, _, _, _| {
-        anyhow::bail!("preprovisioned managed runner credentials cannot be refreshed automatically")
-    })
+    spawn_runner_transport_with_retry(
+        creds,
+        request,
+        spawn,
+        false,
+        |_, _, _, _, _, _, _, _, _, _, _| {
+            panic!("qualification must never call credential refresh")
+        },
+    )
 }
 
 async fn spawn_runner_transport_task(
     sandbox_creds: SandboxCreds,
     request: RunnerTransportRequest,
+    allow_credential_refresh: bool,
 ) -> Result<RunnerTransport> {
     tokio::task::spawn_blocking(move || -> Result<_> {
         let desktop_policy = request
@@ -186,6 +198,7 @@ async fn spawn_runner_transport_task(
                     desktop_policy.as_ref(),
                 )
             },
+            allow_credential_refresh,
             refresh_logon_sandbox_creds,
         )
     })
@@ -203,7 +216,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
     mut env_map: HashMap<String, String>,
     proxy_enforced: bool,
     network_proxy_restricting_sid: Option<String>,
-    proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+    admission: SandboxAccountAdmission,
     timeout_ms: Option<u64>,
     read_roots_override: Option<&[PathBuf]>,
     read_roots_include_platform_defaults: bool,
@@ -227,6 +240,8 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
             permission_profile,
             workspace_roots,
         )?;
+    let proxy_settings_mode = admission.mode();
+    let allow_credential_refresh = admission.allows_credential_refresh();
     let elevated = prepare_elevated_spawn_context_for_permissions(
         permissions.clone(),
         rejentt_home,
@@ -239,7 +254,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
         &deny_read_paths_override,
         &deny_write_paths_override,
         proxy_enforced,
-        proxy_settings_mode,
+        admission,
     )?;
 
     let sandbox_creds = elevated.sandbox_creds;
@@ -273,7 +288,8 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
         proxy_enforced,
         proxy_settings_mode,
     };
-    let transport = spawn_runner_transport_task(sandbox_creds, request).await?;
+    let transport =
+        spawn_runner_transport_task(sandbox_creds, request, allow_credential_refresh).await?;
     let (pipe_write, pipe_read, runner_process) = transport.into_files();
 
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>(128);
