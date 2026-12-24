@@ -267,7 +267,7 @@ impl ProcessSessionRegistry {
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?
             .get(&process_id)
             .cloned()
-            .ok_or(ProcessOutcome::OutcomeUnknown)?;
+            .ok_or(ProcessOutcome::Denied)?;
         if process.owner != owner {
             return Err(ProcessOutcome::Denied);
         }
@@ -275,6 +275,19 @@ impl ProcessSessionRegistry {
             .poll_lock
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
+        // Pinned Codex rechecks the exact process entry after acquiring its
+        // interaction lock. A preceding poll may have collected and removed
+        // this terminal result, or task cancellation may have revoked the entry.
+        // Do not let the retained Arc authorize input or a second completion.
+        if !self
+            .sessions
+            .lock()
+            .map_err(|_| ProcessOutcome::OutcomeUnknown)?
+            .get(&process_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &process))
+        {
+            return Err(ProcessOutcome::Denied);
+        }
 
         let mut stdin_writer = process
             .stdin_writer
@@ -1602,6 +1615,101 @@ mod tests {
             assert_eq!(result.stdout, "firsttail", "{result:?}");
             assert!(result.cleanup_confirmed, "{result:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_poll_cannot_collect_a_completed_session_twice() {
+        use std::time::Instant;
+
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf retained"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fixture");
+        let spawned =
+            spawn_from_std_child_blocking(child, Box::new(|| {}), false).expect("adapt fixture");
+        let registry = Arc::new(ProcessSessionRegistry::default());
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(220),
+            turn_id: Uuid::from_u128(221),
+            generation: 222,
+        };
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(223),
+                    output_limit: 1_024,
+                    timeout: Some(Duration::from_secs(5)),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register fixture");
+        let process = registry
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&process_id)
+            .unwrap()
+            .clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Wait for collectors and watchdog to drop their references, leaving only
+        // the registry and this test. This gives a deterministic queued-poll barrier.
+        while Arc::strong_count(&process) != 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&process), 2);
+        assert!(process.cleanup_confirmed.load(Ordering::Acquire));
+        let interaction = process.poll_lock.lock().unwrap();
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let registry = Arc::clone(&registry);
+            workers.push(std::thread::spawn(move || {
+                registry.poll(
+                    ProcessSessionPoll {
+                        process_id,
+                        owner,
+                        input: None,
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_millis(250)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut crate::tools::process::discard_process_output,
+                )
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&process) != 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let both_queued = Arc::strong_count(&process) == 4;
+        drop(interaction);
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert!(both_queued, "both polls must have obtained the same session before waiting for its interaction lock");
+        assert_eq!(results.iter().filter(|result| matches!(result, Ok(result) if result.outcome == ProcessOutcome::Exited(0) && result.stdout == "retained" && result.cleanup_confirmed)).count(), 1, "{results:?}");
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(ProcessOutcome::Denied)))
+                .count(),
+            1,
+            "{results:?}"
+        );
+        assert!(!registry.contains(process_id, owner));
     }
 
     #[cfg(unix)]

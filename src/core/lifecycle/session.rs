@@ -1461,7 +1461,7 @@ impl TaskSession {
                 generation: snapshot.generation,
             }
         };
-        if !self.process_sessions.contains(process_id, owner) {
+        let inactive_session = || {
             let profile = self.task_execution_policy(task_id).map_or(
                 crate::ProcessExecutionProfile::SandboxedExecCommandV1,
                 |policy| match policy.sandbox {
@@ -1477,7 +1477,10 @@ impl TaskSession {
             let mut denied =
                 crate::ProcessResult::empty_for_profile(crate::ProcessOutcome::Denied, profile);
             denied.diagnostic = Some("process session is not active for this task and turn".into());
-            return Ok(denied);
+            denied
+        };
+        if !self.process_sessions.contains(process_id, owner) {
+            return Ok(inactive_session());
         }
         let mut result = match self.process_sessions.poll(
             crate::tools::process::ProcessSessionPoll {
@@ -1493,6 +1496,9 @@ impl TaskSession {
             &mut crate::tools::process::discard_process_output,
         ) {
             Ok(result) => result,
+            // An earlier poll or revocation removed the exact entry while this
+            // request waited for its interaction lock; no process state is unknown.
+            Err(crate::ProcessOutcome::Denied) => return Ok(inactive_session()),
             Err(outcome) => {
                 let profile = self.task_execution_policy(task_id).map_or(
                     crate::ProcessExecutionProfile::SandboxedExecCommandV1,
