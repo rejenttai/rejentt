@@ -244,6 +244,10 @@ async fn restricted_tokens_select_stable_routes_and_cleanup() -> anyhow::Result<
         /*expect_socks*/ false,
     )
     .await?;
+    // Keep the client-only phase in this same runtime: the process-global
+    // ingress retains the stable HTTP/SOCKS listeners between logical routes.
+    client_only_restricted_token_uses_exact_scoped_ingress_and_revokes(origin_port, stable_addrs)
+        .await?;
     origin_task.abort();
     Ok(())
 }
@@ -251,11 +255,11 @@ async fn restricted_tokens_select_stable_routes_and_cleanup() -> anyhow::Result<
 // Exercise the same native SID attribution path without a local-binding grant.
 // This test uses the current user's restricted child token; the offline account
 // and native firewall boundary must be qualified separately.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_only_restricted_token_uses_exact_scoped_ingress_and_revokes() -> anyhow::Result<()>
-{
+async fn client_only_restricted_token_uses_exact_scoped_ingress_and_revokes(
+    origin_port: u16,
+    stable_addrs: (SocketAddr, SocketAddr),
+) -> anyhow::Result<()> {
     const ENVIRONMENT_ID: &str = "client-only-environment";
-    let (origin_port, origin_task) = start_http_origin().await?;
     let (decider, requests) = recording_decider();
     let proxy = build_proxy_with_binding(
         requested_addrs()?,
@@ -271,6 +275,7 @@ async fn client_only_restricted_token_uses_exact_scoped_ingress_and_revokes() ->
         .network_proxy_restricting_sid(Some(ENVIRONMENT_ID))
         .context("client-only scope requires a registered route SID")?;
     let addrs = local_addrs(&proxy)?;
+    assert_eq!(addrs, stable_addrs);
     assert!(addrs.0.ip().is_loopback() && addrs.1.ip().is_loopback());
     let mut expected_ports = vec![addrs.0.port(), addrs.1.port()];
     expected_ports.sort_unstable();
@@ -329,7 +334,6 @@ async fn client_only_restricted_token_uses_exact_scoped_ingress_and_revokes() ->
         origin_port,
         &[NetworkProtocol::Http, NetworkProtocol::Socks5Tcp],
     );
-    origin_task.abort();
     Ok(())
 }
 
@@ -478,12 +482,37 @@ async fn start_http_origin() -> std::io::Result<(u16, tokio::task::JoinHandle<()
     let task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let mut request = [0_u8; 1024];
-                let _ = stream.read(&mut request).await;
-                let _ = stream
-                    .write_all(
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        const MAX_REQUEST_HEADER: usize = 16 * 1024;
+                        let mut request = [0_u8; MAX_REQUEST_HEADER];
+                        let mut received = 0;
+                        loop {
+                            if received == request.len() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "fixture HTTP header too long",
+                                ));
+                            }
+                            let read = stream.read(&mut request[received..]).await?;
+                            if read == 0 {
+                                // The SOCKS probe may connect and close without an HTTP request.
+                                return Ok(());
+                            }
+                            received += read;
+                            if request[..received]
+                                .windows(4)
+                                .any(|bytes| bytes == b"\r\n\r\n")
+                            {
+                                break;
+                            }
+                        }
+                        stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
-                    )
+                    ).await?;
+                        stream.flush().await?;
+                        stream.shutdown().await
+                    })
                     .await;
             });
         }
