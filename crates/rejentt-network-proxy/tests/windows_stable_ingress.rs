@@ -1,6 +1,10 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 #![cfg(target_os = "windows")]
 
+#[cfg(feature = "windows-host-fixture")]
+#[path = "windows_stable_ingress/offline_managed_proxy.rs"]
+mod offline_managed_proxy;
+
 use anyhow::Context;
 use pretty_assertions::assert_eq;
 use rejentt_network_proxy::ConfigReloader;
