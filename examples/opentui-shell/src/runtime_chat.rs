@@ -2639,20 +2639,20 @@ mod tests {
                 let frame = app.render().text();
                 assert!(
                     frame.contains("HTTPS CONNECT example.invalid:443"),
-                    "{frame}"
+                    "fixed destination is not fully visible"
                 );
-                for field in [
-                    id.session_id,
-                    id.current_task,
-                    id.current_turn,
-                    id.origin_task,
-                    id.origin_turn,
-                    id.run_id,
-                    id.request_id,
+                for (label, field) in [
+                    ("session", id.session_id),
+                    ("task", id.current_task),
+                    ("turn", id.current_turn),
+                    ("origin task", id.origin_task),
+                    ("origin turn", id.origin_turn),
+                    ("run", id.run_id),
+                    ("request", id.request_id),
                 ] {
                     assert!(
                         frame.contains(&field.to_string()),
-                        "unseen identity {field}: {frame}"
+                        "unseen {label} identity"
                     );
                 }
                 assert!(!frame.contains("Execution:"));
