@@ -77,6 +77,11 @@ mod managed_connect;
 mod process_output;
 #[cfg(target_os = "linux")]
 mod proxy_lifecycle;
+// This exact source-derived bootstrap is not yet wired to any runtime policy.
+// Keep it unavailable to callers until native enforcement is qualified.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod explicit_proxy_route;
 #[doc(hidden)]
 pub use macos_exec::{
     build_macos_exec_arguments, build_macos_exec_arguments_with_protected_paths,

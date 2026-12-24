@@ -234,6 +234,46 @@ pub(crate) fn compile_general_exec_filter(
     network_restricted: bool,
     workspace_write: bool,
 ) -> io::Result<Vec<u8>> {
+    compile_general_exec_filter_mode(
+        if network_restricted {
+            GeneralNetworkMode::Restricted
+        } else {
+            GeneralNetworkMode::Enabled
+        },
+        workspace_write,
+    )
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GeneralNetworkMode {
+    Restricted,
+    Enabled,
+    // The isolated trusted inner route stage uses this only after host acknowledgement.
+    // It is deliberately not an ExecNetworkAccess variant selectable by callers.
+    #[allow(dead_code)]
+    ProxyRoutedExplicit,
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+pub(super) fn compile_general_exec_filter_mode(
+    network: GeneralNetworkMode,
+    workspace_write: bool,
+) -> io::Result<Vec<u8>> {
     use std::collections::BTreeMap;
 
     fn deny(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, syscall: i64) {
@@ -254,7 +294,7 @@ pub(crate) fn compile_general_exec_filter(
     }
 
     let mut rules = BTreeMap::new();
-    if network_restricted {
+    if network != GeneralNetworkMode::Enabled {
         for syscall in [
             libc::SYS_ptrace,
             libc::SYS_process_vm_readv,
@@ -290,7 +330,7 @@ pub(crate) fn compile_general_exec_filter(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let mut socket_rules = vec![vsock.clone()];
     let mut socketpair_rules = vec![vsock];
-    if network_restricted {
+    if network == GeneralNetworkMode::Restricted {
         for syscall in [
             libc::SYS_connect,
             libc::SYS_accept,
@@ -327,6 +367,29 @@ pub(crate) fn compile_general_exec_filter(
         let denied_unix_types = unix_connection_socket_deny_rules()?;
         socket_rules.extend(denied_unix_types.iter().cloned());
         socketpair_rules.extend(denied_unix_types);
+    }
+    if network == GeneralNetworkMode::ProxyRoutedExplicit {
+        // Pinned Codex proxy-routed Explicit policy: IP sockets can reach the
+        // loopback route inside the private network namespace; standalone Unix
+        // sockets and all other families are denied. There is no blanket Unix
+        // socket grant in this staged Rejentt policy.
+        let not_domain = |domain: i32| {
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, domain as u64)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+        };
+        let deny_non_ip = SeccompRule::new(vec![
+            not_domain(libc::AF_INET)?,
+            not_domain(libc::AF_INET6)?,
+        ])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        socket_rules.push(deny_non_ip);
+        socketpair_rules.push(
+            SeccompRule::new(vec![not_domain(libc::AF_UNIX)?])
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?,
+        );
+        // Retain Rejentt's stronger datagram socketpair guarding: a pathname
+        // destination on an unconnected AF_UNIX datagram may escape a netns.
+        socketpair_rules.extend(unix_connection_socket_deny_rules()?);
     }
     add_socket_rules(&mut rules, libc::SYS_socket, socket_rules);
     add_socket_rules(&mut rules, libc::SYS_socketpair, socketpair_rules);
@@ -671,8 +734,9 @@ fn prepend_x86_64_abi_guard(program: &mut BpfProgram) -> io::Result<()> {
 ))]
 mod tests {
     use super::{
-        compile_general_exec_filter, compile_managed_connect_broker_program, compile_program,
-        serialize_program, SOCKET_BASE_TYPE_MASK,
+        compile_general_exec_filter, compile_general_exec_filter_mode,
+        compile_managed_connect_broker_program, compile_program, serialize_program,
+        GeneralNetworkMode, SOCKET_BASE_TYPE_MASK,
     };
     use crate::SyscallRequirement;
     use seccompiler::sock_filter;
@@ -766,6 +830,10 @@ mod tests {
     fn decode_general_filter(network_restricted: bool, workspace_write: bool) -> Vec<sock_filter> {
         let instructions = compile_general_exec_filter(network_restricted, workspace_write)
             .expect("compile Codex-derived general execution filter");
+        decode_filter(&instructions)
+    }
+
+    fn decode_filter(instructions: &[u8]) -> Vec<sock_filter> {
         let (instructions, remainder) = instructions.as_chunks::<8>();
         assert!(
             remainder.is_empty(),
@@ -910,6 +978,151 @@ mod tests {
             ),
             denied(),
             "the x32 ABI must not bypass the filter"
+        );
+    }
+
+    #[test]
+    fn explicit_proxy_route_filter_preserves_guards_and_limits_socket_families() {
+        let program = decode_filter(
+            &compile_general_exec_filter_mode(GeneralNetworkMode::ProxyRoutedExplicit, true)
+                .unwrap(),
+        );
+        for domain in [libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                action(
+                    &program,
+                    libc::SYS_socket as u32,
+                    [domain as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+                ),
+                libc::SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                action(
+                    &program,
+                    libc::SYS_socketpair as u32,
+                    [domain as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+                ),
+                denied()
+            );
+        }
+        for domain in [
+            libc::AF_UNIX,
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            assert_eq!(
+                action(
+                    &program,
+                    libc::SYS_socket as u32,
+                    [domain as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+                ),
+                denied()
+            );
+        }
+        for kind in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET] {
+            assert_eq!(
+                action(
+                    &program,
+                    libc::SYS_socketpair as u32,
+                    [libc::AF_UNIX as u64, kind as u64, 0, 0, 0, 0]
+                ),
+                libc::SECCOMP_RET_ALLOW
+            );
+        }
+        assert_eq!(
+            action(
+                &program,
+                libc::SYS_socketpair as u32,
+                [libc::AF_UNIX as u64, libc::SOCK_DGRAM as u64, 0, 0, 0, 0]
+            ),
+            denied()
+        );
+        for syscall in [
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_request_key,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+            libc::SYS_link,
+            libc::SYS_linkat,
+        ] {
+            assert_eq!(action(&program, syscall as u32, [0; 6]), denied());
+        }
+        for syscall in [libc::SYS_connect, libc::SYS_bind, libc::SYS_getsockopt] {
+            assert_eq!(
+                action(&program, syscall as u32, [0; 6]),
+                libc::SECCOMP_RET_ALLOW
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            action(
+                &program,
+                libc::SYS_socket as u32 | 0x4000_0000,
+                [libc::AF_INET as u64, 0, 0, 0, 0, 0]
+            ),
+            denied()
+        );
+    }
+
+    #[test]
+    fn explicit_proxy_route_filter_applies_in_isolated_test_process() {
+        const CHILD: &str = "REJENTT_EXPLICIT_FILTER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "seccomp::tests::explicit_proxy_route_filter_applies_in_isolated_test_process",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "kernel filter test child failed");
+            return;
+        }
+
+        // Test only the kernel filter in this disposable process. This does not
+        // prove a private network namespace or activate a real managed route.
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let program = decode_filter(
+            &compile_general_exec_filter_mode(GeneralNetworkMode::ProxyRoutedExplicit, true)
+                .unwrap(),
+        );
+        seccompiler::apply_filter(&program).unwrap();
+
+        let socket = |domain: i32| {
+            let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if fd < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            }
+        };
+        // No connections to external destinations: creation only.
+        assert!(socket(libc::AF_INET).is_ok());
+        for family in [
+            libc::AF_UNIX,
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            assert_eq!(
+                socket(family).unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+        }
+        assert!(std::os::unix::net::UnixStream::pair().is_ok());
+        let mut pair = [-1; 2];
+        let result =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
         );
     }
 

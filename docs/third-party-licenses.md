@@ -37,6 +37,12 @@ helpers. The source-derived saved-policy adapter maps
 invalid batches. The new library is a workspace-only package, not a linked
 runtime dependency or grant of network access. See its
 [provenance, license and verification record](../crates/rejentt-network-proxy/UPSTREAM.md).
+The Linux explicit proxy bootstrap and corresponding staged seccomp mode in
+`crates/rejentt-sandbox/src/explicit_proxy_route.rs` and `seccomp.rs` adapt
+the pinned Codex `linux-sandbox/src/proxy_routing.rs` and `seccomp.rs`,
+retaining private descriptor ownership and Rejentt's existing syscall guards.
+This stage does not activate managed-network access until the trusted runner
+and native isolation are qualified.
 The source is modified; Rejentt does not link to or require Codex at runtime. The root
 [`NOTICE`](../NOTICE) preserves the upstream project attribution. Keep Apache-2.0
 terms and the source attribution with redistributed source or binaries.
