@@ -1,12 +1,14 @@
 //! Controlled App Server binary-unit-test adapter, not a registered production
-//! capability. The existing private Core producer is compiled only into lib
-//! unit tests, so this imports the exact shared owned DTO source into the
-//! detached binary harness. No second evaluator or public Core grant.
+//! capability. The linked Core qualification supplies its actual opaque request
+//! to this existing pending map. Detached exact-source DTO cases remain solely
+//! to exercise adversarial wire inputs that cannot be constructed through the
+//! trusted linked frontend handle. No second policy evaluator or native grant.
 #[path = "../../../contracts/network_approval.rs"]
 mod contract;
 
 use super::{PendingApproval, Server};
 use contract::{NetworkApprovalIdentity, NetworkApprovalProtocol, PendingNetworkApproval};
+use rejentt::frontend::network_approval_qualification as linked;
 use serde::Deserialize;
 use serde_json::json;
 use std::io;
@@ -32,9 +34,109 @@ impl TurnContext {
     }
 }
 
+// Detached source fixtures and real linked Core handles share one pending
+// map and one wire discipline. No constructor for the linked handle exists
+// here; the only linked producer is the fixed Core qualification.
+enum OwnedNetworkApproval {
+    Detached(PendingNetworkApproval),
+    Linked(linked::PendingNetworkApproval),
+}
+
+struct ApprovalView<'a> {
+    identity: NetworkApprovalIdentity,
+    host: &'a str,
+    protocol: NetworkApprovalProtocol,
+    port: u16,
+    execution_metadata_valid: bool,
+}
+
+fn from_linked_identity(identity: linked::NetworkApprovalIdentity) -> NetworkApprovalIdentity {
+    NetworkApprovalIdentity {
+        session_id: identity.session_id,
+        current_task: identity.current_task,
+        current_turn: identity.current_turn,
+        origin_task: identity.origin_task,
+        origin_turn: identity.origin_turn,
+        run_id: identity.run_id,
+        request_id: identity.request_id,
+    }
+}
+
+fn to_linked_identity(identity: NetworkApprovalIdentity) -> linked::NetworkApprovalIdentity {
+    linked::NetworkApprovalIdentity {
+        session_id: identity.session_id,
+        current_task: identity.current_task,
+        current_turn: identity.current_turn,
+        origin_task: identity.origin_task,
+        origin_turn: identity.origin_turn,
+        run_id: identity.run_id,
+        request_id: identity.request_id,
+    }
+}
+
+impl From<PendingNetworkApproval> for OwnedNetworkApproval {
+    fn from(request: PendingNetworkApproval) -> Self {
+        Self::Detached(request)
+    }
+}
+impl From<linked::PendingNetworkApproval> for OwnedNetworkApproval {
+    fn from(request: linked::PendingNetworkApproval) -> Self {
+        Self::Linked(request)
+    }
+}
+
+impl OwnedNetworkApproval {
+    fn view(&self) -> ApprovalView<'_> {
+        match self {
+            Self::Detached(request) => {
+                let view = request.view();
+                ApprovalView {
+                    identity: view.identity,
+                    host: &view.host,
+                    protocol: view.protocol,
+                    port: view.port,
+                    execution_metadata_valid: !view.execution_id.is_empty()
+                        && view.execution_id.len() <= 256
+                        && !view.execution_id.chars().any(char::is_control),
+                }
+            }
+            Self::Linked(request) => {
+                let view = request.view();
+                ApprovalView {
+                    identity: from_linked_identity(view.identity),
+                    host: &view.host,
+                    protocol: match view.protocol {
+                        linked::NetworkApprovalProtocol::Http => NetworkApprovalProtocol::Http,
+                        linked::NetworkApprovalProtocol::HttpsConnect => NetworkApprovalProtocol::HttpsConnect,
+                        linked::NetworkApprovalProtocol::Socks5Tcp => NetworkApprovalProtocol::Socks5Tcp,
+                    },
+                    port: view.port,
+                    // Core checked the execution attribution before delivering
+                    // the real request; it is deliberately not exposed here.
+                    execution_metadata_valid: true,
+                }
+            }
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Detached(request) => request.is_live(),
+            Self::Linked(request) => request.is_live(),
+        }
+    }
+
+    fn respond(self, identity: NetworkApprovalIdentity, approved: bool) -> Result<(), ()> {
+        match self {
+            Self::Detached(request) => request.respond(identity, approved).map_err(|_| ()),
+            Self::Linked(request) => request.respond(to_linked_identity(identity), approved).map_err(|_| ()),
+        }
+    }
+}
+
 pub(super) struct Pending {
     context: TurnContext,
-    request: PendingNetworkApproval,
+    request: OwnedNetworkApproval,
 }
 
 impl Pending {
@@ -103,8 +205,9 @@ impl Server<'_> {
     fn register_network_approval(
         &mut self,
         context: TurnContext,
-        request: PendingNetworkApproval,
+        request: impl Into<OwnedNetworkApproval>,
     ) -> io::Result<()> {
+        let request = request.into();
         let active_context = self.active_network_context();
         self.pending_approvals.retain(|_, pending| match pending {
             PendingApproval::Workspace(_) => true,
@@ -122,9 +225,7 @@ impl Server<'_> {
             || view.host.len() > 253
             || view.host.chars().any(char::is_control)
             || view.port == 0
-            || view.execution_id.is_empty()
-            || view.execution_id.len() > 256
-            || view.execution_id.chars().any(char::is_control)
+            || !view.execution_metadata_valid
             || self.pending_approvals.contains_key(&approval_id)
             || self
                 .pending_approvals
@@ -392,6 +493,61 @@ mod tests {
             decision.try_recv(),
             Ok(false) | Err(oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn actual_linked_core_request_uses_the_same_app_server_pending_map() {
+        for approved in [false, true] {
+            let mut host = linked::ControlledApprovalProbe::start().unwrap();
+            let (session_id, current_task, current_turn) = host.context();
+            let context = TurnContext {
+                start_request_id: 17,
+                session_id,
+                current_task,
+                current_turn,
+            };
+            let mut output = Vec::new();
+            let mut server = server(&mut output, context);
+            let request = host.take_pending().unwrap();
+            let identity = from_linked_identity(request.view().identity);
+            server.register_network_approval(context, request).unwrap();
+            assert_eq!(server.pending_approvals.len(), 1);
+            send(&mut server, response(context, identity, approved)).unwrap();
+            assert_eq!(host.finish().unwrap(), approved);
+            assert!(server.pending_approvals.is_empty());
+            send(&mut server, response(context, identity, true)).unwrap();
+            drop(server);
+            let rows: Vec<serde_json::Value> = std::str::from_utf8(&output).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            assert_eq!(rows[0]["method"], "network_approval/requested");
+            assert_eq!(rows[0]["params"]["host"], "example.invalid");
+            assert_eq!(rows[0]["params"]["sessionId"], session_id.to_string());
+            assert_eq!(rows[1], json!({"request_id":41,"accepted":true}));
+            assert_eq!(rows[2]["code"], "approval_not_found");
+        }
+    }
+
+    #[test]
+    fn actual_linked_core_request_wrong_identity_and_disconnect_are_denied() {
+        for disconnect in [false, true] {
+            let mut host = linked::ControlledApprovalProbe::start().unwrap();
+            let (session_id, current_task, current_turn) = host.context();
+            let context = TurnContext { start_request_id: 17, session_id, current_task, current_turn };
+            let mut output = Vec::new();
+            let mut server = server(&mut output, context);
+            let request = host.take_pending().unwrap();
+            let identity = from_linked_identity(request.view().identity);
+            server.register_network_approval(context, request).unwrap();
+            if disconnect {
+                server.disconnect();
+            } else {
+                let mut wrong = identity;
+                wrong.run_id = Uuid::new_v4();
+                send(&mut server, response(context, wrong, true)).unwrap();
+            }
+            assert!(!host.finish().unwrap());
+            assert!(server.pending_approvals.is_empty());
+        }
     }
 
     #[test]
