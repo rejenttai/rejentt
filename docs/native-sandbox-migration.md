@@ -220,3 +220,22 @@ success. A failure is a genuine native discrepancy or setup limitation to
 investigate; these tests must not be skipped or relaxed to enable the route.
 Linux compilation is not native macOS evidence. Production managed routing
 remains disabled pending qualification and host ownership guarantees.
+
+### Shared workspace lifetime qualification boundary
+
+Retained App Server/native TUI and standalone CLI coordinate admissions by the
+verified workspace filesystem identity under the existing private host-home
+settings convention, independently of XDG history/profile roots. Unknown or
+unverified process lifetimes remain held across restart; recovered records do
+not restore process handles or grants. Legacy pending records compare saved
+physical workspace identity, including a renamed directory. The private state
+and transaction lock must be physically disjoint from the workspace, including
+symlink/bind-mount aliases. A workspace covering the host home/private state
+is refused for model task admission including Plan; use a project subdirectory.
+The manually invoked `show`/`list` commands are unchanged. HOME-wide model Plan
+would require an explicit separate design decision for private state/read
+exclusion. Explicit alternate host homes are isolated authority contexts; an
+undiscovered pending record in an older custom configuration root is not proven
+clean. Full Access is unconfined and does not promise tamper resistance. Native
+platform and matched reference qualification of this lifetime path remains
+required; successful local lifecycle/wire regressions alone do not prove it.

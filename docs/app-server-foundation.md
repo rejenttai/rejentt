@@ -56,7 +56,20 @@ different thread while another thread holds retained process lifetimes or
 unresolved cleanup in its shared workspace. This conservative boundary is
 not a claim of Codex's fully concurrent thread behavior. The same durable
 workspace-identity admission claim is used by standalone CLI, native TUI and
-App Server hosts, including across independent host processes. It is written
+App Server hosts, including across independent host processes sharing the
+same host home even when their XDG configuration roots differ. The claim and
+per-chat state directories must be physically outside the workspace, including
+mount and symlink aliases. Legacy pending histories are compared by stored
+filesystem identity, not their previous pathname. Distinct explicitly selected
+host homes remain distinct private configuration/authority contexts; undiscovered
+legacy markers in an old custom configuration root cannot be declared clean.
+A task workspace that is the host home directory or an ancestor of private
+state is refused even in Plan: the model-visible workspace must not contain
+host-owned private records and coordination state. Select a disjoint project
+subdirectory; this does not alter the existing manually invoked `show`/`list`
+commands. HOME-wide model Plan requires a separate explicitly designed private
+state/read boundary. Explicit Full Access remains unconfined, not a claim of
+protection against an arbitrary authorized process modifying host state. It is written
 before effect admission, under the existing private-file transaction lock, and
 cleared only by its live owner after verified settlement. Disconnect or a lost
 worker drains actual process lifetimes before the marker is cleared; unknown

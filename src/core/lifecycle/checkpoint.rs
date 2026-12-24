@@ -687,6 +687,75 @@ impl TaskSession {
         Ok(session)
     }
 
+    /// Read only the validated record binding needed to distinguish a legacy
+    /// pending process lifetime from an unrelated workspace. A workspace rename
+    /// changes its saved path but never proves a different physical identity.
+    pub(crate) fn chat_checkpoint_workspace_identity(
+        mut reader: impl BufRead,
+        expected_session: Uuid,
+    ) -> io::Result<FileIdentity> {
+        let (session_id, version, tasks) = if reader.fill_buf()?.first() == Some(&b'R') {
+            let mut magic = [0; CHAT_CHECKPOINT_MAGIC.len()];
+            reader.read_exact(&mut magic)?;
+            if magic.as_slice() != CHAT_CHECKPOINT_MAGIC {
+                return Err(invalid_chat_record());
+            }
+            let header: ChatCheckpointHeader =
+                read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
+            if header.version != TASK_SESSION_CHECKPOINT_VERSION {
+                return Err(invalid_chat_record());
+            }
+            let mut identity = None;
+            for _ in 0..header.task_count {
+                let task: CheckpointTask =
+                    read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
+                let current = FileIdentity {
+                    volume: task.workspace_device,
+                    file: task.workspace_inode,
+                };
+                if identity.is_some_and(|id| id != current) {
+                    return Err(invalid_chat_record());
+                }
+                identity = Some(current);
+            }
+            if !reader.fill_buf()?.is_empty()
+                || Uuid::parse_str(&header.session_id).ok() != Some(expected_session)
+            {
+                return Err(invalid_chat_record());
+            }
+            return identity.ok_or_else(invalid_chat_record);
+        } else {
+            let mut bytes = Vec::new();
+            reader
+                .take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_TASK_SESSION_CHECKPOINT_BYTES {
+                return Err(invalid_chat_record());
+            }
+            let checkpoint: CheckpointSession =
+                serde_json::from_slice(&bytes).map_err(|_| invalid_chat_record())?;
+            (checkpoint.session_id, checkpoint.version, checkpoint.tasks)
+        };
+        if Uuid::parse_str(&session_id).ok() != Some(expected_session)
+            || !(MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION..=TASK_SESSION_CHECKPOINT_VERSION)
+                .contains(&version)
+        {
+            return Err(invalid_chat_record());
+        }
+        let mut identity = None;
+        for task in tasks {
+            let current = FileIdentity {
+                volume: task.workspace_device,
+                file: task.workspace_inode,
+            };
+            if identity.is_some_and(|id| id != current) {
+                return Err(invalid_chat_record());
+            }
+            identity = Some(current);
+        }
+        identity.ok_or_else(invalid_chat_record)
+    }
+
     /// Restores a checkpoint only when every task remains bound to the current directory.
     ///
     /// The version, encoded size, identifiers, workspace bindings, lifecycle histories, outcomes,

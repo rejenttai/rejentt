@@ -55,6 +55,7 @@ pub struct ChatSession {
     // Only the live host that successfully wrote the workspace admission
     // marker may clear it, after verified process settlement and checkpoint.
     workspace_claimed: Cell<bool>,
+    workspace_state: PathBuf,
     path: PathBuf,
     // One writer for the entire open/resume lifetime; never share a live chat
     // across independent host processes.
@@ -64,13 +65,23 @@ pub struct ChatSession {
 impl ChatSession {
     /// Create and save an empty chat with a stable thread identity.
     pub fn new(workspace: &Path) -> io::Result<Self> {
-        Self::create_at(workspace, &session_directory()?)
+        let session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        Self::create_with_workspace_state(
+            session,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
     }
 
     /// Reopen a saved chat only in its original validated workspace.
     /// No saved action or permission grant is executed or restored here.
     pub fn resume(id: Uuid, workspace: &Path) -> io::Result<Self> {
-        Self::resume_at(id, workspace, &session_directory()?)
+        Self::resume_with_workspace_state(
+            id,
+            workspace,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
     }
 
     /// List saved threads in the selected workspace without taking writer locks.
@@ -317,7 +328,7 @@ impl ChatSession {
     }
 
     fn workspace_lifetime_path(&self) -> io::Result<PathBuf> {
-        workspace_lifetime_path(&self.path, self.workspace_root()?.identity()?)
+        workspace_lifetime_path(&self.workspace_state, self.workspace_root()?.identity()?)
     }
 
     // Write-ahead lifetime marker before any retained task admission. The
@@ -328,6 +339,7 @@ impl ChatSession {
     fn mark_process_lifetime_pending(&self) -> io::Result<()> {
         claim_workspace_lifetime(
             &self.path,
+            &self.workspace_state,
             self.workspace_root()?,
             self.thread_id(),
             self.workspace_claimed.get(),
@@ -474,6 +486,7 @@ impl ChatSession {
         self.save()
     }
 
+    #[cfg(test)]
     fn create_at(workspace: &Path, directory: &Path) -> io::Result<Self> {
         let session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
         Self::create_with_session(session, directory)
@@ -483,18 +496,30 @@ impl ChatSession {
     pub(super) fn from_captured_workspace(
         root: Arc<crate::tools::WorkspaceRoot>,
     ) -> io::Result<Self> {
-        Self::create_with_session(
+        Self::create_with_workspace_state(
             TaskSession::with_workspace_root(root),
             &session_directory()?,
+            &workspace_state_directory()?,
         )
     }
 
-    pub(super) fn create_with_session(
+    #[cfg(test)]
+    pub(super) fn create_with_session(session: TaskSession, directory: &Path) -> io::Result<Self> {
+        Self::create_with_workspace_state(session, directory, directory)
+    }
+
+    fn create_with_workspace_state(
         mut session: TaskSession,
         directory: &Path,
+        workspace_state: &Path,
     ) -> io::Result<Self> {
         session.close_processes_on_retained_turn_end();
-        session.create_task(NEW_CHAT);
+        let task = session.create_task(NEW_CHAT).id();
+        let root = session
+            .task_workspace_root(task)
+            .map_err(io::Error::other)?;
+        verify_private_state_outside_workspace(root, directory)?;
+        verify_private_state_outside_workspace(root, workspace_state)?;
         let path = session_path(directory, session.id());
         let lock = acquire_lock(&path, session.id())?;
         match std::fs::symlink_metadata(&path) {
@@ -511,6 +536,7 @@ impl ChatSession {
             session,
             background_settlements: Vec::new(),
             workspace_claimed: Cell::new(false),
+            workspace_state: workspace_state.to_path_buf(),
             path,
             _lock: lock,
         };
@@ -518,7 +544,21 @@ impl ChatSession {
         Ok(chat)
     }
 
+    #[cfg(test)]
     fn resume_at(id: Uuid, workspace: &Path, directory: &Path) -> io::Result<Self> {
+        Self::resume_with_workspace_state(id, workspace, directory, directory)
+    }
+
+    fn resume_with_workspace_state(
+        id: Uuid,
+        workspace: &Path,
+        directory: &Path,
+        workspace_state: &Path,
+    ) -> io::Result<Self> {
+        let captured = crate::tools::capture_workspace_root_at(workspace)
+            .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+        verify_private_state_outside_workspace(&captured, directory)?;
+        verify_private_state_outside_workspace(&captured, workspace_state)?;
         let path = session_path(directory, id);
         let lock = acquire_lock(&path, id)?;
         let (mut session, _) = read_saved_session(&path, id, workspace)?;
@@ -526,8 +566,10 @@ impl ChatSession {
         let root = session
             .task_workspace_root(session.list_tasks()[0].id())
             .map_err(io::Error::other)?;
-        let workspace_marker = workspace_lifetime_path(&path, root.identity()?)?;
-        let interrupted_claim = matches!(read_workspace_lifetime_owner(&workspace_marker), Ok(Some(owner)) if owner == id);
+        let workspace_marker = workspace_lifetime_path(workspace_state, root.identity()?)?;
+        let legacy_marker = workspace_lifetime_path(directory, root.identity()?)?;
+        let interrupted_claim = [&workspace_marker, &legacy_marker].iter().any(|marker|
+            matches!(read_workspace_lifetime_owner(marker), Ok(Some(owner)) if owner == id));
         if interrupted_claim
             || process_lifetime_pending(&path.with_extension("process-lifetime")).unwrap_or(true)
         {
@@ -540,6 +582,7 @@ impl ChatSession {
             session,
             background_settlements: Vec::new(),
             workspace_claimed: Cell::new(false),
+            workspace_state: workspace_state.to_path_buf(),
             path,
             _lock: lock,
         })
@@ -645,7 +688,8 @@ impl StandaloneWorkspaceLifetime {
         let root = session
             .task_workspace_root(task)
             .map_err(io::Error::other)?;
-        let marker = claim_workspace_lifetime(&path, root, owner, false)?;
+        let marker =
+            claim_workspace_lifetime(&path, &workspace_state_directory()?, root, owner, false)?;
         session.close_processes_on_retained_turn_end();
         Ok(Self { marker, owner })
     }
@@ -669,12 +713,19 @@ impl StandaloneWorkspaceLifetime {
 
 fn claim_workspace_lifetime(
     chat: &Path,
+    workspace_state: &Path,
     root: &crate::tools::WorkspaceRoot,
     owner: Uuid,
     already_claimed: bool,
 ) -> io::Result<PathBuf> {
-    let marker = workspace_lifetime_path(chat, root.identity()?)?;
+    let directory = chat
+        .parent()
+        .ok_or_else(|| io::Error::other("missing chat state directory"))?;
+    verify_private_state_outside_workspace(root, directory)?;
+    verify_private_state_outside_workspace(root, workspace_state)?;
+    let marker = workspace_lifetime_path(workspace_state, root.identity()?)?;
     let _lock = workspace_lifetime_lock(&marker)?;
+    verify_private_state_outside_workspace(root, workspace_state)?;
     let recorded = read_workspace_lifetime_owner(&marker)?;
     if recorded.is_some_and(|recorded| recorded != owner || !already_claimed)
         || (recorded.is_none() && already_claimed)
@@ -682,7 +733,14 @@ fn claim_workspace_lifetime(
         return Err(io::Error::other(ChatProcessCleanupPending));
     }
     if recorded.is_none() {
-        reject_legacy_workspace_lifetime(chat, root.path())?;
+        reject_legacy_workspace_lifetime(chat, directory, root.identity()?)?;
+        if workspace_state != directory {
+            let legacy_marker = workspace_lifetime_path(directory, root.identity()?)?;
+            if read_workspace_lifetime_owner(&legacy_marker)?.is_some() {
+                return Err(io::Error::other(ChatProcessCleanupPending));
+            }
+            reject_legacy_workspace_lifetime(chat, workspace_state, root.identity()?)?;
+        }
         let contents = format!("REJENTT_WORKSPACE_PROCESS_PENDING_V1 {owner}\n");
         persist_private_file(&marker, contents.as_bytes(), "workspace process lifetime")
             .map_err(io::Error::other)?;
@@ -700,12 +758,9 @@ fn release_workspace_lifetime(marker: &Path, owner: Uuid) -> io::Result<()> {
 }
 
 fn workspace_lifetime_path(
-    chat: &Path,
+    directory: &Path,
     identity: crate::tools::FileIdentity,
 ) -> io::Result<PathBuf> {
-    let directory = chat
-        .parent()
-        .ok_or_else(|| io::Error::other("missing chat state directory"))?;
     Ok(directory.join(format!(
         "workspace-{:016x}-{:016x}.process-workspace",
         identity.volume, identity.file
@@ -758,11 +813,17 @@ fn read_workspace_lifetime_owner(marker: &Path) -> io::Result<Option<Uuid>> {
     Ok(Some(id))
 }
 
-fn reject_legacy_workspace_lifetime(chat: &Path, workspace: &Path) -> io::Result<()> {
-    let directory = chat
-        .parent()
-        .ok_or_else(|| io::Error::other("missing chat state directory"))?;
-    for entry in std::fs::read_dir(directory)? {
+fn reject_legacy_workspace_lifetime(
+    chat: &Path,
+    directory: &Path,
+    identity: crate::tools::FileIdentity,
+) -> io::Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(cause) => return Err(cause),
+    };
+    for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("process-lifetime") {
             continue;
@@ -779,12 +840,76 @@ fn reject_legacy_workspace_lifetime(chat: &Path, workspace: &Path) -> io::Result
             .and_then(|name| name.to_str())
             .and_then(|name| Uuid::parse_str(name).ok())
             .ok_or_else(|| io::Error::other(ChatProcessCleanupPending))?;
-        match read_saved_session(&checkpoint, id, workspace) {
-            Err(error) if error.get_ref().and_then(|cause| cause.downcast_ref::<crate::task_lifecycle::TaskSessionCheckpointError>()).is_some_and(|cause| matches!(cause, crate::task_lifecycle::TaskSessionCheckpointError::WorkspaceMismatch { .. })) => {},
-            // A matching or unreadable/unverifiable pending lifetime cannot
-            // be discarded. No old process identity or grant is restored.
-            _ => return Err(io::Error::other(ChatProcessCleanupPending)),
+        let saved = read_saved_workspace_identity(&checkpoint, id);
+        // A renamed workspace retains its file identity. Only an actually
+        // different verified identity can be ignored, irrespective of path.
+        if !matches!(saved, Ok(saved_identity) if saved_identity != identity) {
+            return Err(io::Error::other(ChatProcessCleanupPending));
         }
+    }
+    Ok(())
+}
+
+fn read_saved_workspace_identity(path: &Path, id: Uuid) -> io::Result<crate::tools::FileIdentity> {
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(ChatProcessCleanupPending));
+    }
+    ensure_private_permissions_with_source(path, &metadata, "chat session")
+        .map_err(io::Error::other)?;
+    TaskSession::chat_checkpoint_workspace_identity(BufReader::new(file), id)
+}
+
+fn verify_private_state_outside_workspace(
+    root: &crate::tools::WorkspaceRoot,
+    directory: &Path,
+) -> io::Result<()> {
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private process lifetime state must be outside the task workspace",
+        )
+    };
+    if !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(denied());
+    }
+    let identity = root.identity()?;
+    let live = crate::tools::capture_workspace_root_at(root.path())
+        .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+    if live.identity()? != identity || directory.starts_with(root.path()) {
+        return Err(denied());
+    }
+    // Resolve the nearest existing ancestor without creating directories.
+    // Also check every existing ancestor's identity to reject a symlink
+    // path through the workspace even when a later link points back out.
+    let mut projected = None;
+    for ancestor in directory.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let captured = crate::tools::capture_workspace_root_at(ancestor)
+                    .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+                if captured.identity()? == identity {
+                    return Err(denied());
+                }
+                if projected.is_none() {
+                    let tail = directory.strip_prefix(ancestor).map_err(io::Error::other)?;
+                    projected = Some(captured.path().join(tail));
+                }
+            }
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+            Err(cause) => return Err(cause),
+        }
+    }
+    let projected = projected.ok_or_else(denied)?;
+    if crate::tools::process::paths_overlap_with_mounts(root.path(), &projected)
+        .map_err(io::Error::other)?
+    {
+        return Err(denied());
     }
     Ok(())
 }
@@ -915,6 +1040,16 @@ fn session_directory() -> io::Result<PathBuf> {
     user_settings_paths()
         .map(|paths| paths.model.with_file_name("sessions"))
         .ok_or_else(|| io::Error::other("user session directory is unavailable"))
+}
+
+// Keep native lifetime coordination stable across XDG configuration roots
+// belonging to the same existing host home. Per-chat history remains under
+// its selected settings root; no process authority is stored or restored.
+fn workspace_state_directory() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    super::config::ordinary_config_path(None, home)
+        .map(|path| path.with_file_name("sessions"))
+        .ok_or_else(|| io::Error::other("host private workspace lifetime directory is unavailable"))
 }
 
 fn session_path(directory: &Path, id: Uuid) -> PathBuf {
@@ -1204,6 +1339,104 @@ mod tests {
             None
         );
         assert!(second.begin_submission("After verified completion").is_ok());
+    }
+
+    #[test]
+    fn private_lifetime_state_inside_workspace_is_refused_before_admission() {
+        let workspace = TempDir::with_prefix("rejentt-overlap-workspace-");
+        let outside = TempDir::with_prefix("rejentt-overlap-outside-");
+        let inside = workspace.path().join("config/sessions");
+        assert!(ChatSession::create_at(workspace.path(), &inside).is_err());
+        assert!(!inside.exists());
+        let root = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
+        assert!(verify_private_state_outside_workspace(&root, &inside).is_err());
+        assert!(
+            verify_private_state_outside_workspace(&root, &outside.path().join("sessions")).is_ok()
+        );
+        #[cfg(unix)]
+        {
+            let alias = outside.path().join("alias");
+            std::os::unix::fs::symlink(workspace.path(), &alias).unwrap();
+            assert!(
+                verify_private_state_outside_workspace(&root, &alias.join("config/sessions"))
+                    .is_err()
+            );
+            let inside_link = workspace.path().join("outside-link");
+            std::os::unix::fs::symlink(outside.path(), &inside_link).unwrap();
+            assert!(
+                verify_private_state_outside_workspace(&root, &inside_link.join("sessions"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn previous_custom_root_workspace_claim_is_not_silently_lost_on_migration() {
+        let workspace = TempDir::with_prefix("rejentt-custom-claim-workspace-");
+        let custom = TempDir::with_prefix("rejentt-custom-claim-state-");
+        let owner_home = TempDir::with_prefix("rejentt-stable-claim-state-");
+        let custom_directory = custom.path().join("sessions");
+        let stable_directory = owner_home.path().join("sessions");
+        let previous = ChatSession::create_at(workspace.path(), &custom_directory).unwrap();
+        let old_id = previous.thread_id();
+        let old_marker = previous.workspace_lifetime_path().unwrap();
+        // Old implementation crashed after its workspace claim but before
+        // the per-thread marker. Moving the state root cannot clear it.
+        persist_private_file(
+            &old_marker,
+            format!("REJENTT_WORKSPACE_PROCESS_PENDING_V1 {old_id}\n").as_bytes(),
+            "workspace process lifetime",
+        )
+        .unwrap();
+        drop(previous);
+        let session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let mut fresh =
+            ChatSession::create_with_workspace_state(session, &custom_directory, &stable_directory)
+                .unwrap();
+        assert!(fresh
+            .begin_submission("Refuse prior custom-root process claim")
+            .is_err());
+        let original = ChatSession::resume_with_workspace_state(
+            old_id,
+            workspace.path(),
+            &custom_directory,
+            &stable_directory,
+        )
+        .unwrap();
+        assert!(original.background_cleanup_pending());
+        assert_eq!(
+            read_workspace_lifetime_owner(&old_marker).unwrap(),
+            Some(old_id)
+        );
+    }
+
+    #[test]
+    fn legacy_pending_workspace_rename_does_not_erase_native_identity() {
+        let root = TempDir::with_prefix("rejentt-renamed-workspace-");
+        let before = root.path().join("before");
+        let after = root.path().join("after");
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir(&before).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        let state = TempDir::with_prefix("rejentt-renamed-workspace-state-");
+        let directory = state.path().join("sessions");
+        let old = ChatSession::create_at(&before, &directory).unwrap();
+        persist_private_file(
+            &old.process_lifetime_path(),
+            PROCESS_LIFETIME_PENDING,
+            "chat process lifetime",
+        )
+        .unwrap();
+        drop(old);
+        std::fs::rename(&before, &after).unwrap();
+        let mut renamed = ChatSession::create_at(&after, &directory).unwrap();
+        assert!(renamed
+            .begin_submission("Do not bypass renamed workspace")
+            .is_err());
+        let mut other = ChatSession::create_at(&unrelated, &directory).unwrap();
+        assert!(other
+            .begin_submission("Other actual identity is allowed")
+            .is_ok());
     }
 
     #[test]

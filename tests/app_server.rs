@@ -243,6 +243,117 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
 
 #[cfg(unix)]
 #[test]
+fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let home = root.path().join("home");
+    let first_config = root.path().join("config-one");
+    let second_config = root.path().join("config-two");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let launch = |config: &std::path::Path, launch_home: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_rejentt"))
+            .args([
+                "task",
+                "--no-config",
+                "--goal",
+                "stable workspace marker",
+                "--max-actions",
+                "2",
+            ])
+            .current_dir(&workspace)
+            .env_clear()
+            .env("HOME", launch_home)
+            .env("XDG_CONFIG_HOME", config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut first = KillOnDrop(Some(launch(&first_config, &home)));
+    let mut first_input = first.0.as_mut().unwrap().stdin.take().unwrap();
+    let state = home.join(".config/rejentt/sessions");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let marker = loop {
+        if let Ok(entries) = std::fs::read_dir(&state) {
+            if let Some(marker) = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext == "process-workspace")
+                        && std::fs::read_to_string(path).is_ok_and(|text| {
+                            text.starts_with("REJENTT_WORKSPACE_PROCESS_PENDING_V1")
+                        })
+                })
+            {
+                break marker;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "standalone host did not acquire stable marker"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let run = |config: &std::path::Path, launch_home: &std::path::Path| {
+        let mut child = launch(config, launch_home);
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(b"create protected.txt fixture\ncomplete done\n");
+        }
+        child.wait_with_output().unwrap()
+    };
+    let denied = run(&second_config, &home);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("unconfirmed process cleanup"));
+    assert!(!workspace.join("protected.txt").exists());
+    let home_alias = root.path().join("alias-home");
+    std::os::unix::fs::symlink(&home, &home_alias).unwrap();
+    let denied = run(&second_config, &home_alias);
+    assert!(
+        !denied.status.success(),
+        "same physical home alias bypassed durable claim"
+    );
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("unconfirmed process cleanup"));
+    assert!(!workspace.join("protected.txt").exists());
+    first_input.write_all(b"complete first\n").unwrap();
+    drop(first_input);
+    assert!(first.wait_with_output().status.success());
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "REJENTT_PROCESS_LIFETIME_CLEAR_V1\n"
+    );
+    let inside = workspace.join("unsafe-config");
+    let denied = run(&inside, &home);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr)
+        .contains("private process lifetime state must be outside"));
+    assert!(!workspace.join("protected.txt").exists());
+    std::fs::create_dir(&inside).unwrap();
+    let alias = root.path().join("alias-config");
+    std::os::unix::fs::symlink(&inside, &alias).unwrap();
+    let denied = run(&alias, &home);
+    assert!(!denied.status.success());
+    assert!(!workspace.join("protected.txt").exists());
+    let denied = run(&second_config, &workspace.join("unsafe-home"));
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr)
+        .contains("private process lifetime state must be outside"));
+    assert!(!workspace.join("protected.txt").exists());
+    let success = run(&second_config, &home);
+    assert!(
+        success.status.success(),
+        "different config root after verified cleanup: {success:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("protected.txt")).unwrap(),
+        "fixture"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn restarted_app_server_cannot_bypass_persisted_workspace_lifetime() {
     use std::os::unix::fs::OpenOptionsExt;
     let root = tempfile::tempdir().unwrap();
