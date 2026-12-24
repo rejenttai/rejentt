@@ -29,7 +29,7 @@ pub(crate) use self::host::{
 };
 #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use self::host::{
-    run_qualified_managed_exec_command_with_session, ManagedPolicySnapshot,
+    run_qualified_managed_exec_command_with_session, ManagedApprovalFactory, ManagedPolicySnapshot,
 };
 #[allow(unused_imports)]
 pub use self::outcome::{ProcessOutcome, ProcessResource};

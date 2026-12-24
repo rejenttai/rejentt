@@ -12,6 +12,17 @@ use std::net::SocketAddr;
 use std::sync::{mpsc, Mutex};
 use tokio::sync::{oneshot, watch};
 
+pub(crate) type ManagedApprovalFactory = Box<
+    dyn FnOnce(
+            String,
+            String,
+            uuid::Uuid,
+            watch::Receiver<bool>,
+            Option<Instant>,
+        ) -> Arc<dyn rejentt_network_proxy::NetworkPolicyDecider>
+        + Send,
+>;
+
 const SETUP_WAIT: Duration = Duration::from_secs(10);
 const DRAIN_WAIT: Duration = Duration::from_secs(5);
 
@@ -92,10 +103,14 @@ impl ManagedPolicySnapshot {
 pub(super) struct ManagedScope {
     environment: String,
     execution: String,
+    run_id: uuid::Uuid,
 }
 impl ManagedScope {
-    pub(super) fn from_launch(launch: Option<&ProcessSessionLaunch<'_>>) -> Self {
-        let nonce = uuid::Uuid::new_v4();
+    pub(super) fn from_launch(
+        launch: Option<&ProcessSessionLaunch<'_>>,
+        run_id: uuid::Uuid,
+    ) -> Self {
+        let nonce = run_id;
         match launch {
             Some(launch) => Self {
                 environment: launch.owner.task_id.to_string(),
@@ -103,10 +118,12 @@ impl ManagedScope {
                     "{}:{}:{}:{}",
                     launch.owner.task_id, launch.owner.turn_id, launch.owner.generation, nonce
                 ),
+                run_id,
             },
             None => Self {
                 environment: nonce.to_string(),
-                execution: uuid::Uuid::new_v4().to_string(),
+                execution: nonce.to_string(),
+                run_id,
             },
         }
     }
@@ -242,6 +259,7 @@ impl ManagedRoute {
         scope: ManagedScope,
         cancelled: Arc<AtomicBool>,
         deadline: Option<Instant>,
+        approval: Option<ManagedApprovalFactory>,
     ) -> Result<Self, StartFailure> {
         let (stop, stop_rx) = watch::channel(false);
         let control = Arc::new(RouteControl {
@@ -272,6 +290,7 @@ impl ManagedRoute {
                             &control_for_worker,
                             cancelled_for_worker,
                             deadline,
+                            approval,
                         ));
                         rt.shutdown_timeout(DRAIN_WAIT);
                         result
@@ -376,7 +395,13 @@ async fn run_worker(
     control: &RouteControl,
     cancelled: Arc<AtomicBool>,
     deadline: Option<Instant>,
+    approval: Option<ManagedApprovalFactory>,
 ) -> io::Result<()> {
+    // A fixed controller ceiling must never enable a prompt override.
+    let review_allowed = snapshot.constraints.enabled != Some(false)
+        && snapshot.constraints.allowlist_expansion_enabled != Some(false)
+        && (snapshot.constraints.allowed_domains.is_none()
+            || snapshot.constraints.allowlist_expansion_enabled == Some(true));
     let state = NetworkProxyState::from_executor_policy(
         snapshot.config,
         snapshot.constraints,
@@ -384,13 +409,23 @@ async fn run_worker(
         NetworkProxyAuditMetadata::default(),
     )
     .map_err(io::Error::other)?;
-    let proxy = NetworkProxy::builder()
+    // The strict bridge pins the same decider Arc in its owner and
+    // environment listener. One owner-bound callback for this invocation
+    // refuses other execution IDs; strict base ingress remains unattributed-denied.
+    let mut builder = NetworkProxy::builder()
         .state(Arc::new(state))
         .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
-        .require_execution_attribution()
-        .build()
-        .await
-        .map_err(io::Error::other)?;
+        .require_execution_attribution();
+    if let Some(approval) = approval.filter(|_| review_allowed) {
+        builder = builder.policy_decider_arc(approval(
+            scope.environment.clone(),
+            scope.execution.clone(),
+            scope.run_id,
+            stop.clone(),
+            deadline,
+        ));
+    }
+    let proxy = builder.build().await.map_err(io::Error::other)?;
     let owner = proxy.run().await.map_err(io::Error::other)?;
     let mut bridge_drained = true;
     let result = async {
@@ -674,12 +709,66 @@ network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")"#,
     }
 
     #[test]
+    fn managed_owner_attempt_decider_keeps_strict_bridge_identity() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let scope = ManagedScope::from_launch(None, uuid::Uuid::new_v4());
+        let expected_environment = scope.environment.clone();
+        let expected_execution = scope.execution.clone();
+        let installed = Arc::new(AtomicBool::new(false));
+        let was_installed = Arc::clone(&installed);
+        let factory: ManagedApprovalFactory = Box::new(move |environment, execution, _, _, _| {
+            assert_eq!(environment, expected_environment);
+            assert_eq!(execution, expected_execution);
+            was_installed.store(true, Ordering::SeqCst);
+            Arc::new(|_: rejentt_network_proxy::NetworkPolicyRequest| async {
+                rejentt_network_proxy::NetworkDecision::deny("test-owned review")
+            })
+        });
+        let route = ManagedRoute::start(
+            snapshot(),
+            scope,
+            Arc::clone(&cancelled),
+            None,
+            Some(factory),
+        )
+        .unwrap_or_else(|failure| panic!("managed startup failed: {}", failure.error));
+        assert!(installed.load(Ordering::SeqCst));
+        // Real listener plan prepared with exact owner/scoped callback identity;
+        // no native handoff made in this controlled fixture.
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(route.control.wait_cleanup());
+        assert!(!route.control.activated());
+    }
+
+    #[test]
+    fn managed_owner_fixed_allowlist_never_installs_attempt_decider() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut fixed = snapshot();
+        fixed.constraints.allowed_domains = Some(vec!["127.0.0.1".into()]);
+        fixed.constraints.allowlist_expansion_enabled = Some(false);
+        let factory: ManagedApprovalFactory =
+            Box::new(|_, _, _, _, _| panic!("fixed ceiling must not install review callback"));
+        let route = ManagedRoute::start(
+            fixed,
+            ManagedScope::from_launch(None, uuid::Uuid::new_v4()),
+            Arc::clone(&cancelled),
+            None,
+            Some(factory),
+        )
+        .unwrap_or_else(|failure| panic!("fixed managed startup failed: {}", failure.error));
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(route.control.wait_cleanup());
+        assert!(!route.control.activated());
+    }
+
+    #[test]
     fn managed_owner_cancels_before_native_handoff_and_confirms_joined_cleanup() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let route = ManagedRoute::start(
             snapshot(),
-            ManagedScope::from_launch(None),
+            ManagedScope::from_launch(None, uuid::Uuid::new_v4()),
             Arc::clone(&cancelled),
+            None,
             None,
         )
         .unwrap_or_else(|failure| panic!("managed startup failed: {}", failure.error));
