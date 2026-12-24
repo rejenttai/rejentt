@@ -232,7 +232,7 @@ jobs:
           sha256sum "$fixture_dir/fixture" "$fixture_dir/rejentt-sandbox-runner" "$fixture_dir/rejentt-bwrap"
           test "$(sha256sum "$fixture_dir/rejentt-bwrap" | cut -d' ' -f1)" = "${REJENTT_BWRAP_SHA256:?missing bundled helper pin}"
           bash scripts/verify-native-test.sh "$fixture_dir/fixture" native_explicit_proxy_inner_routes_only_to_host_owned_endpoint --ignored --exact --nocapture
-          cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture managed_fixture_rejects_direct_runner_and_untrusted_count -- --exact
+          cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture
           cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture --no-run --message-format=json > "$RUNNER_TEMP/managed-route.jsonl"
           managed_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="native_managed_proxy_fixture" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/managed-route.jsonl")
           cp "$managed_binary" "$fixture_dir/managed-fixture"

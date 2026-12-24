@@ -145,8 +145,9 @@ trusted runner sends both listeners before waiting; the host acknowledges only
 after the complete execution-scoped bridge has activated, including attribution.
 The original single-listener echo fixture remains unchanged. The additional
 strict native test uses actual HTTP and SOCKS allow/deny requests to disposable
-loopback origins and checks the execution attribution records, direct host
-access denial, descriptor closure, read-only workspace and owner shutdown.
+loopback origins using the actual saved-rule parser and proxy policy compiler.
+It checks controller deny precedence, fail-closed prompt-only rules, both
+protocols' execution attribution records, direct host access denial, descriptor closure, read-only workspace and owner shutdown.
 
 ```sh
 cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture

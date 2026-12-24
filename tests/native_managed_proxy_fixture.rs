@@ -5,8 +5,9 @@
 #![cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 
 use rejentt_network_proxy::{
-    ManagedProxyRouting, NetworkMode, NetworkProxy, NetworkProxyAuditMetadata, NetworkProxyConfig,
-    NetworkProxyConstraints, NetworkProxyState, Platform, PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
+    compile_saved_domain_policy, ManagedProxyRouting, NetworkMode, NetworkProxy,
+    NetworkProxyAuditMetadata, NetworkProxyConfig, NetworkProxyConstraints, NetworkProxyState,
+    Platform, PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
 };
 use rejentt_sandbox::{
     build_linux_managed_proxy_fixture, LinuxExecCommandSpec, LinuxExecFilesystemAccess,
@@ -97,6 +98,59 @@ fn native_managed_http_socks_routes_enforce_policy_and_attribution() {
         .expect("strict managed native qualification");
 }
 
+fn compile_fixture_policy() -> Result<NetworkProxyConfig, Box<dyn std::error::Error>> {
+    use rejentt_execpolicy::{ConfiguredDomainDecision, PolicyParser};
+    let mut parser = PolicyParser::new();
+    parser.parse(
+        "native-managed.rules",
+        r#"
+network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")
+network_rule(host = "127.0.0.2", protocol = "socks5_tcp", decision = "deny")
+network_rule(host = "127.0.0.3", protocol = "https", decision = "allow")
+network_rule(host = "127.0.0.4", protocol = "http", decision = "prompt")
+"#,
+    )?;
+    let policy = parser.build();
+    policy.validate_compiled_network_domains()?;
+    let evaluator = policy.compile_network_domain_policy()?;
+    for (host, expected) in [
+        ("127.0.0.1", ConfiguredDomainDecision::ConfiguredAllow),
+        ("127.0.0.2", ConfiguredDomainDecision::ExplicitDeny),
+        ("127.0.0.3", ConfiguredDomainDecision::ConfiguredAllow),
+        ("127.0.0.4", ConfiguredDomainDecision::NotAllowed),
+    ] {
+        assert_eq!(evaluator.configured_host_decision(host), expected);
+    }
+    let (allowed, denied) = policy.compiled_network_domains();
+    let mut base = NetworkProxyConfig {
+        enabled: true, // separately authorized fixture proxy, not a saved-rule grant
+        mode: NetworkMode::Full,
+        enable_socks5: true,
+        enable_socks5_udp: false,
+        allow_upstream_proxy: false,
+        ..Default::default()
+    };
+    base.set_denied_domains(vec!["127.0.0.3".into()]);
+    Ok(compile_saved_domain_policy(
+        base,
+        &NetworkProxyConstraints::default(),
+        allowed,
+        &denied,
+        Platform::native(),
+    )?)
+}
+
+#[test]
+fn managed_fixture_compiles_saved_rules_and_preserves_controller_denial() {
+    let config = compile_fixture_policy().unwrap();
+    let allowed = config.allowed_domains().unwrap_or_default();
+    let denied = config.denied_domains().unwrap_or_default();
+    assert_eq!(allowed, vec!["127.0.0.1"]);
+    assert!(denied.contains(&"127.0.0.2".into()));
+    assert!(denied.contains(&"127.0.0.3".into()));
+    assert!(!allowed.contains(&"127.0.0.4".into()));
+}
+
 async fn qualify() -> TestResult {
     let workspace = tempfile::tempdir()?;
     // Actual allowed and explicitly denied origins, including a bound denial canary.
@@ -104,6 +158,10 @@ async fn qualify() -> TestResult {
     let origin_port = origin.local_addr()?.port();
     let denied = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0))?;
     let denied_port = denied.local_addr()?.port();
+    let controller_denied = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0))?;
+    let controller_port = controller_denied.local_addr()?.port();
+    let prompted = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 4), 0))?;
+    let prompted_port = prompted.local_addr()?.port();
     let negative = (0..3)
         .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
         .collect::<io::Result<Vec<_>>>()?;
@@ -112,16 +170,7 @@ async fn qualify() -> TestResult {
         .map(|listener| listener.local_addr().map(|addr| addr.port()))
         .collect::<io::Result<Vec<_>>>()?;
 
-    let mut config = NetworkProxyConfig {
-        enabled: true,
-        mode: NetworkMode::Full,
-        enable_socks5: true,
-        enable_socks5_udp: false,
-        allow_upstream_proxy: false,
-        ..Default::default()
-    };
-    config.set_allowed_domains(vec!["127.0.0.1".into()]);
-    config.set_denied_domains(vec!["127.0.0.2".into()]);
+    let config = compile_fixture_policy()?;
     let state = Arc::new(NetworkProxyState::from_executor_policy(
         config,
         NetworkProxyConstraints::default(),
@@ -149,7 +198,7 @@ async fn qualify() -> TestResult {
 
     let script = r#"
 import errno, os, socket, struct, sys, urllib.parse
-origin, denied = (int(v) for v in sys.argv[1:3])
+origin, denied, controller, prompted = (int(v) for v in sys.argv[1:5])
 http = urllib.parse.urlparse(os.environ["HTTP_PROXY"])
 socks = urllib.parse.urlparse(os.environ["ALL_PROXY"])
 assert http.scheme == "http" and socks.scheme == "socks5h"
@@ -176,7 +225,9 @@ def http_request(address, port):
         return data
 allowed = http_request("127.0.0.1",origin)
 assert allowed.split()[1] == b"200" and allowed.endswith(b"ok")
-assert http_request("127.0.0.2",denied).split()[1] == b"403"
+negative_rules = [("127.0.0.2",denied),("127.0.0.3",controller),("127.0.0.4",prompted)]
+for address, port in negative_rules:
+    assert http_request(address,port).split()[1] == b"403"
 def socks_request(address,port,allow):
     with socket.create_connection((socks.hostname,socks.port),timeout=4) as conn:
         conn.sendall(bytes([5,1,0]))
@@ -191,8 +242,9 @@ def socks_request(address,port,allow):
         conn.sendall(b"ping")
         assert exact(conn,4) == b"pong"
 socks_request("127.0.0.1",origin,True)
-socks_request("127.0.0.2",denied,False)
-direct = next(int(v) for v in sys.argv[3:] if int(v) not in [http.port,socks.port])
+for address, port in negative_rules:
+    socks_request(address,port,False)
+direct = next(int(v) for v in sys.argv[5:] if int(v) not in [http.port,socks.port])
 try:
     socket.create_connection(("127.0.0.1",direct),timeout=1)
     raise AssertionError("direct host negative listener reachable")
@@ -222,6 +274,8 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
         script.into(),
         origin_port.to_string().into(),
         denied_port.to_string().into(),
+        controller_port.to_string().into(),
+        prompted_port.to_string().into(),
     ];
     args.extend(
         negative_ports
@@ -322,22 +376,31 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains(&token));
     let blocked = state.blocked_snapshot().await?;
-    let denied_entries = blocked
-        .iter()
-        .filter(|entry| entry.host == "127.0.0.2")
-        .collect::<Vec<_>>();
-    for protocol in ["http", "socks5"] {
-        assert!(
-            denied_entries
-                .iter()
-                .any(|entry| entry.protocol == protocol && entry.port == Some(denied_port)),
-            "missing attributed denied {protocol} request"
-        );
+    for (host, port) in [
+        ("127.0.0.2", denied_port),
+        ("127.0.0.3", controller_port),
+        ("127.0.0.4", prompted_port),
+    ] {
+        let denied_entries = blocked
+            .iter()
+            .filter(|entry| entry.host == host)
+            .collect::<Vec<_>>();
+        for protocol in ["http", "socks5"] {
+            assert!(
+                denied_entries
+                    .iter()
+                    .any(|entry| entry.protocol == protocol && entry.port == Some(port)),
+                "missing attributed denied {protocol} request for {host}"
+            );
+        }
+        assert!(denied_entries
+            .iter()
+            .all(|entry| entry.execution_id.as_deref() == Some("native-managed-exec")));
     }
-    assert!(denied_entries
-        .iter()
-        .all(|entry| entry.execution_id.as_deref() == Some("native-managed-exec")));
-    for listener in negative.into_iter().chain([denied]) {
+    for listener in negative
+        .into_iter()
+        .chain([denied, controller_denied, prompted])
+    {
         listener.set_nonblocking(true)?;
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -368,6 +431,6 @@ print(f"MANAGED_PROXY_OK {http.port} {socks.port}",flush=True)
             "host managed endpoint remained open after owner shutdown"
         );
     }
-    println!("MANAGED_PROXY_OK: HTTP 200/403, SOCKS allow/deny, execution attribution, denied direct host access, bootstrap FD cleanup, read-only workspace; status={status}");
+    println!("MANAGED_PROXY_OK: saved rules HTTP 200/403, SOCKS allow/deny, controller denial precedence, prompt default closed, execution attribution, denied direct host access, bootstrap FD cleanup, read-only workspace; status={status}");
     Ok(())
 }
