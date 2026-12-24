@@ -326,7 +326,7 @@ pub(crate) fn require_sandbox_account(
 // Only tests call this stage until the host holds the route and provisioning
 // exclusion through the actual native launch and cleanup.
 #[cfg(test)]
-fn require_preprovisioned_managed_account_with_checks(
+pub(crate) fn require_preprovisioned_managed_account_with_checks(
     request: &SandboxSetupRequest<'_>,
     expected: &OfflineProxySettings,
     read_local_user_flags: impl Fn(&str) -> Result<Option<u32>>,

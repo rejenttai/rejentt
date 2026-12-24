@@ -1,5 +1,6 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 use super::RunnerTransportRequest;
+use super::spawn_preprovisioned_managed_runner_for_qualification;
 use super::spawn_runner_transport_with_retry;
 use crate::WindowsSandboxProxySettingsMode;
 use crate::identity::SandboxCreds;
@@ -9,6 +10,12 @@ use crate::ipc_framed::SpawnRequest;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::runner_client::RunnerLogonError;
 use crate::runner_client::RunnerStartupError;
+use crate::setup::{
+    OFFLINE_USERNAME, ONLINE_USERNAME, OfflineProxySettings, SETUP_VERSION, SandboxUserRecord,
+    SandboxUsersFile, SetupMarker, sandbox_users_path, setup_marker_path,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use pretty_assertions::assert_eq;
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::models::PermissionProfile;
@@ -20,8 +27,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
+use windows_sys::Win32::Foundation::ERROR_LOGON_FAILURE;
 use windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION;
 use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
+use windows_sys::Win32::NetworkManagement::NetManagement::UF_NORMAL_ACCOUNT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpawnObservation {
@@ -259,4 +268,135 @@ fn unified_exec_logon_1056_retries_original_request_and_runs_command_once() {
             .expect("read command launch marker"),
         "launched\r\n"
     );
+}
+
+#[test]
+fn preprovisioned_managed_retry_refuses_account_repair_and_route_drift() -> anyhow::Result<()> {
+    let expected = OfflineProxySettings {
+        proxy_ports: vec![1234],
+        allow_local_binding: false,
+    };
+    let expected_sid = "S-1-5-21-100-200-300-400";
+    for case in [
+        "exact",
+        "same-creds-retry",
+        "logon-failed",
+        "child-logon-failed",
+        "wrong-sid",
+        "missing-sid",
+        "wrong-env",
+        "broader-marker",
+    ] {
+        let home = tempdir()?;
+        let mut request = runner_transport_request();
+        request.rejentt_home = home.path().to_path_buf();
+        request.spawn_request.real_rejentt_home = request.rejentt_home.clone();
+        request.spawn_request.rejentt_home = home.path().join(".sandbox");
+        let marker = SetupMarker {
+            version: SETUP_VERSION,
+            offline_username: OFFLINE_USERNAME.into(),
+            online_username: ONLINE_USERNAME.into(),
+            created_at: None,
+            proxy_ports: if case == "broader-marker" {
+                vec![1234, 1235]
+            } else {
+                expected.proxy_ports.clone()
+            },
+            allow_local_binding: false,
+        };
+        let users = SandboxUsersFile {
+            version: SETUP_VERSION,
+            offline: SandboxUserRecord {
+                username: OFFLINE_USERNAME.into(),
+                password: BASE64.encode(crate::dpapi::protect(b"offline-test-password")?),
+            },
+            online: SandboxUserRecord {
+                username: ONLINE_USERNAME.into(),
+                password: BASE64.encode(crate::dpapi::protect(b"online-test-password")?),
+            },
+        };
+        let marker_path = setup_marker_path(home.path());
+        let users_path = sandbox_users_path(home.path());
+        for (path, bytes) in [
+            (&marker_path, serde_json::to_vec(&marker)?),
+            (&users_path, serde_json::to_vec(&users)?),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, bytes)?;
+        }
+        match case {
+            "wrong-sid" => {
+                request.spawn_request.network_proxy_restricting_sid =
+                    Some("S-1-5-21-100-200-300-401".into())
+            }
+            "missing-sid" => request.spawn_request.network_proxy_restricting_sid = None,
+            "wrong-env" => {
+                request
+                    .spawn_request
+                    .env
+                    .insert("HTTPS_PROXY".into(), "http://localhost:1235".into());
+            }
+            _ => {}
+        }
+        let before = (std::fs::read(&marker_path)?, std::fs::read(&users_path)?);
+        let serialized = serde_json::to_value(&request.spawn_request)?;
+        let attempts = Cell::new(0);
+        let outcome = spawn_preprovisioned_managed_runner_for_qualification(
+            &request,
+            &expected,
+            expected_sid,
+            |_| Ok(Some(UF_NORMAL_ACCOUNT)),
+            |_| false,
+            |_, _, creds, _, spawn_request| {
+                attempts.set(attempts.get() + 1);
+                assert_eq!(creds.username, OFFLINE_USERNAME);
+                assert_eq!(creds.password, "offline-test-password");
+                assert_eq!(serde_json::to_value(spawn_request)?, serialized);
+                match case {
+                    "same-creds-retry" if attempts.get() == 1 => Err(RunnerLogonError {
+                        code: ERROR_SERVICE_ALREADY_RUNNING,
+                    }
+                    .into()),
+                    "logon-failed" => Err(RunnerLogonError {
+                        code: ERROR_LOGON_FAILURE,
+                    }
+                    .into()),
+                    "child-logon-failed" => Err(RunnerStartupError::new(ErrorPayload {
+                        message: "synthetic credential error".into(),
+                        stage: ErrorStage::SpawnChild,
+                        windows_error_code: Some(ERROR_NO_SUCH_LOGON_SESSION),
+                    })
+                    .into()),
+                    _ => Ok(()),
+                }
+            },
+        );
+        match case {
+            "exact" => {
+                outcome?;
+                assert_eq!(attempts.get(), 1);
+            }
+            "same-creds-retry" => {
+                outcome?;
+                assert_eq!(attempts.get(), 2);
+            }
+            "logon-failed" | "child-logon-failed" => {
+                assert_eq!(
+                    outcome.unwrap_err().to_string(),
+                    "preprovisioned managed runner credentials cannot be refreshed automatically"
+                );
+                assert_eq!(attempts.get(), 1);
+            }
+            _ => {
+                assert!(outcome.is_err(), "unexpected admission for {case}");
+                assert_eq!(attempts.get(), 0);
+            }
+        }
+        assert_eq!(
+            (std::fs::read(&marker_path)?, std::fs::read(&users_path)?),
+            before,
+            "qualification changed setup snapshot for {case}"
+        );
+    }
+    Ok(())
 }

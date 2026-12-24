@@ -93,6 +93,52 @@ fn spawn_runner_transport_with_retry<T>(
     )
 }
 
+// Qualification-only composition of the existing preprovisioned admission and
+// native runner retry path. It does not create or repair an account, provision
+// firewall settings, or expose an alternate production launch API. The caller
+// of a future native fixture must hold the actual managed proxy route and
+// exclude concurrent provisioning; these checks do not establish either.
+#[cfg(test)]
+fn spawn_preprovisioned_managed_runner_for_qualification<T>(
+    request: &RunnerTransportRequest,
+    expected: &crate::setup::OfflineProxySettings,
+    expected_sid: &str,
+    read_local_user_flags: impl Fn(&str) -> Result<Option<u32>>,
+    registration_required: impl Fn(&Path) -> bool,
+    spawn: impl FnMut(&Path, &Path, &SandboxCreds, Option<&Path>, SpawnRequest) -> Result<T>,
+) -> Result<T> {
+    anyhow::ensure!(
+        request
+            .spawn_request
+            .network_proxy_restricting_sid
+            .as_deref()
+            == Some(expected_sid)
+            && !expected_sid.is_empty()
+            && request.spawn_request.env == request.env_map
+            && request.spawn_request.cwd == request.cwd
+            && request.spawn_request.real_rejentt_home == request.rejentt_home,
+        "managed runner launch differs from authorized route snapshot"
+    );
+    // Reuse the runner's native SID parser; a string is not evidence that a
+    // route is live, owned by this execution, or authorized by the host.
+    let _sid = crate::LocalSid::from_string(expected_sid)?;
+    let creds = crate::identity::require_preprovisioned_managed_account_with_checks(
+        &crate::setup::SandboxSetupRequest {
+            permissions: &request.permissions,
+            command_cwd: &request.cwd,
+            env_map: &request.env_map,
+            rejentt_home: &request.rejentt_home,
+            proxy_enforced: request.proxy_enforced,
+        },
+        expected,
+        read_local_user_flags,
+        registration_required,
+    )?;
+    spawn_runner_transport_with_retry(creds, request, spawn, |_, _, _, _, _, _, _, _, _, _, _| {
+        anyhow::bail!("preprovisioned managed runner credentials cannot be refreshed automatically")
+    })
+}
+
 async fn spawn_runner_transport_task(
     sandbox_creds: SandboxCreds,
     request: RunnerTransportRequest,
