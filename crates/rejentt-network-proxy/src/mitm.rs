@@ -203,7 +203,7 @@ pub(crate) struct PendingJwt {
 }
 
 impl PendingJwt {
-    pub(crate) async fn install(self, upstream: &mut Request) -> Result<(), Response> {
+    pub(crate) async fn install(self, upstream: &mut Request) -> Result<(), Box<Response>> {
         let policy = &self.policy;
         let current = policy
             .app_state
@@ -225,9 +225,11 @@ impl PendingJwt {
             upstream.headers_mut().insert(AUTHORIZATION, header);
             return Ok(());
         }
-        Err(policy
-            .deny_hook(self.guest.method().as_str(), self.client)
-            .await)
+        Err(Box::new(
+            policy
+                .deny_hook(self.guest.method().as_str(), self.client)
+                .await,
+        ))
     }
 }
 
@@ -432,7 +434,7 @@ async fn handle_mitm_request(
         if let Err(response) =
             crate::http_proxy::enforce_https_decision(state, &request, decision).await
         {
-            return Ok(response);
+            return Ok(*response);
         }
     }
     crate::aws_sigv4::preserve_signing_headers(&mut req);

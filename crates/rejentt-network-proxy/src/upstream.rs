@@ -301,7 +301,7 @@ impl UpstreamClient {
         if let Some(jwt) = jwt
             && let Err(denied) = jwt.install(&mut req).await
         {
-            return Ok(denied);
+            return Ok(*denied);
         }
         match http_connection.serve(req).await {
             Ok(resp) => {

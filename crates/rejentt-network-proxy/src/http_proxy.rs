@@ -168,7 +168,15 @@ pub(crate) fn http_proxy_service(
                     let policy_decider = policy_decider.clone();
                     let environment_id = environment_id.clone();
                     move |req| {
-                        http_connect_accept(policy_decider.clone(), environment_id.clone(), req)
+                        let policy_decider = policy_decider.clone();
+                        let environment_id = environment_id.clone();
+                        async move {
+                            // Rama UpgradeLayer requires its wire Response as the
+                            // error type. Keep the large response boxed internally.
+                            http_connect_accept(policy_decider, environment_id, req)
+                                .await
+                                .map_err(|response| *response)
+                        }
                     }
                 }),
                 CancelOnShutdown::new(service_fn(http_connect_proxy)),
@@ -189,12 +197,12 @@ async fn http_connect_accept(
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     environment_id: Option<String>,
     mut req: Request,
-) -> Result<(Response, Request), Response> {
+) -> Result<(Response, Request), Box<Response>> {
     if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
-        return Err(text_response(
+        return Err(Box::new(text_response(
             StatusCode::BAD_REQUEST,
             "multiple Host headers",
-        ));
+        )));
     }
     let started_at = Instant::now();
     let app_state = req
@@ -207,13 +215,19 @@ async fn http_connect_accept(
         Ok(authority) => authority,
         Err(err) => {
             warn!("CONNECT missing authority: {err}");
-            return Err(text_response(StatusCode::BAD_REQUEST, "missing authority"));
+            return Err(Box::new(text_response(
+                StatusCode::BAD_REQUEST,
+                "missing authority",
+            )));
         }
     };
 
     let host = normalize_host(&authority.host.to_string());
     if host.is_empty() {
-        return Err(text_response(StatusCode::BAD_REQUEST, "invalid host"));
+        return Err(Box::new(text_response(
+            StatusCode::BAD_REQUEST,
+            "invalid host",
+        )));
     }
 
     let client = client_addr(&req);
@@ -224,16 +238,18 @@ async fn http_connect_accept(
     if !enabled {
         let client = client.as_deref().unwrap_or_default();
         warn!("CONNECT blocked; proxy disabled (client={client}, host={host})");
-        return Err(proxy_disabled_response(
-            &app_state,
-            host,
-            authority.port,
-            client_addr(&req),
-            Some("CONNECT".to_string()),
-            NetworkProtocol::HttpsConnect,
-            /*audit_endpoint_override*/ None,
-        )
-        .await);
+        return Err(Box::new(
+            proxy_disabled_response(
+                &app_state,
+                host,
+                authority.port,
+                client_addr(&req),
+                Some("CONNECT".to_string()),
+                NetworkProtocol::HttpsConnect,
+                /*audit_endpoint_override*/ None,
+            )
+            .await,
+        ));
     }
 
     let mut request = NetworkPolicyRequest::new(NetworkPolicyRequestArgs {
@@ -286,14 +302,20 @@ async fn http_connect_accept(
         Ok(state) => state,
         Err(err) => {
             error!("failed to load MITM state: {err}");
-            return Err(text_response(StatusCode::INTERNAL_SERVER_ERROR, "error"));
+            return Err(Box::new(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "error",
+            )));
         }
     };
     let host_mitm_requirement = match app_state.host_mitm_requirement(&host, authority.port).await {
         Ok(requirement) => requirement,
         Err(err) => {
             error!("failed to inspect MITM requirements for {host}: {err}");
-            return Err(text_response(StatusCode::INTERNAL_SERVER_ERROR, "error"));
+            return Err(Box::new(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "error",
+            )));
         }
     };
     let brokered_http = matches!(host_mitm_requirement, HostMitmRequirement::Credential(protocols) if protocols.http);
@@ -350,7 +372,10 @@ async fn http_connect_accept(
         warn!(
             "CONNECT blocked; MITM required to enforce HTTPS policy (client={client}, host={host}, mode={mode:?}, host_mitm_requirement={host_mitm_requirement:?})"
         );
-        return Err(blocked_text_with_details(REASON_MITM_REQUIRED, &details));
+        return Err(Box::new(blocked_text_with_details(
+            REASON_MITM_REQUIRED,
+            &details,
+        )));
     }
 
     req.extensions_mut().insert(ProxyTarget(authority));
@@ -375,7 +400,7 @@ pub(crate) async fn enforce_https_decision(
     state: &NetworkProxyState,
     request: &NetworkPolicyRequest,
     result: Result<NetworkDecision>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let NetworkDecision::Deny {
         reason,
         source,
@@ -410,7 +435,7 @@ pub(crate) async fn enforce_https_decision(
         "HTTPS blocked (client={client}, host={}, reason={reason})",
         request.host
     );
-    Err(blocked_text_with_details(&reason, &details))
+    Err(Box::new(blocked_text_with_details(&reason, &details)))
 }
 
 async fn http_connect_proxy(upgraded: Upgraded) -> Result<(), Infallible> {
@@ -2210,7 +2235,7 @@ mod tests {
                     .unwrap();
                 req.extensions_mut().insert(state.clone());
                 let response = if method == Method::CONNECT {
-                    http_connect_accept(
+                    *http_connect_accept(
                         /*policy_decider*/ None, /*environment_id*/ None, req,
                     )
                     .await
