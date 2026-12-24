@@ -23,14 +23,17 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITI
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_EMPTY;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_EQUAL;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_SECURITY_DESCRIPTOR_TYPE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_UINT8;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_UINT16;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_UINT32;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_VALUE0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_ACTION0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_ACTION0_0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_CONDITION_ALE_USER_ID;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_CONDITION_IP_PROTOCOL;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_CONDITION_IP_REMOTE_ADDRESS;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_CONDITION_IP_REMOTE_PORT;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_DISPLAY_DATA0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_FILTER_CONDITION0;
@@ -65,6 +68,7 @@ use windows_sys::core::GUID;
 use filter_specs::BASE_FILTERS;
 use filter_specs::ConditionSpec;
 use filter_specs::FilterSpec;
+use filter_specs::STRICT_CLIENT;
 use filter_specs::all_filters;
 
 const SESSION_NAME: &str = "Rejentt Windows Sandbox WFP";
@@ -84,6 +88,18 @@ pub fn install_wfp_filters_for_account(
     account: &str,
     blocked_tcp: Option<&[(u16, u16)]>,
 ) -> Result<usize> {
+    install_wfp_filters_for_account_with_scope(account, blocked_tcp, false)
+}
+
+pub(crate) fn install_wfp_filters_for_account_with_scope(
+    account: &str,
+    blocked_tcp: Option<&[(u16, u16)]>,
+    strict_managed_client: bool,
+) -> Result<usize> {
+    anyhow::ensure!(
+        !strict_managed_client || blocked_tcp.is_some(),
+        "strict managed client requires port-restricted offline networking"
+    );
     let engine = Engine::open(INFINITE)?;
     let mut transaction = engine.begin_transaction()?;
     ensure_provider(engine.handle)?;
@@ -94,9 +110,20 @@ pub fn install_wfp_filters_for_account(
     for spec in BASE_FILTERS {
         add_filter(engine.handle, spec, &user, Some(&PROVIDER_KEY), &[])?;
     }
-    let loopback_count = loopback::install(engine.handle, &user, blocked_tcp)?;
+    let loopback_count =
+        loopback::install(engine.handle, &user, blocked_tcp, strict_managed_client)?;
+    let strict_count = if strict_managed_client {
+        for spec in STRICT_CLIENT {
+            // The account's authenticated outbound flow remains stateful; no
+            // general inbound grant, explicit allow filter or kernel driver.
+            add_filter(engine.handle, spec, &user, None, &[])?;
+        }
+        STRICT_CLIENT.len()
+    } else {
+        0
+    };
     transaction.commit()?;
-    Ok(BASE_FILTERS.len() + loopback_count)
+    Ok(BASE_FILTERS.len() + loopback_count + strict_count)
 }
 
 fn delete_filters(engine: HANDLE) -> Result<()> {
@@ -362,6 +389,23 @@ fn build_conditions(
                     Anonymous: FWP_CONDITION_VALUE0_0 { uint8: *protocol },
                 },
             },
+            ConditionSpec::NotProtocol(protocol) => FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                matchType: FWP_MATCH_NOT_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: *protocol },
+                },
+            },
+            ConditionSpec::RemoteIpv4Not(address) => FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_NOT_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT32,
+                    // Microsoft WFP expects IPv4 address values in host order.
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint32: *address },
+                },
+            },
             ConditionSpec::RemotePort(port) => FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
                 matchType: FWP_MATCH_EQUAL,
@@ -424,8 +468,31 @@ fn zero_guid() -> GUID {
 #[cfg(test)]
 mod tests {
     use super::all_filters;
+    use super::filter_specs::{ConditionSpec, STRICT_CLIENT};
     use pretty_assertions::assert_eq;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn dedicated_client_filter_shape_is_account_scoped_and_cleanup_owned() {
+        assert_eq!(STRICT_CLIENT.len(), 7);
+        assert!(
+            STRICT_CLIENT
+                .iter()
+                .all(|spec| matches!(spec.conditions.first(), Some(ConditionSpec::User)))
+        );
+        assert!(matches!(
+            STRICT_CLIENT[0].conditions,
+            [
+                ConditionSpec::User,
+                ConditionSpec::RemoteIpv4Not(0x7f000001)
+            ]
+        ));
+        assert!(matches!(
+            STRICT_CLIENT[1].conditions,
+            [ConditionSpec::User, ConditionSpec::NotProtocol(6)]
+        ));
+        assert_eq!(all_filters().count(), 19);
+    }
 
     #[test]
     fn filter_keys_are_unique() {

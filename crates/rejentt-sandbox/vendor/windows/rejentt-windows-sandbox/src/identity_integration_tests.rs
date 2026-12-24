@@ -89,6 +89,7 @@ fn credential_setup_repairs_expired_accounts_once_and_reloads_credentials() -> R
             created_at: None,
             proxy_ports: vec![],
             allow_local_binding: false,
+            strict_managed_client: false,
         };
         let mut users = SandboxUsersFile {
             version: SETUP_VERSION,
@@ -199,6 +200,7 @@ fn credential_setup_reconciles_policy_and_repairs_accounts() -> Result<()> {
             created_at: None,
             proxy_ports: vec![3128],
             allow_local_binding: stored_binding,
+            strict_managed_client: false,
         };
         let user = SandboxUserRecord {
             username: marker.offline_username.clone(),
@@ -292,6 +294,7 @@ fn managed_proxy_admission_requires_exact_preprovisioned_identity() -> Result<()
         "environment",
         "broader-marker",
         "marker-binding",
+        "legacy-marker",
         "old-marker",
         "old-users",
         "missing-marker",
@@ -318,6 +321,7 @@ fn managed_proxy_admission_requires_exact_preprovisioned_identity() -> Result<()
             created_at: None,
             proxy_ports: expected.proxy_ports.clone(),
             allow_local_binding: false,
+            strict_managed_client: true,
         };
         let mut users = SandboxUsersFile {
             version: SETUP_VERSION,
@@ -345,6 +349,7 @@ fn managed_proxy_admission_requires_exact_preprovisioned_identity() -> Result<()
             }
             "broader-marker" => marker.proxy_ports.push(43130),
             "marker-binding" => marker.allow_local_binding = true,
+            "legacy-marker" => marker.strict_managed_client = false,
             "old-marker" => marker.version = SETUP_VERSION.wrapping_add(1),
             "old-users" => users.version = SETUP_VERSION.wrapping_add(1),
             "wrong-marker-user" => marker.offline_username = ONLINE_USERNAME.into(),

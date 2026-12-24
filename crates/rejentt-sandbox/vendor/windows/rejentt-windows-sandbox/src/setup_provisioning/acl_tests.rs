@@ -164,6 +164,7 @@ fn lock_sandbox_dir_blocks_inherited_write_for_runner_files() {
             deny_write_paths: Vec::new(),
             proxy_ports: Vec::new(),
             allow_local_binding: false,
+            strict_managed_client: false,
             real_user,
             user_profile: None,
             allow_profile_listing: false,

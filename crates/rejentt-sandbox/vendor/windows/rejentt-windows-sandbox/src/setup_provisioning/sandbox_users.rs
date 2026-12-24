@@ -316,6 +316,7 @@ struct SetupMarker {
     created_at: String,
     proxy_ports: Vec<u16>,
     allow_local_binding: bool,
+    strict_managed_client: bool,
     read_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
 }
@@ -492,6 +493,7 @@ pub(super) fn commit_setup_marker(
     online_user: &str,
     proxy_ports: &[u16],
     allow_local_binding: bool,
+    strict_managed_client: bool,
 ) -> Result<()> {
     let marker = SetupMarker {
         version: SETUP_VERSION,
@@ -500,6 +502,7 @@ pub(super) fn commit_setup_marker(
         created_at: crate::logging::utc_rfc3339(),
         proxy_ports: proxy_ports.to_vec(),
         allow_local_binding,
+        strict_managed_client,
         read_roots: Vec::new(),
         write_roots: Vec::new(),
     };

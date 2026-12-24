@@ -323,7 +323,7 @@ pub fn provision_managed_proxy_host_fixture(
         .open(cwd.join(".owned-provisioning-attempt"))?;
     attempt.write_all(b"rejentt-managed-proxy-fixture-v1\n")?;
     attempt.sync_all()?;
-    crate::setup::run_elevated_setup_with_proxy_settings(
+    crate::setup::run_elevated_strict_managed_client_setup(
         crate::setup::SandboxSetupRequest {
             permissions: &permissions,
             command_cwd: cwd,

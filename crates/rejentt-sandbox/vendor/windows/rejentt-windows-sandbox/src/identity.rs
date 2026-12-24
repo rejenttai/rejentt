@@ -102,6 +102,7 @@ pub fn sandbox_setup_is_complete_with_settings(
     let mut proxy_ports = settings.proxy_ports.clone();
     proxy_ports.sort_unstable();
     marker.version_matches()
+        && !marker.strict_managed_client
         && marker.proxy_ports == proxy_ports
         && marker.allow_local_binding == settings.allow_local_binding
         && matches!(load_users(rejentt_home), Ok(Some(users)) if users.version_matches())
@@ -449,6 +450,7 @@ pub(crate) fn require_preprovisioned_managed_account_with_checks(
     ensure!(
         marker.version_matches()
             && users.version_matches()
+            && marker.strict_managed_client
             && marker
                 .offline_username
                 .eq_ignore_ascii_case(OFFLINE_USERNAME)
@@ -495,6 +497,12 @@ fn require_sandbox_account_with_setup(
     let sandbox_dir = crate::setup::sandbox_dir(rejentt_home);
     let network_identity = SandboxNetworkIdentity::from_permissions(permissions, proxy_enforced);
     let marker = load_marker(rejentt_home)?;
+    ensure!(
+        !marker
+            .as_ref()
+            .is_some_and(|marker| marker.strict_managed_client),
+        "managed client account is reserved for its host-owned preprovisioned route"
+    );
     let desired_offline_proxy_settings = desired_offline_proxy_settings(
         marker.as_ref(),
         proxy_settings_mode,
@@ -717,6 +725,7 @@ mod tests {
             created_at: None,
             proxy_ports: vec![7890],
             allow_local_binding: true,
+            strict_managed_client: false,
         };
         let env_map = HashMap::from([(
             "HTTP_PROXY".to_string(),
@@ -753,6 +762,7 @@ mod tests {
             created_at: None,
             proxy_ports: vec![3128, 8081],
             allow_local_binding: true,
+            strict_managed_client: false,
         };
         let env_map = HashMap::new();
         let reconciled = desired_offline_proxy_settings(

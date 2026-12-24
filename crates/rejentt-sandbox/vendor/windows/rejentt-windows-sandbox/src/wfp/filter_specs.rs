@@ -1,6 +1,10 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V4;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_LISTEN_V4;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_LISTEN_V6;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6;
 use windows_sys::Win32::Networking::WinSock::IPPROTO_ICMP;
@@ -13,6 +17,8 @@ use windows_sys::core::GUID;
 pub(super) enum ConditionSpec {
     User,
     Protocol(u8),
+    NotProtocol(u8),
+    RemoteIpv4Not(u32),
     RemotePort(u16),
 }
 
@@ -153,6 +159,72 @@ pub(super) const LOOPBACK_TCP: &[FilterSpec] = &[
     },
 ];
 
+// Dedicated canonical IPv4 managed client policy. These keys are stable and
+// owned by the same transactional installer and uninstaller as the pinned filters.
+const USER: &[ConditionSpec] = &[ConditionSpec::User];
+
+pub(super) const STRICT_CLIENT: &[FilterSpec] = &[
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b01),
+        name: "rejentt_wfp_client_noncanonical_v4",
+        description: "Block every noncanonical IPv4 destination for managed client",
+        layer_key: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        conditions: &[
+            ConditionSpec::User,
+            ConditionSpec::RemoteIpv4Not(0x7f000001),
+        ],
+    },
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b02),
+        name: "rejentt_wfp_client_nontcp_v4",
+        description: "Block non-TCP connects for managed client",
+        layer_key: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        conditions: &[
+            ConditionSpec::User,
+            ConditionSpec::NotProtocol(IPPROTO_TCP as u8),
+        ],
+    },
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b03),
+        name: "rejentt_wfp_client_connect_v6",
+        description: "Block IPv6 and mapped socket connects for IPv4 managed client",
+        layer_key: FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        conditions: USER,
+    },
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b06),
+        name: "rejentt_wfp_client_listen_v4",
+        description: "Block managed client TCP listen v4",
+        layer_key: FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+        conditions: USER,
+    },
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b07),
+        name: "rejentt_wfp_client_listen_v6",
+        description: "Block managed client TCP listen v6",
+        layer_key: FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+        conditions: USER,
+    },
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b08),
+        name: "rejentt_wfp_client_receive_v4",
+        description: "Block new inbound managed client flows v4",
+        layer_key: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        conditions: USER,
+    },
+    FilterSpec {
+        key: GUID::from_u128(0x4af12c4d_762b_4c24_a8f2_b23970bc0b09),
+        name: "rejentt_wfp_client_receive_v6",
+        description: "Block new inbound managed client flows v6",
+        layer_key: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        conditions: USER,
+    },
+];
+
 pub(super) fn all_filters() -> impl Iterator<Item = &'static FilterSpec> {
-    BASE_FILTERS.iter().chain(LOOPBACK_UDP).chain(LOOPBACK_TCP)
+    BASE_FILTERS
+        .iter()
+        .chain(LOOPBACK_UDP)
+        .chain(LOOPBACK_TCP)
+        .chain(STRICT_CLIENT)
 }

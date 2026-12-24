@@ -288,6 +288,7 @@ fn preprovisioned_managed_retry_refuses_account_repair_and_route_drift() -> anyh
         "missing-sid",
         "wrong-env",
         "broader-marker",
+        "legacy-marker",
     ] {
         let home = tempdir()?;
         let mut request = runner_transport_request();
@@ -305,6 +306,7 @@ fn preprovisioned_managed_retry_refuses_account_repair_and_route_drift() -> anyh
                 expected.proxy_ports.clone()
             },
             allow_local_binding: false,
+            strict_managed_client: case != "legacy-marker",
         };
         let users = SandboxUsersFile {
             version: SETUP_VERSION,

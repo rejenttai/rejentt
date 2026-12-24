@@ -23,7 +23,6 @@ use crate::ensure_allow_mask_aces_with_inheritance;
 use crate::ensure_allow_write_aces;
 use crate::extract_setup_failure;
 use crate::hide_newly_created_users;
-use crate::install_wfp_filters;
 use crate::local_user_flags;
 use crate::log_note;
 use crate::log_writer;
@@ -42,6 +41,7 @@ use crate::setup_log_writer;
 use crate::string_from_sid_bytes;
 use crate::sync_persistent_deny_read_acls;
 use crate::to_wide;
+use crate::wfp_setup::install_wfp_filters_with_scope;
 use crate::workspace_write_cap_sid_for_root;
 use crate::workspace_write_root_overlaps_path;
 use crate::write_file_atomically;
@@ -127,6 +127,8 @@ struct Payload {
     proxy_ports: Vec<u16>,
     #[serde(default)]
     allow_local_binding: bool,
+    #[serde(default)]
+    strict_managed_client: bool,
     real_user: String,
     #[serde(default)]
     user_profile: Option<PathBuf>,
@@ -671,6 +673,16 @@ fn run_payload(payload: &Payload) -> Result<()> {
 }
 
 fn run_setup(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !payload.strict_managed_client
+            || (!payload.allow_local_binding
+                && payload.proxy_ports.len() == 2
+                && payload.proxy_ports[0] < payload.proxy_ports[1]
+                && payload.proxy_ports.iter().all(|port| *port != 0)
+                && !payload.refresh_only
+                && payload.mode == SetupMode::InteractiveProvision),
+        "strict managed client requires explicit port-restricted interactive provisioning"
+    );
     let writes_setup_marker = !payload.refresh_only && payload.mode != SetupMode::ReadAclsOnly;
     let marker = if writes_setup_marker {
         Some(prepare_setup_marker(
@@ -696,6 +708,7 @@ fn run_setup(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Result<(
             &payload.online_username,
             &payload.proxy_ports,
             payload.allow_local_binding,
+            payload.strict_managed_client,
         )?;
     }
     Ok(())
@@ -852,9 +865,10 @@ fn configure_offline_sandbox_network(
         .map_err(|err| firewall_error("ensure offline network blocks", err))?;
     // Windows can permit AppContainer loopback before it evaluates Defender's block.
     // Do not publish a marker or re-enable accounts unless the WFP policy committed.
-    install_wfp_filters(
+    install_wfp_filters_with_scope(
         &payload.offline_username,
         blocked_tcp.as_deref(),
+        payload.strict_managed_client,
         |message| {
             let _ = log_line(log, message);
         },
