@@ -1,8 +1,14 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 mod execution_scope;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "macos-host-fixture")
+))]
 mod explicit_bridge;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "macos-host-fixture")
+))]
 pub use explicit_bridge::{ExplicitHostBridge, PreparedExplicitHostBridge};
 #[cfg(test)]
 #[path = "proxy/managed_routing_tests.rs"]
@@ -672,9 +678,15 @@ struct EnvironmentProxy {
     addrs: EnvironmentProxyAddrs,
     // Preserve socket identity for a host-owned explicit bridge even if a
     // listener task fails before its owning handle is drained.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "macos-host-fixture")
+    ))]
     binding_pins: Arc<Vec<StdTcpListener>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "macos-host-fixture")
+    ))]
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     runtime: ProxyRuntime,
 }
@@ -1864,7 +1876,10 @@ impl NetworkProxy {
             socks_listener,
         } = listeners;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            all(target_os = "macos", feature = "macos-host-fixture")
+        ))]
         let binding_pins = Arc::new(
             std::iter::once(&http_listener)
                 .chain(socks_listener.iter())
@@ -1911,9 +1926,15 @@ impl NetworkProxy {
             environment_id,
             EnvironmentProxy {
                 addrs,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", feature = "macos-host-fixture")
+                ))]
                 binding_pins,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", feature = "macos-host-fixture")
+                ))]
                 policy_decider: self.policy_decider.clone(),
                 runtime: ProxyRuntime::Listeners(listeners),
             },

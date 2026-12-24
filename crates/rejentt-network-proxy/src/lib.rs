@@ -133,7 +133,10 @@ pub use proxy::has_proxy_url_env_vars;
 pub use proxy::is_managed_proxy_env_var;
 pub use proxy::proxy_url_env_value;
 pub use proxy::strip_managed_proxy_env;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "macos-host-fixture")
+))]
 pub use proxy::{
     ExplicitHostBridge, PreparedExplicitHostBridge, qualification_explicit_proxy_environment,
 };

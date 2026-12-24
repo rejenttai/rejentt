@@ -230,6 +230,32 @@ impl<'owner> PreparedExplicitHostBridge<'owner> {
         Ok((http, socks))
     }
 
+    /// Qualification-only macOS route: Seatbelt shares the host network rather
+    /// than receiving a separate netns listener. Bind dedicated host-owned
+    /// IPv4 loopback relays here, not from child input, to keep attribution
+    /// tokens off the child and separate the actual managed proxy ingress.
+    /// This does not prove that Seatbelt restricts protocol/address family or
+    /// authenticate an unsandboxed process on the trusted host.
+    #[cfg(feature = "macos-host-fixture")]
+    #[doc(hidden)]
+    pub fn activate_macos_host_loopback_qualification(
+        self,
+    ) -> Result<(
+        HashMap<String, String>,
+        ExplicitHostBridge<'owner>,
+        [SocketAddr; 2],
+    )> {
+        let (http, socks) = self.qualification_http_socks_endpoints()?;
+        let http_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let socks_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addresses = [http_listener.local_addr()?, socks_listener.local_addr()?];
+        let (env, bridge) = self.activate(BTreeMap::from([
+            (http, http_listener),
+            (socks, socks_listener),
+        ]))?;
+        Ok((env, bridge, addresses))
+    }
+
     /// Consume exactly the authenticated listeners received from the pinned
     /// native runner. The caller is responsible for the OS namespace/image proof;
     /// the proxy does not accept a model-configured or arbitrary environment route.
@@ -270,6 +296,23 @@ impl<'owner> PreparedExplicitHostBridge<'owner> {
             url.set_port(Some(host_ports[&endpoint]))
                 .map_err(|_| anyhow::anyhow!("invalid loopback port"))?;
             *old = url.to_string().trim_end_matches('/').to_string();
+        }
+        #[cfg(target_os = "macos")]
+        if self
+            .env
+            .get(PROXY_GIT_SSH_COMMAND_ENV_KEY)
+            .is_some_and(|command| is_codex_proxy_git_ssh_command(command))
+        {
+            // Reuse the pinned platform fallback with the actual relay SOCKS endpoint.
+            // Otherwise the generated command would point at the ungranted host ingress.
+            let socks = self.env.get("ALL_PROXY").context("missing SOCKS alias")?;
+            let endpoint = socks
+                .strip_prefix("socks5h://")
+                .context("managed Git SSH requires SOCKS")?
+                .parse()?;
+            let rewritten = codex_proxy_git_ssh_command(endpoint);
+            self.env
+                .insert(PROXY_GIT_SSH_COMMAND_ENV_KEY.to_owned(), rewritten);
         }
         // Validate and assemble the exact source-derived frame once. Never
         // place it in the process's environment, arguments, or output.
@@ -521,6 +564,46 @@ mod tests {
         assert!(TcpStream::connect(socks).await.is_err());
         drop(proxy);
         handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "macos-host-fixture")]
+    #[tokio::test]
+    async fn macos_qualification_allocates_scoped_host_relays_and_drains() -> Result<()> {
+        let (proxy, owner) = managed_proxy().await?;
+        let plan = proxy
+            .prepare_explicit_host_bridge(&owner, HashMap::new())
+            .await?;
+        let upstream = plan.endpoints();
+        let (env, bridge, addresses) = plan.activate_macos_host_loopback_qualification()?;
+        assert_ne!(addresses[0], addresses[1]);
+        assert!(addresses.iter().all(|address| !upstream.contains(address)));
+        assert_eq!(env["HTTP_PROXY"], format!("http://{}", addresses[0]));
+        assert_eq!(env["ALL_PROXY"], format!("socks5h://{}", addresses[1]));
+        assert_eq!(env["NO_PROXY"], "");
+        assert!(!env.contains_key(PROXY_ATTRIBUTION_TOKEN_ENV_KEY));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            env[PROXY_GIT_SSH_COMMAND_ENV_KEY],
+            codex_proxy_git_ssh_command(addresses[1])
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(addresses[0]).await?;
+            stream.write_all(b"GET http://127.0.0.2:9/ HTTP/1.1\r\nHost: 127.0.0.2:9\r\nConnection: close\r\n\r\n").await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            assert_eq!(response.split_whitespace().nth(1), Some("403"));
+            let blocked = proxy.state.blocked_snapshot().await?;
+            assert!(blocked.iter().any(|entry| entry.host == "127.0.0.2" &&
+                entry.execution_id.as_deref() == Some("bridge-exec")));
+            Ok::<(), anyhow::Error>(())
+        }).await??;
+        bridge.shutdown().await;
+        for address in addresses {
+            assert!(TcpStream::connect(address).await.is_err());
+        }
+        drop(proxy);
+        owner.shutdown().await?;
         Ok(())
     }
 

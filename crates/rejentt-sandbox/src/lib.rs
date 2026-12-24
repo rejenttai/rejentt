@@ -82,6 +82,9 @@ mod proxy_lifecycle;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod explicit_proxy_route;
+#[cfg(feature = "explicit-proxy-host-fixture")]
+#[doc(hidden)]
+pub use macos_exec::build_macos_managed_proxy_fixture;
 #[doc(hidden)]
 pub use macos_exec::{
     build_macos_exec_arguments, build_macos_exec_arguments_with_protected_paths,

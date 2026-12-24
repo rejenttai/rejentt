@@ -151,6 +151,42 @@ pub(crate) fn build_macos_exec_arguments_for_managed_proxy(
     )
 }
 
+/// Qualification-only typed entrypoint; production Runtime has no selector.
+/// The caller supplies the actual host-owned relay listener addresses, not
+/// user or child environment values.
+#[cfg(feature = "explicit-proxy-host-fixture")]
+#[doc(hidden)]
+pub fn build_macos_managed_proxy_fixture(
+    payload: impl IntoIterator<Item = OsString>,
+    workspace: &Path,
+    temp_directory: &Path,
+    filesystem: ExecFilesystemAccess,
+    addresses: [SocketAddr; 2],
+    status_fd: i32,
+    protected_paths: &[std::path::PathBuf],
+) -> io::Result<Vec<OsString>> {
+    if addresses[0] == addresses[1]
+        || addresses
+            .iter()
+            .any(|address| address.ip() != std::net::Ipv4Addr::LOCALHOST)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "macOS qualification requires two distinct IPv4 loopback relay listeners",
+        ));
+    }
+    let route = MacosManagedProxyRoute::from_host_listener_addresses(addresses)?;
+    build_macos_exec_arguments_for_managed_proxy(
+        payload,
+        workspace,
+        temp_directory,
+        filesystem,
+        &route,
+        status_fd,
+        protected_paths,
+    )
+}
+
 fn build_macos_exec_arguments_for_network(
     payload: impl IntoIterator<Item = OsString>,
     workspace: &Path,

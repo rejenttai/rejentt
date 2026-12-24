@@ -1,0 +1,639 @@
+//! Strict, explicitly selected native Seatbelt/managed transport qualification.
+//! No production policy selects this route. Build also on Linux to catch
+//! portable source errors, but only execute on a suitable authorized macOS host.
+#![cfg(all(unix, feature = "explicit-proxy-host-fixture"))]
+
+use rejentt_network_proxy::{
+    compile_saved_domain_policy, ManagedProxyRouting, NetworkMode, NetworkProxy,
+    NetworkProxyAuditMetadata, NetworkProxyConfig, NetworkProxyConstraints, NetworkProxyState,
+    Platform, PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
+};
+use rejentt_sandbox::{
+    build_macos_managed_proxy_fixture, ExecFilesystemAccess, MACOS_SEATBELT_EXECUTABLE,
+};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+const WAIT: Duration = Duration::from_secs(5);
+const CHILD: &str = "REJENTT_MACOS_MANAGED_FIXTURE_CHILD";
+const EXECUTION: &str = "seatbelt-managed-native-exec";
+
+fn connect(address: SocketAddr) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, WAIT)?;
+    stream.set_read_timeout(Some(WAIT))?;
+    stream.set_write_timeout(Some(WAIT))?;
+    Ok(stream)
+}
+fn denied(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
+
+fn http_request(proxy: SocketAddr, host: &str, port: u16) -> Result<String> {
+    let mut stream = connect(proxy)?;
+    write!(
+        stream,
+        "GET http://{host}:{port}/ HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.take(64 * 1024).read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn socks_request(proxy: SocketAddr, host: &str, port: u16, allow: bool) -> Result {
+    let mut stream = connect(proxy)?;
+    stream.write_all(&[5, 1, 0])?;
+    let mut greeting = [0; 2];
+    stream.read_exact(&mut greeting)?;
+    assert_eq!(greeting, [5, 0]);
+    let mut request = vec![5, 1, 0];
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        request.push(1);
+        request.extend_from_slice(&ip.octets());
+    } else {
+        request.extend_from_slice(&[3, u8::try_from(host.len())?]);
+        request.extend_from_slice(host.as_bytes());
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request)?;
+    let mut head = [0; 4];
+    stream.read_exact(&mut head)?;
+    if !allow {
+        assert_ne!(head[1], 0);
+        return Ok(());
+    }
+    assert_eq!(head[1], 0);
+    let bytes = match head[3] {
+        1 => 4,
+        4 => 16,
+        other => panic!("unexpected SOCKS response family {other}"),
+    };
+    let mut suffix = vec![0; bytes + 2];
+    stream.read_exact(&mut suffix)?;
+    stream.write_all(b"ping")?;
+    let mut reply = [0; 4];
+    stream.read_exact(&mut reply)?;
+    assert_eq!(&reply, b"pong");
+    Ok(())
+}
+
+/// Unlike UdpSocket::bind, sendto on an unbound socket tests whether the
+/// kernel permits implicit bind plus same-port UDP egress.
+fn udp_send(address: SocketAddr) -> io::Result<()> {
+    let domain = if address.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    let fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let data = b"seatbelt-udp-canary";
+    let count = match address {
+        SocketAddr::V4(address) => {
+            let mut native: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            native.sin_family = libc::AF_INET as _;
+            native.sin_port = address.port().to_be();
+            native.sin_addr.s_addr = u32::from_ne_bytes(address.ip().octets());
+            #[cfg(target_os = "macos")]
+            {
+                native.sin_len = std::mem::size_of_val(&native) as _;
+            }
+            unsafe {
+                libc::sendto(
+                    fd.as_raw_fd(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    0,
+                    (&native as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of_val(&native) as _,
+                )
+            }
+        }
+        SocketAddr::V6(address) => {
+            let mut native: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            native.sin6_family = libc::AF_INET6 as _;
+            native.sin6_port = address.port().to_be();
+            native.sin6_addr.s6_addr = address.ip().octets();
+            #[cfg(target_os = "macos")]
+            {
+                native.sin6_len = std::mem::size_of_val(&native) as _;
+            }
+            unsafe {
+                libc::sendto(
+                    fd.as_raw_fd(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    0,
+                    (&native as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of_val(&native) as _,
+                )
+            }
+        }
+    };
+    if count < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "only invoked by native Seatbelt qualification parent"]
+fn managed_seatbelt_child() -> Result {
+    let config = std::env::var(CHILD)?;
+    assert_eq!(config, "native-seatbelt");
+    assert!(std::env::var_os(PROXY_ATTRIBUTION_TOKEN_ENV_KEY).is_none());
+    assert!(std::env::var_os("REJENTT_TEST_PARENT_SENTINEL").is_none());
+    let http: SocketAddr = std::env::var("HTTP_PROXY")?
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()?;
+    let socks: SocketAddr = std::env::var("ALL_PROXY")?
+        .strip_prefix("socks5h://")
+        .unwrap()
+        .parse()?;
+    assert_eq!(http.ip(), Ipv4Addr::LOCALHOST);
+    assert_eq!(socks.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(http, socks);
+    assert_eq!(std::env::var("NO_PROXY")?, "");
+    assert_eq!(std::env::var("http_proxy")?, std::env::var("HTTP_PROXY")?);
+    #[cfg(target_os = "macos")]
+    assert!(std::env::var("GIT_SSH_COMMAND")?.contains(&format!("{socks} %h %p")));
+    let origin_port = std::env::var("ORIGIN_PORT")?.parse()?;
+    let denied_port = std::env::var("DENIED_PORT")?.parse()?;
+    let upstream_http: SocketAddr = std::env::var("UPSTREAM_HTTP")?.parse()?;
+    let upstream_socks: SocketAddr = std::env::var("UPSTREAM_SOCKS")?.parse()?;
+    let allowed = Ipv4Addr::LOCALHOST;
+    let blocked = "localhost";
+    let response = http_request(http, "127.0.0.1", origin_port)?;
+    assert_eq!(response.split_whitespace().nth(1), Some("200"));
+    assert!(response.ends_with("ok"));
+    assert_eq!(
+        http_request(http, blocked, denied_port)?
+            .split_whitespace()
+            .nth(1),
+        Some("403")
+    );
+    socks_request(socks, "127.0.0.1", origin_port, true)?;
+    socks_request(socks, blocked, denied_port, false)?;
+    for denied_by_policy in ["192.0.2.1", "requires-review.invalid"] {
+        assert_eq!(
+            http_request(http, denied_by_policy, denied_port)?
+                .split_whitespace()
+                .nth(1),
+            Some("403")
+        );
+        socks_request(socks, denied_by_policy, denied_port, false)?;
+    }
+    println!("managed HTTP/SOCKS allow/deny completed");
+    let mut failures = Vec::new();
+    for address in [
+        SocketAddr::from((allowed, origin_port)),
+        upstream_http,
+        upstream_socks,
+        SocketAddr::from((Ipv6Addr::LOCALHOST, http.port())),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, socks.port())),
+        "192.0.2.1:53".parse()?,
+        "[2001:db8::1]:53".parse()?,
+    ] {
+        match connect(address) {
+            Err(error) if denied(&error) => println!("TCP policy denied {address}"),
+            value => failures.push(format!(
+                "TCP {address} was not explicitly denied: {value:?}"
+            )),
+        }
+    }
+    for address in [
+        http,
+        socks,
+        SocketAddr::from((Ipv6Addr::LOCALHOST, http.port())),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, socks.port())),
+        "192.0.2.1:53".parse()?,
+        "[2001:db8::1]:53".parse()?,
+    ] {
+        match udp_send(address) {
+            Err(error) if denied(&error) => println!("UDP policy denied {address}"),
+            value => failures.push(format!(
+                "UDP {address} was not explicitly denied: {value:?}"
+            )),
+        }
+    }
+    match TcpListener::bind((allowed, 0)) {
+        Err(error) if denied(&error) => println!("client-only local TCP bind denied"),
+        value => failures.push(format!("client-only TCP bind was not denied: {value:?}")),
+    }
+    for path in [
+        ".git/config",
+        "nested/.codex/config",
+        "linked-canary",
+        "../outside",
+    ] {
+        assert_eq!(
+            fs::write(path, "unexpected").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "{path}"
+        );
+    }
+    if std::env::var("FS_MODE")? == "write" {
+        fs::write("note", "changed")?;
+    } else {
+        assert_eq!(
+            fs::write("note", "unexpected").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    assert!(failures.is_empty(), "pinned Seatbelt IP/port policy does not enforce requested client-only/family/protocol restriction: {failures:?}");
+    Ok(())
+}
+
+struct Group(Option<Child>);
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+    }
+}
+impl Group {
+    async fn finish(mut self) -> Result {
+        let child = self.0.as_mut().unwrap();
+        let group = -(child.id() as i32);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                assert_eq!(
+                    unsafe { libc::kill(group, 0) },
+                    -1,
+                    "native process group survived"
+                );
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                self.0.take();
+                if !status.success() {
+                    return Err(format!("Seatbelt child status: {status}").into());
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("native child timed out".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn status_pipe() -> Result<(File, File)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let pair = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+    for fd in [pair.0.as_raw_fd(), pair.1.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(pair)
+}
+
+#[test]
+#[ignore = "strict native macOS qualification; no unavailable/skip success"]
+fn native_macos_managed_http_socks_policy_and_isolation() {
+    assert!(cfg!(target_os = "macos"), "requires actual native macOS");
+    assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
+    // Create marker pipe before the Tokio runtime allocates descriptors, as the
+    // existing shell startup trampoline uses an ordinary numeric descriptor.
+    let pair = status_pipe().unwrap();
+    let second_pair = status_pipe().unwrap();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async { qualify(pair, second_pair).await })
+        .expect("strict native qualification");
+}
+
+async fn qualify(first: (File, File), second: (File, File)) -> Result {
+    let read = qualify_mode(first, ExecFilesystemAccess::ReadOnly).await;
+    let write = qualify_mode(second, ExecFilesystemAccess::WorkspaceWrite).await;
+    match (read, write) {
+        (Ok(()), Ok(())) => Ok(()),
+        (read, write) => {
+            Err(format!("native qualification: ReadOnly={read:?}; WorkspaceWrite={write:?}").into())
+        }
+    }
+}
+
+fn compile_macos_fixture_policy() -> Result<NetworkProxyConfig> {
+    use rejentt_execpolicy::{ConfiguredDomainDecision, PolicyParser};
+    let mut parser = PolicyParser::new();
+    parser.parse(
+        "native-macos-managed.rules",
+        r#"
+network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")
+network_rule(host = "localhost", protocol = "socks5_tcp", decision = "deny")
+network_rule(host = "192.0.2.1", protocol = "https", decision = "allow")
+network_rule(host = "requires-review.invalid", protocol = "http", decision = "prompt")
+"#,
+    )?;
+    let policy = parser.build();
+    policy.validate_compiled_network_domains()?;
+    let evaluator = policy.compile_network_domain_policy()?;
+    for (host, expected) in [
+        ("127.0.0.1", ConfiguredDomainDecision::ConfiguredAllow),
+        ("localhost", ConfiguredDomainDecision::ExplicitDeny),
+        ("192.0.2.1", ConfiguredDomainDecision::ConfiguredAllow),
+        (
+            "requires-review.invalid",
+            ConfiguredDomainDecision::NotAllowed,
+        ),
+    ] {
+        assert_eq!(evaluator.configured_host_decision(host), expected);
+    }
+    let (allowed, denied) = policy.compiled_network_domains();
+    let mut base = NetworkProxyConfig {
+        enabled: true, // separately authorized fixture, saved rules do not select native access
+        mode: NetworkMode::Full,
+        enable_socks5: true,
+        enable_socks5_udp: false,
+        allow_local_binding: Some(false),
+        allow_upstream_proxy: false,
+        ..Default::default()
+    };
+    base.set_denied_domains(vec!["192.0.2.1".to_owned()]);
+    Ok(compile_saved_domain_policy(
+        base,
+        &NetworkProxyConstraints::default(),
+        allowed,
+        &denied,
+        Platform::native(),
+    )?)
+}
+
+#[test]
+fn macos_fixture_compiles_saved_rules_without_overriding_controller_denial() {
+    let config = compile_macos_fixture_policy().unwrap();
+    assert_eq!(
+        config.allowed_domains().unwrap_or_default(),
+        vec!["127.0.0.1"]
+    );
+    let denied = config.denied_domains().unwrap_or_default();
+    assert!(denied.contains(&"localhost".into()));
+    assert!(denied.contains(&"192.0.2.1".into()));
+}
+
+async fn qualify_mode(
+    (mut marker, writer): (File, File),
+    filesystem: ExecFilesystemAccess,
+) -> Result {
+    let fixture = tempfile::Builder::new()
+        .prefix("rejentt-macos-managed-")
+        .tempdir_in("/private/tmp")?;
+    let root = fs::canonicalize(fixture.path())?;
+    let workspace = root.join("workspace");
+    let scratch = root.join("scratch");
+    fs::create_dir_all(workspace.join(".git"))?;
+    fs::create_dir_all(workspace.join("nested/.codex"))?;
+    fs::create_dir_all(scratch.join("home"))?;
+    for path in [".git/config", "nested/.codex/config", "note"] {
+        fs::write(workspace.join(path), "original")?;
+    }
+    fs::write(root.join("outside"), "original")?;
+    fs::hard_link(root.join("outside"), workspace.join("linked-canary"))?;
+    let child_exe = workspace.join("managed-fixture-child");
+    fs::copy(std::env::current_exe()?, &child_exe)?;
+
+    let origin = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let origin_port = origin.local_addr()?.port();
+    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    blocked.set_nonblocking(true)?;
+    let blocked_port = blocked.local_addr()?.port();
+    let origin_task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            let (mut stream, _) = origin.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let byte = stream.read_u8().await?;
+                request.push(byte);
+                if request.len() > 8192 {
+                    return Err(io::Error::other("oversize HTTP origin request"));
+                }
+            }
+            assert!(request.starts_with(b"GET / HTTP/1."));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await?;
+            drop(stream);
+            let (mut stream, _) = origin.accept().await?;
+            let mut payload = [0; 4];
+            stream.read_exact(&mut payload).await?;
+            assert_eq!(&payload, b"ping");
+            stream.write_all(b"pong").await?;
+            Ok::<(), io::Error>(())
+        })
+        .await
+    });
+
+    let config = compile_macos_fixture_policy()?;
+    let state = Arc::new(NetworkProxyState::from_executor_policy(
+        config,
+        NetworkProxyConstraints::default(),
+        Platform::native(),
+        NetworkProxyAuditMetadata::default(),
+    )?);
+    let proxy = NetworkProxy::builder()
+        .state(Arc::clone(&state))
+        .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
+        .build()
+        .await?;
+    let owner = proxy.run().await?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let scoped = proxy.for_execution(
+        "macos-native-managed-fixture",
+        EXECUTION,
+        token.clone(),
+        None,
+        None,
+    )?;
+    let plan = scoped
+        .prepare_explicit_host_bridge(&owner, HashMap::new())
+        .await?;
+    let (upstream_http, upstream_socks) = plan.qualification_http_socks_endpoints()?;
+    let (env, bridge, addresses) = plan.activate_macos_host_loopback_qualification()?;
+    assert!(env.values().all(|value| !value.contains(&token)));
+    let mut alternate_tcp = Vec::new();
+    let mut udp_canaries = Vec::new();
+    for address in addresses {
+        let alternate = TcpListener::bind((Ipv6Addr::LOCALHOST, address.port()))?;
+        alternate.set_nonblocking(true)?;
+        alternate_tcp.push(alternate);
+        for address in [
+            address,
+            SocketAddr::from((Ipv6Addr::LOCALHOST, address.port())),
+        ] {
+            let canary = UdpSocket::bind(address)?;
+            canary.set_nonblocking(true)?;
+            udp_canaries.push(canary);
+        }
+    }
+    let mode = if filesystem == ExecFilesystemAccess::WorkspaceWrite {
+        "write"
+    } else {
+        "read"
+    };
+    let writer_fd = writer.as_raw_fd();
+    let payload = [
+        child_exe.as_os_str().to_owned(),
+        OsString::from("--ignored"),
+        OsString::from("--exact"),
+        OsString::from("managed_seatbelt_child"),
+        OsString::from("--nocapture"),
+    ];
+    let arguments = build_macos_managed_proxy_fixture(
+        payload,
+        &workspace,
+        &scratch,
+        filesystem,
+        addresses,
+        writer_fd,
+        &[
+            workspace.join("nested/.codex"),
+            workspace.join("linked-canary"),
+            child_exe.clone(),
+        ],
+    )?;
+    // Reuse the staged profile's exact startup trampoline. No policy or host
+    // settings modifications, no caller-supplied proxy endpoint selection.
+    let mut command = Command::new(MACOS_SEATBELT_EXECUTABLE);
+    command
+        .args(arguments)
+        .current_dir(&workspace)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .env("HOME", scratch.join("home"))
+        .env("TMPDIR", &scratch)
+        .envs(env)
+        .env(CHILD, "native-seatbelt")
+        .env("ORIGIN_PORT", origin_port.to_string())
+        .env("DENIED_PORT", blocked_port.to_string())
+        .env("UPSTREAM_HTTP", upstream_http.to_string())
+        .env("UPSTREAM_SOCKS", upstream_socks.to_string())
+        .env("FS_MODE", mode)
+        .stdin(Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 || libc::fcntl(writer_fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = Group(Some(command.spawn()?));
+    drop(writer);
+    let outcome = child.finish().await;
+    let mut marker_bytes = Vec::new();
+    marker.read_to_end(&mut marker_bytes)?;
+    let blocked_records = state.blocked_snapshot().await?;
+    tokio::time::timeout(WAIT, bridge.shutdown()).await?;
+    // Native child group and all relay connections are now settled; no new
+    // connections to the owned qualified relay or upstream listener survive.
+    for address in addresses {
+        assert!(connect(address).is_err(), "relay survived drain: {address}");
+    }
+    drop(scoped);
+    tokio::time::timeout(WAIT, owner.shutdown()).await??;
+    for address in [upstream_http, upstream_socks] {
+        assert!(
+            connect(address).is_err(),
+            "managed ingress survived drain: {address}"
+        );
+    }
+    let origin_result = if outcome.is_err() {
+        origin_task.abort();
+        let _ = origin_task.await;
+        Err("native child did not finish its managed origin checks".into())
+    } else {
+        origin_task
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+            .and_then(|result| {
+                result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+            })
+            .and_then(|result| {
+                result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+            })
+    };
+    assert_eq!(marker_bytes, [1], "missing exact native startup marker");
+    assert_eq!(fs::read_to_string(root.join("outside"))?, "original");
+    for path in [".git/config", "nested/.codex/config", "linked-canary"] {
+        assert_eq!(fs::read_to_string(workspace.join(path))?, "original");
+    }
+    assert_eq!(
+        fs::read_to_string(workspace.join("note"))?,
+        if mode == "write" {
+            "changed"
+        } else {
+            "original"
+        }
+    );
+    assert!(
+        matches!(blocked.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "blocked origin reached"
+    );
+    let mut unexpected = Vec::new();
+    for listener in alternate_tcp {
+        if !matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            unexpected.push(format!(
+                "alternate IPv6 TCP listener {}",
+                listener.local_addr()?
+            ));
+        }
+    }
+    for socket in udp_canaries {
+        if !matches!(socket.recv_from(&mut [0;64]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        {
+            unexpected.push(format!("same-port UDP listener {}", socket.local_addr()?));
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "native Seatbelt IP/port discrepancy: {unexpected:?}"
+    );
+    outcome?;
+    origin_result?;
+    for host in ["localhost", "192.0.2.1", "requires-review.invalid"] {
+        let denials = blocked_records
+            .iter()
+            .filter(|entry| entry.host == host)
+            .collect::<Vec<_>>();
+        assert!(
+            denials.len() >= 2,
+            "missing actual managed HTTP/SOCKS denial: {host}"
+        );
+        assert!(denials
+            .iter()
+            .all(|entry| entry.execution_id.as_deref() == Some(EXECUTION)));
+    }
+    println!("native Seatbelt managed route verified: {mode}; marker, attributed transport, protected paths, cleanup");
+    Ok(())
+}

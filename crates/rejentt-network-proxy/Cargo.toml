@@ -11,6 +11,9 @@ autobins = false
 [lib]
 doctest = false
 
+[features]
+macos-host-fixture = []
+
 [dependencies]
 anyhow = { version = "1" }
 aws-credential-types = { version = "1" }

@@ -163,3 +163,47 @@ The proxy transport is an optional Linux dependency of this qualification
 feature only; the ordinary product link and policy selector remain unchanged.
 A managed fixture pass does not establish actual TaskSession/frontend
 authorization, policy attachment or other native platform parity.
+
+### macOS managed proxy strict qualification checkpoint
+
+The pinned source, Codex `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`
+`codex-rs/network-proxy/src/proxy.rs` (portable loopback port projection)
+and `codex-rs/sandboxing/src/seatbelt.rs::build_seatbelt_network_policy`,
+uses narrow `(allow network-outbound (remote ip "localhost:<port>"))`
+rules with the local TLS trust service. It does not describe a TCP-only or
+IPv4-only rule. The staged Rejentt profile keeps this exact rule, default deny,
+and existing protected paths without granting general local bind, inbound,
+Unix sockets or network access. No Runtime permission selects it.
+
+The qualification-only `macos-host-fixture` proxy feature reuses the existing
+execution-scoped host relay and exact listener plan; macOS does not have the
+Linux private network namespace handoff. It binds two actual host-owned IPv4
+loopback relay listeners, grants only their port rules, rewrites managed proxy
+aliases (including the generated macOS Git SSH fallback) and keeps execution
+attribution tokens exclusively host-side. Because the relay is on the shared
+host network, an unsandboxed process with access to the host listener can
+connect to it and borrow its attribution. This route
+does not establish peer process identity; the trusted-host assumption and
+potential cross-protocol/address-family access require explicit qualification,
+not weaker permissions or a production grant.
+
+Run the following on an authorized native macOS CI runner after coordinating
+the existing root qualification feature and optional dependency:
+
+```sh
+REJENTT_REAL_SANDBOX=1 cargo test --locked \
+  --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- \
+  native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
+```
+
+The strict test compiles saved network rules through the shared evaluator and
+controller policy, then drives actual HTTP and SOCKS allowed/denied traffic
+through the scoped relay, verifies denial attribution, exact startup marker, read-only and
+workspace-write protected metadata/hardlinks, and process-group/relay cleanup.
+It deliberately places live IPv6 TCP and IPv4/IPv6 UDP canaries at the exact
+granted port numbers and attempts direct origin/ingress/TEST-NET access and
+local binding. Only explicit OS denial and no canary effects count as
+success. A failure is a genuine native discrepancy or setup limitation to
+investigate; these tests must not be skipped or relaxed to enable the route.
+Linux compilation is not native macOS evidence. Production managed routing
+remains disabled pending qualification and host ownership guarantees.
