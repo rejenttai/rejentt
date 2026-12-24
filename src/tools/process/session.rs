@@ -344,8 +344,8 @@ impl ProcessSessionRegistry {
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
         // Pinned Codex rechecks the exact process entry after acquiring its
         // interaction lock. A preceding poll may have collected and removed
-        // this terminal result, or task cancellation may have revoked the entry.
-        // Do not let the retained Arc authorize input or a second completion.
+        // this terminal result. Do not let the retained Arc authorize input
+        // or a second completion.
         if !self
             .sessions
             .lock()
@@ -360,10 +360,10 @@ impl ProcessSessionRegistry {
             .stdin_writer
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
-        // A fresh cross-turn interaction owns its own cancellation scope.
-        // Never queue bytes after that current authorization has been cancelled.
-        let interaction_interrupted =
-            interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
+        // Revocation preserves the old registry entry for settlement, not
+        // permission to queue input. Also check the current cross-turn scope.
+        let interaction_interrupted = process.cancellation.load(Ordering::SeqCst)
+            || interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
         let (stdin_write_queued, stdin_write_rejection) = if interaction_interrupted {
             (input.filter(|bytes| !bytes.is_empty()).map(|_| false), None)
         } else {
@@ -665,7 +665,6 @@ impl ProcessSessionRegistry {
             .map_or(true, |sessions| !sessions.is_empty())
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     /// Revocation is not settlement. Preserve the exact live handle, bounded
     /// output and cleanup guard until the retained owner collects evidence.
     pub(crate) fn cancel_task_preserving_results(&self, task_id: Uuid) -> Result<(), &'static str> {
@@ -681,21 +680,6 @@ impl ProcessSessionRegistry {
             process.request_termination(ProcessOutcome::Cancelled);
         }
         Ok(())
-    }
-
-    pub(crate) fn cancel_task(&self, task_id: Uuid) {
-        let sessions = self.sessions.lock().map(|mut sessions| {
-            let ids = sessions
-                .iter()
-                .filter_map(|(id, process)| (process.owner.task_id == task_id).then_some(*id))
-                .collect::<Vec<_>>();
-            ids.into_iter()
-                .filter_map(|id| sessions.remove(&id))
-                .collect::<Vec<_>>()
-        });
-        for process in sessions.unwrap_or_default() {
-            process.request_termination(ProcessOutcome::Cancelled);
-        }
     }
 
     pub(crate) fn terminate(
@@ -2039,7 +2023,9 @@ mod tests {
         );
 
         resident_handle.request_terminate();
-        registry.cancel_task(owner.task_id);
+        registry
+            .cancel_task_preserving_results(owner.task_id)
+            .unwrap();
         let resident_deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !resident_handle.has_exited() && std::time::Instant::now() < resident_deadline {
             std::thread::sleep(Duration::from_millis(10));
