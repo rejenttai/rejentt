@@ -8,7 +8,7 @@ not native execution evidence.
 | Area | Pinned Codex behavior | Rejentt adaptation | Evidence required for acceptance |
 | --- | --- | --- | --- |
 | Runtime and authority | One execution path resolves approval, sandbox, network, resource, and process decisions before reaching the OS backend. An explicit prefix `allow` can bypass managed sandboxing only when every lowered segment has an explicit matching allow rule; heuristic approval does not grant that bypass. Trusted project rules load only under explicit user trust. | The existing Core/Harness/Tools path owns authorization, and `rejentt-sandbox` enforces the selected policy unless the shared gate grants one exact host-process request from a trusted user or explicitly trusted project rule. That request has no Rejentt-managed filesystem or network confinement; the explicit resource policy remains active. The one-shot grant remains task/turn/workspace-bound and is rechecked at spawn. CLI, TUI and the persistent stdio App Server use the same host task path. The App Server negotiates task execution explicitly; sandbox, network and approval remain host-selected. Saved network rules compile into a source-derived exact-host static decision; the shared loader still rejects them until an actual native managed route is integrated. Static configured decisions are not grants. | Exercise rule and no-rule requests through CLI, TUI and App Server execution entry points. Confirm that unmatched segments, prompt approval, heuristics, sandbox setup failure, replay and stale grants cannot select the host path. Verify the Windows TUI session path on a native console and retain exact-head native process evidence for each frontend. |
-| Command and session contract | `exec_command` accepts shell or direct argv, working directory, PTY, yield time, and `max_output_tokens`. Initial yield defaults to 10 seconds. `write_stdin` defaults to 250 ms; empty polls are bounded from 5 to 300 seconds. Windows initial yield has a 10-second floor. The session table uses a soft limit of 64 with LRU eviction and protects recently used sessions; contention can temporarily exceed the limit. | The shared task-bound process session carries stdin, PTY, yield/resume, cancellation, timeout, sandbox evidence, and output through the selected backend. Rejentt uses the same yield defaults and numerical session limit, but rejects and cleans up new sessions at the hard limit rather than evicting retained results. The hard limit preserves the existing verified result-retention behavior; identical eviction parity is not established and any change must preserve that contract. Stdin writes use bounded nonblocking queue admission; the result explicitly says whether the bytes were queued so backpressure never blocks a yield or masquerades as successful delivery. | Native session tests must pass on Linux, macOS, and Windows. `SandboxUnavailable`, setup failure, skipped, ignored, or older-head results are not passes. Matched-host lifecycle comparison remains separate from source-derived unit tests. |
+| Command and session contract | `exec_command` accepts shell or direct argv, working directory, PTY, yield time, and `max_output_tokens`. Initial yield defaults to 10 seconds. `write_stdin` defaults to 250 ms; empty polls are bounded from 5 to 300 seconds. Windows initial yield has a 10-second floor. The session table uses a soft limit of 64 with LRU eviction and protects recently used sessions; contention can temporarily exceed the limit. | The shared task-bound process session carries stdin, PTY, yield/resume, cancellation, timeout, sandbox evidence, and output through the selected backend. Rejentt uses the same yield defaults and numerical session limit, but atomically reserves a slot before spawning and rejects at the hard limit rather than evicting retained results. Failed, cancelled, or denied launches release their reservation. The hard limit preserves the existing verified result-retention behavior; identical eviction parity is not established and any change must preserve that contract. Stdin writes use bounded nonblocking queue admission; the result explicitly says whether the bytes were queued so backpressure never blocks a yield or masquerades as successful delivery. | Native session tests must pass on Linux, macOS, and Windows. `SandboxUnavailable`, setup failure, skipped, ignored, or older-head results are not passes. Matched-host lifecycle comparison remains separate from source-derived unit tests. |
 | Output | Codex retains a combined ordered stream with a 1 MiB stable head/tail byte cap. `max_output_tokens` defaults to 10,000 and truncates the combined model-facing result on UTF-8 boundaries. | Resumable sessions retain bounded ordered output from both pipes, expose one model-facing output field, preserve separate stream fields for trusted Rejentt callers, and enforce the token budget across the combined result. There is no pending-chunk-count cap. | Exercise combined stdout/stderr output, truncation, zero and explicit token budgets, UTF-8 boundaries, and output across resumed polls. Include native process/session evidence. |
 | Linux | The launcher selects a compatible system Bubblewrap or its bundled helper and applies native filesystem, network, namespace, and syscall policy. Ordinary sandboxing does not require systemd or cgroups. | The shared resolver selects system or bundled Bubblewrap before spawn. The pinned helper is bundled, digest-checked, opened without following symlinks, and retained through launch. Workspace and current-directory descriptors are pinned. | On the exact head, run native system and bundled helper checks, filesystem and network allow/deny tests, process session checks, and same-host pinned-Codex effect comparisons. |
 | macOS | The launcher applies the native Seatbelt filesystem and network profile for the selected mode. | The shared execution path builds a Codex-derived Seatbelt profile, clears the child environment, and uses a private per-run temporary root. | On the exact head, run native filesystem, network, session, and path-mutation checks and compare equivalent effects with pinned Codex on the same host. |
@@ -312,6 +312,41 @@ LGPL exception, advisory suppression or higher compiler was used.
 The earlier measurements remain historical for their exact trees and
 toolchain; a fresh same-host release comparison of the integrated renderer,
 runtime, transport, startup/RSS and execution overhead is still required.
+
+## Qualification checkpoint after `6ff13c5`
+
+The latest observed ordinary Linux [installation rehearsal](https://github.com/rejenttai/rejentt/actions/runs/51672120222/job/159726799818)
+actually passed on `6ff13c5c5f7c3f894c3416f26db9d2e8729b5581`: isolated
+PATH Quickstart, real PTY task execution and cleared private workspace
+admission state. The stock-renderer tar.gz measured 18,932,292 bytes; this
+is not the final no-video or same-host performance result. Coverage passed
+on that revision. The combined renderer/runtime candidate
+`506467659340240131dd861c6c2cf128981b29b3`
+passed its [dependency and license audit](https://github.com/rejenttai/rejentt/actions/runs/51672298166).
+The isolated stock renderer still failed license audit on LGPL; no exception
+is allowed. Its integrated native verification and measurements remain open.
+
+The earlier exact-tree [Windows native qualification](https://github.com/rejenttai/rejentt/actions/runs/51668387507/job/159714383256)
+ran both ordinary and Background App Server native tests, the integrated
+pinned reference test, and host-state restoration successfully. It nonetheless
+failed the strict offline managed proxy fixture: traffic to alternate
+loopback addresses at permitted ports and an inbound listener effect were
+observed. The pinned Codex port-complement rule alone does not establish
+canonical-address or client-only ingress isolation. The staged dedicated
+client fixture now requests account-scoped canonical IPv4/TCP connect rules,
+listen and inbound blocks, transactionally managed with its existing WFP
+cleanup. The marker distinguishes this explicit qualification scope from
+ordinary inherited proxy settings. Production managed routing remains
+fail closed. The unchanged native positive and negative effect tests must
+pass, with exact account and host state restoration, before any activation.
+A source-level WFP type check is not Windows native effect evidence.
+
+Local Rust 1.94.1 targeted tests on the pre-WFP candidate passed for the
+actual controlled granular approval effect and pre-spawn slot capacity
+(7/7), ordinary session and work-mode behavior (37/37), and managed-route
+owner/drain logic (6/6). The unchanged architecture suite passed 53/53.
+These tests establish source regression evidence, not complete native
+network, frontend, matched-platform, or production parity.
 
 ## Remaining acceptance evidence
 
