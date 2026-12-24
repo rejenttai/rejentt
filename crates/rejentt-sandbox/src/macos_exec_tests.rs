@@ -181,3 +181,119 @@ fn invalid_paths_payloads_and_status_descriptors_are_rejected_before_launch() {
     )
     .is_err());
 }
+
+// Source-derived policy generation only. These assertions do not prove that
+// macOS enforces the profile; the managed route remains private and dormant.
+#[test]
+fn managed_proxy_profile_grants_only_host_listener_ports() {
+    use super::macos_exec::{build_macos_exec_arguments_for_managed_proxy, MacosManagedProxyRoute};
+
+    let route = MacosManagedProxyRoute::from_host_listener_addresses(
+        ["[::1]:48081", "127.0.0.1:43128", "[::1]:43128"].map(|address| address.parse().unwrap()),
+    )
+    .expect("nonzero loopback listeners");
+    let payload = [OsString::from("/bin/true")];
+    for filesystem in [
+        ExecFilesystemAccess::ReadOnly,
+        ExecFilesystemAccess::WorkspaceWrite,
+    ] {
+        let protected = [Path::new("/tmp/workspace/nested/.git/config").to_path_buf()];
+        let existing = super::build_macos_exec_arguments_with_protected_paths(
+            payload.clone(),
+            Path::new("/tmp/workspace"),
+            Path::new("/var/folders/rejentt/T"),
+            filesystem,
+            ExecNetworkAccess::Restricted,
+            9,
+            &protected,
+        )
+        .unwrap();
+        let mut managed = build_macos_exec_arguments_for_managed_proxy(
+            payload.clone(),
+            Path::new("/tmp/workspace"),
+            Path::new("/var/folders/rejentt/T"),
+            filesystem,
+            &route,
+            9,
+            &protected,
+        )
+        .unwrap();
+        let managed_profile = profile(&managed);
+        let grants = [
+            "(allow network-outbound (remote ip \"localhost:43128\"))",
+            "(allow network-outbound (remote ip \"localhost:48081\"))",
+            "(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\"))",
+        ];
+        for grant in grants {
+            assert_eq!(managed_profile.matches(grant).count(), 1);
+        }
+        assert!(!managed_profile.contains("(allow network-outbound)"));
+        assert!(!managed_profile.contains("(allow network-inbound"));
+        assert!(!managed_profile.contains("(allow network-bind"));
+        assert!(!managed_profile.contains("localhost:*"));
+        assert!(!managed_profile.contains("*:53"));
+        assert!(!managed_profile.contains("unix-socket"));
+
+        // All remaining rules, parameters, and payload arguments must match
+        // the ordinary restricted policy exactly, including protected paths.
+        let stripped = managed_profile
+            .lines()
+            .filter(|line| !grants.contains(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        managed[1] = OsString::from(stripped);
+        assert_eq!(managed, existing);
+    }
+}
+
+#[test]
+fn managed_proxy_route_rejects_missing_unbound_or_non_loopback_listeners() {
+    use super::macos_exec::MacosManagedProxyRoute;
+
+    for invalid in [
+        "127.0.0.1:0",
+        "[::1]:0",
+        "0.0.0.0:43128",
+        "[::]:43128",
+        "192.0.2.1:43128",
+        "[2001:db8::1]:43128",
+    ] {
+        assert!(
+            MacosManagedProxyRoute::from_host_listener_addresses([
+                "127.0.0.1:43128".parse().unwrap(),
+                invalid.parse().unwrap(),
+            ])
+            .is_err(),
+            "{invalid}"
+        );
+    }
+    assert!(MacosManagedProxyRoute::from_host_listener_addresses(std::iter::empty()).is_err());
+}
+
+#[test]
+fn managed_proxy_uses_same_path_and_payload_validation_as_restricted_execution() {
+    use super::macos_exec::{build_macos_exec_arguments_for_managed_proxy, MacosManagedProxyRoute};
+    let route =
+        MacosManagedProxyRoute::from_host_listener_addresses(["127.0.0.1:43128".parse().unwrap()])
+            .unwrap();
+    assert!(build_macos_exec_arguments_for_managed_proxy(
+        [OsString::from("/bin/true")],
+        Path::new("/tmp/workspace"),
+        Path::new("/var/folders/rejentt/T"),
+        ExecFilesystemAccess::WorkspaceWrite,
+        &route,
+        9,
+        &[Path::new("/tmp/outside.txt").to_path_buf()],
+    )
+    .is_err());
+    assert!(build_macos_exec_arguments_for_managed_proxy(
+        std::iter::empty(),
+        Path::new("/tmp/workspace"),
+        Path::new("/var/folders/rejentt/T"),
+        ExecFilesystemAccess::ReadOnly,
+        &route,
+        9,
+        &[],
+    )
+    .is_err());
+}
