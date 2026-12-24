@@ -72,7 +72,7 @@ jobs:
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && matrix.os != 'windows-latest' && (inputs.measure_performance && 240 || 120) || 45 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && (inputs.measure_performance && 240 || matrix.os != 'windows-latest' && 120) || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -613,6 +613,31 @@ jobs:
           python3 -B scripts/smoke-installed-native-sandbox.py
           target/release/rejentt
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
+      - name: Measure the standalone release App Server on Unix
+        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustc -Vv
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            test -n "${REJENTT_BWRAP_SHA256:?missing release helper digest}"
+          fi
+          cargo build --release --locked --no-default-features --features app-server --bin rejentt-app-server
+          python3 -B scripts/benchmark-app-server.py target/release/rejentt-app-server --commit "$GITHUB_SHA" --samples 50
+      - name: Measure the standalone release App Server on Windows
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'App Server checkout does not match workflow head.' }
+          rustc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --no-default-features --features app-server --bin rejentt-app-server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/benchmark-app-server.py target/release/rejentt-app-server.exe --commit $env:GITHUB_SHA --samples 50
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked
