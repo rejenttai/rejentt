@@ -149,8 +149,23 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           -- --ignored --exact --show-output
-      - name: Qualify explicit macOS Seatbelt managed transport
+      - name: Compare pinned Codex macOS managed same-port TCP behavior
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 45
+        shell: bash
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          REJENTT_REAL_SANDBOX: '1'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          bash scripts/verify-macos-managed-reference.sh
+      - name: Qualify explicit macOS Seatbelt managed transport
+        # A failed observational reference must not suppress strict Product checks.
+        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
         timeout-minutes: 20
         shell: bash
         env:

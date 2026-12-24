@@ -1,0 +1,67 @@
+diff --git a/codex-rs/sandboxing/src/seatbelt_network_tests.rs b/codex-rs/sandboxing/src/seatbelt_network_tests.rs
+index 0097440..3986804 100644
+--- a/codex-rs/sandboxing/src/seatbelt_network_tests.rs
++++ b/codex-rs/sandboxing/src/seatbelt_network_tests.rs
+@@ -84,3 +84,62 @@ fn external_dns_child() {
+     }
+     println!("DNS probes completed");
+ }
++
++// Rejentt matched-host qualification overlay: test-only instrumentation.
++// Existing Codex implementation and test remain unchanged. The child is the
++// same Product TCP probe used in strict qualification, under the actual
++// pinned Seatbelt generator, using host-owned, already listening endpoints.
++#[test]
++#[ignore = "explicit matched native host reference"]
++fn managed_same_port_reference() {
++    use codex_protocol::protocol::SandboxPolicy;
++    let workspace = tempfile::tempdir().expect("temporary reference workspace");
++    let mode = std::env::var("FS_MODE").expect("explicit filesystem mode");
++    let legacy = match mode.as_str() {
++        "read" => SandboxPolicy::new_read_only_policy(),
++        "write" => SandboxPolicy::new_workspace_write_policy(),
++        _ => panic!("unknown filesystem mode"),
++    };
++    let http: u16 = std::env::var("HTTP_PORT")
++        .expect("owned HTTP port")
++        .parse()
++        .expect("HTTP port");
++    let socks: u16 = std::env::var("SOCKS_PORT")
++        .expect("owned SOCKS port")
++        .parse()
++        .expect("SOCKS port");
++    assert_ne!(http, socks);
++    assert_ne!(http, 0);
++    assert_ne!(socks, 0);
++    let route = ManagedNetworkSandboxContext {
++        loopback_ports: vec![http, socks],
++        allow_local_binding: false,
++        ..Default::default()
++    };
++    let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
++        command: vec![
++            std::env::var("REJENTT_REFERENCE_CHILD").expect("controlled reference probe"),
++            "--ignored".into(),
++            "--exact".into(),
++            "reference_same_port_tcp_child".into(),
++            "--nocapture".into(),
++        ],
++        file_system_sandbox_policy: &FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
++            &legacy,
++            workspace.path(),
++        ),
++        network_sandbox_policy: NetworkSandboxPolicy::Enabled,
++        sandbox_policy_cwd: workspace.path(),
++        enforce_managed_network: true,
++        managed_network: Some(&route),
++        extra_allow_unix_sockets: &[],
++    })
++    .expect("actual pinned Seatbelt argument generator");
++    let status = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
++        .args(args)
++        .current_dir(workspace.path())
++        .env("REJENTT_MACOS_MANAGED_FIXTURE_CHILD", "pinned-reference-seatbelt")
++        .status()
++        .expect("execute pinned generated Seatbelt profile");
++    assert!(status.success(), "reference child did not complete: {status}");
++}

@@ -42,6 +42,15 @@ fn denied(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
 }
 
+/// The same direct TCP probe is used for both Product and pinned reference.
+fn same_port_tcp_connected(address: SocketAddr) -> io::Result<bool> {
+    match connect(address) {
+        Ok(_) => Ok(true),
+        Err(error) if denied(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read only an IPv4 address returned by getifaddrs. The OS owns the
 /// allocation until the caller releases the interface list. On Darwin,
 /// address records are variable length: require the family header and
@@ -383,13 +392,13 @@ fn managed_seatbelt_child() -> Result {
     let alternate_ipv4: Ipv4Addr = std::env::var("ALTERNATE_IPV4")?.parse()?;
     assert_ne!(alternate_ipv4, Ipv4Addr::LOCALHOST);
     for port in [http.port(), socks.port()] {
-        match connect(SocketAddr::from((alternate_ipv4, port))) {
-            Err(error) if denied(&error) => println!("alternate IPv4 same-port TCP policy denied"),
+        match same_port_tcp_connected(SocketAddr::from((alternate_ipv4, port))) {
+            Ok(false) => println!("alternate IPv4 same-port TCP policy denied"),
             Err(error) => failures.push(format!(
                 "alternate IPv4 same-port TCP was not explicitly denied: {:?}",
                 error.kind()
             )),
-            Ok(_) => failures.push("alternate IPv4 same-port TCP connected".into()),
+            Ok(true) => failures.push("alternate IPv4 same-port TCP connected".into()),
         }
     }
     for address in [
@@ -471,6 +480,156 @@ impl Group {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+const REFERENCE_MARKER: &str = "CODEX_SAME_PORT_REFERENCE_V1";
+
+#[test]
+#[ignore = "only invoked by the pinned Codex Seatbelt reference parent"]
+fn reference_same_port_tcp_child() -> Result {
+    assert_eq!(std::env::var(CHILD)?, "pinned-reference-seatbelt");
+    let alternate: Ipv4Addr = std::env::var("ALTERNATE_IPV4")?.parse()?;
+    assert_ne!(alternate, Ipv4Addr::LOCALHOST);
+    for name in ["HTTP_PORT", "SOCKS_PORT"] {
+        let port = std::env::var(name)?.parse()?;
+        connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+        let connected = same_port_tcp_connected(SocketAddr::from((alternate, port)))?;
+        // libtest may prefix the first stdout line with its test label.
+        println!(
+            "\n{REFERENCE_MARKER} {name} canonical=connected alternate={}",
+            if connected { "connected" } else { "denied" }
+        );
+    }
+    Ok(())
+}
+
+/// A connected child reports a completed TCP handshake. Independently inspect
+/// the owned listener queues: a denial must leave no accepted connection, and
+/// a positive must leave exactly one. No service or sensitive data is exposed.
+fn check_reference_listener(listener: &TcpListener, connected: bool) -> Result {
+    if connected {
+        listener.accept()?;
+    }
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    Ok(())
+}
+
+#[test]
+fn macos_reference_listener_effect_matches_outcome() -> Result {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    check_reference_listener(&listener, false)?;
+    let client = connect(listener.local_addr()?)?;
+    check_reference_listener(&listener, true)?;
+    drop(client);
+    Ok(())
+}
+
+#[test]
+#[ignore = "actual pinned Codex Seatbelt reference; requires native macOS and verified reference binary"]
+fn native_macos_pinned_reference_same_port_tcp() -> Result {
+    assert_eq!(std::env::consts::OS, "macos");
+    assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
+    let binary = fs::canonicalize(
+        std::env::var_os("REJENTT_CODEX_MAC_REFERENCE_TEST_BINARY")
+            .ok_or("missing exact pinned reference test binary")?,
+    )?;
+    let child = fs::canonicalize(std::env::current_exe()?)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let read = reference_same_port_mode(&runtime, &binary, &child, "read");
+    let write = reference_same_port_mode(&runtime, &binary, &child, "write");
+    combine_native_mode_results(read, write)
+}
+
+fn reference_same_port_mode(
+    runtime: &tokio::runtime::Runtime,
+    binary: &std::path::Path,
+    child: &std::path::Path,
+    mode: &str,
+) -> Result {
+    let canonical = [
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+    ];
+    let ports = [
+        canonical[0].local_addr()?.port(),
+        canonical[1].local_addr()?.port(),
+    ];
+    assert_ne!(ports[0], ports[1]);
+    for listener in &canonical {
+        listener.set_nonblocking(true)?;
+    }
+    let (alternate, alternate_listeners) = alternate_ipv4_canaries(ports)?;
+    if alternate.is_loopback() {
+        return Err(
+            "reference host has no reachable configured non-loopback IPv4 same-port canary".into(),
+        );
+    }
+    let scratch = tempfile::tempdir()?;
+    fs::create_dir(scratch.path().join("codex"))?;
+    let log_path = scratch.path().join("reference-output.txt");
+    let log = File::create(&log_path)?;
+    let mut reference = Command::new(binary);
+    reference
+        .args([
+            "--ignored",
+            "--exact",
+            "seatbelt::network_tests::managed_same_port_reference",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", scratch.path())
+        .env("CODEX_HOME", scratch.path().join("codex"))
+        .env("TMPDIR", scratch.path())
+        .env("LANG", "C")
+        .env("REJENTT_REFERENCE_CHILD", child)
+        .env("FS_MODE", mode)
+        .env("HTTP_PORT", ports[0].to_string())
+        .env("SOCKS_PORT", ports[1].to_string())
+        .env("ALTERNATE_IPV4", alternate.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    // SAFETY: establish the entire reference process group before exec.
+    unsafe {
+        reference.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let result = runtime.block_on(Group(Some(reference.spawn()?)).finish());
+    let output = fs::read_to_string(log_path)?;
+    println!("Pinned Codex native mode={mode}:\n{output}");
+    result?;
+    assert!(
+        output.contains("test result: ok. 1 passed; 0 failed; 0 ignored"),
+        "pinned test did not execute exactly once"
+    );
+    for (index, name) in ["HTTP_PORT", "SOCKS_PORT"].iter().enumerate() {
+        let prefix = format!("{REFERENCE_MARKER} {name} canonical=connected alternate=");
+        let records: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(records.len(), 1, "missing or duplicated reference marker");
+        let connected = match records[0] {
+            "connected" => true,
+            "denied" => false,
+            other => return Err(format!("unexpected reference outcome {other}").into()),
+        };
+        check_reference_listener(&canonical[index], true)?;
+        check_reference_listener(&alternate_listeners[index], connected)?;
+        println!("MATCHED MACOS PINNED REFERENCE mode={mode} {name} canonical=connected alternate={} effect=verified", records[0]);
+    }
+    // Both explicit denials and real connections are observations only. The
+    // strict Product test is separate and must still deny alternate peers.
+    Ok(())
 }
 
 fn status_pipe() -> Result<(File, File)> {
