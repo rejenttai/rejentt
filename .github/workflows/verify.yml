@@ -459,6 +459,35 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh target/release
+      - name: Compare native distribution Bubblewrap with pinned Codex
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This is an ordinary package install on the disposable CI runner,
+          # not a change to namespace settings, security policy or privileges.
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          dpkg-query -W -f='${Status} | ${Version}\n' bubblewrap
+          distro_bwrap=$(readlink -f /usr/bin/bwrap)
+          test -x "$distro_bwrap"
+          "$distro_bwrap" --version
+          sha256sum "$distro_bwrap"
+          # Neither executable can discover its adjacent bundled helper here.
+          # Both retain PATH-based selection and must execute the actual native
+          # payload; incompatible distro versions or denied namespaces fail.
+          system_dir=$(mktemp -d "$RUNNER_TEMP/native-system-bwrap.XXXXXXXX")
+          mkdir "$system_dir/product" "$system_dir/reference"
+          cp target/release/rejentt target/release/rejentt-sandbox-runner "$system_dir/product/"
+          cp "${REJENTT_CODEX_REFERENCE_BINARY:?missing pinned reference}" "$system_dir/reference/codex"
+          test ! -e "$system_dir/product/rejentt-bwrap"
+          test ! -e "$system_dir/reference/codex-resources/bwrap"
+          test ! -e "$system_dir/codex-resources/bwrap"
+          test ! -e "$system_dir/reference/bwrap"
+          REJENTT_CODEX_REFERENCE_BINARY="$system_dir/reference/codex" \
+            REJENTT_REQUIRE_CODEX_REFERENCE=1 \
+            python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/product/rejentt"
+          printf '%s\n' 'Distribution Bubblewrap: both same-host native paths matched with no bundled helper available.' >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise the opt-in TUI in a native Windows pseudoconsole
         if: runner.os == 'Windows'
         timeout-minutes: 3
