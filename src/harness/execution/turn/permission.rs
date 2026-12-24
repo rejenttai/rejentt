@@ -1290,6 +1290,29 @@ mod work_mode_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unclassified_shell_cannot_borrow_dangerous_review_exception() {
+        use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            "cmd=printf; $cmd ok".into(), None, Some("bash".into()), Some(false),
+        ).unwrap();
+        assert_eq!(request.command_approval_risk(), ExecCommandRisk::Unclassified);
+        let action = WorkspaceAction::ExecCommand { request: request.clone() };
+        let policy = TaskExecutionPolicy::danger_full_access(
+            ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+        );
+        let calls = std::cell::Cell::new(0);
+        let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        };
+        let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+        assert_eq!(gate.decide_exec_command_with_bypass(&request), (PermissionDecision::Deny, false));
+        assert!(matches!(gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None), Err(GoalTurnError::PermissionDenied { .. })));
+        assert_eq!(calls.get(), 0);
+    }
+
     #[test]
     fn explicit_rule_prompts_obey_current_approval_policy() {
         use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode};
