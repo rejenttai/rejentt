@@ -348,6 +348,61 @@ owner/drain logic (6/6). The unchanged architecture suite passed 53/53.
 These tests establish source regression evidence, not complete native
 network, frontend, matched-platform, or production parity.
 
+### Subsequent controlled and same-host results
+
+The [combined installation/measurement run](https://github.com/rejenttai/rejentt/actions/runs/51672375751/job/159727663305)
+completed successfully on `506467659340240131dd861c6c2cf128981b29b3`.
+On that same Linux x86_64 runner and release toolchain Rust 1.101.0, the
+stock reference `f8ee92f4712dc998aa552d45d8412830010099de` and combined
+candidate each performed 50 alternating warm PTY starts and draft-echo
+measurements, with no provider requests.
+
+| Metric | Stock reference | Combined candidate |
+| --- | ---: | ---: |
+| CLI bytes | 21,454,664 | 37,733,944 |
+| TUI bytes | 29,684,640 | 42,382,624 |
+| Runner bytes | 866,656 | 867,688 |
+| Startup median / p95 (ms) | 17.940 / 18.463 | 18.863 / 19.527 |
+| Draft echo median / p95 (ms) | 17.401 / 17.626 | 17.420 / 17.594 |
+| Ready-state descendant RSS (bytes) | 10,850,304 | 13,438,976 |
+
+Combined archive: 21,640,905 bytes; payload files: 81,764,049 bytes.
+This comparison changes both Runtime and renderer. The headless CLI does not
+link OpenTUI; its size growth cannot be attributed to the renderer. Shared
+execution-policy Starlark, tree-sitter command grammars, and process/PTY
+transport are newly linked groups. The optional managed proxy is not in the
+release link. Per-component measured link attribution, matched native wrap
+overhead and active memory remain open. Do not equate lock counts or
+ANSI-inflated dependency inventory line counts with linked packages.
+
+The exact prior root [Windows native job](https://github.com/rejenttai/rejentt/actions/runs/51672120095/job/159726800246)
+passed actual native App Server and integrated MXC, but failed strict host state
+verification: the idle observation before product execution already showed
+semantic WFP drift. The new staged capture waits for an exact unchanged
+pre-effect WFP window (at least 60 seconds inside 180 seconds), checks the
+full host snapshot, and refuses execution if the immediate pre-effect
+checkpoint differs. No post-effect baseline replacement, normalization or
+weakening of restoration. The observed environment drift is not a product
+cleanup pass; native effect and restoration evidence remain required.
+
+The source-derived proxy test now exercises actual local HTTP and SOCKS wire
+forwarding using the explicit exact-literal allow and independent review
+precedence: deny, approve, deny again, verify no unapproved origin contact,
+exact execution attribution and shutdown. This passed along with the locked
+proxy suite (402/402 units and 3/3 backports). It is controlled proxy-level
+positive evidence, not native TaskSession positive public-destination proof.
+The Product's staged snapshot does not yet admit review-domain overlays; the
+production selector remains fail closed. Real public-destination forwarding
+with an owner-authorized reachable origin and complete native evidence remains
+open.
+
+The qualification-only neutral host approval request uses a bounded
+one-shot exact identity. A controlled CLI private PTY regression exercises
+real evaluator-to-prompt approval/rejection, expired or cancelled ownership,
+disconnect and stale/wrong request challenges. The ordinary prompt behavior
+remains unchanged. It does not enable production CLI dispatch or assert real
+TUI/App Server network approval integration.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,
