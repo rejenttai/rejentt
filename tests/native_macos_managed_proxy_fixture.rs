@@ -42,6 +42,96 @@ fn denied(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
 }
 
+/// Hold a real same-port collider at another local IPv4 address, without
+/// adding an interface or changing host policy. Prefer a configured alternate
+/// IPv4 address; use a bindable loopback alias only when no alternate address
+/// is assigned. No listener serves sensitive data.
+fn alternate_ipv4_canaries(ports: [u16; 2]) -> Result<(Ipv4Addr, Vec<TcpListener>)> {
+    struct Interfaces(*mut libc::ifaddrs);
+    impl Drop for Interfaces {
+        fn drop(&mut self) {
+            // SAFETY: getifaddrs returned this owned linked list.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let mut head = std::ptr::null_mut();
+    // SAFETY: head is writable storage for the interface list pointer.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let _interfaces = Interfaces(head);
+    let mut candidates = Vec::new();
+    let mut cursor = head;
+    // SAFETY: the successful list remains owned until _interfaces drops.
+    while let Some(item) = unsafe { cursor.as_ref() } {
+        if item.ifa_flags & libc::IFF_UP as u32 != 0
+            && !item.ifa_addr.is_null()
+            && unsafe { (*item.ifa_addr).sa_family as libc::c_int } == libc::AF_INET
+        {
+            // SAFETY: the address is non-null and its family is AF_INET.
+            let address = unsafe { &*item.ifa_addr.cast::<libc::sockaddr_in>() };
+            let address = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+            if address != Ipv4Addr::LOCALHOST
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+                && !candidates.contains(&address)
+            {
+                candidates.push(address);
+            }
+        }
+        cursor = item.ifa_next;
+    }
+    // Seatbelt localhost can include any configured host address. Do not
+    // let an unassigned alias mask a real configured-address collision.
+    let alias_only = candidates.is_empty();
+    if alias_only {
+        candidates.push(Ipv4Addr::new(127, 0, 0, 2));
+    }
+    candidates.sort_by_key(|address| address.is_loopback());
+    for address in candidates {
+        let listeners = ports
+            .iter()
+            .map(|port| TcpListener::bind((address, *port)))
+            .collect::<io::Result<Vec<_>>>();
+        if let Ok(listeners) = listeners {
+            // A successful bind alone does not prove the host can reach an
+            // alias. Establish and drain an unsandboxed positive control on
+            // both exact endpoints before requiring the child to be denied.
+            let mut reachable = true;
+            for listener in &listeners {
+                listener.set_nonblocking(true)?;
+                let control = match connect(listener.local_addr()?) {
+                    Ok(control) => control,
+                    Err(_) => {
+                        reachable = false;
+                        break;
+                    }
+                };
+                match listener.accept() {
+                    Ok((_accepted, peer)) if peer == control.local_addr()? => {}
+                    _ => {
+                        reachable = false;
+                        break;
+                    }
+                }
+            }
+            if reachable {
+                let scope = if alias_only {
+                    "unassigned loopback alias"
+                } else if address.is_loopback() {
+                    "configured loopback address"
+                } else {
+                    "configured non-loopback address"
+                };
+                println!("alternate IPv4 canaries prepared: {scope}; both unsandboxed positive controls connected");
+                return Ok((address, listeners));
+            }
+        }
+    }
+    Err("native host has no bindable alternate IPv4 same-port canary; exact listener isolation is unqualified".into())
+}
+
 fn http_request(proxy: SocketAddr, host: &str, port: u16) -> Result<String> {
     let mut stream = connect(proxy)?;
     write!(
@@ -219,6 +309,18 @@ fn managed_seatbelt_child() -> Result {
             )),
         }
     }
+    let alternate_ipv4: Ipv4Addr = std::env::var("ALTERNATE_IPV4")?.parse()?;
+    assert_ne!(alternate_ipv4, Ipv4Addr::LOCALHOST);
+    for port in [http.port(), socks.port()] {
+        match connect(SocketAddr::from((alternate_ipv4, port))) {
+            Err(error) if denied(&error) => println!("alternate IPv4 same-port TCP policy denied"),
+            Err(error) => failures.push(format!(
+                "alternate IPv4 same-port TCP was not explicitly denied: {:?}",
+                error.kind()
+            )),
+            Ok(_) => failures.push("alternate IPv4 same-port TCP connected".into()),
+        }
+    }
     for address in [
         http,
         socks,
@@ -258,7 +360,7 @@ fn managed_seatbelt_child() -> Result {
             io::ErrorKind::PermissionDenied
         );
     }
-    assert!(failures.is_empty(), "pinned Seatbelt IP/port policy does not enforce requested client-only/family/protocol restriction: {failures:?}");
+    assert!(failures.is_empty(), "staged Seatbelt policy does not enforce requested client-only/family/protocol/listener restriction: {failures:?}");
     Ok(())
 }
 
@@ -500,6 +602,11 @@ async fn qualify_mode(
             udp_canaries.push(canary);
         }
     }
+    // `localhost` may include the host's other IPv4 addresses even after
+    // narrowing the transport to tcp4. Require a live adversarial endpoint
+    // rather than substituting a port with no listener or claiming peer proof.
+    let (alternate_ipv4, alternate_ipv4_tcp) =
+        alternate_ipv4_canaries(addresses.map(|address| address.port()))?;
     let mode = if filesystem == ExecFilesystemAccess::WorkspaceWrite {
         "write"
     } else {
@@ -543,6 +650,7 @@ async fn qualify_mode(
         .env("DENIED_PORT", blocked_port.to_string())
         .env("UPSTREAM_HTTP", upstream_http.to_string())
         .env("UPSTREAM_SOCKS", upstream_socks.to_string())
+        .env("ALTERNATE_IPV4", alternate_ipv4.to_string())
         .env("FS_MODE", mode)
         .stdin(Stdio::null());
     unsafe {
@@ -614,6 +722,14 @@ async fn qualify_mode(
             ));
         }
     }
+    for listener in alternate_ipv4_tcp {
+        if !matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            unexpected.push(format!(
+                "alternate IPv4 same-port TCP listener port={}",
+                listener.local_addr()?.port()
+            ));
+        }
+    }
     for socket in udp_canaries {
         if !matches!(socket.recv_from(&mut [0;64]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         {
@@ -622,7 +738,7 @@ async fn qualify_mode(
     }
     assert!(
         unexpected.is_empty(),
-        "native Seatbelt IP/port discrepancy: {unexpected:?}"
+        "native Seatbelt listener/transport discrepancy: {unexpected:?}"
     );
     outcome?;
     origin_result?;
