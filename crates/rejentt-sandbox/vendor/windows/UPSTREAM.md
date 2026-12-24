@@ -27,6 +27,13 @@ permission utilities are locally named packages adapted from the pinned source.
 The Rejentt PTY adaptation additionally disarms the exact owned terminator only
 after the leader exit and host-confirmed complete cleanup, avoiding a retired
 process-group signal when buffered results are later collected and dropped.
+The synchronous pipe and Unix PTY attachment adapters schedule transport work
+on the existing process-owned multi-thread Tokio runtime even when invoked
+from a different Tokio runtime. A synchronous wait on a caller's current-thread
+runtime otherwise prevents its output and exit driver from progressing.
+Asynchronous attachment still uses its caller-owned runtime. This avoids
+false unknown cleanup on a real retained process without waiving any native
+cleanup proof.
 Product helper names, provisioning names, Windows account/group/service names,
 registry keys, named pipes, and stable WFP GUIDs use a separate Rejentt identity
 namespace. Workspace-write profiles also protect `.rejentt` while retaining the
