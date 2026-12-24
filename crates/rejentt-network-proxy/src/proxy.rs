@@ -1009,6 +1009,7 @@ fn is_codex_proxy_git_ssh_command(command: &str) -> bool {
 /// Qualification-only inner listener projection. The values are derived from
 /// established private namespace listeners, never from host endpoints or an
 /// incoming process environment. Reuse the normal pinned alias implementation.
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn qualification_explicit_proxy_environment(
     http: u16,

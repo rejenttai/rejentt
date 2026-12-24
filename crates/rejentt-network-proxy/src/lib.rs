@@ -132,14 +132,14 @@ pub use proxy::REJENTT_PROXY_GIT_SSH_COMMAND_MARKER;
 pub use proxy::has_proxy_url_env_vars;
 pub use proxy::is_managed_proxy_env_var;
 pub use proxy::proxy_url_env_value;
+#[cfg(target_os = "linux")]
+pub use proxy::qualification_explicit_proxy_environment;
 pub use proxy::strip_managed_proxy_env;
 #[cfg(any(
     target_os = "linux",
     all(target_os = "macos", feature = "macos-host-fixture")
 ))]
-pub use proxy::{
-    ExplicitHostBridge, PreparedExplicitHostBridge, qualification_explicit_proxy_environment,
-};
+pub use proxy::{ExplicitHostBridge, PreparedExplicitHostBridge};
 pub use rejentt_path_uri::Platform;
 pub use remote_config::RemoteCredentialBrokerCache;
 pub use remote_config::RemoteCredentialMasking;
