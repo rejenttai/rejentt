@@ -569,6 +569,209 @@ mod tests {
         Ok(())
     }
 
+    // Exercise the pinned proxy's explicit local-literal allowlist *and* managed
+    // review precedence. This is host-loopback wire evidence, not evidence of
+    // native sandbox isolation or the Product TaskSession controller: the latter
+    // currently rejects requirements-only review_domains in its qualification
+    // policy. No local-binding relaxation, synthetic DNS or substitute dial.
+    #[tokio::test]
+    async fn host_bridge_requires_fresh_decisions_before_real_http_and_socks_forwarding()
+    -> Result<()> {
+        use crate::{NetworkDecision, NetworkPolicyRequest, NetworkProtocol};
+        use tokio::sync::{mpsc, oneshot};
+
+        let origin = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin_port = origin.local_addr()?.port();
+        let (decisions, mut prompts) = mpsc::channel(1);
+        let mut config = NetworkProxyConfig {
+            enabled: true,
+            mode: NetworkMode::Full,
+            allow_local_binding: Some(false),
+            allow_upstream_proxy: false,
+            enable_socks5_udp: false,
+            review_domains: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        // Existing explicit controller allow is the only local-literal
+        // exception; the independent review selector means it still prompts.
+        config.set_allowed_domains(vec!["127.0.0.1".into()]);
+        config.set_denied_domains(vec!["127.0.0.3".into()]);
+        let proxy = NetworkProxy::builder()
+            .state(Arc::new(network_proxy_state_for_policy(config)))
+            .policy_decider(move |request: NetworkPolicyRequest| {
+                let decisions = decisions.clone();
+                async move {
+                    let (reply, answer) = oneshot::channel();
+                    if decisions.try_send((request, reply)).is_err() {
+                        return NetworkDecision::deny("test_owner_unavailable");
+                    }
+                    answer
+                        .await
+                        .unwrap_or_else(|_| NetworkDecision::deny("test_owner_dropped"))
+                }
+            })
+            .managed_proxy_routing(ManagedProxyRouting::DedicatedListeners)
+            .require_execution_attribution()
+            .build()
+            .await?;
+        let owner = proxy.run().await?;
+        let scoped = proxy.for_execution(
+            "dynamic-wire-env",
+            "dynamic-wire-exec",
+            "host-only-dynamic-wire-token".to_owned(),
+            None,
+            None,
+        )?;
+        let plan = scoped
+            .prepare_explicit_host_bridge(&owner, HashMap::new())
+            .await?;
+        let received = plan
+            .endpoints()
+            .into_iter()
+            .map(|endpoint| Ok((endpoint, StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let (env, bridge) = plan.activate(received)?;
+        let http: SocketAddr = env["HTTP_PROXY"].trim_start_matches("http://").parse()?;
+        let socks: SocketAddr = env["ALL_PROXY"].trim_start_matches("socks5h://").parse()?;
+        assert!(!env.contains_key(PROXY_ATTRIBUTION_TOKEN_ENV_KEY));
+
+        async fn http_request(addr: SocketAddr, host: &str, port: u16) -> Result<String> {
+            let mut stream = TcpStream::connect(addr).await?;
+            stream.write_all(format!(
+                "GET http://{host}:{port}/qualified HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            Ok(response)
+        }
+        async fn socks_request(addr: SocketAddr, port: u16, approved: bool) -> Result<()> {
+            let mut stream = TcpStream::connect(addr).await?;
+            stream.write_all(&[5, 1, 0]).await?;
+            let mut greeting = [0; 2];
+            stream.read_exact(&mut greeting).await?;
+            assert_eq!(greeting, [5, 0]);
+            let mut command = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            command.extend_from_slice(&port.to_be_bytes());
+            stream.write_all(&command).await?;
+            let mut head = [0; 4];
+            stream.read_exact(&mut head).await?;
+            if !approved {
+                assert_ne!(head[1], 0, "denied SOCKS request was accepted");
+                return Ok(());
+            }
+            assert_eq!(head[1], 0, "approved SOCKS request was denied");
+            let address_len = match head[3] {
+                1 => 4,
+                4 => 16,
+                other => panic!("unexpected SOCKS address type {other}"),
+            };
+            let mut rest = vec![0; address_len + 2];
+            stream.read_exact(&mut rest).await?;
+            stream.write_all(b"ping").await?;
+            let mut reply = [0; 4];
+            stream.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"pong");
+            Ok(())
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Neither the other loopback literal nor the explicit denial may
+            // request host approval. They must never reach a socket.
+            for host in ["127.0.0.2", "127.0.0.3"] {
+                let response = http_request(http, host, origin_port).await?;
+                assert_eq!(response.split_whitespace().nth(1), Some("403"));
+                assert!(prompts.try_recv().is_err());
+            }
+
+            // A grant is per request, not a cached domain-wide permission.
+            for (protocol, approved) in [
+                (NetworkProtocol::Http, false),
+                (NetworkProtocol::Http, true),
+                (NetworkProtocol::Http, false),
+                (NetworkProtocol::Socks5Tcp, false),
+                (NetworkProtocol::Socks5Tcp, true),
+                (NetworkProtocol::Socks5Tcp, false),
+            ] {
+                let client = tokio::spawn(async move {
+                    if protocol == NetworkProtocol::Http {
+                        let response = http_request(http, "127.0.0.1", origin_port).await?;
+                        assert_eq!(
+                            response.split_whitespace().nth(1),
+                            Some(if approved { "200" } else { "403" })
+                        );
+                        if approved {
+                            assert!(response.ends_with("ok"));
+                        }
+                        Ok(())
+                    } else {
+                        socks_request(socks, origin_port, approved).await
+                    }
+                });
+                let (request, reply) = prompts.recv().await.context("missing host review")?;
+                assert_eq!(request.protocol, protocol);
+                assert_eq!(request.host, "127.0.0.1");
+                assert_eq!(request.port, origin_port);
+                assert_eq!(request.environment_id.as_deref(), Some("dynamic-wire-env"));
+                assert_eq!(request.execution_id.as_deref(), Some("dynamic-wire-exec"));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), origin.accept())
+                        .await
+                        .is_err(),
+                    "origin contacted before approval"
+                );
+                assert!(
+                    reply
+                        .send(if approved {
+                            NetworkDecision::Allow
+                        } else {
+                            NetworkDecision::deny("test_owner_denied")
+                        })
+                        .is_ok()
+                );
+
+                if approved {
+                    let (mut peer, _) = origin.accept().await?;
+                    if protocol == NetworkProtocol::Http {
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            anyhow::ensure!(request.len() < 8192, "fixture HTTP header too large");
+                            request.push(peer.read_u8().await?);
+                        }
+                        assert!(request.starts_with(b"GET /qualified HTTP/1.1\r\n"));
+                        peer.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await?;
+                    } else {
+                        let mut payload = [0; 4];
+                        peer.read_exact(&mut payload).await?;
+                        assert_eq!(&payload, b"ping");
+                        peer.write_all(b"pong").await?;
+                    }
+                    peer.flush().await?;
+                    peer.shutdown().await?;
+                    drop(peer);
+                }
+                client.await??;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), origin.accept())
+                        .await
+                        .is_err(),
+                    "unexpected additional origin connection"
+                );
+                assert!(prompts.try_recv().is_err());
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        bridge.shutdown().await;
+        assert!(TcpStream::connect(http).await.is_err());
+        assert!(TcpStream::connect(socks).await.is_err());
+        drop(scoped);
+        owner.shutdown().await?;
+        Ok(())
+    }
+
     #[cfg(feature = "macos-host-fixture")]
     #[tokio::test]
     async fn macos_qualification_allocates_scoped_host_relays_and_drains() -> Result<()> {
