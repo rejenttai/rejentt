@@ -372,7 +372,7 @@ impl ProcessSessionRegistry {
                     &mut result,
                     max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
                 );
-                if completed {
+                if completed && result.cleanup_confirmed {
                     if let Ok(mut sessions) = self.sessions.lock() {
                         if sessions
                             .get(&process_id)
@@ -381,9 +381,19 @@ impl ProcessSessionRegistry {
                             sessions.remove(&process_id);
                         }
                     }
-                    if result.cleanup_confirmed {
-                        process.release_guard();
-                    }
+                    process.release_guard();
+                } else if completed {
+                    // Exited pipes are not proof of the native containment cleanup.
+                    // Keep the exact owned handle until the host can verify cleanup;
+                    // its original grant and workspace lease cannot be transferred.
+                    process.request_termination(ProcessOutcome::OutcomeUnknown);
+                    result.outcome = ProcessOutcome::OutcomeUnknown;
+                    result.session_id = None;
+                    result.recovery_hold = true;
+                    result.diagnostic = Some(
+                        "process exited but native cleanup could not be confirmed; session held for recovery"
+                            .into(),
+                    );
                 }
                 return Ok(result);
             }
@@ -1347,6 +1357,87 @@ mod tests {
         assert_eq!(recovered.len(), 1);
         assert!(recovered[0].cleanup_confirmed);
         assert_eq!(recovered[0].outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(!registry.has_unsettled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_poll_keeps_original_entry_until_native_cleanup_can_be_verified() {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf 'poll-cleanup-evidence'"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn cleanup fixture");
+        let process_group = -(child.id() as i32);
+        // SAFETY: signal only the group created for this test child.
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || unsafe {
+                libc::kill(process_group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .unwrap();
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::from_u128(51),
+            turn_id: Uuid::from_u128(52),
+            generation: 53,
+        };
+        let can_verify_cleanup = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&can_verify_cleanup);
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::from_u128(54),
+                    output_limit: 1_024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(move || probe.load(Ordering::SeqCst)),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .unwrap();
+        let result = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(2)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .unwrap();
+        // Allow the actual watcher to resolve even if a later assertion fails.
+        can_verify_cleanup.store(true, Ordering::SeqCst);
+        assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(!result.cleanup_confirmed);
+        assert!(result.recovery_hold);
+        assert_eq!(result.session_id, None);
+        assert_eq!(result.stdout, "poll-cleanup-evidence");
+        assert!(registry.contains(process_id, owner));
+        assert!(registry.has_unsettled());
+
+        let recovered = registry.settle_turn(owner.task_id, owner.turn_id).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].cleanup_confirmed);
+        assert_eq!(recovered[0].outcome, ProcessOutcome::OutcomeUnknown);
+        // Already delivered bytes must not be replayed during cleanup.
+        assert!(recovered[0].stdout.is_empty());
         assert!(!registry.has_unsettled());
     }
 
