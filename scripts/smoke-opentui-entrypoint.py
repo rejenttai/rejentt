@@ -336,6 +336,180 @@ def smoke_model_composer(binary, workspace, env):
     print("PASS: native OpenTUI multiline model submission, retained Core conversation, workspace write denial, cancellation and fresh submission")
 
 
+def smoke_background_lifetime(binary, workspace, env):
+    """Real native retained process scope, exact approval and idle transitions."""
+    with tempfile.TemporaryDirectory(prefix="rejentt-background-workspace-") as work,             tempfile.TemporaryDirectory(prefix="rejentt-background-state-") as state:
+        work = Path(work)
+        state = Path(state)
+        config = work / "model-config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        env = dict(env, REJENTT_CONFIG=str(config), HOME=str(state), XDG_CONFIG_HOME=str(state))
+
+        def command(cmd):
+            return ("exec_command", {
+                "cmd": cmd, "shell": "/bin/sh", "login": False, "tty": False,
+                "yield_time_ms": 250,
+            })
+
+        def complete(text):
+            return ("complete_task", {"result": text})
+
+        replies = [
+            command("read v; printf 'done:%s' \"$v\""),
+            complete("Background retained first"),
+            ("write_stdin", {"session_id": 1000, "chars": "approved\n", "yield_time_ms": 1000}),
+            complete("Background collected first"),
+            command("sleep 8; printf late > stopped-effect.txt"),
+            complete("Background retained second"),
+            command("sleep 8; printf late > plan-effect.txt"),
+            complete("Background retained third"),
+        ]
+        expected = [(), (), ("Live session process state", "1000: Running"),
+                    ("done:approved", "stdin_write_queued"), (), (), (), ()]
+
+        with OllamaFixture(replies, port=11434, expected_messages=expected) as provider:
+            with native_terminal(binary, [], str(work), env, (provider.fileno(),)) as fd:
+                data = bytearray()
+                read_until(fd, data, b"fixture-model")
+
+                def menu(command_text, search_prompt, query=None):
+                    data.clear()
+                    os.write(fd, command_text.encode() + b"\r")
+                    read_until(fd, data, search_prompt)
+                    if query is not None:
+                        data.clear()
+                        os.write(fd, query.encode())
+                        read_until(fd, data, query.encode())
+                        os.write(fd, b"\r")
+                        # Give the native input callback opportunity to apply
+                        # the choice before issuing the next composer action.
+                        time.sleep(0.2)
+
+                def await_provider_or_approval(required_preview=None):
+                    deadline = time.monotonic() + 8
+                    approved = False
+                    data.clear()
+                    while time.monotonic() < deadline:
+                        ready, _, _ = select.select([provider.socket, fd], [], [], 0.1)
+                        if provider.socket in ready:
+                            if required_preview is not None:
+                                assert approved, "cross-turn stdin was not freshly approved"
+                            return
+                        if fd in ready:
+                            chunk = os.read(fd, 65536)
+                            if not chunk:
+                                break
+                            data.extend(chunk)
+                            assert len(data) <= 2 * 1024 * 1024
+                            if b"Approve this action?" in data:
+                                # Type only after the full exact request is rendered.
+                                if required_preview is not None:
+                                    read_until(fd, data, required_preview)
+                                os.write(fd, b"approve\r")
+                                approved = True
+                                data.clear()
+                    raise AssertionError(f"expected provider request or approval: {bytes(data[-1000:])!r}")
+
+                def wait_marker_clear(marker):
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if "CLEAR_V1" in marker.read_text(encoding="utf-8"):
+                            return
+                        if select.select([fd], [], [], 0.05)[0]:
+                            data.extend(os.read(fd, 65536))
+                    raise AssertionError(f"process marker remained pending: {bytes(data[-1000:])!r}")
+
+                def read_verified_cleanup():
+                    # Native rendering emits individual styled words at
+                    # coordinates, not one contiguous byte string.
+                    read_until(fd, data, b"verified")
+                    plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
+                    assert re.search(rb"Process\s*stopped", plain), bytes(plain[-500:])
+                    assert re.search(rb"process\s*group\s*cleanup\s*verified", plain), bytes(plain[-500:])
+
+                def submit(goal, first_step, final_text, pending, approval_preview=None):
+                    data.clear()
+                    os.write(fd, goal.encode() + b"\r")
+                    if not select.select([provider.socket], [], [], 5)[0]:
+                        while select.select([fd], [], [], 0.05)[0]:
+                            data.extend(os.read(fd, 65536))
+                            if len(data) > 2 * 1024 * 1024:
+                                break
+                        raise AssertionError(f"native submission not admitted: {bytes(data[-3000:])!r}")
+                    provider.step(first_step)
+                    await_provider_or_approval(approval_preview)
+                    provider.step(first_step + 1)
+                    data.clear()
+                    read_until(fd, data, final_text.encode())
+                    # The actual retained host must have durably committed this reply.
+                    end = time.monotonic() + 5
+                    while time.monotonic() < end:
+                        checkpoints = list(state.glob("**/sessions/*.json"))
+                        if len(checkpoints) == 1 and final_text in checkpoints[0].read_text(encoding="utf-8"):
+                            marker = checkpoints[0].with_suffix(".process-lifetime")
+                            expected_marker = ("PENDING" if pending else "CLEAR") + "_V1"
+                            if marker.is_file() and expected_marker in marker.read_text(encoding="utf-8"):
+                                return marker
+                        time.sleep(0.05)
+                    raise AssertionError("native background checkpoint/lifetime marker did not match")
+
+                menu("/mode", b"Search modes")
+                # Plan is selected at launch; Build is the preceding row.
+                os.write(fd, b"\x1b[A")
+                time.sleep(0.15)
+                os.write(fd, b"\r")
+                time.sleep(0.2)
+                menu("/sandbox", b"Search sandbox scopes")
+                # The disclosed Full Access choice is the last row. Wait for
+                # the native warning to be rendered before selecting it.
+                data.clear()
+                os.write(fd, b"\x1b[F")
+                read_until(fd, data, b"changes, or this session closes.")
+                time.sleep(0.2)
+                os.write(fd, b"\r")
+                time.sleep(0.2)
+                marker = submit("start background first", 1, "Background retained first", True)
+                menu("/background", b"Search background processes")
+                read_until(fd, data, b"Stop #1000")
+                os.write(fd, b"\x1b")
+                time.sleep(0.15)
+                submit("collect background first", 3, "Background collected first", False,
+                       b"Input to retained process #1000")
+                wait_marker_clear(marker)
+
+                submit("start background second", 5, "Background retained second", True)
+                menu("/background", b"Search background processes")
+                read_until(fd, data, b"Stop #1001")
+                data.clear()
+                os.write(fd, b"\r")
+                read_verified_cleanup()
+                read_until(fd, data, b"No retained processes")
+                wait_marker_clear(marker)
+                os.write(fd, b"\x1b")
+                time.sleep(0.15)
+
+                submit("start background third", 7, "Background retained third", True)
+                menu("/mode", b"Search modes")
+                data.clear()
+                os.write(fd, b"\x1b[B")
+                time.sleep(0.15)
+                os.write(fd, b"\r")
+                read_verified_cleanup()
+                wait_marker_clear(marker)
+                # Wait past both actual delayed writes, proving selection did
+                # not simply hide the old process row.
+                time.sleep(8.2)
+                assert not (work / "stopped-effect.txt").exists()
+                assert not (work / "plan-effect.txt").exists()
+                menu("/background", b"No retained processes")
+                os.write(fd, b"\x1b")
+                time.sleep(0.15)
+                data.clear()
+                os.write(fd, b"\x03")
+                read_until(fd, data, b"\x1b[?1049l")
+    print("PASS: actual retained native background list, fresh approval, explicit close, Plan cleanup, durable marker and terminal restoration")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
@@ -365,6 +539,7 @@ def main():
         smoke_local_read(binary, workspace, env)
         smoke_companion(binary, workspace, env)
         smoke_model_composer(binary, workspace, env)
+        smoke_background_lifetime(binary, workspace, env)
     print("PASS: bare rejentt opened OpenTUI, echoed a draft, and restored the terminal")
 
 
