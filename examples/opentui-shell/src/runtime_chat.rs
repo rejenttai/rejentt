@@ -2473,6 +2473,22 @@ mod tests {
                 deny_or_disconnected(&mut reply);
                 assert!(!chat.borrow().menu.is_open());
             }
+            let (reply, mut rejected) = oneshot::channel();
+            let missing_execution = PendingNetworkApproval::from_trusted_attempt(
+                NetworkApprovalView {
+                    identity: id,
+                    execution_id: String::new(),
+                    host: "example.invalid".into(),
+                    protocol: NetworkApprovalProtocol::HttpsConnect,
+                    port: 443,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                },
+                reply,
+                || true,
+            );
+            send_attempt(&app, &chat, &tx, missing_execution);
+            deny_or_disconnected(&mut rejected);
+            assert!(!chat.borrow().menu.is_open());
             let (response, ordinary_reply) = mpsc::sync_channel(1);
             assert!(tx
                 .try_send(Update::Approval {

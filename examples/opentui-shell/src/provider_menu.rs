@@ -1767,6 +1767,7 @@ impl ProviderMenu {
                 .bytes()
                 .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
             || view.port == 0
+            || view.execution_id.is_empty()
         {
             return false;
         }
