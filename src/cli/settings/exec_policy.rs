@@ -55,7 +55,7 @@ fn load_policy(
     Ok(parser.build())
 }
 
-#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) fn load_qualified_network_policy(
     config_path: &Path,
     workspace_path: Option<&Path>,

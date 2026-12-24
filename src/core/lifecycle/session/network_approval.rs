@@ -404,6 +404,218 @@ impl ApprovalScope {
     }
 }
 
+// The only linked cross-binary qualification producer. It exercises the real
+// TaskSession owner policy, registration, scope and bounded one-shot without
+// consuming a process authorization or opening any proxy/native socket.
+pub(crate) struct CoreApprovalProbe {
+    context: (Uuid, Uuid, Uuid),
+    run_id: Uuid,
+    execution: String,
+    registration: Option<ApprovalRegistration>,
+    stop: watch::Sender<bool>,
+    worker: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
+    _session: TaskSession,
+    _workspace: tempfile::TempDir,
+    _owner: tempfile::TempDir,
+}
+
+impl CoreApprovalProbe {
+    pub(crate) fn start() -> std::io::Result<Self> {
+        use crate::core::task::{TaskState, TurnState};
+        use std::io::{self, Write};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let workspace = tempfile::Builder::new()
+            .prefix("rejentt-linked-approval-workspace-")
+            .tempdir()?;
+        let owner = tempfile::Builder::new()
+            .prefix("rejentt-linked-approval-owner-")
+            .tempdir()?;
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700))?;
+        let config = owner.path().join("config.toml");
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&config)?
+            .write_all(b"[features.network_proxy]\nenabled = true\ndomains = { 'blocked.invalid' = 'deny' }\n")?;
+        let mut session =
+            TaskSession::new_in_workspace(workspace.path()).map_err(io::Error::other)?;
+        let task_id = session
+            .create_task("controlled linked approval qualification")
+            .id();
+        let task = session
+            .get_task_mut(task_id)
+            .ok_or_else(|| io::Error::other("controlled task unavailable"))?;
+        task.transition(TaskState::Running)
+            .map_err(|_| io::Error::other("controlled task not running"))?;
+        let turn_id = task
+            .create_turn()
+            .map_err(|_| io::Error::other("controlled turn unavailable"))?;
+        task.transition_turn(turn_id, TurnState::Running)
+            .map_err(|_| io::Error::other("controlled turn not running"))?;
+        let policy = TaskExecutionPolicy::default();
+        session
+            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
+            .map_err(io::Error::other)?;
+        let (authority, _) = session
+            .task_qualified_network_rules(task_id, turn_id)
+            .ok_or_else(|| io::Error::other("controlled authority unavailable"))?;
+        let context = (authority.session_id, authority.task_id, authority.turn_id);
+
+        // Prove the linked qualification cannot use the ordinary native
+        // authorization path. Even the denial probe names a nonexistent file;
+        // it cannot execute a program if a separate guard were to regress.
+        let inert = crate::tools::process::HostProcessRequest::new_direct_argv(
+            workspace
+                .path()
+                .join("never-created-executable")
+                .display()
+                .to_string(),
+            Vec::new(),
+            Some(workspace.path().display().to_string()),
+        )
+        .map_err(io::Error::other)?;
+        if session.authorize_exec_command_once(
+            task_id,
+            turn_id,
+            inert.clone(),
+            false,
+            Duration::from_secs(5),
+        ) != Err("managed network authorization is stale, missing, or attempts a bypass")
+        {
+            return Err(io::Error::other(
+                "ordinary authorization did not reject managed metadata exactly",
+            ));
+        }
+        let denied = session
+            .run_exec_command(task_id, turn_id, &inert)
+            .map_err(io::Error::other)?;
+        if denied.outcome != crate::ProcessOutcome::Denied
+            || denied.session_id.is_some()
+            || denied.sandbox_evidence.is_some()
+            || !denied.cleanup_confirmed
+            || denied.recovery_hold
+            || session.process_sessions.has_unsettled()
+        {
+            return Err(io::Error::other(
+                "controlled managed execution was not denied before native effects",
+            ));
+        }
+
+        let registration = session
+            .register_qualified_network_approval(&authority)
+            .map_err(io::Error::other)?;
+        let run_id = Uuid::new_v4();
+        let execution = format!("{task_id}:{turn_id}:{}:{run_id}", authority.generation);
+        let (stop, receiver) = watch::channel(false);
+        let decider = session.qualified_network_approval_factory(authority, policy)(
+            task_id.to_string(),
+            execution.clone(),
+            run_id,
+            receiver,
+            Some(Instant::now() + Duration::from_secs(10)),
+        );
+        let mut request =
+            NetworkPolicyRequest::new(rejentt_network_proxy::NetworkPolicyRequestArgs {
+                protocol: NetworkProtocol::HttpsConnect,
+                host: "example.invalid".into(),
+                port: 443,
+                environment_id: Some(task_id.to_string()),
+                client_addr: None,
+                method: Some("CONNECT".into()),
+                command: None,
+                exec_policy_hint: None,
+            });
+        request.execution_id = Some(execution.clone());
+        let worker = std::thread::Builder::new()
+            .name("rejentt-linked-approval-probe".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()?;
+                Ok(matches!(
+                    runtime.block_on(decider.decide(request)),
+                    NetworkDecision::Allow
+                ))
+            })?;
+        Ok(Self {
+            context,
+            run_id,
+            execution,
+            registration: Some(registration),
+            stop,
+            worker: Some(worker),
+            _session: session,
+            _workspace: workspace,
+            _owner: owner,
+        })
+    }
+
+    pub(crate) fn context(&self) -> (Uuid, Uuid, Uuid) {
+        self.context
+    }
+
+    pub(crate) fn take_pending(&mut self) -> std::io::Result<PendingNetworkApproval> {
+        use std::io;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let registration = self
+            .registration
+            .as_mut()
+            .ok_or_else(|| io::Error::other("controlled registration closed"))?;
+        loop {
+            match registration.requests.try_recv() {
+                Ok(pending) => {
+                    let view = pending.view();
+                    let id = view.identity;
+                    if (id.session_id, id.current_task, id.current_turn) != self.context
+                        || (id.origin_task, id.origin_turn) != (self.context.1, self.context.2)
+                        || id.run_id != self.run_id
+                        || view.execution_id != self.execution
+                    {
+                        return Err(io::Error::other("controlled Core attribution mismatch"));
+                    }
+                    return Ok(pending);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "controlled request queue closed",
+                    ))
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline
+                        || self
+                            .worker
+                            .as_ref()
+                            .is_none_or(|worker| worker.is_finished())
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "controlled Core request unavailable",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> std::io::Result<bool> {
+        self.worker
+            .take()
+            .ok_or_else(|| std::io::Error::other("controlled evaluator already finished"))?
+            .join()
+            .map_err(|_| std::io::Error::other("controlled evaluator failed"))?
+    }
+}
+
+impl Drop for CoreApprovalProbe {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.registration.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,8 +876,7 @@ mod tests {
                     while !String::from_utf8_lossy(&transcript).contains(&prompt) {
                         assert!(
                             Instant::now() < deadline,
-                            "terminal did not display the typed prompt: {}",
-                            String::from_utf8_lossy(&transcript)
+                            "terminal did not display the typed prompt"
                         );
                         match master.read(&mut bytes) {
                             Ok(0) => panic!("terminal disconnected before prompt"),
@@ -707,19 +918,22 @@ mod tests {
                 );
                 let (transcript, master) = worker.join().unwrap();
                 let text = String::from_utf8_lossy(&transcript);
-                assert!(text.contains("HTTPS CONNECT example.invalid:443"), "{text}");
-                for exact in [
-                    identity.session_id,
-                    identity.current_task,
-                    identity.current_turn,
-                    identity.origin_task,
-                    identity.origin_turn,
-                    identity.run_id,
-                    identity.request_id,
+                assert!(
+                    text.contains("HTTPS CONNECT example.invalid:443"),
+                    "missing exact destination"
+                );
+                for (field, exact) in [
+                    ("session", identity.session_id),
+                    ("current task", identity.current_task),
+                    ("current turn", identity.current_turn),
+                    ("origin task", identity.origin_task),
+                    ("origin turn", identity.origin_turn),
+                    ("run", identity.run_id),
+                    ("request", identity.request_id),
                 ] {
                     assert!(
                         text.contains(&exact.to_string()),
-                        "missing exact identity {exact}: {text}"
+                        "missing exact {field} identity"
                     );
                 }
                 assert!(text.contains("does not change the network policy"));

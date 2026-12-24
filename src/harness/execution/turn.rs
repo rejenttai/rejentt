@@ -73,7 +73,7 @@ fn execute_with_extensions(
     permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
 ) -> Result<ActionExecution, GoalTurnError> {
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     if matches!(action, super::WorkspaceAction::Extension { .. })
         && session.task_qualified_managed_network_active(task_id)
     {

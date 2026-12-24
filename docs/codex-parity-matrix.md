@@ -442,6 +442,50 @@ stripping. Any separate symbol/debug artifact policy must preserve provenance,
 pre-strip static/no-video evidence, crash diagnosis and exact packaged native
 regression checks. No stripping or build-profile change is part of this work.
 
+### Matched package inventory and native follow-up
+
+The [coordinated release install and inventory run](https://github.com/rejenttai/rejentt/actions/runs/51678466402/job/159747794539)
+passed for combined commit `6782ac1f04feab239536f30e9644aad0efeb1ad4` on
+the same Linux x86_64 host and Rust 1.101.0 as stock reference
+`f8ee92f4712dc998aa552d45d8412830010099de`. Fifty paired PTY samples
+were collected with no provider requests.
+
+| Metric | Stock | Combined |
+| --- | ---: | ---: |
+| Headless CLI bytes | 21,454,664 | 37,652,216 |
+| TUI bytes | 29,684,640 | 42,336,800 |
+| Sandbox runner bytes | 866,656 | 867,688 |
+| Startup median / p95 (ms) | 22.322 / 23.026 | 23.2325 / 24.086 |
+| Draft echo median / p95 (ms) | 17.2885 / 17.331 | 17.291 / 17.342 |
+| Ready-state descendant RSS (bytes) | 10,711,040 | 13,496,320 |
+| CLI unique normal / build-only / union packages | 141 / 4 / 145 | 316 / 8 / 324 |
+| Renderer unique normal / build-only / union packages | 150 / 4 / 154 | 325 / 8 / 333 |
+
+The package inventory counts distinct Cargo name/version/source display
+identities including the root, not linked libraries or bytes. The paired
+archive is 21,598,008 bytes (SHA-256
+`15d77ec2b3c4c470f412670352acf0260808e3077f5bef192cc1ff4d1fd1704f`),
+payload 81,636,497 bytes over 38 files. Candidate CLI ELF .text grew from
+8,124,870 to 12,696,790 bytes, .rodata from 7,703,716 to 10,325,332, and
+.symtab + .strtab from 3,315,118 to 9,251,158 bytes. The biggest candidate
+symbols include tree-sitter parse tables (630,150 and 424,866 bytes),
+not OpenTUI; the stock renderer's FFmpeg-sized symbols are absent from the
+no-video candidate inventory and its .bss went from 2,062,924 to 5,640
+bytes. Sized names can overlap and section file payload does not include
+padding. The comparisons are combined Runtime and renderer changes, not a
+pure renderer-only saving or active-process memory result. No new stripping
+or dependency removal is inferred solely from these observations.
+
+The [combined native follow-up](https://github.com/rejenttai/rejentt/actions/runs/51678349768)
+at that same commit passed its Linux native filesystem, restricted network,
+process, strict explicit proxy and trusted-system Bubblewrap steps, including
+the shared no-video runtime verification. These individual completed steps
+are not a final full-platform pass. The Mac runner cancelled before
+execution; the subsequent combined candidate
+`f1c3d2f86eb45098207b1cc97d70231b56a181a4` has a separate
+[full qualification run](https://github.com/rejenttai/rejentt/actions/runs/51680601997).
+Neither cancelled nor pending checks count as native success.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,

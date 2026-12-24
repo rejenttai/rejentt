@@ -6,6 +6,9 @@
 pub mod configured_models;
 #[cfg(feature = "interactive-host")]
 pub mod event_viewer;
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[doc(hidden)]
+pub mod network_approval_qualification;
 pub mod provider_directory;
 #[cfg(feature = "interactive-host")]
 pub mod scripted_preview;

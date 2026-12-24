@@ -42,6 +42,74 @@ fn denied(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
 }
 
+/// Read only an IPv4 address returned by getifaddrs. The OS owns the
+/// allocation until the caller releases the interface list. On Darwin,
+/// address records are variable length: require the family header and
+/// complete IPv4 record before reading either, without assuming alignment.
+///
+/// SAFETY: the pointer must refer to an address in a live, successful
+/// getifaddrs list (or an identically laid out test record).
+unsafe fn interface_ipv4(address: std::ptr::NonNull<libc::sockaddr>) -> Result<Option<Ipv4Addr>> {
+    let raw = address.as_ptr().cast::<u8>();
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin sockaddr begins with the one-byte sa_len. Only that
+        // byte is read before checking the complete family header.
+        let length = unsafe { raw.read() } as usize;
+        if length
+            < std::mem::offset_of!(libc::sockaddr, sa_family)
+                + std::mem::size_of::<libc::sa_family_t>()
+        {
+            return Err("malformed interface address header".into());
+        }
+    }
+    // SAFETY: the OS supplies the family field for a non-null address;
+    // Darwin's variable record additionally passed the header check.
+    let family = unsafe {
+        raw.add(std::mem::offset_of!(libc::sockaddr, sa_family))
+            .cast::<libc::sa_family_t>()
+            .read_unaligned()
+    };
+    if libc::c_int::from(family) != libc::AF_INET {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the same live Darwin record has its validated header.
+        let length = unsafe { raw.read() } as usize;
+        if length < std::mem::size_of::<libc::sockaddr_in>() {
+            return Err("malformed IPv4 interface address record".into());
+        }
+    }
+    // SAFETY: getifaddrs supplies a sockaddr_in for AF_INET; on Darwin
+    // its full record length was checked. Do not create an aligned
+    // reference to foreign storage.
+    let native = unsafe { raw.cast::<libc::sockaddr_in>().read_unaligned() };
+    Ok(Some(Ipv4Addr::from(native.sin_addr.s_addr.to_ne_bytes())))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_interface_address_requires_complete_header_and_ipv4_record() {
+    // SAFETY: zero is a valid initial representation of sockaddr_in.
+    let mut native: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    native.sin_family = libc::AF_INET as libc::sa_family_t;
+    native.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 2]);
+    for length in [0, 1, 2, std::mem::size_of::<libc::sockaddr_in>() - 1] {
+        native.sin_len = length as u8;
+        let address = std::ptr::NonNull::from(&mut native).cast();
+        // SAFETY: the test record is a live sockaddr_in allocation.
+        assert!(unsafe { interface_ipv4(address) }.is_err());
+    }
+    native.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    let address = std::ptr::NonNull::from(&mut native).cast();
+    // SAFETY: the test record is a live complete sockaddr_in.
+    assert_eq!(
+        unsafe { interface_ipv4(address) }.unwrap(),
+        Some(Ipv4Addr::new(127, 0, 0, 2))
+    );
+}
+
 /// Hold a real same-port collider at another local IPv4 address, without
 /// adding an interface or changing host policy. Prefer a configured alternate
 /// IPv4 address; use a bindable loopback alias only when no alternate address
@@ -64,23 +132,26 @@ fn alternate_ipv4_canaries(ports: [u16; 2]) -> Result<(Ipv4Addr, Vec<TcpListener
     let mut cursor = head;
     // SAFETY: the successful list remains owned until _interfaces drops.
     while let Some(item) = unsafe { cursor.as_ref() } {
-        if item.ifa_flags & libc::IFF_UP as u32 != 0
-            && !item.ifa_addr.is_null()
-            && unsafe { (*item.ifa_addr).sa_family as libc::c_int } == libc::AF_INET
-        {
-            // SAFETY: the address is non-null and its family is AF_INET.
-            let address = unsafe { &*item.ifa_addr.cast::<libc::sockaddr_in>() };
-            let address = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
-            if address != Ipv4Addr::LOCALHOST
-                && !address.is_unspecified()
-                && !address.is_multicast()
-                && !address.is_broadcast()
-                && !candidates.contains(&address)
-            {
-                candidates.push(address);
-            }
-        }
         cursor = item.ifa_next;
+        if item.ifa_flags & libc::IFF_UP as u32 == 0 {
+            continue;
+        }
+        let Some(address) = std::ptr::NonNull::new(item.ifa_addr) else {
+            continue;
+        };
+        // SAFETY: this non-null address belongs to the live
+        // interface list, retained by _interfaces.
+        let Some(address) = unsafe { interface_ipv4(address) }? else {
+            continue;
+        };
+        if address != Ipv4Addr::LOCALHOST
+            && !address.is_unspecified()
+            && !address.is_multicast()
+            && !address.is_broadcast()
+            && !candidates.contains(&address)
+        {
+            candidates.push(address);
+        }
     }
     // Seatbelt localhost can include any configured host address. Do not
     // let an unassigned alias mask a real configured-address collision.
