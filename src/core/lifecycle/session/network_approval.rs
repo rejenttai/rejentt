@@ -499,6 +499,263 @@ mod tests {
         prompt.respond(identity, approved)
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TerminalAnswer {
+        Approve,
+        DenyAfterPretypedYes,
+        Cancel,
+        Disconnect,
+        Expire,
+        WrongTurn,
+        RawTerminal,
+    }
+
+    /// Actual private PTY and bounded terminal I/O. No connected/user terminal
+    /// or network endpoint is touched by this controlled qualification.
+    fn approval_terminal() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: descriptor outputs point to valid integers; default PTY
+        // termios and window size are chosen by the kernel.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        for fd in [master, slave] {
+            // SAFETY: these are freshly allocated, fixture-owned descriptors.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(flags >= 0);
+            // SAFETY: set nonblocking only on this disposable PTY description.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
+            );
+        }
+        // SAFETY: successful openpty returned two individually owned FDs.
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        }
+    }
+
+    fn terminal_settings(terminal: &std::fs::File) -> libc::termios {
+        use std::os::fd::AsRawFd;
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr initializes the output structure on success.
+        assert_eq!(
+            unsafe { libc::tcgetattr(terminal.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the successful call above initialized every required field.
+        unsafe { settings.assume_init() }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn qualified_attempt_uses_the_cli_terminal_owner_and_exact_one_shot_reply() {
+        use crate::cli::{NetworkApprovalHostTurn, OfflinePermissionPrompter};
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+
+        for answer in [
+            TerminalAnswer::Approve,
+            TerminalAnswer::DenyAfterPretypedYes,
+            TerminalAnswer::Cancel,
+            TerminalAnswer::Disconnect,
+            TerminalAnswer::Expire,
+            TerminalAnswer::WrongTurn,
+            TerminalAnswer::RawTerminal,
+        ] {
+            let (session, authority, policy, _workspace, _owner) = fixture();
+            let (_stop, stop_rx) = watch::channel(false);
+            let deadline =
+                (answer == TerminalAnswer::Expire).then(|| Instant::now() + Duration::from_secs(2));
+            let evaluator = decider(
+                &session,
+                &authority,
+                policy,
+                "terminal-fixture",
+                stop_rx,
+                deadline,
+            );
+            let mut registration = session
+                .register_qualified_network_approval(&authority)
+                .unwrap();
+            let future = evaluator.decide(request(
+                &authority,
+                "terminal-fixture",
+                "example.invalid",
+                443,
+            ));
+            tokio::pin!(future);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    future.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            let pending = attempt(&mut registration).await;
+            let identity = pending.view().identity;
+            let expected = NetworkApprovalHostTurn {
+                session_id: session.id(),
+                task_id: authority.task_id,
+                turn_id: if answer == TerminalAnswer::WrongTurn {
+                    Uuid::new_v4()
+                } else {
+                    authority.turn_id
+                },
+            };
+            let cancellation = session.task_cancellation_flag(authority.task_id).unwrap();
+            let (mut master, mut terminal) = approval_terminal();
+            if answer == TerminalAnswer::RawTerminal {
+                let mut settings = terminal_settings(&terminal);
+                settings.c_lflag &= !libc::ICANON;
+                // SAFETY: change only the disposable test slave, never the host tty.
+                assert_eq!(
+                    unsafe { libc::tcsetattr(terminal.as_raw_fd(), libc::TCSANOW, &settings) },
+                    0
+                );
+            }
+            let before = terminal_settings(&terminal);
+            if answer == TerminalAnswer::DenyAfterPretypedYes {
+                // An already queued answer must not approve a future prompt.
+                master.write_all(b"yes\n").unwrap();
+            }
+            let mut prompter = OfflinePermissionPrompter::new(true);
+            if matches!(
+                answer,
+                TerminalAnswer::WrongTurn | TerminalAnswer::RawTerminal
+            ) {
+                let result = prompter.confirm_qualified_network_with_terminal(
+                    &mut terminal,
+                    expected,
+                    pending,
+                    &cancellation,
+                );
+                assert!(result.is_err(), "{answer:?}");
+                let mut unexpected = [0_u8; 256];
+                assert!(
+                    matches!(master.read(&mut unexpected), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                assert_eq!(terminal_settings(&terminal).c_lflag, before.c_lflag);
+            } else {
+                let host_cancel = Arc::clone(&cancellation);
+                let worker = std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut transcript = Vec::new();
+                    let mut bytes = [0_u8; 1024];
+                    while !String::from_utf8_lossy(&transcript)
+                        .contains("Type yes to approve this attempt only: ")
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "terminal did not display the typed prompt: {}",
+                            String::from_utf8_lossy(&transcript)
+                        );
+                        match master.read(&mut bytes) {
+                            Ok(0) => panic!("terminal disconnected before prompt"),
+                            Ok(count) => transcript.extend_from_slice(&bytes[..count]),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(error) => panic!("read terminal prompt: {error}"),
+                        }
+                    }
+                    match answer {
+                        TerminalAnswer::Approve => master.write_all(b"yes\n").unwrap(),
+                        TerminalAnswer::DenyAfterPretypedYes => master.write_all(b"no\n").unwrap(),
+                        TerminalAnswer::Cancel => {
+                            host_cancel.store(true, Ordering::SeqCst);
+                            master.write_all(b"yes\n").unwrap();
+                        }
+                        TerminalAnswer::Expire => std::thread::sleep(Duration::from_millis(2200)),
+                        TerminalAnswer::Disconnect => {
+                            drop(master);
+                            return (transcript, None);
+                        }
+                        _ => unreachable!("worker only owns displayed prompts"),
+                    }
+                    (transcript, Some(master))
+                });
+                let response = prompter.confirm_qualified_network_with_terminal(
+                    &mut terminal,
+                    expected,
+                    pending,
+                    &cancellation,
+                );
+                let (transcript, master) = worker.join().unwrap();
+                let text = String::from_utf8_lossy(&transcript);
+                assert!(text.contains("HTTPS CONNECT example.invalid:443"), "{text}");
+                for exact in [
+                    identity.session_id,
+                    identity.current_task,
+                    identity.current_turn,
+                    identity.origin_task,
+                    identity.origin_turn,
+                    identity.run_id,
+                    identity.request_id,
+                ] {
+                    assert!(
+                        text.contains(&exact.to_string()),
+                        "missing exact identity {exact}: {text}"
+                    );
+                }
+                assert!(text.contains("does not change the network policy"));
+                match answer {
+                    TerminalAnswer::Approve => assert!(response.unwrap()),
+                    TerminalAnswer::DenyAfterPretypedYes => assert!(!response.unwrap()),
+                    TerminalAnswer::Cancel => {
+                        assert!(response.is_err(), "cancelled reply cannot approve")
+                    }
+                    TerminalAnswer::Disconnect => {
+                        assert!(response.is_err(), "disconnected terminal cannot approve")
+                    }
+                    TerminalAnswer::Expire => {
+                        assert_eq!(response.unwrap_err().kind(), std::io::ErrorKind::TimedOut)
+                    }
+                    _ => unreachable!(),
+                }
+                if master.is_some() {
+                    let after = terminal_settings(&terminal);
+                    assert_eq!(
+                        (after.c_iflag, after.c_oflag, after.c_cflag, after.c_lflag),
+                        (
+                            before.c_iflag,
+                            before.c_oflag,
+                            before.c_cflag,
+                            before.c_lflag
+                        )
+                    );
+                    // SAFETY: inspect descriptor flags; the adapter never mutates them.
+                    assert_ne!(
+                        unsafe { libc::fcntl(terminal.as_raw_fd(), libc::F_GETFL) }
+                            & libc::O_NONBLOCK,
+                        0
+                    );
+                }
+            }
+            let result = future.await;
+            assert_eq!(
+                matches!(result, NetworkDecision::Allow),
+                answer == TerminalAnswer::Approve,
+                "{answer:?}: {result:?}"
+            );
+            assert!(
+                registration.requests.try_recv().is_err(),
+                "no replayed approval"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn qualified_attempt_approval_deduplicates_only_inflight_exact_execution() {
         let (session, authority, policy, _workspace, _owner) = fixture();

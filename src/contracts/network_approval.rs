@@ -67,6 +67,10 @@ impl PendingNetworkApproval {
         &self.view
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        Instant::now() < self.view.deadline && (self.live)()
+    }
+
     /// Consume this one-shot response even on an error. Dropping the sender
     /// without an answer denies the abandoned attempt; the actual policy
     /// evaluator independently rechecks authority after receiving the result.
@@ -78,7 +82,7 @@ impl PendingNetworkApproval {
         if identity != self.view.identity {
             return Err(NetworkApprovalResponseError::WrongRequest);
         }
-        if Instant::now() >= self.view.deadline || !(self.live)() {
+        if !self.is_live() {
             return Err(NetworkApprovalResponseError::ExpiredOrRevoked);
         }
         self.reply

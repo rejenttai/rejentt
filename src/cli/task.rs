@@ -2,6 +2,8 @@
 
 mod options;
 mod permissions;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use permissions::{NetworkApprovalHostTurn, OfflinePermissionPrompter};
 mod report;
 mod repository_context;
 mod runner;

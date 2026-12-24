@@ -36,6 +36,8 @@ pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstC
 pub use setup::PendingCatalogProfile;
 mod setup_probe;
 mod task;
+#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+pub(crate) use task::{NetworkApprovalHostTurn, OfflinePermissionPrompter};
 mod task_args;
 mod task_history;
 mod thread_title;
