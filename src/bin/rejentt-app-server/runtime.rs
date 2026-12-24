@@ -813,7 +813,7 @@ impl Server<'_> {
             .flatten();
         let data: Vec<_> = entries.iter().map(|p| json!({
             "itemId": p.run_id.to_string(), "processId": p.process_id.to_string(),
-            "originTaskId": p.origin_task_id, "originTurnId": p.origin_turn_id,
+            "originTaskId": p.origin_task_id.to_string(), "originTurnId": p.origin_turn_id.to_string(),
             "profile": p.profile, "exited": p.exited, "cleanupConfirmed": p.cleanup_confirmed,
             "interactionAllowed": p.interaction_allowed,
             "osPid": null, "cpuPercent": null, "rssKb": null,
