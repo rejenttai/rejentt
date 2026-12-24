@@ -101,37 +101,45 @@ fn open_bundled_bubblewrap() -> io::Result<Option<(File, PathBuf)>> {
     }
 
     for candidate in candidates {
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&candidate)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.len() > MAX_BUNDLED_BWRAP_BYTES
-            || metadata.permissions().mode() & 0o111 == 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bundled Bubblewrap is not a bounded executable file",
-            ));
+        if let Some(file) = open_bundled_bubblewrap_candidate(&candidate)? {
+            return Ok(Some((file, candidate)));
         }
-        let mut magic = [0; 4];
-        let mut check = file.try_clone()?;
-        check.read_exact(&mut magic)?;
-        if magic != *b"\x7fELF" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bundled Bubblewrap is not an ELF executable",
-            ));
-        }
-        return Ok(Some((file, candidate)));
     }
     Ok(None)
+}
+
+fn open_bundled_bubblewrap_candidate(candidate: &Path) -> io::Result<Option<File>> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        // Pinned Codex opens the candidate nonblocking before inspecting its
+        // type. Do not let a FIFO in the installed helper path block the host.
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(candidate)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.len() > MAX_BUNDLED_BWRAP_BYTES
+        || metadata.permissions().mode() & 0o111 == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundled Bubblewrap is not a bounded executable file",
+        ));
+    }
+    let mut magic = [0; 4];
+    let mut check = file.try_clone()?;
+    check.read_exact(&mut magic)?;
+    if magic != *b"\x7fELF" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundled Bubblewrap is not an ELF executable",
+        ));
+    }
+    Ok(Some(file))
 }
 
 fn seal_bundled_bubblewrap(source: &File, path: &Path) -> io::Result<File> {
@@ -584,6 +592,49 @@ mod tests {
             Some(read_only)
         ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_helper_rejects_a_fifo_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("rejentt-bwrap-fifo-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("rejentt-bwrap");
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is NUL-terminated and identifies the unique test fixture.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let candidate = path.clone();
+        let worker = std::thread::spawn(move || {
+            let result = super::open_bundled_bubblewrap_candidate(&candidate);
+            tx.send(result.map_err(|error| error.kind())).unwrap();
+        });
+        let response = rx.recv_timeout(Duration::from_secs(2));
+        // If the regression reappears, unblock the reader and reap the test thread
+        // before failing. Opening a Linux FIFO read/write does not require a peer.
+        let _release = if response.is_err() {
+            Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                    .open(&path)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            matches!(response, Ok(Err(std::io::ErrorKind::InvalidData))),
+            "{response:?}"
+        );
     }
 
     #[test]
