@@ -21,6 +21,7 @@ use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
@@ -99,6 +100,7 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     token_label: Option<String>,
+    settled_runs: BTreeSet<String>,
 }
 
 impl Projection {
@@ -120,6 +122,7 @@ impl Projection {
                 self.progress = None;
                 self.usage = None;
                 self.token_label = None;
+                self.settled_runs.clear();
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -152,6 +155,16 @@ impl Projection {
                         .progress
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
+            }
+            StreamEvent::TaskProcessSettled {
+                task_id,
+                turn_id,
+                run_id,
+                ..
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
+                event.is_valid_process_settlement()
+                    && self.settled_runs.len() < 64
+                    && self.settled_runs.insert(run_id.clone())
             }
             StreamEvent::TaskActivityRecorded { task_id, .. }
                 if self.task.as_ref() == Some(task_id) =>
@@ -1269,6 +1282,12 @@ impl Chat {
                             // The sync_channel provides bounded host backpressure.
                             running.assistant_blocked = message.append(&text).is_err();
                         }
+                        event @ StreamEvent::TaskProcessSettled { .. } => {
+                            if let Some(label) = process_settlement_label(&event) {
+                                add_process_settlement_line(app, &self.shell.transcript, label);
+                                self.shell.resize(app.size().0, app.size().1);
+                            }
+                        }
                         // The history event remains authoritative, but only
                         // phase/outcome signals drive live presentation.
                         StreamEvent::TaskActivityRecorded { .. } => {}
@@ -1599,6 +1618,55 @@ fn finish_worker_on_exit(worker: JoinHandle<()>) {
     }
     // Dropping the handle detaches the stalled worker only while the
     // executable exits. No further invocation can be started here.
+}
+
+fn process_settlement_label(event: &StreamEvent) -> Option<String> {
+    let StreamEvent::TaskProcessSettled {
+        profile,
+        outcome,
+        cleanup_confirmed,
+        recovery_hold,
+        retained_output_bytes,
+        truncated,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let outcome_label = match outcome {
+        rejentt::ProcessOutcome::Exited(code) => format!("Process exited ({code})"),
+        rejentt::ProcessOutcome::Cancelled => "Process stopped".to_owned(),
+        rejentt::ProcessOutcome::TimedOut => "Process timed out".to_owned(),
+        rejentt::ProcessOutcome::OutcomeUnknown => "Process outcome unknown".to_owned(),
+        rejentt::ProcessOutcome::Running => return None,
+        outcome => format!("Process ended ({outcome:?})"),
+    };
+    let cleanup = if !cleanup_confirmed {
+        "cleanup unconfirmed"
+    } else if *profile == rejentt::ProcessExecutionProfile::DangerFullAccessExecCommandV1 {
+        "process group cleanup verified"
+    } else {
+        "cleanup verified"
+    };
+    let recovery = if *recovery_hold {
+        " · recovery required"
+    } else {
+        ""
+    };
+    let truncation = if *truncated { " (truncated)" } else { "" };
+    Some(format!(
+        "{outcome_label} · {cleanup} · {retained_output_bytes} B captured{truncation}{recovery}"
+    ))
+}
+
+fn add_process_settlement_line(app: &App, transcript: &ScrollBox, label: String) {
+    let note = Text::new(app, label)
+        .fg(crate::RejenttDark::SECONDARY)
+        .height(1)
+        .truncate(true)
+        .shrink(0.0);
+    crate::transcript_layout::align_message(app, &note);
+    transcript.add(&note);
 }
 
 fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
@@ -2530,6 +2598,84 @@ mod tests {
         chat.drain(&app);
         assert!(chat.running.is_none());
         assert_eq!(chat.shell.transcript.children().len(), baseline);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retained_process_settlement_renders_once_for_the_current_turn() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap()
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        let report =
+            |task_id: &str, turn_id: &str, run_id: &str, outcome| StreamEvent::TaskProcessSettled {
+                task_id: task_id.into(),
+                turn_id: turn_id.into(),
+                run_id: run_id.into(),
+                profile: rejentt::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+                outcome,
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            };
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        send(
+            2,
+            report("foreign", "turn", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        send(
+            3,
+            report("task", "stale", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        send(
+            4,
+            report(
+                "task",
+                "turn",
+                "invalid-id",
+                rejentt::ProcessOutcome::Cancelled,
+            ),
+        );
+        send(
+            5,
+            report("task", "turn", id, rejentt::ProcessOutcome::Running),
+        );
+        send(
+            6,
+            report("task", "turn", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        send(
+            7,
+            report("task", "turn", id, rejentt::ProcessOutcome::Cancelled),
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+        let frame = app.render().text();
+        assert!(frame.contains("Process stopped"), "{frame}");
+        assert!(frame.contains("process group cleanup verified"), "{frame}");
+        assert!(frame.contains("12 B captured"), "{frame}");
+        assert!(!frame.contains(id));
     }
 
     #[test]

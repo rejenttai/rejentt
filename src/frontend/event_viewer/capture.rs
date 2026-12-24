@@ -333,6 +333,7 @@ impl EventCapture {
             }
             StreamEvent::TurnCompleted { task_id, .. }
             | StreamEvent::ProcessOutputDelta { task_id, .. }
+            | StreamEvent::TaskProcessSettled { task_id, .. }
             | StreamEvent::ActivityPositionUpdated { task_id, .. } => {
                 bind_task(&mut self.task, &task_id)?;
             }
