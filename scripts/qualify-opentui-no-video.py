@@ -163,8 +163,11 @@ def qualify_rust(root, work, stage, host):
     renderer = [*args, "--manifest-path", manifest, "--features", "runtime-host"]
     run([*cargo, "test", *renderer], cwd=root, env=env)
     run([*cargo, "build", *renderer], cwd=root, env=env)
+    cli_targets = ["--bin", "rejentt"]
+    if host == "Linux":
+        cli_targets.extend(["--bin", "rejentt-sandbox-runner"])
     run([*cargo, "build", *args, "--no-default-features", "--features",
-         "opentui-launcher", "--bin", "rejentt", "--bin", "rejentt-sandbox-runner"], cwd=root, env=env)
+         "opentui-launcher", *cli_targets], cwd=root, env=env)
     built = target_dir / target / "debug"
     pair = work / "paired"
     pair.mkdir()

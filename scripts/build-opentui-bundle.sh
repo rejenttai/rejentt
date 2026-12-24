@@ -60,8 +60,15 @@ fi
 if [[ -z "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
   cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"
 fi
-cargo build --locked --manifest-path "$root/Cargo.toml" \
-  --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
+# The sandbox-runner is Linux-only; other platforms use their native
+# backend, not the non-Linux exit-126 compatibility stub.
+if [[ "$platform" == linux-x64 ]]; then
+  cargo build --locked --manifest-path "$root/Cargo.toml" \
+    --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
+else
+  cargo build --locked --manifest-path "$root/Cargo.toml" \
+    --no-default-features --features opentui-launcher --bin rejentt --profile "$cargo_profile"
+fi
 if [[ "$profile" == debug ]]; then
   REJENTT_TEST_PAIRED_CLI="$CARGO_TARGET_DIR/debug/rejentt" \
     cargo test --locked --manifest-path "$manifest" --features runtime-host --test checkpoint -- --ignored
@@ -85,10 +92,13 @@ python3 "$root/scripts/qualify-opentui-no-video.py" \
 mkdir -- "$out"
 mkdir -p "$out/notices/opentui"
 cp "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell" "$out/rejentt-tui"
-cp "$CARGO_TARGET_DIR/$profile/rejentt" "$CARGO_TARGET_DIR/$profile/rejentt-sandbox-runner" "$out/"
+cp "$CARGO_TARGET_DIR/$profile/rejentt" "$out/"
+if [[ "$platform" == linux-x64 ]]; then
+  cp "$CARGO_TARGET_DIR/$profile/rejentt-sandbox-runner" "$out/"
+fi
 cp "$REJENTT_OPENTUI_NO_VIDEO_DIR"/notices/* "$out/notices/opentui/"
 if [[ "$platform" == darwin-arm64 ]]; then
-  for binary in rejentt rejentt-tui rejentt-sandbox-runner; do
+  for binary in rejentt rejentt-tui; do
     strip -S "$out/$binary"
     # Apple silicon requires the signature to cover the stripped executable.
     codesign --force --sign - "$out/$binary"

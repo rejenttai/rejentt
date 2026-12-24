@@ -62,14 +62,14 @@ try {
     } else {
         Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host @release
     }
-    Invoke-Cargo build --locked --target $target --manifest-path $cli --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner @release
+    Invoke-Cargo build --locked --target $target --manifest-path $cli --no-default-features --features opentui-launcher --bin rejentt @release
     $built = Join-Path (Join-Path $env:CARGO_TARGET_DIR $target) $Profile
     & python.exe $qualifier --inspect-binary (Join-Path $built 'rejentt-opentui-shell.exe')
     if ($LASTEXITCODE -ne 0) { throw 'OpenTUI companion link inspection failed.' }
     $notices = Join-Path $out 'notices/opentui'
     New-Item -ItemType Directory -Path $notices | Out-Null
     Copy-Item -LiteralPath (Join-Path $built 'rejentt-opentui-shell.exe') -Destination (Join-Path $out 'rejentt-tui.exe')
-    foreach ($entry in @('rejentt.exe', 'rejentt-sandbox-runner.exe')) {
+    foreach ($entry in @('rejentt.exe')) {
         Copy-Item -LiteralPath (Join-Path $built $entry) -Destination $out
     }
     if ($evidence) {
