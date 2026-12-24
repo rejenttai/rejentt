@@ -1298,6 +1298,9 @@ fn is_bubblewrap_namespace_unavailable(stderr: &str) -> bool {
         "bwrap: setting up uid map: Permission denied",
         "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
         "bwrap: loopback: Failed RTM_NEWLINK: Operation not permitted",
+        // Bubblewrap's loopback setup can fail at the NETLINK_ROUTE socket
+        // itself, before either RTM_NEW* request and before payload exec.
+        "bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted",
         "bwrap: No permissions to create a new namespace",
     ]
     .iter()
@@ -3344,6 +3347,7 @@ mod tests {
             "bwrap: setting up uid map: Permission denied\n",
             "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n",
             "bwrap: loopback: Failed RTM_NEWLINK: Operation not permitted\n",
+            "bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted\n",
             "bwrap: No permissions to create a new namespace\n",
         ] {
             assert!(super::is_bubblewrap_namespace_unavailable(diagnostic));
@@ -3400,7 +3404,9 @@ mod tests {
             ProcessOutcome::Exited(1),
             crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         );
-        result.stderr = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+        result.stderr =
+            "bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted\n"
+                .into();
         super::apply_bubblewrap_startup_diagnostic(
             &mut result,
             super::BubblewrapStatus {
@@ -3416,7 +3422,8 @@ mod tests {
             crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         );
         child_setup_failure.stderr =
-            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+            "bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted\n"
+                .into();
         child_setup_failure.sandbox_evidence = Some(
             rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(false, true, false),
         );
