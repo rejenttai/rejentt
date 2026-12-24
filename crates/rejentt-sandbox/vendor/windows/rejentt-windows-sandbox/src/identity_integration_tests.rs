@@ -7,6 +7,7 @@
 use super::SandboxAccountCredentialMismatch;
 use super::account_logon_error;
 use super::logon_existing_sandbox_account;
+use super::require_preprovisioned_managed_account_with_checks;
 use super::require_sandbox_account_with_setup;
 use super::sandbox_setup_is_complete_with_settings;
 use crate::SandboxRuntimeAccount;
@@ -15,6 +16,7 @@ use crate::WindowsSandboxProxySettingsMode;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
 use crate::setup::OFFLINE_USERNAME;
 use crate::setup::ONLINE_USERNAME;
+use crate::setup::OfflineProxySettings;
 use crate::setup::SETUP_VERSION;
 use crate::setup::SandboxSetupRequest;
 use crate::setup::SandboxUserRecord;
@@ -270,6 +272,129 @@ fn credential_setup_reconciles_policy_and_repairs_accounts() -> Result<()> {
         }
         // The second command reuses reconciled settings, including when filtering removed the proxy.
         assert_eq!(full_setups.get(), expected_full_setups);
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_proxy_admission_requires_exact_preprovisioned_identity() -> Result<()> {
+    let permissions = ResolvedWindowsSandboxPermissions::try_from_permission_profile(
+        &PermissionProfile::read_only(),
+    )?;
+    for case in [
+        "exact",
+        "not-enforced",
+        "empty",
+        "zero",
+        "duplicate",
+        "unsorted",
+        "binding",
+        "environment",
+        "broader-marker",
+        "marker-binding",
+        "old-marker",
+        "old-users",
+        "missing-marker",
+        "missing-users",
+        "malformed-marker",
+        "bad-credential",
+        "wrong-marker-user",
+        "wrong-record-user",
+        "disabled",
+        "expired",
+        "absent-account",
+        "lookup-error",
+        "registration",
+    ] {
+        let home = tempfile::tempdir()?;
+        let mut expected = OfflineProxySettings {
+            proxy_ports: vec![43128, 43129],
+            allow_local_binding: false,
+        };
+        let mut marker = SetupMarker {
+            version: SETUP_VERSION,
+            offline_username: OFFLINE_USERNAME.into(),
+            online_username: ONLINE_USERNAME.into(),
+            created_at: None,
+            proxy_ports: expected.proxy_ports.clone(),
+            allow_local_binding: false,
+        };
+        let mut users = SandboxUsersFile {
+            version: SETUP_VERSION,
+            offline: SandboxUserRecord {
+                username: OFFLINE_USERNAME.into(),
+                password: BASE64.encode(crate::dpapi::protect(b"offline-test-password")?),
+            },
+            online: SandboxUserRecord {
+                username: ONLINE_USERNAME.into(),
+                password: BASE64.encode(crate::dpapi::protect(b"online-test-password")?),
+            },
+        };
+        let mut env = HashMap::from([(
+            "REJENTT_WINDOWS_SANDBOX_PROXY_PORTS".into(),
+            "43128,43129".into(),
+        )]);
+        match case {
+            "empty" => expected.proxy_ports.clear(),
+            "zero" => expected.proxy_ports.insert(0, 0),
+            "duplicate" => expected.proxy_ports.push(43129),
+            "unsorted" => expected.proxy_ports.reverse(),
+            "binding" => expected.allow_local_binding = true,
+            "environment" => {
+                env.insert("REJENTT_WINDOWS_SANDBOX_PROXY_PORTS".into(), "43128".into());
+            }
+            "broader-marker" => marker.proxy_ports.push(43130),
+            "marker-binding" => marker.allow_local_binding = true,
+            "old-marker" => marker.version = SETUP_VERSION.wrapping_add(1),
+            "old-users" => users.version = SETUP_VERSION.wrapping_add(1),
+            "wrong-marker-user" => marker.offline_username = ONLINE_USERNAME.into(),
+            "wrong-record-user" => users.offline.username = ONLINE_USERNAME.into(),
+            "bad-credential" => users.offline.password = "!invalid-base64!".into(),
+            _ => {}
+        }
+        let marker_path = setup_marker_path(home.path());
+        let users_path = sandbox_users_path(home.path());
+        fs::create_dir_all(marker_path.parent().unwrap())?;
+        fs::create_dir_all(users_path.parent().unwrap())?;
+        if case == "malformed-marker" {
+            fs::write(&marker_path, b"{invalid json")?;
+        } else if case != "missing-marker" {
+            fs::write(&marker_path, serde_json::to_vec(&marker)?)?;
+        }
+        if case != "missing-users" {
+            fs::write(&users_path, serde_json::to_vec(&users)?)?;
+        }
+        let before = (fs::read(&marker_path).ok(), fs::read(&users_path).ok());
+        let result = require_preprovisioned_managed_account_with_checks(
+            &SandboxSetupRequest {
+                permissions: &permissions,
+                command_cwd: home.path(),
+                env_map: &env,
+                rejentt_home: home.path(),
+                proxy_enforced: case != "not-enforced",
+            },
+            &expected,
+            |_| match case {
+                "disabled" => Ok(Some(UF_NORMAL_ACCOUNT | UF_ACCOUNTDISABLE)),
+                "expired" => Ok(Some(UF_NORMAL_ACCOUNT | UF_PASSWORD_EXPIRED)),
+                "absent-account" => Ok(None),
+                "lookup-error" => Err(anyhow::anyhow!("synthetic account lookup error")),
+                _ => Ok(Some(UF_NORMAL_ACCOUNT)),
+            },
+            |_| case == "registration",
+        );
+        if case == "exact" {
+            let creds = result?;
+            assert_eq!(creds.username, OFFLINE_USERNAME);
+            assert_eq!(creds.password, "offline-test-password");
+        } else {
+            assert!(result.is_err(), "unexpected admission for {case}");
+        }
+        assert_eq!(
+            (fs::read(&marker_path).ok(), fs::read(&users_path).ok()),
+            before,
+            "admission changed account or marker for {case}"
+        );
     }
     Ok(())
 }

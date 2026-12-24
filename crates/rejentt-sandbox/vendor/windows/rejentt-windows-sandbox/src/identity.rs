@@ -319,6 +319,84 @@ pub(crate) fn require_sandbox_account(
     )
 }
 
+// Staged client-only managed ingress qualification for the existing token
+// adapter. The pinned Codex Windows path uses the offline account, exact proxy
+// ports and restricting SID. Rejentt also requires pre-existing exact setup:
+// do not provision, repair, or broaden local binding to admit a managed route.
+// Only tests call this stage until the host holds the route and provisioning
+// exclusion through the actual native launch and cleanup.
+#[cfg(test)]
+fn require_preprovisioned_managed_account_with_checks(
+    request: &SandboxSetupRequest<'_>,
+    expected: &OfflineProxySettings,
+    read_local_user_flags: impl Fn(&str) -> Result<Option<u32>>,
+    registration_required: impl Fn(&Path) -> bool,
+) -> Result<SandboxCreds> {
+    ensure!(
+        request.proxy_enforced
+            && SandboxNetworkIdentity::from_permissions(
+                request.permissions,
+                request.proxy_enforced
+            ) == SandboxNetworkIdentity::Offline,
+        "managed proxy requires the offline sandbox identity"
+    );
+    // Typed host settings are the authority; environment-derived values are a
+    // consistency check, never an additional grant. Require exact canonical,
+    // client-only nonzero listener ports.
+    ensure!(
+        !expected.allow_local_binding
+            && !expected.proxy_ports.is_empty()
+            && expected.proxy_ports.iter().all(|port| *port != 0)
+            && expected
+                .proxy_ports
+                .windows(2)
+                .all(|ports| ports[0] < ports[1])
+            && offline_proxy_settings_from_env(request.env_map, SandboxNetworkIdentity::Offline)
+                == *expected,
+        "managed proxy settings do not match the authorized client-only route"
+    );
+    // Read without setup, repair, logging, or creating any marker. This is a
+    // snapshot check; production must also exclude concurrent provisioning.
+    let marker: SetupMarker = serde_json::from_slice(
+        &fs::read(setup_marker_path(request.rejentt_home)).context("read sandbox setup marker")?,
+    )
+    .context("parse sandbox setup marker")?;
+    let users: SandboxUsersFile = serde_json::from_slice(
+        &fs::read(sandbox_users_path(request.rejentt_home)).context("read sandbox accounts")?,
+    )
+    .context("parse sandbox accounts")?;
+    ensure!(
+        marker.version_matches()
+            && users.version_matches()
+            && marker
+                .offline_username
+                .eq_ignore_ascii_case(OFFLINE_USERNAME)
+            && marker.online_username.eq_ignore_ascii_case(ONLINE_USERNAME)
+            && users
+                .offline
+                .username
+                .eq_ignore_ascii_case(OFFLINE_USERNAME)
+            && users.online.username.eq_ignore_ascii_case(ONLINE_USERNAME)
+            && marker.offline_proxy_settings() == *expected,
+        "managed proxy sandbox setup differs from authorized route"
+    );
+    ensure!(
+        !registration_required(request.rejentt_home),
+        "managed proxy requires current sandbox registration"
+    );
+    for username in [OFFLINE_USERNAME, ONLINE_USERNAME] {
+        ensure!(
+            read_local_user_flags(username)?
+                .is_some_and(|flags| flags & (UF_ACCOUNTDISABLE | UF_PASSWORD_EXPIRED) == 0),
+            "managed proxy requires existing ready sandbox accounts"
+        );
+    }
+    Ok(SandboxCreds {
+        username: users.offline.username.clone(),
+        password: decode_password(&users.offline)?,
+    })
+}
+
 fn require_sandbox_account_with_setup(
     request: &SandboxSetupRequest<'_>,
     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,

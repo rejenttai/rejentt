@@ -662,6 +662,17 @@ jobs:
           }
           "REJENTT_CODEX_REFERENCE_BINARY=$codex" >> $env:GITHUB_ENV
           "Built pinned Codex commit $env:CODEX_REFERENCE_COMMIT for same-host Windows sandbox comparison." >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify exact preprovisioned Windows managed proxy admission
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-windows-sandbox --lib identity::integration_tests::managed_proxy_admission_requires_exact_preprovisioned_identity -- --exact
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Managed proxy identity admission fixture did not run exactly once and pass.'
+          }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state
         timeout-minutes: 5
