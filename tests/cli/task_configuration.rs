@@ -147,6 +147,42 @@ fn task_rejects_a_broken_config_file_before_any_action() {
     assert!(!error.contains("sk-secret-value"), "{error}");
 }
 
+#[cfg(unix)]
+#[test]
+fn task_no_config_does_not_bypass_private_owner_network_controller() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = TempDir::new();
+    let settings = TempDir::new();
+    let directory = settings.path().join("rejentt");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.join("config.toml");
+    let args = [
+        "task",
+        "--goal",
+        "Continue only after owner authorization",
+        "--max-actions",
+        "1",
+        "--no-config",
+    ];
+    for body in [
+        "[features.network_proxy]\nenabled = true\n",
+        "[features.network_proxy]\nenabled = [\n",
+    ] {
+        fs::write(&config, body).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = command(Some(workspace.path()), &args)
+            .env("XDG_CONFIG_HOME", settings.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+        assert!(stderr(&output)
+            .contains("managed network controller requires a qualified native runtime"));
+        assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 0);
+    }
+}
+
 #[test]
 fn task_no_config_flag_ignores_the_configuration_file() {
     let directory = TempDir::new();

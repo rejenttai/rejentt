@@ -244,6 +244,16 @@ impl ChatSession {
                 "collect retained background cleanup evidence before starting another task",
             ));
         }
+        if let Some(paths) = user_settings_paths() {
+            if let Err(cause) =
+                crate::tools::owner_settings::authority::read_unqualified_command_config(
+                    &paths.model,
+                )
+            {
+                self.close_background_for_transition()?;
+                return Err(cause);
+            }
+        }
         self.background_settlements = self
             .session
             .prepare_retained_background_access(policy, allow)

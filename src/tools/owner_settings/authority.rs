@@ -68,7 +68,7 @@ pub(crate) fn open_authority_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-pub(crate) fn read_owner_trust_config(config_path: &Path) -> io::Result<Option<ParsedConfig>> {
+fn read_owner_config_text(config_path: &Path) -> io::Result<Option<String>> {
     let file = match open_authority_file(config_path) {
         Ok(file) => file,
         // An unavailable or unsafe trust source cannot authorize project
@@ -93,13 +93,65 @@ pub(crate) fn read_owner_trust_config(config_path: &Path) -> io::Result<Option<P
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Ok(None);
     }
-    let Ok(text) = String::from_utf8(bytes) else {
+    Ok(String::from_utf8(bytes).ok())
+}
+
+// Ordinary task selection must not silently ignore a private owner controller
+// when --no-config skips model defaults. Detect alternate valid TOML spellings
+// too, and recognize a malformed supported table header without changing the
+// ordinary behavior for unrelated invalid configuration.
+fn declares_network_controller(text: &str) -> bool {
+    match toml::from_str::<toml::Table>(text) {
+        Ok(values) => values
+            .get("features")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|features| features.contains_key("network_proxy")),
+        Err(_) => text.lines().any(|line| {
+            let line = line.trim_start();
+            ["[features.network_proxy", "features.network_proxy"]
+                .iter()
+                .any(|prefix| {
+                    line.strip_prefix(*prefix).is_some_and(|suffix| {
+                        let suffix = suffix.trim_start();
+                        suffix.is_empty() || suffix.starts_with([']', '.', '='])
+                    })
+                })
+        }),
+    }
+}
+
+pub(crate) fn read_unqualified_command_config(
+    config_path: &Path,
+) -> io::Result<Option<ParsedConfig>> {
+    let Some(text) = read_owner_config_text(config_path)? else {
         return Ok(None);
     };
-    let Ok(parsed) = parse_config(&text) else {
+    match parse_config(&text) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(_) if declares_network_controller(&text) => Err(io::Error::other(
+            "managed network controller requires a qualified native runtime",
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn read_owner_trust_config(config_path: &Path) -> io::Result<Option<ParsedConfig>> {
+    let Some(text) = read_owner_config_text(config_path)? else {
         return Ok(None);
     };
-    Ok(Some(parsed))
+    if let Ok(parsed) = parse_config(&text) {
+        return Ok(Some(parsed));
+    }
+    // The qualified route's writable-effect recheck must preserve the same
+    // trusted project metadata as its initial owner admission, without
+    // installing or enabling the controller from a trust read.
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    if declares_network_controller(&text) {
+        return crate::owner_config::parse_qualified_network_controller(&text)
+            .map(|(parsed, _)| Some(parsed))
+            .map_err(|_| io::Error::other("invalid managed network controller config"));
+    }
+    Ok(None)
 }
 
 pub(crate) fn verify_trusted_roots_for_writable_workspace(
