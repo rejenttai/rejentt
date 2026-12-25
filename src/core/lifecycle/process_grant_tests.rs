@@ -1285,7 +1285,7 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
         turn_id,
         generation,
         expected_policy: session.task_execution_policy(task_id).unwrap(),
-        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
         managed_network: None,
         request: request.clone(),
         sandbox_bypass,
@@ -1317,7 +1317,7 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
             turn_id,
             generation,
             expected_policy: session.task_execution_policy(task_id).unwrap(),
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
             managed_network: None,
             request,
             sandbox_bypass: true,

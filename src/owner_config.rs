@@ -363,7 +363,7 @@ pub(crate) const MAX_FALLBACK_BUDGET_MICRO_USD: u64 = 1_000_000_000;
 /// Qualification-only owner controller: the pinned Codex legacy feature table,
 /// restricted to arguments the explicit native proxy can actually enforce.
 /// This does not change the ordinary config parser or activate a route.
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) fn parse_qualified_network_controller(
     text: &str,
 ) -> Result<

@@ -14,9 +14,9 @@ pub(in crate::core::lifecycle) struct BackgroundInteractionGrant {
     generation: u64,
     process_id: i32,
     owner: ProcessSessionOwner,
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     expires_at: std::time::Instant,
     chars: String,
     yield_time_ms: u64,
@@ -58,16 +58,12 @@ impl TaskSession {
         self.prepare_retained_background_access_inner(
             policy,
             allow,
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             None,
         )
     }
 
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     pub(crate) fn prepare_qualified_retained_background_access(
         &mut self,
         policy: TaskExecutionPolicy,
@@ -90,18 +86,19 @@ impl TaskSession {
         &mut self,
         policy: TaskExecutionPolicy,
         allow: bool,
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-        controller: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] controller: Option<
+            Arc<crate::tools::process::ManagedPolicySnapshot>,
+        >,
     ) -> Result<Vec<ProcessResult>, &'static str> {
         policy.validate()?;
         let next =
             (self.close_processes_on_turn_end && allow && retained_profile(policy).is_some())
                 .then_some(policy);
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         let next_managed = next.and(controller);
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         let changed_controller = self.background_managed_network != next_managed;
-        #[cfg(not(all(target_os = "linux", feature = "explicit-proxy-host-fixture")))]
+        #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
         let changed_controller = false;
         let entries = self.process_sessions.background_state()?;
         let origins_valid = entries
@@ -118,7 +115,7 @@ impl TaskSession {
             .map_err(|_| "background interaction unavailable")? = None;
         if !self.retained_process_cleanup_pending() {
             self.background_policy = next;
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if self.background_managed_network != next_managed {
                 self.background_managed_network = next_managed;
             }
@@ -128,7 +125,7 @@ impl TaskSession {
 
     /// Controlled lifecycle fixture only: a real harmless child and existing
     /// registry/lease; does not represent native proxy or sandbox evidence.
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
     pub(crate) fn insert_controlled_managed_background_process(
         &self,
         task_id: Uuid,
@@ -217,7 +214,7 @@ impl TaskSession {
             .map_err(|_| "background interaction unavailable")? = None;
         if process_id.is_none() {
             self.background_policy = None;
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             {
                 self.background_managed_network = None;
             }
@@ -279,7 +276,7 @@ impl TaskSession {
         let Some(snapshot) = snapshots.get_mut(&task_id) else {
             return Ok(false);
         };
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if !same_managed_controller(&snapshot.managed_network, &self.background_managed_network) {
             return Ok(false);
         }
@@ -324,7 +321,7 @@ impl TaskSession {
         }
         self.permission_modes.lock().is_ok_and(|snapshots| {
             snapshots.get(&entry.owner.task_id).is_some_and(|snapshot| {
-                #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 if !same_managed_controller(
                     &snapshot.managed_network,
                     &self.background_managed_network,
@@ -368,7 +365,7 @@ impl TaskSession {
         }
         let snapshots = self.permission_modes.lock().ok()?;
         let snapshot = snapshots.get(&task_id)?;
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if !same_managed_controller(&snapshot.managed_network, &self.background_managed_network) {
             return None;
         }
@@ -413,16 +410,12 @@ impl TaskSession {
             chars,
             yield_time_ms,
             max_output_tokens,
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             None,
         )
     }
 
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn authorize_qualified_background_interaction_once(
         &self,
@@ -454,11 +447,11 @@ impl TaskSession {
         chars: &str,
         yield_time_ms: u64,
         max_output_tokens: Option<usize>,
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))] authority: Option<
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] authority: Option<
             &QualifiedExecAuthority,
         >,
     ) -> Result<(), &'static str> {
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if self
             .task_qualified_network_rules(task_id, turn_id)
             .map(|(current, _)| current)
@@ -480,9 +473,9 @@ impl TaskSession {
             generation,
             process_id,
             owner,
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             managed_network: self.background_managed_network.clone(),
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             expires_at: std::time::Instant::now()
                 .checked_add(Duration::from_secs(60))
                 .ok_or("background authorization expiry unavailable")?,
@@ -503,7 +496,7 @@ impl TaskSession {
         max_output_tokens: Option<usize>,
     ) -> Option<(ProcessSessionOwner, Arc<AtomicBool>)> {
         let grant = self.background_interaction.lock().ok()?.take()?;
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if !same_managed_controller(&grant.managed_network, &self.background_managed_network)
             || (grant.managed_network.is_some() && std::time::Instant::now() >= grant.expires_at)
         {
@@ -524,7 +517,7 @@ impl TaskSession {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 fn same_managed_controller(
     left: &Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
     right: &Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,

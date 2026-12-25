@@ -246,7 +246,7 @@ pub(crate) fn read_owner_trust_config(config_path: &Path) -> io::Result<Option<P
     // The qualified route's writable-effect recheck must preserve the same
     // trusted project metadata as its initial owner admission, without
     // installing or enabling the controller from a trust read.
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     if declares_network_controller(&text) {
         return crate::owner_config::parse_qualified_network_controller(&text)
             .map(|(parsed, _)| Some(parsed))

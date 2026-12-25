@@ -78,8 +78,9 @@ pub(super) fn run_task_turns(
     permission_gate: &mut ActionPermissionGate<'_>,
     options: TaskTurnOptions<'_>,
     sources: TaskTurnSources<'_>,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-    network_owner: Option<&super::permissions::NetworkApprovalOwnerPump<'_>>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &super::permissions::NetworkApprovalOwnerPump<'_>,
+    >,
 ) -> io::Result<TaskTurnRun> {
     let TaskTurnOptions {
         task_id,
@@ -187,7 +188,7 @@ pub(super) fn run_task_turns(
         None
     };
     loop {
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         let _network_owner_turn = if session.task_qualified_managed_network_active(task_id) {
             if verified {
                 return Err(io::Error::other(
@@ -1338,7 +1339,7 @@ mod text_stream_tests {
                     task_cancellation: None,
                     initial_selection: None,
                 },
-                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 None,
             )
             .unwrap();
@@ -1632,7 +1633,7 @@ mod text_stream_tests {
                     task_cancellation: outputs.cancellation,
                     initial_selection: None,
                 },
-                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 None,
             )
         };
@@ -2353,7 +2354,7 @@ mod text_stream_tests {
                     task_cancellation: Some(flag.as_ref()),
                     initial_selection: None,
                 },
-                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 None,
             )
             .expect("an admitted native Build turn must end in a report");

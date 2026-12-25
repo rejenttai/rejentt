@@ -36,11 +36,7 @@ pub(crate) struct ActionPermissionGate<'a> {
     /// Host-user command rules evaluated after the command reaches this shared gate. These rules
     /// can change approval only; TaskSession still applies the selected sandbox and resource policy.
     exec_policy: Option<Policy>,
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     qualified_authority: Option<crate::task_lifecycle::QualifiedExecAuthority>,
     /// Compatibility coverage for the superseded Rejentt approval presets.
     #[cfg(test)]
@@ -82,11 +78,7 @@ impl<'a> ActionPermissionGate<'a> {
         Self {
             policy,
             exec_policy: None,
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                target_os = "linux",
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             qualified_authority: None,
             #[cfg(test)]
             legacy_mode: None,
@@ -104,7 +96,7 @@ impl<'a> ActionPermissionGate<'a> {
 
     /// Qualification-only host callback; not a model-supplied action field.
     /// Remains borrowed by this turn and is never retained with a yielded process.
-    #[cfg(any(test, feature = "linked-managed-runtime-qualification"))]
+    #[cfg(any(test, feature = "managed-network-runtime"))]
     pub(crate) fn with_owner_wait(
         mut self,
         hook: &'a mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'a),
@@ -121,22 +113,14 @@ impl<'a> ActionPermissionGate<'a> {
 
     pub(crate) fn with_exec_policy(mut self, policy: Policy) -> Self {
         self.exec_policy = Some(policy);
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         {
             self.qualified_authority = None;
         }
         self
     }
 
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     fn with_qualified_exec_policy(
         mut self,
         session: &TaskSession,
@@ -147,11 +131,7 @@ impl<'a> ActionPermissionGate<'a> {
         Ok(self)
     }
 
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     pub(crate) fn bind_qualified_exec_policy(
         &mut self,
         session: &TaskSession,
@@ -317,21 +297,7 @@ impl<'a> ActionPermissionGate<'a> {
                 action: workspace_action_name(action),
             });
         }
-        #[cfg(all(
-            not(any(test, feature = "linked-managed-runtime-qualification")),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
-        if session.task_qualified_managed_network_active(task_id) {
-            return Err(GoalTurnError::PermissionUnavailable {
-                action: workspace_action_name(action),
-            });
-        }
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if session.task_qualified_managed_network_active(task_id)
             && (matches!(action, WorkspaceAction::Extension { .. })
                 || matches!(action, WorkspaceAction::OfflineReadOnlyExec { request } if request.network() == rejentt_sandbox::NetworkRequirement::RestrictedEgress))
@@ -340,11 +306,7 @@ impl<'a> ActionPermissionGate<'a> {
                 action: workspace_action_name(action),
             });
         }
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if session
             .task_qualified_network_rules(task_id, turn_id)
             .map(|(authority, _)| authority)
@@ -370,11 +332,7 @@ impl<'a> ActionPermissionGate<'a> {
             let operation = workspace_action_name(action);
             let (_, sandbox_bypass) =
                 self.authorize_decision_with_exec_policy(task_id, turn_id, action)?;
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                target_os = "linux",
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if let Some(authority) = self.qualified_authority.as_ref() {
                 session
                     .authorize_qualified_exec_command_once(
@@ -450,11 +408,7 @@ impl<'a> ActionPermissionGate<'a> {
                     }
                 }
             }
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                target_os = "linux",
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if let Some(authority) = self.qualified_authority.as_ref() {
                 session
                     .authorize_qualified_background_interaction_once(

@@ -12,7 +12,7 @@ use super::{PendingApproval, Server};
 use contract::{NetworkApprovalIdentity, NetworkApprovalProtocol, PendingNetworkApproval};
 #[cfg(not(test))]
 use linked::{NetworkApprovalIdentity, NetworkApprovalProtocol};
-use rejentt::frontend::network_approval_qualification as linked;
+use rejentt::frontend::network_approval as linked;
 use serde::Deserialize;
 use serde_json::json;
 use std::io;
@@ -211,14 +211,14 @@ impl Server<'_> {
         if active.thread_id != context.session_id || active.cancellation.requested() {
             return None;
         }
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if active.start_request_id != context.start_request_id {
             return None;
         }
         Some(context)
     }
 
-    #[cfg(feature = "linked-managed-runtime-qualification")]
+    #[cfg(feature = "managed-network-runtime")]
     pub(super) fn bind_network_turn_started(
         &mut self,
         request_id: u32,
@@ -247,7 +247,7 @@ impl Server<'_> {
         }
     }
 
-    #[cfg(feature = "linked-managed-runtime-qualification")]
+    #[cfg(feature = "managed-network-runtime")]
     pub(super) fn accept_network_owner_event(
         &mut self,
         context: TurnContext,
@@ -399,7 +399,7 @@ impl Server<'_> {
     }
 }
 
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 pub(super) fn relay_owner_request(
     events: &std::sync::mpsc::Sender<super::ServerEvent>,
     request_id: u32,
@@ -518,7 +518,7 @@ mod tests {
             threads: HashMap::new(),
             active: Some(ActiveTurn {
                 thread_id: context.session_id,
-                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 start_request_id: context.start_request_id,
                 route: SessionModelRoute {
                     provider: "fixture".into(),
@@ -629,10 +629,13 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "explicit-proxy-host-fixture")]
     #[test]
     fn actual_linked_core_request_uses_the_same_app_server_pending_map() {
         for approved in [false, true] {
-            let mut host = linked::ControlledApprovalProbe::start().unwrap();
+            let mut host =
+                rejentt::frontend::network_approval_qualification::ControlledApprovalProbe::start()
+                    .unwrap();
             let (session_id, current_task, current_turn) = host.context();
             let context = TurnContext {
                 start_request_id: 17,
@@ -665,10 +668,13 @@ mod tests {
     }
 
     #[cfg(feature = "linked-managed-runtime-qualification")]
+    #[cfg(feature = "explicit-proxy-host-fixture")]
     #[test]
     fn actual_core_request_relay_waits_for_existing_server_event_ack_and_denies_stale_cancelled() {
         for mode in ["allow", "wrong", "stale", "disconnect", "cancel_no_ack"] {
-            let mut host = linked::ControlledApprovalProbe::start().unwrap();
+            let mut host =
+                rejentt::frontend::network_approval_qualification::ControlledApprovalProbe::start()
+                    .unwrap();
             let (session_id, current_task, current_turn) = host.context();
             let context = TurnContext {
                 start_request_id: 17,
@@ -769,10 +775,13 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "explicit-proxy-host-fixture")]
     #[test]
     fn actual_linked_core_request_wrong_identity_and_disconnect_are_denied() {
         for disconnect in [false, true] {
-            let mut host = linked::ControlledApprovalProbe::start().unwrap();
+            let mut host =
+                rejentt::frontend::network_approval_qualification::ControlledApprovalProbe::start()
+                    .unwrap();
             let (session_id, current_task, current_turn) = host.context();
             let context = TurnContext {
                 start_request_id: 17,

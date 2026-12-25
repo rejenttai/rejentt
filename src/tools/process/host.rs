@@ -7,17 +7,9 @@
 mod command_safety;
 #[cfg(target_os = "linux")]
 mod linux_spawn_parent;
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 mod managed_proxy;
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 use super::{ManagedApprovalFactory, ManagedPolicySnapshot};
 mod shell;
 #[cfg(windows)]
@@ -942,15 +934,9 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         observer,
         LinuxSandboxLaunch {
             session,
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(feature = "managed-network-runtime"))]
             managed: None,
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(feature = "managed-network-runtime"))]
             approval: None,
         },
     )
@@ -960,23 +946,13 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
 #[cfg(target_os = "linux")]
 struct LinuxSandboxLaunch<'a, 'hook> {
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(feature = "managed-network-runtime"))]
     managed: Option<ManagedPolicySnapshot>,
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(feature = "managed-network-runtime"))]
     approval: Option<ManagedApprovalFactory>,
 }
 
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_qualified_managed_exec_command_with_session(
     request: &HostProcessRequest,
@@ -1018,15 +994,9 @@ fn run_linux_sandboxed_exec_command(
     use std::os::fd::AsRawFd;
     let LinuxSandboxLaunch {
         session,
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(feature = "managed-network-runtime"))]
         managed,
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(feature = "managed-network-runtime"))]
         approval,
     } = launch;
 
@@ -1187,10 +1157,7 @@ fn run_linux_sandboxed_exec_command(
         network,
     };
     let run_id = uuid::Uuid::new_v4();
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(feature = "managed-network-runtime"))]
     let mut route = match managed {
         Some(snapshot) if network == LinuxExecNetworkAccess::Restricted => {
             match managed_proxy::ManagedRoute::start(
@@ -1216,26 +1183,17 @@ fn run_linux_sandboxed_exec_command(
         Some(_) => return finish_metadata(empty_sandbox_result(ProcessOutcome::Denied), true),
         None => None,
     };
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(feature = "managed-network-runtime"))]
     let built = match route.as_mut() {
         Some(route) => route.build(spec),
         None => rejentt_sandbox::build_linux_exec_command(spec),
     };
-    #[cfg(not(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    )))]
+    #[cfg(not(all(feature = "managed-network-runtime")))]
     let built = rejentt_sandbox::build_linux_exec_command(spec);
     let command = match built {
         Ok(command) => command,
         Err(error) => {
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(feature = "managed-network-runtime"))]
             if let Some(route) = route.as_ref() {
                 let mut result = setup_failed(error.to_string());
                 result.cleanup_confirmed = route.control.wait_cleanup();
@@ -1258,10 +1216,7 @@ fn run_linux_sandboxed_exec_command(
         Err(error) => {
             drop(command);
             let result = setup_failed(error.to_string());
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(feature = "managed-network-runtime"))]
             let result = if let Some(route) = route.as_ref() {
                 let mut result = result;
                 result.cleanup_confirmed = route.control.wait_cleanup();
@@ -1291,10 +1246,7 @@ fn run_linux_sandboxed_exec_command(
         Err(error) => {
             drop(command);
             let result = setup_failed(error.to_string());
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(feature = "managed-network-runtime"))]
             let result = if let Some(route) = route.as_ref() {
                 let mut result = result;
                 result.cleanup_confirmed = route.control.wait_cleanup();
@@ -1306,10 +1258,7 @@ fn run_linux_sandboxed_exec_command(
             return finish_metadata(result, true);
         }
     };
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(feature = "managed-network-runtime"))]
     let route_control = route.as_ref().map(|route| Arc::clone(&route.control));
     let mut regular_status_monitor = Some(status_monitor);
     let session = match session {
@@ -1342,10 +1291,7 @@ fn run_linux_sandboxed_exec_command(
                     apply_bubblewrap_startup_diagnostic(result, status);
                 }
             }));
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(feature = "managed-network-runtime"))]
             if let Some(route) = route.take() {
                 let control = Arc::clone(&route.control);
                 let existing = launch.cleanup_barrier.take();
@@ -1381,11 +1327,7 @@ fn run_linux_sandboxed_exec_command(
         started,
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         managed_stop: route_control.clone(),
         nested_process_group: Some(nested_process_group),
         metadata_guard: metadata_guard.clone(),
@@ -1403,10 +1345,7 @@ fn run_linux_sandboxed_exec_command(
         apply_bubblewrap_startup_diagnostic(&mut result, status);
     }
     let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(feature = "managed-network-runtime"))]
     if let Some(control) = route_control {
         if result.outcome != ProcessOutcome::Running {
             if !control.wait_cleanup() {
@@ -1957,11 +1896,7 @@ fn run_sandboxed_exec_command_with_session_hook(
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: None,
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         managed_stop: None,
         session,
     });
@@ -2384,11 +2319,7 @@ fn run_with_profile_and_observer(
         nested_process_group: None,
         #[cfg(target_os = "linux")]
         metadata_guard: None,
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         managed_stop: None,
         session,
     })
@@ -2409,11 +2340,7 @@ struct PreparedHostProcess<'a, 'hook> {
     nested_process_group: Option<NestedProcessGroup>,
     #[cfg(target_os = "linux")]
     metadata_guard: Option<Arc<rejentt_sandbox::LinuxMetadataGuard>>,
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     managed_stop: Option<Arc<managed_proxy::RouteControl>>,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
@@ -2497,11 +2424,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         run_id,
         profile,
         nested_process_group,
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         managed_stop,
         #[cfg(target_os = "linux")]
         metadata_guard,
@@ -2621,18 +2544,10 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     }
     if let Some(session) = session {
         let nested_for_termination = nested_process_group.clone();
-        #[cfg(all(
-            any(test, feature = "linked-managed-runtime-qualification"),
-            target_os = "linux",
-            feature = "explicit-proxy-host-fixture"
-        ))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         let managed_for_termination = managed_stop.clone();
         let terminator = Box::new(move || {
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                target_os = "linux",
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if let Some(control) = &managed_for_termination {
                 control.stop();
             }
@@ -2649,11 +2564,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         let spawned = match spawn_result {
             Ok(spawned) => spawned,
             Err(error) => {
-                #[cfg(all(
-                    any(test, feature = "linked-managed-runtime-qualification"),
-                    target_os = "linux",
-                    feature = "explicit-proxy-host-fixture"
-                ))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 if let Some(control) = &managed_stop {
                     control.stop();
                 }
@@ -2794,11 +2705,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     let (mut stdout, mut stderr) = match take_native_output(&mut child, terminal) {
         Ok(output) => output,
         Err(error) => {
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                target_os = "linux",
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if let Some(control) = &managed_stop {
                 control.stop();
             }
@@ -2830,11 +2737,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     ) {
         Ok(watchdog) => watchdog,
         Err(_) => {
-            #[cfg(all(
-                any(test, feature = "linked-managed-runtime-qualification"),
-                target_os = "linux",
-                feature = "explicit-proxy-host-fixture"
-            ))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if let Some(control) = &managed_stop {
                 control.stop();
             }
@@ -2933,11 +2836,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     if terminal_outcome.is_none() {
         terminal_outcome = watchdog_outcome;
     }
-    #[cfg(all(
-        any(test, feature = "linked-managed-runtime-qualification"),
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture"
-    ))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     if let Some(control) = &managed_stop {
         control.stop();
     }
@@ -3558,7 +3457,7 @@ mod tests {
                 profile,
                 nested_process_group: None,
                 metadata_guard: None,
-                #[cfg(feature = "explicit-proxy-host-fixture")]
+                #[cfg(feature = "managed-network-runtime")]
                 managed_stop: None,
                 session: Some(super::ProcessSessionLaunch {
                     owner_wait: None,

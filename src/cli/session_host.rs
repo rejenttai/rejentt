@@ -1100,7 +1100,7 @@ pub fn run_chat_session_message_events(
         },
         true,
         None,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         None,
         false,
         false,
@@ -1133,7 +1133,7 @@ pub fn run_chat_session_access_message_events<'approval>(
         approval,
         deliver,
         false,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         None,
     )
 }
@@ -1158,7 +1158,7 @@ pub fn run_chat_session_background_message_events<'approval>(
         approval,
         deliver,
         true,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         None,
     )
 }
@@ -1167,7 +1167,7 @@ pub fn run_chat_session_background_message_events<'approval>(
 /// capability activated. The ordinary retained runtime and approval paths
 /// remain in control. The typed handler receives only the existing held request.
 #[doc(hidden)]
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_chat_session_with_network_owner(
     chat: &mut super::ChatSession,
@@ -1179,7 +1179,7 @@ pub fn run_chat_session_with_network_owner(
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     allow_background: bool,
     network: &mut dyn FnMut(
-        crate::frontend::network_approval_qualification::PendingNetworkApproval,
+        crate::frontend::network_approval::PendingNetworkApproval,
         &std::sync::atomic::AtomicBool,
     ) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
@@ -1213,8 +1213,9 @@ fn run_chat_session_access_internal<'approval>(
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     allow_background: bool,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-    network_owner: Option<&'approval mut super::task::NetworkOwnerHandler<'approval>>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut super::task::NetworkOwnerHandler<'approval>,
+    >,
 ) -> io::Result<ChatMessageTurn> {
     if access.effective_sandbox() == TuiSandboxScope::DangerFullAccess {
         return Err(io::Error::new(
@@ -1238,7 +1239,7 @@ fn run_chat_session_access_internal<'approval>(
         access,
         workspace_reads_only,
         approval,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         network_owner,
         false,
         false,
@@ -1278,7 +1279,7 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
         approval,
         authorization,
         deliver,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         None,
     )
 }
@@ -1287,7 +1288,7 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
 #[cfg(all(
     target_os = "linux",
     feature = "tui",
-    feature = "linked-managed-runtime-qualification"
+    feature = "managed-network-runtime"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_retained_tui_with_network_owner(
@@ -1302,7 +1303,7 @@ pub fn run_retained_tui_with_network_owner(
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     network: &mut dyn FnMut(
-        crate::frontend::network_approval_qualification::PendingNetworkApproval,
+        crate::frontend::network_approval::PendingNetworkApproval,
         &std::sync::atomic::AtomicBool,
     ) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
@@ -1341,8 +1342,9 @@ fn run_retained_tui_streaming_internal<'approval>(
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-    network_owner: Option<&'approval mut super::task::NetworkOwnerHandler<'approval>>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut super::task::NetworkOwnerHandler<'approval>,
+    >,
 ) -> io::Result<ChatMessageTurn> {
     // Compare live capabilities, not paths. A newly captured/replaced directory
     // or resumed chat cannot reuse an earlier native Full Access proof.
@@ -1396,7 +1398,7 @@ fn run_retained_tui_streaming_internal<'approval>(
         access,
         access.effective_sandbox() == TuiSandboxScope::ReadOnly,
         approval,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         network_owner,
         true,
         true,
@@ -1416,8 +1418,9 @@ fn run_chat_session_message_events_internal<'approval>(
     access: TuiTurnAccess,
     workspace_reads_only: bool,
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-    network_owner: Option<&'approval mut super::task::NetworkOwnerHandler<'approval>>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut super::task::NetworkOwnerHandler<'approval>,
+    >,
     allow_catalog: bool,
     stream_answers: bool,
     reasoning: Option<bool>,
@@ -1498,7 +1501,7 @@ fn run_chat_session_message_events_internal<'approval>(
         },
         workspace_reads_only,
         approval,
-        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         network_owner,
         profile_source,
         reasoning,
@@ -1760,7 +1763,7 @@ fn run_session_message_turn_with_mode(
             reasoning,
             workspace_reads_only: sandbox_scope == TuiSandboxScope::ReadOnly,
             workspace_build_prompt: has_approval.then_some(&mut relay),
-            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_owner: None,
         },
     );

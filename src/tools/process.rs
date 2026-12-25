@@ -4,9 +4,9 @@
 //! to the fixed offline Cargo sandbox crate while preserving existing imports.
 
 mod host;
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 mod managed_policy;
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use managed_policy::{ManagedApprovalFactory, ManagedPolicySnapshot};
 #[cfg(target_os = "linux")]
 mod mount_info;
@@ -22,11 +22,7 @@ mod host_fixtures;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use self::host::run_qualified_managed_exec_command_with_session;
 pub use self::host::HostProcessRequest;
 #[allow(dead_code, unused_imports)]

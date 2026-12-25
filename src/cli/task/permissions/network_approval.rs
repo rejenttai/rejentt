@@ -23,11 +23,11 @@ pub(crate) struct NetworkApprovalHostTurn {
 /// Exact admitted host context and one held Core request only. A handler may
 /// transfer the pending reply to the existing frontend event queue or respond
 /// synchronously, but must return within its cancellation/approval deadline.
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 pub(crate) type NetworkOwnerHandler<'a> =
     dyn FnMut(NetworkApprovalHostTurn, PendingNetworkApproval, &AtomicBool) -> io::Result<()> + 'a;
 
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 struct OwnerTurn {
     guard_id: Uuid,
     context: NetworkApprovalHostTurn,
@@ -39,16 +39,16 @@ struct OwnerTurn {
 /// callback polls nonblocking and releases all registration borrows before
 /// calling the host handler; it must not reenter a process/session/turn or
 /// mutate the workspace.
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 pub(crate) struct NetworkApprovalOwnerPump<'a> {
     turn: std::cell::RefCell<Option<OwnerTurn>>,
     handler: std::cell::RefCell<&'a mut NetworkOwnerHandler<'a>>,
 }
 
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 pub(crate) struct NetworkOwnerTurnGuard<'a, 'handler>(&'a NetworkApprovalOwnerPump<'handler>, Uuid);
 
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 impl Drop for NetworkOwnerTurnGuard<'_, '_> {
     fn drop(&mut self) {
         let mut turn = self.0.turn.borrow_mut();
@@ -61,7 +61,7 @@ impl Drop for NetworkOwnerTurnGuard<'_, '_> {
     }
 }
 
-#[cfg(feature = "linked-managed-runtime-qualification")]
+#[cfg(feature = "managed-network-runtime")]
 impl<'a> NetworkApprovalOwnerPump<'a> {
     pub(crate) fn new(handler: &'a mut NetworkOwnerHandler<'a>) -> Self {
         Self {

@@ -1,11 +1,11 @@
 //! Loads owner-authorized command and managed network rules for the shared task runtime.
 
 use super::private_files::ensure_private_permissions_with_source;
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 use super::private_files::open_private_file;
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 use crate::owner_config::MAX_CONFIG_BYTES;
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 use crate::tools::owner_settings::authority::verify_trusted_roots_for_writable_workspace;
 use crate::tools::owner_settings::authority::{
     open_authority_file, read_unqualified_command_config, same_native_path,
@@ -70,7 +70,7 @@ fn load_policy(
     Ok(parser.build())
 }
 
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) fn load_qualified_network_policy(
     config_path: &Path,
     workspace_path: Option<&Path>,

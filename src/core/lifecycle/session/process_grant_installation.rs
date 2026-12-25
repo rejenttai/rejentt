@@ -15,7 +15,7 @@ impl TaskSession {
             direct_exec,
             source_grant_id,
         } = spec;
-        #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if self.task_qualified_managed_network_active(task_id)
             && direct_exec.as_ref().is_some_and(|intent| {
                 intent.requirements().network()

@@ -2,15 +2,11 @@
 
 mod options;
 mod permissions;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "linked-managed-runtime-qualification"
-))]
+#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use permissions::NetworkApprovalOwnerPump;
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use permissions::NetworkOwnerHandler;
-#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use permissions::{NetworkApprovalHostTurn, OfflinePermissionPrompter};
 mod report;
 mod repository_context;
@@ -116,7 +112,7 @@ where
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
-            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_owner: None,
             pinned_session: None,
             retained_chat: None,
@@ -197,7 +193,7 @@ struct TaskHost<'a, 'approval> {
     reasoning: Option<bool>,
     workspace_build_prompt:
         Option<&'approval mut crate::harness::execution::PermissionPrompt<'approval>>,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     network_owner: Option<&'approval mut NetworkOwnerHandler<'approval>>,
     pinned_session: Option<TaskSession>,
     retained_chat: Option<RetainedChat<'a>>,
@@ -230,7 +226,7 @@ pub(super) fn run_pinned_setup_probe(
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
-            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_owner: None,
             pinned_session: None,
             retained_chat: None,
@@ -267,7 +263,7 @@ pub(super) fn run_pinned_local_task(
             reasoning: None,
             auto_workspace_build: false,
             workspace_build_prompt: None,
-            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_owner: None,
             pinned_session: Some(session),
             retained_chat: None,
@@ -290,7 +286,7 @@ pub(super) struct PinnedFrontendOptions<'a> {
     pub(super) workspace_reads_only: bool,
     pub(super) workspace_build_prompt:
         Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     pub(super) network_owner: Option<&'a mut NetworkOwnerHandler<'a>>,
 }
 
@@ -317,7 +313,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
             #[cfg(feature = "tui")]
             reasoning: options.reasoning,
             workspace_build_prompt: options.workspace_build_prompt,
-            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_owner: options.network_owner,
             pinned_session: Some(session),
             retained_chat: None,
@@ -342,8 +338,9 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     workspace_build_prompt: Option<
         &'approval mut crate::harness::execution::PermissionPrompt<'approval>,
     >,
-    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-    network_owner: Option<&'approval mut NetworkOwnerHandler<'approval>>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut NetworkOwnerHandler<'approval>,
+    >,
     profile_source: Option<ModelDecisionSource>,
     reasoning: Option<bool>,
     frontend_answers: bool,
@@ -363,7 +360,7 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
             workspace_reads_only,
             pinned_session: None,
             workspace_build_prompt,
-            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_owner,
             #[cfg(feature = "tui")]
             reasoning,
