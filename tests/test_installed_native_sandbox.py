@@ -262,6 +262,27 @@ class ActiveNativeMemoryHarnessTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 SMOKE.require_busy_cpu_progress(invalid)
 
+    def test_live_workload_report_does_not_claim_continuous_cpu_or_lifetime_peak(self):
+        # A final CPU plateau is allowed: the shell may be waiting for stdin.
+        samples = [{"shell_cpu_seconds": {"5": cpu}, "sum_resident_bytes": rss}
+                   for cpu, rss in ((0, 100), (1, 200), (1, 150))]
+        report = SMOKE.live_workload_resource_report(True, 1000, {
+            "rejentt": samples, "codex": samples,
+        })
+        self.assertFalse(report["continuous_compute_proven"])
+        self.assertFalse(report["arithmetic_completion_time_observed"])
+        self.assertIn("may include time waiting for stdin", report["sampling_scope"])
+        self.assertIn("not lifetime high-water", report["memory_scope"])
+        self.assertIn("some CPU progress", report["cpu_scope"])
+        self.assertEqual(report["peak_sampled_rss_bytes"], {"rejentt": 200, "codex": 200})
+        self.assertEqual(report["observed_shell_cpu_delta_seconds"], {"rejentt": 1, "codex": 1})
+        with self.assertRaisesRegex(RuntimeError, "samples incomplete"):
+            SMOKE.live_workload_resource_report(True, 1000, {"rejentt": samples})
+        with self.assertRaisesRegex(RuntimeError, "sample count incomplete"):
+            SMOKE.live_workload_resource_report(True, 1000, {
+                "rejentt": samples, "codex": samples[:-1],
+            })
+
     def test_actual_host_busy_helper_without_native_claim(self):
         # Real harmless local shell only: not native qualification.
         count, calibration = SMOKE.calibrate_busy_iterations()

@@ -539,6 +539,34 @@ def bounded_fixture_process(*args, **kwargs):
             close_fixture_streams(child)
 
 
+def live_workload_resource_report(bundle_only, iterations, active_samples):
+    # This function summarizes only a successfully completed matched fixture.
+    # It never claims the arithmetic remained in progress at a snapshot: the
+    # shell may already be blocked reading stdin, particularly after the CLI
+    # session's initial yield. The count marker proves completion, not its time.
+    if set(active_samples) != {"rejentt", "codex"}:
+        raise RuntimeError("matched live workload samples incomplete")
+    if any(len(samples) != len(BUSY_SAMPLE_SECONDS) for samples in active_samples.values()):
+        raise RuntimeError("live workload resource sample count incomplete")
+    return {
+        "platform": platform.platform(), "machine": platform.machine(),
+        "bundled_bwrap": bundle_only, "iterations": iterations,
+        "scope": "same fixed-count POSIX shell arithmetic loop and resumed stdin workload; installed Rejentt CLI+local driver versus pinned Codex launcher, not pure backend",
+        "sampling_scope": "live workload snapshots may include time waiting for stdin after arithmetic completes; sample offsets are relative to each sampler start, not a shared compute start",
+        "continuous_compute_proven": False,
+        "arithmetic_completion_time_observed": False,
+        "memory_scope": "maximum sampled live-tree RSS, not lifetime high-water; shared pages may be counted more than once",
+        "cpu_scope": "CPU seconds reported by ps for still-live processes; exited descendants excluded, coarse host counter precision; positive same-shell delta proves some CPU progress across the sampled window, not continuous CPU load",
+        "boundary": "payload start marker before sampling; exact arithmetic count marker in accepted Rejentt tool history and Codex stdout required after collection; stdio, Rejentt terminal exit and cleanup required; Codex launcher exit is not independent cleanup telemetry",
+        "sample_target_seconds": BUSY_SAMPLE_SECONDS,
+        "peak_sampled_rss_bytes": {role: max(s["sum_resident_bytes"] for s in samples)
+                                   for role, samples in active_samples.items()},
+        "observed_shell_cpu_delta_seconds": {role: require_busy_cpu_progress(samples)
+                                             for role, samples in active_samples.items()},
+        "samples": active_samples,
+    }
+
+
 def verify_process_session(cli, bundle_only, codex, active_memory=False, busy_iterations=None):
     """Compare a real resumed direct-argv session with the pinned native launcher."""
     expected_stdout = "stdin:process-session-input\nprocess-stdout-marker\n"
@@ -734,20 +762,9 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False, busy_it
     )
 
     if busy:
-        print("NATIVE_BUSY_RESOURCES " + json.dumps({
-            "platform": platform.platform(), "machine": platform.machine(),
-            "bundled_bwrap": bundle_only, "iterations": busy_iterations,
-            "scope": "same fixed-count POSIX shell arithmetic loop and resumed stdin workload; installed Rejentt CLI+local driver versus pinned Codex launcher, not pure backend",
-            "memory_scope": "peak of sampled live-tree RSS, not lifetime high-water; shared pages may be counted more than once",
-            "cpu_scope": "CPU seconds reported by ps for still-live processes; exited descendants excluded, coarse host counter precision",
-            "boundary": "payload marker before sampling; exact busy count, stdio, Rejentt terminal exit and cleanup required; Codex launcher exit is not independent cleanup telemetry",
-            "sample_target_seconds": BUSY_SAMPLE_SECONDS,
-            "peak_sampled_rss_bytes": {role: max(s["sum_resident_bytes"] for s in samples)
-                                       for role, samples in active_samples.items()},
-            "busy_shell_cpu_delta_seconds": {role: require_busy_cpu_progress(samples)
-                                              for role, samples in active_samples.items()},
-            "samples": active_samples,
-        }, sort_keys=True), flush=True)
+        print("NATIVE_LIVE_WORKLOAD_RESOURCES " + json.dumps(
+            live_workload_resource_report(bundle_only, busy_iterations, active_samples),
+            sort_keys=True), flush=True)
         return active_samples
 
     if active_memory:
@@ -1107,7 +1124,7 @@ def main():
         }, sort_keys=True), flush=True)
         verify_process_session(cli, args.bundled_bwrap, codex, active_memory=True)
         iterations, calibration_seconds = calibrate_busy_iterations()
-        print("NATIVE_BUSY_CALIBRATION " + json.dumps({
+        print("NATIVE_FIXED_WORKLOAD_CALIBRATION " + json.dumps({
             "iterations": BUSY_CALIBRATION_ITERATIONS,
             "elapsed_seconds": calibration_seconds,
             "selected_fixed_iterations": iterations,
