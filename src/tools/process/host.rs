@@ -934,9 +934,9 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         observer,
         LinuxSandboxLaunch {
             session,
-            #[cfg(all(feature = "managed-network-runtime"))]
+            #[cfg(feature = "managed-network-runtime")]
             managed: None,
-            #[cfg(all(feature = "managed-network-runtime"))]
+            #[cfg(feature = "managed-network-runtime")]
             approval: None,
         },
     )
@@ -946,9 +946,9 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
 #[cfg(target_os = "linux")]
 struct LinuxSandboxLaunch<'a, 'hook> {
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
-    #[cfg(all(feature = "managed-network-runtime"))]
+    #[cfg(feature = "managed-network-runtime")]
     managed: Option<ManagedPolicySnapshot>,
-    #[cfg(all(feature = "managed-network-runtime"))]
+    #[cfg(feature = "managed-network-runtime")]
     approval: Option<ManagedApprovalFactory>,
 }
 
@@ -994,9 +994,9 @@ fn run_linux_sandboxed_exec_command(
     use std::os::fd::AsRawFd;
     let LinuxSandboxLaunch {
         session,
-        #[cfg(all(feature = "managed-network-runtime"))]
+        #[cfg(feature = "managed-network-runtime")]
         managed,
-        #[cfg(all(feature = "managed-network-runtime"))]
+        #[cfg(feature = "managed-network-runtime")]
         approval,
     } = launch;
 
@@ -1157,7 +1157,7 @@ fn run_linux_sandboxed_exec_command(
         network,
     };
     let run_id = uuid::Uuid::new_v4();
-    #[cfg(all(feature = "managed-network-runtime"))]
+    #[cfg(feature = "managed-network-runtime")]
     let mut route = match managed {
         Some(snapshot) if network == LinuxExecNetworkAccess::Restricted => {
             match managed_proxy::ManagedRoute::start(
@@ -1183,7 +1183,7 @@ fn run_linux_sandboxed_exec_command(
         Some(_) => return finish_metadata(empty_sandbox_result(ProcessOutcome::Denied), true),
         None => None,
     };
-    #[cfg(all(feature = "managed-network-runtime"))]
+    #[cfg(feature = "managed-network-runtime")]
     let built = match route.as_mut() {
         Some(route) => route.build(spec),
         None => rejentt_sandbox::build_linux_exec_command(spec),
@@ -1193,7 +1193,7 @@ fn run_linux_sandboxed_exec_command(
     let command = match built {
         Ok(command) => command,
         Err(error) => {
-            #[cfg(all(feature = "managed-network-runtime"))]
+            #[cfg(feature = "managed-network-runtime")]
             if let Some(route) = route.as_ref() {
                 let mut result = setup_failed(error.to_string());
                 result.cleanup_confirmed = route.control.wait_cleanup();
@@ -1216,7 +1216,7 @@ fn run_linux_sandboxed_exec_command(
         Err(error) => {
             drop(command);
             let result = setup_failed(error.to_string());
-            #[cfg(all(feature = "managed-network-runtime"))]
+            #[cfg(feature = "managed-network-runtime")]
             let result = if let Some(route) = route.as_ref() {
                 let mut result = result;
                 result.cleanup_confirmed = route.control.wait_cleanup();
@@ -1246,7 +1246,7 @@ fn run_linux_sandboxed_exec_command(
         Err(error) => {
             drop(command);
             let result = setup_failed(error.to_string());
-            #[cfg(all(feature = "managed-network-runtime"))]
+            #[cfg(feature = "managed-network-runtime")]
             let result = if let Some(route) = route.as_ref() {
                 let mut result = result;
                 result.cleanup_confirmed = route.control.wait_cleanup();
@@ -1258,7 +1258,7 @@ fn run_linux_sandboxed_exec_command(
             return finish_metadata(result, true);
         }
     };
-    #[cfg(all(feature = "managed-network-runtime"))]
+    #[cfg(feature = "managed-network-runtime")]
     let route_control = route.as_ref().map(|route| Arc::clone(&route.control));
     let mut regular_status_monitor = Some(status_monitor);
     let session = match session {
@@ -1291,7 +1291,7 @@ fn run_linux_sandboxed_exec_command(
                     apply_bubblewrap_startup_diagnostic(result, status);
                 }
             }));
-            #[cfg(all(feature = "managed-network-runtime"))]
+            #[cfg(feature = "managed-network-runtime")]
             if let Some(route) = route.take() {
                 let control = Arc::clone(&route.control);
                 let existing = launch.cleanup_barrier.take();
@@ -1345,7 +1345,7 @@ fn run_linux_sandboxed_exec_command(
         apply_bubblewrap_startup_diagnostic(&mut result, status);
     }
     let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
-    #[cfg(all(feature = "managed-network-runtime"))]
+    #[cfg(feature = "managed-network-runtime")]
     if let Some(control) = route_control {
         if result.outcome != ProcessOutcome::Running {
             if !control.wait_cleanup() {
