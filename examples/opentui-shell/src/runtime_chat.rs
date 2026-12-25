@@ -2910,6 +2910,89 @@ mod tests {
         }
     }
 
+    // Strict headless native renderer qualification. The runner and the ordinary
+    // private owner configuration are staged by the paired CI script; the model
+    // fixture cannot grant managed or workspace authority.
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[test]
+    #[ignore = "requires a verified installed native runner and isolated local model fixture"]
+    fn ordinary_managed_renderer_uses_exact_live_owner_denial() {
+        use rejentt::cli::{TuiApprovalMode, TuiNetworkScope, TuiWorkMode};
+        let workspace = std::env::current_dir().unwrap();
+        let app = TestApp::new(100, 32);
+        let shell = Shell::mount(&app, &workspace, None);
+        let chat = Chat::install(&app, shell, Host::capture(&workspace).unwrap());
+        {
+            let mut state = chat.borrow_mut();
+            state
+                .mode
+                .select_build_sandbox(TuiSandboxScope::Workspace)
+                .unwrap();
+            state
+                .mode
+                .select_build_network(TuiNetworkScope::Restricted)
+                .unwrap();
+            state
+                .mode
+                .select_build_approval(TuiApprovalMode::OnRequest, true)
+                .unwrap();
+            state.mode.select(TuiWorkMode::Build, true).unwrap();
+        }
+        app.render();
+        app.type_text("Verify ordinary managed renderer request");
+        app.press("enter");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            chat.borrow_mut().drain(&app);
+            if matches!(
+                chat.borrow().approval.as_ref(),
+                Some(PendingApproval::QualifiedNetwork(_))
+            ) {
+                break;
+            }
+            assert!(
+                chat.borrow().running.is_some(),
+                "native turn finished before typed owner request: {}",
+                app.render().text()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "native typed owner request failed to arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let id = match chat.borrow().approval.as_ref().unwrap() {
+            PendingApproval::QualifiedNetwork(pending) => pending.view().identity,
+            _ => unreachable!(),
+        };
+        let frame = app.render().text();
+        assert!(
+            frame.contains("HTTPS CONNECT owner-review.invalid:443"),
+            "{frame}"
+        );
+        assert!(frame.contains(&id.request_id.to_string()), "{frame}");
+        assert!(frame.contains(&id.current_turn.to_string()), "{frame}");
+        app.press("esc");
+        assert!(chat.borrow().approval.is_none());
+        while chat.borrow().running.is_some() {
+            chat.borrow_mut().drain(&app);
+            assert!(
+                Instant::now() < deadline,
+                "native renderer turn failed to settle"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("managed-proof.txt")).unwrap(),
+            "denied"
+        );
+        assert!(app
+            .render()
+            .text()
+            .contains("managed native result checked"));
+        chat.borrow_mut().shutdown();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn select_audio_only_fixture(chat: &mut Chat) {
         chat.host.route = Some(SessionModelRoute {

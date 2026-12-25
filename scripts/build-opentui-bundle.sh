@@ -73,7 +73,8 @@ if [[ "$profile" == debug ]]; then
   if [[ "${REJENTT_QUALIFY_LINKED_APPROVAL:-0}" == 1 ]]; then
     # Reuse the same verified native stage, but isolate all linked fixture
     # artifacts from the ordinary target used to package the executable.
-    CARGO_TARGET_DIR="$stage/linked-approval-target" \
+    REJENTT_TEST_PINNED_BWRAP="$CARGO_TARGET_DIR/debug/rejentt-bwrap" \
+      CARGO_TARGET_DIR="$stage/linked-approval-target" \
       bash "$root/scripts/verify-linked-opentui-approval.sh"
   fi
 fi
