@@ -68,7 +68,7 @@ pub(crate) fn open_authority_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn read_owner_config_text(config_path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_owner_config_text(config_path: &Path) -> io::Result<Option<String>> {
     let file = match open_authority_file(config_path) {
         Ok(file) => file,
         // An unavailable or unsafe trust source cannot authorize project
@@ -214,10 +214,29 @@ impl std::fmt::Display for UnqualifiedNetworkController {
 
 impl std::error::Error for UnqualifiedNetworkController {}
 
+#[derive(Debug)]
+pub(crate) struct ManagedNetworkAdmissionRefused(pub(crate) &'static str);
+
+impl std::fmt::Display for ManagedNetworkAdmissionRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ManagedNetworkAdmissionRefused {}
+
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+pub(crate) fn managed_network_admission_refused(message: &'static str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        ManagedNetworkAdmissionRefused(message),
+    )
+}
+
 pub(crate) fn is_unqualified_network_controller(cause: &io::Error) -> bool {
-    cause
-        .get_ref()
-        .is_some_and(|error| error.is::<UnqualifiedNetworkController>())
+    cause.get_ref().is_some_and(|error| {
+        error.is::<UnqualifiedNetworkController>() || error.is::<ManagedNetworkAdmissionRefused>()
+    })
 }
 
 pub(crate) fn read_unqualified_command_config(

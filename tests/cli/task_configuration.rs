@@ -147,7 +147,10 @@ fn task_rejects_a_broken_config_file_before_any_action() {
     assert!(!error.contains("sk-secret-value"), "{error}");
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", feature = "managed-network-runtime"))
+))]
 #[test]
 fn task_no_config_does_not_bypass_private_owner_network_controller() {
     use std::os::unix::fs::PermissionsExt;

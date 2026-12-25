@@ -7,7 +7,9 @@ use super::super::fallback_runtime::{
 };
 use super::super::help::{contains_help_before_terminator, usage_error, write_task_help};
 use super::super::model_selection::ProviderSelection;
-use super::super::settings::{load_exec_policy_rules_for_workspace, user_settings_paths};
+#[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
+use super::super::settings::load_exec_policy_rules_for_workspace;
+use super::super::settings::user_settings_paths;
 use super::super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
 };
@@ -371,6 +373,7 @@ User request:
         owned_session = session;
         (&mut owned_session, task_id, turn_id, goal, history_start)
     };
+    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
     let command_exec_policy = match user_settings_paths() {
         Some(paths) => {
             let workspace_path = session
@@ -415,6 +418,20 @@ User request:
             return usage_error(error, Some("task"), message);
         }
     }
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let command_exec_policy = match user_settings_paths() {
+        Some(paths) => match session.set_task_owner_execution_policy_for_host(task_id, execution_policy, &paths.model) {
+            Ok(policy) => policy,
+            Err(cause) if !standalone && crate::tools::owner_settings::authority::is_unqualified_network_controller(&cause) => return Err(cause),
+            Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => return Err(cause),
+            Err(cause) => return usage_error(error, Some("task"), &format!("cannot load execution policy rules: {cause}")),
+        },
+        None => {
+            session.set_task_execution_policy_for_host(task_id, execution_policy)?;
+            Policy::empty()
+        }
+    };
+    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
     session.set_task_execution_policy_for_host(task_id, execution_policy)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
