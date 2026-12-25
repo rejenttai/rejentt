@@ -459,6 +459,7 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --lib -- runtime::host_policy_tests::unapproved_hosts_do_not_trigger_dns --exact
           bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_approval_wrong_stale_and_no_channel_deny --ignored --exact --nocapture
           cargo test --locked --features app-server,explicit-proxy-host-fixture --bin rejentt-app-server
+          bash scripts/verify-native-test.sh cargo test --locked --features app-server,linked-managed-runtime-qualification --bin rejentt-app-server -- runtime::network_approval_qualification::tests::actual_core_request_relay_waits_for_existing_server_event_ack_and_denies_stale_cancelled --exact
           # Controlled exact per-attempt authorization tests must execute and pass before native proof.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::exact_identity_responds_once_and_wrong_identity_denies --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::expiry_cancellation_disconnect_and_drop_are_fail_closed --exact --nocapture

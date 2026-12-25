@@ -3,11 +3,15 @@
 //! to this existing pending map. Detached exact-source DTO cases remain solely
 //! to exercise adversarial wire inputs that cannot be constructed through the
 //! trusted linked frontend handle. No second policy evaluator or native grant.
+#[cfg(test)]
 #[path = "../../../contracts/network_approval.rs"]
 mod contract;
 
 use super::{PendingApproval, Server};
+#[cfg(test)]
 use contract::{NetworkApprovalIdentity, NetworkApprovalProtocol, PendingNetworkApproval};
+#[cfg(not(test))]
+use linked::{NetworkApprovalIdentity, NetworkApprovalProtocol};
 use rejentt::frontend::network_approval_qualification as linked;
 use serde::Deserialize;
 use serde_json::json;
@@ -37,7 +41,8 @@ impl TurnContext {
 // Detached source fixtures and real linked Core handles share one pending
 // map and one wire discipline. No constructor for the linked handle exists
 // here; the only linked producer is the fixed Core qualification.
-enum OwnedNetworkApproval {
+pub(super) enum OwnedNetworkApproval {
+    #[cfg(test)]
     Detached(PendingNetworkApproval),
     Linked(linked::PendingNetworkApproval),
 }
@@ -74,6 +79,7 @@ fn to_linked_identity(identity: NetworkApprovalIdentity) -> linked::NetworkAppro
     }
 }
 
+#[cfg(test)]
 impl From<PendingNetworkApproval> for OwnedNetworkApproval {
     fn from(request: PendingNetworkApproval) -> Self {
         Self::Detached(request)
@@ -88,6 +94,7 @@ impl From<linked::PendingNetworkApproval> for OwnedNetworkApproval {
 impl OwnedNetworkApproval {
     fn view(&self) -> ApprovalView<'_> {
         match self {
+            #[cfg(test)]
             Self::Detached(request) => {
                 let view = request.view();
                 ApprovalView {
@@ -125,6 +132,7 @@ impl OwnedNetworkApproval {
 
     fn is_live(&self) -> bool {
         match self {
+            #[cfg(test)]
             Self::Detached(request) => request.is_live(),
             Self::Linked(request) => request.is_live(),
         }
@@ -132,6 +140,7 @@ impl OwnedNetworkApproval {
 
     fn respond(self, identity: NetworkApprovalIdentity, approved: bool) -> Result<(), ()> {
         match self {
+            #[cfg(test)]
             Self::Detached(request) => request.respond(identity, approved).map_err(|_| ()),
             Self::Linked(request) => request
                 .respond(to_linked_identity(identity), approved)
@@ -202,13 +211,58 @@ impl Server<'_> {
         if active.thread_id != context.session_id || active.cancellation.requested() {
             return None;
         }
+        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        if active.start_request_id != context.start_request_id {
+            return None;
+        }
         Some(context)
     }
 
+    #[cfg(feature = "linked-managed-runtime-qualification")]
+    pub(super) fn bind_network_turn_started(
+        &mut self,
+        request_id: u32,
+        thread_id: Uuid,
+        task: &str,
+        turn: &str,
+    ) {
+        let context = Uuid::parse_str(task)
+            .ok()
+            .zip(Uuid::parse_str(turn).ok())
+            .map(|(task, turn)| TurnContext {
+                start_request_id: request_id,
+                session_id: thread_id,
+                current_task: task,
+                current_turn: turn,
+            });
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.start_request_id != request_id || active.thread_id != thread_id {
+            return;
+        }
+        if active.network_approval_context != context {
+            active.network_approval_context = context;
+            self.discard_network_approvals();
+        }
+    }
+
+    #[cfg(feature = "linked-managed-runtime-qualification")]
+    pub(super) fn accept_network_owner_event(
+        &mut self,
+        context: TurnContext,
+        pending: linked::PendingNetworkApproval,
+        accepted: std::sync::mpsc::SyncSender<bool>,
+    ) -> io::Result<()> {
+        let result = self.register_network_approval(context, pending);
+        let _ = accepted.try_send(result.is_ok());
+        result
+    }
+
     /// Receive one item only after the existing bounded, host-owned queue.
-    /// The controlled harness pulls it directly, never forwards it through the
-    /// ordinary unbounded ServerEvent channel.
-    fn register_network_approval(
+    /// The actual event relay permits one outstanding event per host callback
+    /// and waits for this registration acknowledgment before sending another.
+    pub(super) fn register_network_approval(
         &mut self,
         context: TurnContext,
         request: impl Into<OwnedNetworkApproval>,
@@ -345,6 +399,78 @@ impl Server<'_> {
     }
 }
 
+#[cfg(feature = "linked-managed-runtime-qualification")]
+pub(super) fn relay_owner_request(
+    events: &std::sync::mpsc::Sender<super::ServerEvent>,
+    request_id: u32,
+    thread_id: Uuid,
+    pending: linked::PendingNetworkApproval,
+    cancelled: &std::sync::atomic::AtomicBool,
+    host_cancelled: &rejentt::cli::LocalReadCancellation,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+    let view = pending.view();
+    if view.identity.session_id != thread_id
+        || !pending.is_live()
+        || cancelled.load(Ordering::SeqCst)
+        || host_cancelled.requested()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "network approval host turn inactive",
+        ));
+    }
+    let context = TurnContext {
+        start_request_id: request_id,
+        session_id: thread_id,
+        current_task: view.identity.current_task,
+        current_turn: view.identity.current_turn,
+    };
+    let deadline = view.deadline;
+    let (accepted, acknowledgement) = sync_channel(1);
+    // At most one event per host callback can wait in the ordinary event
+    // queue. No next request is forwarded until the existing server thread
+    // acknowledges registration; the existing pending map caps live requests.
+    events
+        .send(super::ServerEvent::NetworkApproval {
+            context,
+            pending,
+            accepted,
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "network approval event channel closed",
+            )
+        })?;
+    loop {
+        if cancelled.load(Ordering::SeqCst)
+            || host_cancelled.requested()
+            || Instant::now() >= deadline
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "network approval relay expired or cancelled",
+            ));
+        }
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(10));
+        match acknowledgement.recv_timeout(wait) {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "network approval registration failed",
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +518,8 @@ mod tests {
             threads: HashMap::new(),
             active: Some(ActiveTurn {
                 thread_id: context.session_id,
+                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                start_request_id: context.start_request_id,
                 route: SessionModelRoute {
                     provider: "fixture".into(),
                     model: "fixture".into(),
@@ -533,6 +661,111 @@ mod tests {
             assert_eq!(rows[0]["params"]["sessionId"], session_id.to_string());
             assert_eq!(rows[1], json!({"request_id":41,"accepted":true}));
             assert_eq!(rows[2]["code"], "approval_not_found");
+        }
+    }
+
+    #[cfg(feature = "linked-managed-runtime-qualification")]
+    #[test]
+    fn actual_core_request_relay_waits_for_existing_server_event_ack_and_denies_stale_cancelled() {
+        for mode in ["allow", "wrong", "stale", "disconnect", "cancel_no_ack"] {
+            let mut host = linked::ControlledApprovalProbe::start().unwrap();
+            let (session_id, current_task, current_turn) = host.context();
+            let context = TurnContext {
+                start_request_id: 17,
+                session_id,
+                current_task,
+                current_turn,
+            };
+            let mut output = Vec::new();
+            let mut server = server(&mut output, context);
+            server.active.as_mut().unwrap().network_approval_context = None;
+            // Wrong request or thread cannot set trusted live context.
+            server.bind_network_turn_started(
+                18,
+                session_id,
+                &current_task.to_string(),
+                &current_turn.to_string(),
+            );
+            assert!(server.active_network_context().is_none());
+            server.bind_network_turn_started(
+                17,
+                session_id,
+                &current_task.to_string(),
+                &current_turn.to_string(),
+            );
+            assert_eq!(server.active_network_context(), Some(context));
+            let request = host.take_pending().unwrap();
+            let identity = from_linked_identity(request.view().identity);
+            let (events, receiver) = mpsc::channel();
+            let (finished, completion) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_flag = Arc::clone(&cancelled);
+            let host_cancelled = LocalReadCancellation::default();
+            let worker = std::thread::spawn(move || {
+                finished
+                    .send(relay_owner_request(
+                        &events,
+                        17,
+                        session_id,
+                        request,
+                        &worker_flag,
+                        &host_cancelled,
+                    ))
+                    .unwrap();
+            });
+            let event = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            // No second relay can start until the existing registering server
+            // thread acknowledges the one held Core request.
+            assert!(matches!(
+                completion.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            let super::super::ServerEvent::NetworkApproval {
+                context: forwarded,
+                pending,
+                accepted,
+            } = event
+            else {
+                panic!("expected typed owner request on existing event pump")
+            };
+            assert_eq!(forwarded, context);
+            if mode == "cancel_no_ack" {
+                cancelled.store(true, Ordering::SeqCst);
+                assert!(completion
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .is_err());
+                drop(pending);
+                drop(accepted);
+            } else {
+                if mode == "stale" {
+                    server.bind_network_turn_started(
+                        17,
+                        session_id,
+                        &current_task.to_string(),
+                        &Uuid::new_v4().to_string(),
+                    );
+                } else if mode == "disconnect" {
+                    server.disconnect();
+                }
+                server
+                    .accept_network_owner_event(forwarded, pending, accepted)
+                    .unwrap();
+                completion
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                if mode == "allow" || mode == "wrong" {
+                    let mut response_identity = identity;
+                    if mode == "wrong" {
+                        response_identity.run_id = Uuid::new_v4();
+                    }
+                    send(&mut server, response(context, response_identity, true)).unwrap();
+                }
+            }
+            worker.join().unwrap();
+            assert_eq!(host.finish().unwrap(), mode == "allow", "{mode}");
+            assert!(server.pending_approvals.is_empty(), "{mode}");
         }
     }
 

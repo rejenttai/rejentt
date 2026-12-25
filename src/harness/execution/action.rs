@@ -65,15 +65,17 @@ pub(super) fn execute_action_with_revision(
             })
         }
         WorkspaceAction::ExecCommand { request } => {
-            let result = session
-                .run_exec_command_with_owner_wait(
+            let result = match owner_wait {
+                Some(hook) => session.run_exec_command_with_owner_wait(
                     task_id,
                     turn_id,
                     request,
                     &mut crate::tools::process::discard_process_output,
-                    owner_wait,
-                )
-                .map_err(GoalTurnError::WorkspaceRead)?;
+                    Some(hook),
+                ),
+                None => session.run_exec_command(task_id, turn_id, request),
+            }
+            .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);
             let succeeded = result.succeeded();
             let accepted = succeeded || result.outcome == crate::ProcessOutcome::Running;
@@ -95,17 +97,26 @@ pub(super) fn execute_action_with_revision(
             yield_time_ms,
             max_output_tokens,
         } => {
-            let result = session
-                .write_stdin_with_owner_wait(
+            let result = match owner_wait {
+                Some(hook) => session.write_stdin_with_owner_wait(
                     task_id,
                     turn_id,
                     *session_id,
                     chars,
                     *yield_time_ms,
                     *max_output_tokens,
-                    owner_wait,
-                )
-                .map_err(GoalTurnError::WorkspaceRead)?;
+                    Some(hook),
+                ),
+                None => session.write_stdin(
+                    task_id,
+                    turn_id,
+                    *session_id,
+                    chars,
+                    *yield_time_ms,
+                    *max_output_tokens,
+                ),
+            }
+            .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);
             let accepted = result.succeeded() || result.outcome == crate::ProcessOutcome::Running;
             let observation = WorkspaceObservation::ProcessFinished { result };
