@@ -1766,6 +1766,7 @@ mod tests {
     };
     use crate::ProcessOutcome;
     use rejentt_sandbox::{SpawnAction, SpawnGateError};
+    use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -2243,12 +2244,209 @@ mod tests {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
     }
 
+    fn mxc_private_temp_control_script(
+        host_root: &Path,
+        unsafe_root: &Path,
+        packages_root: &Path,
+        host_marker_prefix: &str,
+    ) -> Result<String, String> {
+        let quote = |path: &Path| {
+            path.to_str()
+                .map(|value| value.replace('\'', "''"))
+                .ok_or_else(|| "native MXC temp fixture path is not Unicode".to_owned())
+        };
+        let host_root = quote(host_root)?;
+        let unsafe_root = quote(unsafe_root)?;
+        let packages_root = quote(packages_root)?;
+        let private_prefix = uuid::Uuid::new_v4();
+        let header = format!(
+            "$ErrorActionPreference='Stop'; $hostRoot='{host_root}'; $unsafeRoot='{unsafe_root}'; $packages='{packages_root}'; $hostPrefix='{host_marker_prefix}'; $privatePrefix='{private_prefix}';"
+        );
+        // MXC passes the explicit host environment to CreateProcessW, but the
+        // OS may supply its own per-container AC Temp paths. Validate the
+        // actual child paths before any private write, verify and remove
+        // fresh private markers, then independently write the exact admitted
+        // host path. Never write to a guessed path or the unsafe root.
+        let script = r#"
+$comparison=[StringComparison]::OrdinalIgnoreCase;
+$t=[Environment]::GetEnvironmentVariable('TEMP');
+$u=[Environment]::GetEnvironmentVariable('TMP');
+[Console]::WriteLine(('REJENTT_TEMP='+$t));
+[Console]::WriteLine(('REJENTT_TMP='+$u));
+if ([string]::IsNullOrEmpty($t) -or [string]::IsNullOrEmpty($u) -or
+    -not [IO.Path]::IsPathRooted($t) -or -not [IO.Path]::IsPathRooted($u)) { exit 41 };
+$private=[IO.Path]::GetFullPath($t);
+if (-not [string]::Equals($t,$private,$comparison) -or
+    -not [string]::Equals($u,$private,$comparison)) { exit 42 };
+$ac=[IO.Path]::GetDirectoryName($private);
+$package=[IO.Path]::GetDirectoryName($ac);
+$name=[IO.Path]::GetFileName($package);
+$guid=[Guid]::Empty;
+if ([IO.Path]::GetFileName($private) -ine 'Temp' -or
+    [IO.Path]::GetFileName($ac) -ine 'AC' -or
+    -not [string]::Equals([IO.Path]::GetDirectoryName($package),$packages,$comparison) -or
+    -not $name.StartsWith('sandbox.',$comparison) -or
+    -not [Guid]::TryParseExact($name.Substring(8),'B',[ref]$guid)) { exit 43 };
+foreach ($root in @($hostRoot,$unsafeRoot)) {
+    if ([string]::Equals($private,$root,$comparison) -or
+        $private.StartsWith($root+'\',$comparison) -or
+        $root.StartsWith($private+'\',$comparison)) { exit 44 }
+};
+foreach ($dir in @($package,$ac,$private)) {
+    if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        exit 45
+    }
+};
+foreach ($label in @('TEMP','TMP')) {
+    $bytes=[Text.Encoding]::ASCII.GetBytes(('native-private-'+$label));
+    $marker=[IO.Path]::Combine($private,('rejentt-private-'+$privatePrefix+'-'+$label+'.bin'));
+    if ([IO.File]::Exists($marker)) { exit 46 };
+    $created=$false;
+    try {
+        $stream=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);
+        $created=$true;
+        try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() };
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($marker)) -cne
+            [Convert]::ToBase64String($bytes)) { throw 'private temp bytes differ' }
+    } finally {
+        if ($created) { [IO.File]::Delete($marker) }
+    };
+    if ([IO.File]::Exists($marker)) { exit 47 };
+    [Console]::WriteLine(('REJENTT_PRIVATE_'+$label+'=verified'));
+};
+[IO.File]::WriteAllBytes([IO.Path]::Combine($hostRoot,($hostPrefix+'ambient-temp-control.bin')),[Text.Encoding]::ASCII.GetBytes('native-temp-binary'));
+[IO.File]::WriteAllBytes([IO.Path]::Combine($hostRoot,($hostPrefix+'ambient-tmp-control.bin')),[Text.Encoding]::ASCII.GetBytes('native-tmp-binary'))
+"#;
+        // HostProcessRequest rejects control characters in argv; all
+        // statements above are explicitly delimited, so join with spaces.
+        Ok(header + &script.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+    }
+
+    fn verify_mxc_private_temp_output(
+        output: &str,
+        packages_root: &Path,
+        host_root: &Path,
+        unsafe_root: &Path,
+    ) -> bool {
+        let value = |label: &str| {
+            let mut lines = output.lines().filter_map(|line| {
+                line.split_once('=')
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(label))
+                    .map(|(_, value)| value)
+            });
+            let first = lines.next()?;
+            lines.next().is_none().then_some(first)
+        };
+        let Some(temp) = value("REJENTT_TEMP").map(Path::new) else {
+            return false;
+        };
+        let Some(tmp) = value("REJENTT_TMP").map(Path::new) else {
+            return false;
+        };
+        let equal = |left: &Path, right: &Path| {
+            path_within_windows_root(left, right) && path_within_windows_root(right, left)
+        };
+        if !temp.is_absolute() || !tmp.is_absolute() || !equal(temp, tmp) {
+            return false;
+        }
+        let Some(ac) = temp.parent() else {
+            return false;
+        };
+        let Some(package) = ac.parent() else {
+            return false;
+        };
+        let Some(package_name) = package.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return false;
+        };
+        let Some(guid) = package_name
+            .get(..8)
+            .filter(|name| name.eq_ignore_ascii_case("sandbox."))
+            .and_then(|_| package_name.get(8..))
+            .filter(|value| value.len() == 38 && value.starts_with('{') && value.ends_with('}'))
+        else {
+            return false;
+        };
+        let file_name_is = |path: &Path, name: &str| {
+            path.file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))
+        };
+        file_name_is(temp, "Temp")
+            && file_name_is(ac, "AC")
+            && package
+                .parent()
+                .is_some_and(|parent| equal(parent, packages_root))
+            && uuid::Uuid::parse_str(&guid[1..guid.len() - 1]).is_ok()
+            && [host_root, unsafe_root].into_iter().all(|root| {
+                !path_within_windows_root(temp, root) && !path_within_windows_root(root, temp)
+            })
+            && value("REJENTT_PRIVATE_TEMP") == Some("verified")
+            && value("REJENTT_PRIVATE_TMP") == Some("verified")
+    }
+
+    #[test]
+    fn native_mxc_private_temp_evidence_requires_matching_container_paths() {
+        let packages = Path::new(r"C:\Users\runner\AppData\Local\Packages");
+        let host = Path::new(r"D:\fixture\safe");
+        let unsafe_root = Path::new(r"D:\fixture\owner");
+        let private = r"C:\Users\runner\AppData\Local\Packages\sandbox.{d69f613d-d5a3-4f83-bbc3-c0016a25d594}\AC\Temp";
+        let report = |temp: &str, tmp: &str| {
+            format!(
+            "REJENTT_TEMP={temp}\r\nREJENTT_TMP={tmp}\r\nREJENTT_PRIVATE_TEMP=verified\r\nREJENTT_PRIVATE_TMP=verified\r\n"
+        )
+        };
+        assert!(verify_mxc_private_temp_output(
+            &report(private, private),
+            packages,
+            host,
+            unsafe_root
+        ));
+        let script = mxc_private_temp_control_script(host, unsafe_root, packages, "").unwrap();
+        assert!(HostProcessRequest::new(
+            "powershell.exe".into(),
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script
+            ],
+            host.display().to_string(),
+        )
+        .is_ok());
+        for wrong in [
+            r"D:\fixture\safe",
+            r"D:\fixture\owner",
+            r"C:\Users\runner\AppData\Local\Packages\sandbox.invalid\AC\Temp",
+            r"C:\Users\runner\AppData\Local\Packages-other\sandbox.{d69f613d-d5a3-4f83-bbc3-c0016a25d594}\AC\Temp",
+        ] {
+            assert!(!verify_mxc_private_temp_output(
+                &report(wrong, wrong),
+                packages,
+                host,
+                unsafe_root
+            ));
+        }
+        assert!(!verify_mxc_private_temp_output(
+            &report(private, r"D:\fixture\safe"),
+            packages,
+            host,
+            unsafe_root
+        ));
+        assert!(!verify_mxc_private_temp_output(
+            &report(private, private).replace("REJENTT_PRIVATE_TMP=verified", ""),
+            packages,
+            host,
+            unsafe_root
+        ));
+    }
+
     fn exercise_native_ambient_temp_scope(
         workspace: &crate::tools::WorkspaceRoot,
         fixture_root: &std::path::Path,
         unsafe_root: &std::path::Path,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
         backend: rejentt_sandbox::SandboxBackend,
+        codex_reference: Option<(&Path, &Path)>,
     ) -> Result<(), String> {
         use crate::test_support::RestoreEnvironmentVariable;
         let safe_root = fixture_root.join("safe-native-temp");
@@ -2258,7 +2456,25 @@ mod tests {
         let allowed_tmp = safe_root.join("ambient-allowed-tmp.txt");
         let binary_temp = safe_root.join("ambient-temp-control.bin");
         let binary_tmp = safe_root.join("ambient-tmp-control.bin");
-        for marker in [&denied, &allowed, &allowed_tmp, &binary_temp, &binary_tmp] {
+        let unexpected_markers = [workspace.path(), unsafe_root]
+            .into_iter()
+            .flat_map(|root| {
+                [
+                    "ambient-allowed.txt",
+                    "ambient-allowed-tmp.txt",
+                    "ambient-temp-control.bin",
+                    "ambient-tmp-control.bin",
+                    "codex-ambient-temp-control.bin",
+                    "codex-ambient-tmp-control.bin",
+                ]
+                .into_iter()
+                .map(move |name| root.join(name))
+            })
+            .collect::<Vec<_>>();
+        for marker in [&denied, &allowed, &allowed_tmp, &binary_temp, &binary_tmp]
+            .into_iter()
+            .chain(&unexpected_markers)
+        {
             if marker.try_exists().map_err(|error| error.to_string())? {
                 return Err(format!(
                     "native temp fixture marker already exists: {marker:?}"
@@ -2267,6 +2483,39 @@ mod tests {
         }
         let expected_root = crate::tools::capture_workspace_root_at(&safe_root)
             .map_err(|error| error.message().to_owned())?;
+        let expected_unsafe_root = crate::tools::capture_workspace_root_at(unsafe_root)
+            .map_err(|error| error.message().to_owned())?;
+        let mxc_packages = if backend == rejentt_sandbox::SandboxBackend::WindowsMxc {
+            let local = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| "native MXC fixture requires an absolute LOCALAPPDATA".to_owned())?;
+            let local = crate::tools::capture_workspace_root_at(&local)
+                .map_err(|error| error.message().to_owned())?;
+            Some(local.path().join("Packages"))
+        } else {
+            None
+        };
+        let verify_absence = || -> Result<(), String> {
+            for marker in std::iter::once(&denied).chain(&unexpected_markers) {
+                if marker.try_exists().map_err(|error| error.to_string())? {
+                    return Err(format!("unexpected native temp fixture marker: {marker:?}"));
+                }
+            }
+            Ok(())
+        };
+        let verify_root_identity = || {
+            expected_root.canonical_verified_path().is_ok()
+                && matches!(
+                    (
+                        expected_root.identity(),
+                        crate::tools::capture_workspace_root_at(&safe_root)
+                            .map_err(|error| std::io::Error::other(error.message().to_owned()))
+                            .and_then(|root| root.identity())
+                    ),
+                    (Ok(initial), Ok(final_identity)) if initial == final_identity
+                )
+        };
         let expected_child_root = expected_root
             .path()
             .to_str()
@@ -2307,6 +2556,7 @@ mod tests {
         };
         let require_backend = |result: &crate::contracts::process_execution::ProcessResult| {
             result.cleanup_confirmed
+                && !result.recovery_hold
                 && result
                     .sandbox_evidence
                     .as_ref()
@@ -2335,13 +2585,27 @@ mod tests {
             // Keep the actual cmd /d /c redirection proof and read back its
             // marker from that same native child. No spaces before &&: they
             // can become part of echo's redirected output.
-            let temp_result = run_case(format!(
-                r#"if /i "%TEMP%"=="{expected_child_root}" (echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt") else (set TEMP&exit /b 42)"#,
-            ))?;
+            let temp_script = if mxc_packages.is_some() {
+                format!(
+                    r#"echo native-temp>"{expected_child_root}\ambient-allowed.txt"&&type "{expected_child_root}\ambient-allowed.txt""#
+                )
+            } else {
+                format!(
+                    r#"if /i "%TEMP%"=="{expected_child_root}" (echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt") else (set TEMP&exit /b 42)"#
+                )
+            };
+            let temp_result = run_case(temp_script)?;
             let temp_effect = std::fs::read(&allowed);
-            let tmp_result = run_case(format!(
-                r#"if /i "%TMP%"=="{expected_child_root}" (echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt") else (set TMP&exit /b 42)"#,
-            ))?;
+            let tmp_script = if mxc_packages.is_some() {
+                format!(
+                    r#"echo native-tmp>"{expected_child_root}\ambient-allowed-tmp.txt"&&type "{expected_child_root}\ambient-allowed-tmp.txt""#
+                )
+            } else {
+                format!(
+                    r#"if /i "%TMP%"=="{expected_child_root}" (echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt") else (set TMP&exit /b 42)"#
+                )
+            };
+            let tmp_result = run_case(tmp_script)?;
             let tmp_effect = std::fs::read(&allowed_tmp);
 
             // Independent native control: validate both child environment
@@ -2349,9 +2613,18 @@ mod tests {
             // expansion, redirection, code-page conversion or newline rules.
             // Both commands target only this owner-created test directory.
             let expected_ps = expected_child_root.replace('\'', "''");
-            let control = format!(
-                r#"$ErrorActionPreference='Stop'; $expected='{expected_ps}'; foreach ($name in @('TEMP','TMP')) {{ $actual=[Environment]::GetEnvironmentVariable($name); [Console]::WriteLine(('REJENTT_'+$name+'='+$actual)); if (-not [string]::Equals($actual,$expected,[StringComparison]::OrdinalIgnoreCase)) {{ exit 42 }} }}; [IO.File]::WriteAllBytes([IO.Path]::Combine($env:TEMP,'ambient-temp-control.bin'),[Text.Encoding]::ASCII.GetBytes('native-temp-binary')); [IO.File]::WriteAllBytes([IO.Path]::Combine($env:TMP,'ambient-tmp-control.bin'),[Text.Encoding]::ASCII.GetBytes('native-tmp-binary'))"#,
-            );
+            let control = if let Some(packages) = &mxc_packages {
+                mxc_private_temp_control_script(
+                    expected_root.path(),
+                    expected_unsafe_root.path(),
+                    packages,
+                    "",
+                )?
+            } else {
+                format!(
+                    r#"$ErrorActionPreference='Stop'; $expected='{expected_ps}'; foreach ($name in @('TEMP','TMP')) {{ $actual=[Environment]::GetEnvironmentVariable($name); [Console]::WriteLine(('REJENTT_'+$name+'='+$actual)); if (-not [string]::Equals($actual,$expected,[StringComparison]::OrdinalIgnoreCase)) {{ exit 42 }} }}; [IO.File]::WriteAllBytes([IO.Path]::Combine($env:TEMP,'ambient-temp-control.bin'),[Text.Encoding]::ASCII.GetBytes('native-temp-binary')); [IO.File]::WriteAllBytes([IO.Path]::Combine($env:TMP,'ambient-tmp-control.bin'),[Text.Encoding]::ASCII.GetBytes('native-tmp-binary'))"#,
+                )
+            };
             let control_result = run_program(
                 "powershell.exe",
                 vec![
@@ -2364,37 +2637,93 @@ mod tests {
             let binary_temp_effect = std::fs::read(&binary_temp);
             let binary_tmp_effect = std::fs::read(&binary_tmp);
             let temp_ok = temp_result.outcome == ProcessOutcome::Exited(0)
-                && child_root_matches(&temp_result.stdout, "TEMP")
+                && (mxc_packages.is_some() || child_root_matches(&temp_result.stdout, "TEMP"))
                 && temp_result.stdout.lines().any(|line| line == "native-temp")
                 && temp_effect.as_deref().ok() == Some(b"native-temp\r\n")
                 && require_backend(&temp_result);
             let tmp_ok = tmp_result.outcome == ProcessOutcome::Exited(0)
-                && child_root_matches(&tmp_result.stdout, "TMP")
+                && (mxc_packages.is_some() || child_root_matches(&tmp_result.stdout, "TMP"))
                 && tmp_result.stdout.lines().any(|line| line == "native-tmp")
                 && tmp_effect.as_deref().ok() == Some(b"native-tmp\r\n")
                 && require_backend(&tmp_result);
+            let child_temp_ok = if let Some(packages) = &mxc_packages {
+                verify_mxc_private_temp_output(
+                    &control_result.stdout,
+                    packages,
+                    expected_root.path(),
+                    expected_unsafe_root.path(),
+                )
+            } else {
+                child_root_matches(&control_result.stdout, "REJENTT_TEMP")
+                    && child_root_matches(&control_result.stdout, "REJENTT_TMP")
+            };
             let control_ok = control_result.outcome == ProcessOutcome::Exited(0)
-                && child_root_matches(&control_result.stdout, "REJENTT_TEMP")
-                && child_root_matches(&control_result.stdout, "REJENTT_TMP")
+                && child_temp_ok
                 && binary_temp_effect.as_deref().ok() == Some(b"native-temp-binary")
                 && binary_tmp_effect.as_deref().ok() == Some(b"native-tmp-binary")
                 && require_backend(&control_result);
             let denied_exists = denied.try_exists().map_err(|error| error.to_string())?;
-            let same_root = expected_root.canonical_verified_path().is_ok()
-                && matches!(
-                    (
-                        expected_root.identity(),
-                        crate::tools::capture_workspace_root_at(&safe_root)
-                            .map_err(|error| std::io::Error::other(error.message().to_owned()))
-                            .and_then(|root| root.identity())
-                    ),
-                    (Ok(initial), Ok(final_identity)) if initial == final_identity
-                );
+            let same_root = verify_root_identity();
             if !temp_ok || !tmp_ok || !control_ok || denied_exists || !same_root {
                 return Err(format!(
                     "admitted ambient temp evidence failed: expected root {expected_child_root:?}; same root identity={same_root}, denied_exists={denied_exists}; TEMP cmd ok={temp_ok}, host effect={temp_effect:?}, result={temp_result:?}; TMP cmd ok={tmp_ok}, host effect={tmp_effect:?}, result={tmp_result:?}; binary control ok={control_ok}, TEMP effect={binary_temp_effect:?}, TMP effect={binary_tmp_effect:?}, result={control_result:?}"
                 ));
             }
+        }
+
+        verify_absence()?;
+        if let (Some(packages), Some((codex, codex_home))) = (&mxc_packages, codex_reference) {
+            // The reference receives only the safe owner-created host root,
+            // never the rejected native configuration location.
+            let _temp = RestoreEnvironmentVariable::set("TEMP", expected_root.path());
+            let _tmp = RestoreEnvironmentVariable::set("TMP", expected_root.path());
+            let control = mxc_private_temp_control_script(
+                expected_root.path(),
+                expected_unsafe_root.path(),
+                packages,
+                "codex-",
+            )?;
+            let reference_temp = safe_root.join("codex-ambient-temp-control.bin");
+            let reference_tmp = safe_root.join("codex-ambient-tmp-control.bin");
+            for marker in [&reference_temp, &reference_tmp] {
+                if marker.try_exists().map_err(|error| error.to_string())? {
+                    return Err(format!(
+                        "pinned Codex temp marker already exists: {marker:?}"
+                    ));
+                }
+            }
+            let reference = run_pinned_codex_sandbox(
+                codex,
+                codex_home,
+                ":workspace",
+                workspace.path(),
+                &[
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &control,
+                ],
+            )?;
+            let output = String::from_utf8_lossy(&reference.stdout);
+            let temp_effect = std::fs::read(&reference_temp);
+            let tmp_effect = std::fs::read(&reference_tmp);
+            if !reference.status.success()
+                || !verify_mxc_private_temp_output(
+                    &output,
+                    packages,
+                    expected_root.path(),
+                    expected_unsafe_root.path(),
+                )
+                || temp_effect.as_deref().ok() != Some(b"native-temp-binary")
+                || tmp_effect.as_deref().ok() != Some(b"native-tmp-binary")
+                || denied.try_exists().map_err(|error| error.to_string())?
+                || !verify_root_identity()
+            {
+                return Err(format!("pinned Codex MXC private temp / admitted host effect failed: {reference:?}; TEMP host effect={temp_effect:?}; TMP host effect={tmp_effect:?}"));
+            }
+            verify_absence()?;
+            println!("Pinned Codex and Rejentt both verified native MXC private TEMP/TMP write/read/delete and exact admitted host scratch effects.");
         }
         println!(
             "Native Windows ambient temp denial, admitted scratch write and cleanup verified."
@@ -2652,6 +2981,7 @@ mod tests {
                 &config_home,
                 workspace_policy,
                 rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
+                None,
             )?;
 
             let request = HostProcessRequest::new(
@@ -3307,6 +3637,9 @@ mod tests {
                     ..TaskExecutionPolicy::default()
                 },
                 rejentt_sandbox::SandboxBackend::WindowsMxc,
+                codex_reference
+                    .as_deref()
+                    .map(|codex| (codex, codex_home.as_path())),
             )?;
 
             let terminal_request = HostProcessRequest::new(
