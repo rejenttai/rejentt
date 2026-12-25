@@ -2267,6 +2267,10 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        not(all(target_os = "linux", feature = "managed-network-runtime")),
+        feature = "linked-approval-fixture"
+    ))]
     fn qualification_host(
         app: &App,
         chat: &Rc<RefCell<Chat>>,
@@ -2319,6 +2323,10 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        not(all(target_os = "linux", feature = "managed-network-runtime")),
+        feature = "linked-approval-fixture"
+    ))]
     fn send_attempt(
         app: &App,
         chat: &Rc<RefCell<Chat>>,
