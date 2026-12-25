@@ -540,7 +540,9 @@ mod tests {
             (task.id(), turn_id)
         };
         let writable = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
-        assert!(session.set_task_execution_policy(task_id, writable).is_err());
+        assert!(session
+            .set_task_execution_policy(task_id, writable)
+            .is_err());
         assert!(session
             .set_task_execution_policy(
                 task_id,
@@ -567,7 +569,9 @@ mod tests {
         // Separate owner settings and workspace retain the ordinary confined mode.
         let _other_home =
             RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", base.path().join("owner"));
-        session.set_task_execution_policy(task_id, writable).unwrap();
+        session
+            .set_task_execution_policy(task_id, writable)
+            .unwrap();
     }
 
     #[test]
@@ -605,7 +609,9 @@ mod tests {
         let writable = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
         let mut parent = TaskSession::new_in_workspace(&workspace).unwrap();
         let parent_task = parent.create_task("writable parent").id();
-        assert!(parent.set_task_execution_policy(parent_task, writable).is_err());
+        assert!(parent
+            .set_task_execution_policy(parent_task, writable)
+            .is_err());
         parent
             .set_task_execution_policy(parent_task, TaskExecutionPolicy::default())
             .unwrap();
@@ -617,16 +623,24 @@ mod tests {
             .unwrap();
 
         std::fs::create_dir(&nested).unwrap();
-        assert!(parent.set_task_execution_policy(parent_task, writable).is_err());
+        assert!(parent
+            .set_task_execution_policy(parent_task, writable)
+            .is_err());
         let mut child = TaskSession::new_in_workspace(&nested).unwrap();
         let child_task = child.create_task("independently trusted child").id();
-        child.set_task_execution_policy(child_task, writable).unwrap();
+        child
+            .set_task_execution_policy(child_task, writable)
+            .unwrap();
 
         write_trust(&workspace);
-        parent.set_task_execution_policy(parent_task, writable).unwrap();
+        parent
+            .set_task_execution_policy(parent_task, writable)
+            .unwrap();
         // A trusted enclosing root remains applicable to nested work, but its
         // own policy source is outside the nested writable workspace.
-        child.set_task_execution_policy(child_task, writable).unwrap();
+        child
+            .set_task_execution_policy(child_task, writable)
+            .unwrap();
     }
 
     #[test]

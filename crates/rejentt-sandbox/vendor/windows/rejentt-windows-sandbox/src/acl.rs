@@ -593,9 +593,7 @@ unsafe fn dacl_has_write_deny_for_sid(
             // Windows evaluates DACL entries in order. Without the complete
             // token SID set, any earlier applicable overlapping grant means
             // this ACL cannot prove a required write denial.
-            if flags & INHERIT_ONLY_ACE == 0
-                || (require_inheritance && flags & inheritable != 0)
-            {
+            if flags & INHERIT_ONLY_ACE == 0 || (require_inheritance && flags & inheritable != 0) {
                 let mut allowed_mask = allowed.Mask;
                 MapGenericMask(&mut allowed_mask, &mapping);
                 if allowed_mask & required_mask != 0 {

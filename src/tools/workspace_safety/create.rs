@@ -1,8 +1,8 @@
 //! Creation of files and directories inside a verified workspace parent.
 
 use super::paths::{
-    current_directory, move_to_parent_directory, open_workspace_parent,
-    validate_mutation_root, validate_workspace_mutation_path,
+    current_directory, move_to_parent_directory, open_workspace_parent, validate_mutation_root,
+    validate_workspace_mutation_path,
 };
 use super::syscalls::{
     close_file, contains_nul, duplicate_directory, fstat_file, is_already_exists, is_directory,

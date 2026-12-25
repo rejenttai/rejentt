@@ -27,7 +27,11 @@ fn mutations_reject_protected_metadata_but_preserve_normal_paths() {
     fs::create_dir_all(path.join(".codex/rules")).unwrap();
     fs::create_dir_all(path.join("nested/.codex/rules")).unwrap();
     fs::write(path.join(".codex/rules/default.rules"), "protected\n").unwrap();
-    fs::write(path.join("nested/.codex/rules/default.rules"), "protected\n").unwrap();
+    fs::write(
+        path.join("nested/.codex/rules/default.rules"),
+        "protected\n",
+    )
+    .unwrap();
     fs::write(path.join(".git/config"), "protected\n").unwrap();
     fs::write(path.join(".git/hooks/pre-commit"), "protected\n").unwrap();
     fs::write(path.join(".rejentt/skills/example.json"), "protected\n").unwrap();

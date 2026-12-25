@@ -259,9 +259,8 @@ fn require_root_refresh_for_denies(
     {
         // The refreshed write-root ACE removes stale FILE_DELETE_CHILD, which
         // could otherwise bypass the protected child's direct deny-write ACE.
-        refreshed.with_context(|| {
-            format!("remove parent delete-child bypass for {}", root.display())
-        })?;
+        refreshed
+            .with_context(|| format!("remove parent delete-child bypass for {}", root.display()))?;
     }
     Ok(())
 }
@@ -691,12 +690,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("injected parent ACL refresh failure"));
-        assert!(super::require_root_refresh_for_denies(
-            &unrelated,
-            &deny,
-            Err(anyhow::anyhow!("optional root refresh failure")),
-        )
-        .is_ok());
+        assert!(
+            super::require_root_refresh_for_denies(
+                &unrelated,
+                &deny,
+                Err(anyhow::anyhow!("optional root refresh failure")),
+            )
+            .is_ok()
+        );
         assert!(super::require_root_refresh_for_denies(&workspace, &deny, Ok(false)).is_ok());
     }
 
@@ -720,10 +721,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(attempts, 1);
         assert!(format!("{error:#}").contains("injected deny-write ACL failure"));
-        assert!(super::apply_required_deny_write_aces(&protected_dir, &root_sids, |_, _| {
-            Ok(false)
-        })
-        .is_ok());
+        assert!(
+            super::apply_required_deny_write_aces(&protected_dir, &root_sids, |_, _| { Ok(false) })
+                .is_ok()
+        );
     }
 
     #[test]
