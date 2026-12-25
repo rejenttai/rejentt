@@ -4,9 +4,9 @@
 #[path = "rejentt-sandbox-runner/loopback_verify.rs"]
 mod loopback_verify;
 
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-#[path = "rejentt-sandbox-runner/explicit_proxy_fixture.rs"]
-mod explicit_proxy_fixture;
+#[cfg(all(target_os = "linux", feature = "managed-proxy-transport"))]
+#[path = "rejentt-sandbox-runner/native_proxy_inner.rs"]
+mod native_proxy_inner;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -792,16 +792,17 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 pub fn entry() {
-    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[cfg(feature = "managed-proxy-transport")]
     {
         let arguments = std::env::args_os().collect::<Vec<_>>();
-        if arguments.get(1).is_some_and(|arg| {
-            arg == explicit_proxy_fixture::ENTRY || arg == explicit_proxy_fixture::MANAGED_ENTRY
-        }) {
-            match explicit_proxy_fixture::run(&arguments) {
+        if arguments
+            .get(1)
+            .is_some_and(|arg| native_proxy_inner::recognizes(arg))
+        {
+            match native_proxy_inner::run(&arguments) {
                 Ok(()) => std::process::exit(0),
                 Err(error) => {
-                    eprintln!("explicit native route fixture refused before payload: {error}");
+                    eprintln!("native proxy route refused before payload: {error}");
                     std::process::exit(125);
                 }
             }

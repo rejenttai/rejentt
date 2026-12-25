@@ -76,7 +76,7 @@ impl PendingHostReady {
 }
 
 impl HostRoute {
-    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[cfg(feature = "managed-proxy-transport")]
     pub(super) fn clone_control(&self) -> io::Result<UnixStream> {
         self.control.try_clone()
     }
@@ -125,7 +125,7 @@ impl InnerRoute {
         self.control
     }
 
-    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[cfg(feature = "managed-proxy-transport")]
     pub(super) fn from_control(control: UnixStream) -> Self {
         Self { control }
     }
@@ -233,7 +233,7 @@ mod tests {
         assert_ne!(acknowledged[0], acknowledged[1]);
     }
 
-    #[cfg(feature = "explicit-proxy-host-fixture")]
+    #[cfg(feature = "managed-proxy-transport")]
     #[test]
     fn supervisor_duplicate_interrupts_private_receive_before_ack() {
         let endpoint = "127.0.0.1:4321".parse().unwrap();

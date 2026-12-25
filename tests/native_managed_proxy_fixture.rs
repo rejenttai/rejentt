@@ -10,7 +10,7 @@ use rejentt_network_proxy::{
     Platform, PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
 };
 use rejentt_sandbox::{
-    build_linux_managed_proxy_fixture, LinuxExecCommandSpec, LinuxExecFilesystemAccess,
+    build_linux_managed_proxy, LinuxExecCommandSpec, LinuxExecFilesystemAccess,
     LinuxExecNetworkAccess,
 };
 use std::collections::HashMap;
@@ -69,7 +69,7 @@ fn managed_fixture_rejects_direct_runner_and_untrusted_count() {
         let output = Command::new(runner)
             .env_clear()
             .args([
-                "--rejentt-managed-proxy-inner-fixture-v1",
+                "--rejentt-managed-proxy-inner-v1",
                 &format!("{}:{}", ns.dev(), ns.ino()),
                 &format!("{}:{}", image.dev(), image.ino()),
                 "read-only",
@@ -302,7 +302,7 @@ except OSError:
     );
     let (listeners, ready, child, mut status_reader) = if native {
         let (mut status_reader, status_writer) = status_pipe();
-        let (mut command, host) = build_linux_managed_proxy_fixture(
+        let (mut command, host) = build_linux_managed_proxy(
             LinuxExecCommandSpec {
                 executable: "/usr/bin/python3".into(),
                 arguments: args.clone(),

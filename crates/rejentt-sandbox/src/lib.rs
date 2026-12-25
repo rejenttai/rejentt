@@ -956,10 +956,11 @@ pub use linux_exec::{
 
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 #[doc(hidden)]
+pub use linux_exec::{build_linux_explicit_proxy_fixture, ExplicitProxyFixtureHost};
+#[cfg(all(target_os = "linux", feature = "managed-proxy-transport"))]
+#[doc(hidden)]
 pub use linux_exec::{
-    build_linux_explicit_proxy_fixture, build_linux_managed_proxy_fixture,
-    ExplicitProxyFixtureHost, ManagedProxyFixtureCancel, ManagedProxyFixtureHost,
-    ManagedProxyFixtureReady,
+    build_linux_managed_proxy, ManagedProxyCancel, ManagedProxyHost, ManagedProxyReady,
 };
 
 /// The mounted, pinned runner invokes this only after verifying its native namespace.
@@ -973,9 +974,9 @@ pub fn activate_explicit_proxy_fixture(handoff: std::fs::File) -> std::io::Resul
 }
 
 /// Send both listeners before waiting, so neither ACK alone can release a payload.
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-proxy-transport"))]
 #[doc(hidden)]
-pub fn activate_managed_proxy_fixture(
+pub fn activate_managed_proxy(
     http: std::fs::File,
     socks: std::fs::File,
 ) -> std::io::Result<(u16, u16)> {
@@ -998,10 +999,10 @@ pub fn activate_managed_proxy_fixture(
     Ok((http, socks))
 }
 
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-proxy-transport"))]
 #[doc(hidden)]
-pub fn install_explicit_proxy_fixture_filter(workspace_write: bool) -> std::io::Result<()> {
-    seccomp::install_explicit_proxy_fixture_filter(workspace_write)
+pub fn install_explicit_proxy_filter(workspace_write: bool) -> std::io::Result<()> {
+    seccomp::install_explicit_proxy_filter(workspace_write)
 }
 
 /// A finite set of hard bounds. The runner validates these against its own fixed ceilings.
