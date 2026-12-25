@@ -579,6 +579,35 @@ jobs:
           if (!($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Windows startup uncertainty regression test did not run'
           }
+      - name: Verify Windows public managed-route admission boundaries
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          foreach ($fixture in @(
+            'unified_exec::tests::public_elevated_launches_reject_unowned_managed_routes_before_setup',
+            'unified_exec::backends::elevated::tests::automatic_admission_preserves_the_ordinary_path_but_rejects_managed_flags',
+            'wrapper::tests::wrapper_builder_rejects_unowned_managed_routes_before_setup',
+            'wrapper::tests::raw_wrapper_flags_parse_but_cannot_authorize_automatic_launch',
+            'wrapper::tests::large_deny_list_uses_environment_without_changing_the_request',
+            'wrapper::tests::windows_wrapper_args_round_trip'
+          )) {
+            $output = cargo test --locked -p rejentt-windows-sandbox --lib $fixture -- --exact --show-output
+            $testExit = $LASTEXITCODE
+            $output
+            if ($testExit -ne 0) { exit $testExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Windows managed-route boundary fixture did not run exactly once and pass: $fixture"
+            }
+          }
+          $fixture = 'unified_exec::backends::elevated::tests::fixture_admission_retains_native_negative_attribution_cases'
+          $output = cargo test --locked -p rejentt-windows-sandbox --features managed-proxy-host-fixture --lib $fixture -- --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw "Windows managed-route fixture admission did not run exactly once and pass: $fixture"
+          }
       - name: Verify explicit Full Access selection without a second console prompt
         if: runner.os == 'Windows'
         timeout-minutes: 2

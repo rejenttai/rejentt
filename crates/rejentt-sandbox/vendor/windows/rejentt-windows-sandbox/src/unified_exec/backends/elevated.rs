@@ -206,6 +206,24 @@ async fn spawn_runner_transport_task(
     .map_err(|err| anyhow::anyhow!("runner handshake task failed: {err}"))?
 }
 
+// Both public launch wrappers use automatic admission. A flag or SID
+// supplied to either wrapper cannot authorize managed networking.
+fn validate_managed_session_admission(
+    admission: &SandboxAccountAdmission,
+    proxy_enforced: bool,
+    restricting_sid: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(
+        if admission.is_preprovisioned_managed() {
+            proxy_enforced && restricting_sid.is_some_and(|sid| !sid.is_empty())
+        } else {
+            !proxy_enforced && restricting_sid.is_none()
+        },
+        "managed Windows launch requires the owned preprovisioned admission path"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profile(
     permission_profile: &PermissionProfile,
@@ -227,6 +245,11 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
     stdin_open: bool,
     private_desktop_name: Option<String>,
 ) -> Result<SpawnedProcess> {
+    validate_managed_session_admission(
+        &admission,
+        proxy_enforced,
+        network_proxy_restricting_sid.as_deref(),
+    )?;
     let deny_read_paths_override = deny_read_paths_override
         .iter()
         .map(AbsolutePathBuf::to_path_buf)

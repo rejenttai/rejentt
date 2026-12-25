@@ -291,12 +291,19 @@ impl SandboxAccountAdmission {
         self.mode
     }
 
-    pub(crate) fn allows_credential_refresh(&self) -> bool {
+    pub(crate) fn is_preprovisioned_managed(&self) -> bool {
         #[cfg(feature = "managed-proxy-host-fixture")]
-        if self.preprovisioned.is_some() {
-            return false;
+        {
+            self.preprovisioned.is_some()
         }
-        true
+        #[cfg(not(feature = "managed-proxy-host-fixture"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn allows_credential_refresh(&self) -> bool {
+        !self.is_preprovisioned_managed()
     }
 }
 
@@ -343,6 +350,10 @@ pub(crate) fn require_logon_sandbox_creds_with_admission(
     proxy_enforced: bool,
     admission: SandboxAccountAdmission,
 ) -> Result<SandboxCreds> {
+    ensure!(
+        proxy_enforced == admission.is_preprovisioned_managed(),
+        "managed Windows launch requires the owned preprovisioned admission path"
+    );
     let runtime = crate::setup::current_setup_runtime();
     let request = SandboxSetupRequest {
         permissions,
