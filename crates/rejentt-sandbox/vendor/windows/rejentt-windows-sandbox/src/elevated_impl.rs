@@ -277,6 +277,12 @@ mod windows_impl {
             deny_read_paths_override,
             deny_write_paths_override,
         } = request;
+        if proxy_enforced || network_proxy_restricting_sid.is_some() {
+            return Err(anyhow::anyhow!(
+                "managed Windows launch requires the owned preprovisioned admission path"
+            )
+            .into());
+        }
         if output_limit_bytes > super::MAX_ELEVATED_CAPTURE_OUTPUT_BYTES {
             return Err(anyhow::anyhow!(
                 "Windows sandbox output limit exceeds the one-shot capture ceiling"

@@ -67,6 +67,12 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
     deny_write_paths_override: &[AbsolutePathBuf],
     rejentt_home: &Path,
 ) -> Result<Vec<String>> {
+    // The argv builder is an automatic admission path, not an owner route.
+    // Reject before touching the caller environment, account, or desktop cache.
+    anyhow::ensure!(
+        !proxy_enforced && network_proxy_restricting_sid.is_none(),
+        "managed Windows launch requires the owned preprovisioned admission path"
+    );
     // Launcher-only variables must not enter the serialized workload environment.
     env_map.retain(|key, _| !crate::environment_transport::is_key(key.as_ref()));
     let permission_profile_json = serde_json::to_string(permission_profile)

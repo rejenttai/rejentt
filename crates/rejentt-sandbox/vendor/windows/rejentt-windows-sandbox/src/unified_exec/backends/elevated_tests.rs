@@ -404,3 +404,55 @@ fn preprovisioned_managed_retry_refuses_account_repair_and_route_drift() -> anyh
     }
     Ok(())
 }
+
+#[test]
+fn automatic_admission_preserves_the_ordinary_path_but_rejects_managed_flags() {
+    for mode in [
+        WindowsSandboxProxySettingsMode::Preserve,
+        WindowsSandboxProxySettingsMode::Reconcile,
+    ] {
+        let admission = crate::identity::SandboxAccountAdmission::automatic(mode);
+        assert!(admission.allows_credential_refresh());
+        assert!(super::validate_managed_session_admission(&admission, false, None).is_ok());
+        for (proxy_enforced, sid) in [
+            (true, None),
+            (false, Some("S-1-5-21-100-200-300-400")),
+            (true, Some("S-1-5-21-100-200-300-400")),
+        ] {
+            assert!(
+                super::validate_managed_session_admission(&admission, proxy_enforced, sid).is_err()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "managed-proxy-host-fixture")]
+#[test]
+fn fixture_admission_retains_native_negative_attribution_cases() {
+    let admission =
+        crate::identity::SandboxAccountAdmission::preprovisioned_managed(OfflineProxySettings {
+            proxy_ports: vec![1234],
+            allow_local_binding: false,
+        });
+    assert!(!admission.allows_credential_refresh());
+    // Valid nonempty but deliberately unregistered SID remains admissible
+    // to the *fixture* transport. Actual live ingress attribution decides.
+    assert!(
+        super::validate_managed_session_admission(
+            &admission,
+            true,
+            Some("S-1-5-21-100-200-300-400"),
+        )
+        .is_ok()
+    );
+    for (proxy_enforced, sid) in [
+        (true, None),
+        (true, Some("")),
+        (false, None),
+        (false, Some("S-1-5-21-100-200-300-400")),
+    ] {
+        assert!(
+            super::validate_managed_session_admission(&admission, proxy_enforced, sid).is_err()
+        );
+    }
+}

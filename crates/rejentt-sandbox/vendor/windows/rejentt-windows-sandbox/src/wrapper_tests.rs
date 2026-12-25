@@ -52,8 +52,8 @@ fn large_deny_list_uses_environment_without_changing_the_request() {
         &mut env,
         &profile,
         WindowsSandboxLevel::RestrictedToken,
-        /*proxy_enforced*/ true,
-        /*network_proxy_restricting_sid*/ Some("S-1-5-21-100-200-300-400"),
+        /*proxy_enforced*/ false,
+        /*network_proxy_restricting_sid*/ None,
         crate::WindowsSandboxProxySettingsMode::Preserve,
         /*read_roots_override*/ None,
         /*read_roots_include_platform_defaults*/ true,
@@ -80,12 +80,9 @@ fn large_deny_list_uses_environment_without_changing_the_request() {
     assert_eq!(parsed.command, command);
     assert_eq!(parsed.command_cwd, cwd);
     assert_eq!(parsed.workspace_roots, vec![cwd]);
-    assert_eq!(parsed.proxy_enforced, true);
+    assert_eq!(parsed.proxy_enforced, false);
     assert_eq!(parsed.read_roots_include_platform_defaults, true);
-    assert_eq!(
-        parsed.network_proxy_restricting_sid.as_deref(),
-        Some("S-1-5-21-100-200-300-400")
-    );
+    assert_eq!(parsed.network_proxy_restricting_sid, None);
     assert_eq!(
         parsed.proxy_settings_mode,
         crate::WindowsSandboxProxySettingsMode::Preserve
@@ -125,8 +122,8 @@ fn windows_wrapper_args_round_trip() {
         &mut env,
         &permission_profile,
         WindowsSandboxLevel::RestrictedToken,
-        /*proxy_enforced*/ true,
-        /*network_proxy_restricting_sid*/ Some("S-1-5-21-100-200-300-400"),
+        /*proxy_enforced*/ false,
+        /*network_proxy_restricting_sid*/ None,
         crate::WindowsSandboxProxySettingsMode::Preserve,
         Some(read_roots_override.as_slice()),
         /*read_roots_include_platform_defaults*/ true,
@@ -144,8 +141,8 @@ fn windows_wrapper_args_round_trip() {
     assert!(args.contains(&PERMISSION_PROFILE_FLAG.to_string()));
     assert!(args.contains(&ENV_JSON_FLAG.to_string()));
     assert!(args.contains(&SANDBOX_LEVEL_FLAG.to_string()));
-    assert!(args.contains(&PROXY_ENFORCED_FLAG.to_string()));
-    assert!(args.contains(&NETWORK_PROXY_RESTRICTING_SID_FLAG.to_string()));
+    assert!(!args.contains(&PROXY_ENFORCED_FLAG.to_string()));
+    assert!(!args.contains(&NETWORK_PROXY_RESTRICTING_SID_FLAG.to_string()));
     assert!(args.contains(&PRESERVE_PROXY_SETTINGS_FLAG.to_string()));
     assert!(args.contains(&READ_ROOTS_JSON_FLAG.to_string()));
     assert!(args.contains(&READ_ROOTS_INCLUDE_PLATFORM_DEFAULTS_FLAG.to_string()));
@@ -171,11 +168,8 @@ fn windows_wrapper_args_round_trip() {
     let desktop = crate::desktop::LaunchDesktop::open_private(&parsed.private_desktop_name)
         .expect("wrapper must receive a live private desktop");
     drop(desktop);
-    assert_eq!(parsed.proxy_enforced, true);
-    assert_eq!(
-        parsed.network_proxy_restricting_sid.as_deref(),
-        Some("S-1-5-21-100-200-300-400")
-    );
+    assert_eq!(parsed.proxy_enforced, false);
+    assert_eq!(parsed.network_proxy_restricting_sid, None);
     assert_eq!(
         parsed.proxy_settings_mode,
         crate::WindowsSandboxProxySettingsMode::Preserve
@@ -193,4 +187,111 @@ fn windows_wrapper_args_round_trip() {
         .expect("private desktop name argument");
     missing_desktop_args.drain(name_index..name_index + 2);
     assert!(parse_windows_sandbox_wrapper_args(missing_desktop_args).is_err());
+}
+
+#[test]
+fn wrapper_builder_rejects_unowned_managed_routes_before_setup() {
+    let temp = tempfile::tempdir().expect("owned fixture directory");
+    let home = temp.path().join("untouched-home");
+    let cwd = AbsolutePathBuf::from_absolute_path(temp.path()).expect("absolute cwd");
+    let mut env = HashMap::from([("Path".to_string(), r"C:\Windows\System32".to_string())]);
+    crate::environment_transport::encode("must remain untouched on error", &mut env).unwrap();
+    let expected_env = env.clone();
+    let sid = "S-1-5-21-100-200-300-400";
+    for level in [
+        WindowsSandboxLevel::Elevated,
+        WindowsSandboxLevel::RestrictedToken,
+        WindowsSandboxLevel::Disabled,
+    ] {
+        for (proxy_enforced, restricting_sid) in
+            [(true, None), (false, Some(sid)), (true, Some(sid))]
+        {
+            let err = create_windows_sandbox_command_args_for_permission_profile(
+                vec!["must-not-launch.exe".into()],
+                &cwd,
+                std::slice::from_ref(&cwd),
+                &mut env,
+                &PermissionProfile::read_only(),
+                level,
+                proxy_enforced,
+                restricting_sid,
+                crate::WindowsSandboxProxySettingsMode::Reconcile,
+                None,
+                false,
+                None,
+                &[],
+                &[],
+                &home,
+            )
+            .expect_err("automatic wrapper builder must reject unowned managed authority");
+            assert_eq!(
+                err.to_string(),
+                "managed Windows launch requires the owned preprovisioned admission path"
+            );
+            assert_eq!(
+                env, expected_env,
+                "rejected builder changed the caller environment"
+            );
+            assert!(!home.exists(), "rejected builder created the sandbox home");
+            assert_eq!(
+                std::fs::read_dir(temp.path()).unwrap().count(),
+                0,
+                "rejected builder created sandbox artifacts"
+            );
+        }
+    }
+}
+
+#[test]
+fn raw_wrapper_flags_parse_but_cannot_authorize_automatic_launch() {
+    let temp = tempfile::tempdir().expect("owned fixture directory");
+    let home = temp.path().join("untouched-home");
+    let cwd = temp.path().to_string_lossy().into_owned();
+    let sid = "S-1-5-21-100-200-300-400";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    for (proxy_enforced, restricting_sid) in [(true, None), (false, Some(sid)), (true, Some(sid))] {
+        // Construct transport input directly rather than invoking a privileged
+        // argv builder with flags that are no longer authorized there.
+        let mut args = vec![
+            REJENTT_HOME_FLAG.into(),
+            home.to_string_lossy().into_owned(),
+            COMMAND_CWD_FLAG.into(),
+            cwd.clone(),
+            PERMISSION_PROFILE_FLAG.into(),
+            serde_json::to_string(&PermissionProfile::read_only()).unwrap(),
+            ENV_JSON_FLAG.into(),
+            "{}".into(),
+            SANDBOX_LEVEL_FLAG.into(),
+            WindowsSandboxLevel::Elevated.to_string(),
+            PRIVATE_DESKTOP_NAME_FLAG.into(),
+            "not-a-live-desktop".into(),
+        ];
+        if proxy_enforced {
+            args.push(PROXY_ENFORCED_FLAG.into());
+        }
+        if let Some(sid) = restricting_sid {
+            args.push(NETWORK_PROXY_RESTRICTING_SID_FLAG.into());
+            args.push(sid.into());
+        }
+        args.push("--".into());
+        args.push("must-not-launch.exe".into());
+        let parsed = parse_windows_sandbox_wrapper_args(args.clone()).expect("parse transport");
+        assert_eq!(parsed.proxy_enforced, proxy_enforced);
+        assert_eq!(
+            parsed.network_proxy_restricting_sid.as_deref(),
+            restricting_sid
+        );
+        let err = runtime
+            .block_on(super::run_windows_sandbox_wrapper_args(args))
+            .expect_err("raw managed wrapper flags must not authorize automatic launch");
+        assert_eq!(
+            err.to_string(),
+            "managed Windows launch requires the owned preprovisioned admission path"
+        );
+        assert!(!home.exists(), "raw rejected flags created a sandbox home");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 }

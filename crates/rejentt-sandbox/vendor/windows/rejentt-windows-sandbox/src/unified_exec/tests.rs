@@ -251,6 +251,118 @@ async fn collect_stdout_and_exit(
 }
 
 #[test]
+fn public_elevated_launches_reject_unowned_managed_routes_before_setup() {
+    let root = TempDir::new().expect("owned fixture directory");
+    let home = root.path().join("untouched-home");
+    let cwd = root.path();
+    let permission_profile = PermissionProfile::read_only();
+    let expected = "managed Windows launch requires the owned preprovisioned admission path";
+    let sid = "S-1-5-21-100-200-300-400";
+
+    for (proxy_enforced, restricting_sid) in [(true, None), (false, Some(sid)), (true, Some(sid))] {
+        current_thread_runtime().block_on(async {
+            let error = spawn_windows_sandbox_session_for_level(WindowsSandboxSessionRequest {
+                permission_profile: &permission_profile,
+                workspace_roots: &[],
+                rejentt_home: &home,
+                command: Vec::new(),
+                cwd,
+                env_map: HashMap::new(),
+                windows_sandbox_level: WindowsSandboxLevel::Elevated,
+                proxy_enforced,
+                network_proxy_restricting_sid: restricting_sid.map(str::to_owned),
+                proxy_settings_mode: crate::WindowsSandboxProxySettingsMode::Reconcile,
+                timeout_ms: None,
+                read_roots_override: None,
+                read_roots_include_platform_defaults: false,
+                write_roots_override: None,
+                deny_read_paths_override: &[],
+                deny_write_paths_override: &[],
+                tty: false,
+                stdin_open: false,
+            })
+            .await
+            .expect_err("automatic elevated session must refuse an unowned route");
+            assert_eq!(error.to_string(), expected);
+            let error = spawn_windows_sandbox_session_elevated_for_permission_profile(
+                &permission_profile,
+                &[],
+                &home,
+                Vec::new(),
+                cwd,
+                HashMap::new(),
+                proxy_enforced,
+                restricting_sid.map(str::to_owned),
+                None,
+                None,
+                false,
+                None,
+                &[],
+                &[],
+                false,
+                false,
+            )
+            .await
+            .expect_err("direct elevated session must refuse an unowned route");
+            assert_eq!(error.to_string(), expected);
+        });
+        let error = crate::run_windows_sandbox_capture_for_permission_profile_elevated(
+            crate::ElevatedSandboxProfileCaptureRequest {
+                permission_profile: &permission_profile,
+                workspace_roots: &[],
+                rejentt_home: &home,
+                command: Vec::new(),
+                cwd,
+                env_map: HashMap::new(),
+                timeout_ms: None,
+                tty: false,
+                cancellation: None,
+                spawn_gate: Box::new(|_, _| panic!("unowned route reached the spawn gate")),
+                output_limit_bytes: 4096,
+                output_observer: None,
+                proxy_enforced,
+                network_proxy_restricting_sid: restricting_sid.map(str::to_owned),
+                read_roots_override: None,
+                read_roots_include_platform_defaults: false,
+                write_roots_override: None,
+                deny_read_paths_override: &[],
+                deny_write_paths_override: &[],
+            },
+        )
+        .expect_err("direct elevated capture must refuse an unowned route");
+        assert!(error.to_string().contains(expected));
+        assert!(
+            !home.exists(),
+            "rejected route must not create a sandbox home"
+        );
+    }
+
+    let permissions = crate::resolved_permissions::ResolvedWindowsSandboxPermissions::
+        try_from_permission_profile_for_workspace_roots(&permission_profile, &[])
+        .expect("read-only permissions");
+    let error = crate::require_logon_sandbox_creds(
+        &permissions,
+        cwd,
+        &HashMap::new(),
+        &home,
+        None,
+        false,
+        None,
+        &[],
+        &[],
+        true,
+        crate::WindowsSandboxProxySettingsMode::Reconcile,
+    )
+    .err()
+    .expect("automatic credential helper must refuse proxy authority");
+    assert_eq!(error.to_string(), expected);
+    assert!(
+        !home.exists(),
+        "rejected credentials must not create a sandbox home"
+    );
+}
+
+#[test]
 fn restricted_token_rejects_managed_network_before_spawn() {
     current_thread_runtime().block_on(async {
         let cwd = sandbox_cwd();
