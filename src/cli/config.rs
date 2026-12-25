@@ -8,6 +8,7 @@
 //! from a task workspace, so repository contents cannot change which service
 //! receives task data.
 
+pub(super) use crate::tools::owner_settings::ordinary_config_path;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
@@ -15,8 +16,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_CONFIG_BYTES: u64 = 16 * 1024;
-const CONFIG_DIRECTORY: &str = "rejentt";
-const CONFIG_FILE: &str = "config.toml";
 
 /// Configuration failures retain I/O causes, but never retain TOML input or values.
 #[derive(Debug)]
@@ -218,27 +217,6 @@ pub(super) fn config_path(
         return Ok(Some(path));
     }
     Ok(ordinary_config_path(xdg_config_home, home))
-}
-
-pub(super) fn ordinary_config_path(
-    xdg_config_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
-    if let Some(base) = absolute_directory(xdg_config_home) {
-        return Some(base.join(CONFIG_DIRECTORY).join(CONFIG_FILE));
-    }
-    absolute_directory(home).map(|base| {
-        base.join(".config")
-            .join(CONFIG_DIRECTORY)
-            .join(CONFIG_FILE)
-    })
-}
-
-fn absolute_directory(value: Option<OsString>) -> Option<PathBuf> {
-    value
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
 }
 
 /// Loads model defaults from `path`.
