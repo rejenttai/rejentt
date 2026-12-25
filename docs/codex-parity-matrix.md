@@ -522,6 +522,142 @@ execution; the subsequent combined candidate
 [full qualification run](https://github.com/rejenttai/rejentt/actions/runs/51680601997).
 Neither cancelled nor pending checks count as native success.
 
+### Exact migration scope and boundary audit
+
+Complete local Git numstat against merge-base
+`ed4338470bea1c79133647486bababdd6172684e`, for Runtime
+`dcd24aeb3ae36a5c7c2fb7e52ae379421299fe8e` and combined
+`45c26dd4bd5ab3c3bfa3fa11f2540def0362c185`:
+
+| Classification | Runtime files / + / − | Combined files / + / − |
+| --- | ---: | ---: |
+| Vendored dependencies, patches and notices | 363 / 74,367 / 0 | 468 / 125,063 / 0 |
+| Adapted Codex Windows source and notices | 219 / 62,468 / 0 | 219 / 62,468 / 0 |
+| Codex-derived crates/adapters (non-test files) | 83 / 33,395 / 0 | 83 / 33,395 / 0 |
+| Mixed adapted/first-party sandbox enforcement | 21 / 4,952 / 145 | 21 / 4,952 / 145 |
+| Dedicated test/fixture files | 94 / 24,934 / 586 | 108 / 25,928 / 1,668 |
+| Generated Cargo lockfiles | 2 / 10,110 / 869 | 2 / 11,419 / 934 |
+| First-party documentation/build/CI/manifests | 51 / 6,957 / 317 | 71 / 9,983 / 676 |
+| Product/frontend source (mixed adapted portions) | 106 / 34,929 / 2,420 | 131 / 37,826 / 9,417 |
+| **Total** | **939 / 252,112 / 4,337** | **1,103 / 311,034 / 12,840** |
+
+These mutually exclusive path/provenance categories count changed files and
+textual diff additions/deletions, not linked executable bytes. Embedded tests
+remain in their source category; mixed adaptations are not a claim that every
+line is original upstream or original Product code. Full Git data avoids the
+300-file compare endpoint limit. The combined tree does not introduce competing
+Core/Harness/Tools/Contracts/App Server implementations; those paths are
+identical to Runtime, and two Brain files change only a feature name.
+[Runtime architecture checks](https://github.com/rejenttai/rejentt/actions/runs/51794112980/job/160122039580)
+passed 53/53, zero ignored. OpenTUI and App Server retain the shared ChatSession;
+Core validates workspace identity/revision, consumes host authorization, and
+creates immutable session ownership/final spawn gate before Tools dispatch.
+OS-specific implementations and fixed offline/external/native/full profiles have
+distinct contracts, not demonstrated redundant runtimes. No safe duplicate
+deletion established by this audit. Managed route remains explicitly
+test/qualification-gated; native production transport and strict isolation
+remain pending.
+
+### Later exact-head regression and measured performance evidence
+
+Runtime `dcd24aeb3ae36a5c7c2fb7e52ae379421299fe8e`
+[Verify](https://github.com/rejenttai/rejentt/actions/runs/51794112997) passed Linux,
+ordinary Windows and Windows 11 native integrated execution, strict cleanup and
+unchanged host state. Native Windows filesystem/network/cleanup executed 1/1
+(346.34s); actual restricted scratch effect, ambient temp denial, forced
+controller termination, App Server native effects and candidate offline managed
+route passed. Its pinned Core comparison was skipped in ordinary PR Verify;
+this result alone is not matched reference qualification. MSRV, Coverage,
+CodeQL and install passed; isolated Audit rejected stock OpenTUI 0.9.18 LGPL.
+No waiver.
+
+The earlier combined `596801975504088d977abd5aeab1ad5b8af6e77f`
+[full native run](https://github.com/rejenttai/rejentt/actions/runs/51788746699)
+had a successful [Linux job](https://github.com/rejenttai/rejentt/actions/runs/51788746699/job/160127799927)
+on x86_64 with Ubuntu 22.04, Linux 6.8.0 and glibc 2.35. System and bundled
+Bubblewrap passed matched pinned-reference filesystem, 16 TCP/UDP IPv4/IPv6
+network cases and direct command stdin/stdout/stderr. Overall full qualification
+failed: the old Windows TEMP fixture failed (subsequently corrected and passed
+on the Runtime head above); the Windows pinned managed route permitted alternate
+endpoints and local bind/inbound while the candidate strict offline fixture
+passed; macOS pinned and candidate same-port alternate IPv4 could connect, with
+some alternate positive controls unavailable. Those unmet conditions are not
+parity and production managed capability remains fail-closed.
+
+The Linux run's existing bundled release wrapper timing measured 30 pairs per
+mode with 5 warmups:
+
+| Metric | Codex (ms) | Rejentt (ms) |
+| --- | ---: | ---: |
+| Read-only median / p95 | 40.069 / 41.177 | 19.032 / 19.573 |
+| Workspace-write median / p95 | 44.803 / 46.228 | 20.588 / 21.829 |
+
+The boundary is process start to exit/output drain, comparing pinned Codex
+launcher with Rejentt CLI and local model fixture rather than isolated backend
+cost. Rejentt additionally verified cleanup and no recovery hold; reference
+launcher exit is not independent cleanup evidence. The native active waiting
+read-only stdin fixture measured three process-tree RSS samples at 0.25, 0.75 and
+1.25 seconds after marker: Codex 4 processes / 85,078,016 bytes; Rejentt 3 /
+18,485,248 bytes. Shared pages may be counted twice; this is not CPU stress or
+true high-water RSS. Release App Server initialization-only 1.512 ms median,
+1.612 ms p95 and one idle process 7,446,528 bytes RSS at 1/5/10s. Archive
+21,811,374 B (SHA-256
+`1c524fc759cbd51abd4d45b5351d83c51894456e60805953a26b43900e1638c3`).
+
+A local same-profile Rust 1.94.1 Linux CLI release build removed the unused
+non-Windows production PowerShell grammar only, changing 35,279,912 to
+34,173,368 bytes (−3.136%). Windows normal and non-Windows explicit parity
+tests retain the exact grammar; no safety classification change. Independent
+classifier/approval 81/81 passed on both trees. The dependency review retained
+Starlark and the pinned optional proxy dependencies: source traces show actual
+policy evaluator, proxy transport and credential references; no demonstrated
+safe additional deletion. Exact full-package measurements after this change
+remain pending. The combined `45c26dd4bd5ab3c3bfa3fa11f2540def0362c185`
+[Audit](https://github.com/rejenttai/rejentt/actions/runs/51803132642) passed all
+advisories, bans, licenses and sources checks; its
+[full native/performance run](https://github.com/rejenttai/rejentt/actions/runs/51803083438)
+and [same-host installed comparison](https://github.com/rejenttai/rejentt/actions/runs/51803191026)
+are separately required. No original-notice or distribution clearance is
+implied by technical Audit alone.
+
+### Follow-up qualification controls and notice attribution
+
+The ordinary automated and native qualification paths remain distinct. A
+source review found that exported Windows automatic elevated capture, session,
+credential and wrapper argument APIs accepted managed proxy flags or SID values
+before setup. The focused guard rejects unowned managed routing before account,
+environment and desktop preparation; the explicitly owned preprovisioned
+qualification route retains its negative SID controls. Source review and local
+Windows MSVC-target `cargo check --tests` (including the fixture feature and
+ordinary selection, using the existing `blake3/pure` feature only on the check
+command line due to unavailable `ml64.exe`) passed; native execution of the new
+exact tests is still required. Production support is **not** established by
+this change. The existing preprovisioned admission snapshot is not proof of
+live WFP filter identity, conditions, action and exclusion through actual
+cleanup. It must remain fail-closed without trusted live verification and a
+lease that protects the route over its entire process lifetime.
+
+The macOS positive-control accept now waits within the existing bounded window
+for the exact connected peer. A separate native-only literal IPv4 rule and
+unscoped-peer ownership experiment cannot replace the original strict gate.
+Both Rust 1.94.1 Linux builds executed 5/5 portable fixture checks; 6 native /
+child cases were ignored on Linux and are not qualification evidence. Both the
+strict and literal-profile experiments still require an actual macOS runner.
+No host security settings, production activation or isolation requirements were
+changed. Alternatives requiring system extension entitlement, deployment or a
+separate VM are not silently substituted for native command execution.
+
+The notice collector preserves four verified related historical upstream
+notice texts (Rust dual-license terms and the Microsoft DAP/Node license
+texts) separately from the two original package notices. Both locked archive
+checksums, source witnesses and related upstream bytes were independently
+verified; 11/11 collector tests ran on each tree, and the two-crate reports were
+byte-identical (16,788 bytes, SHA-256
+`491c9edac6d2ded92f67dee3b6f302f9b8304720593e7d71a1ea7f19b8ec228c`). Original
+standalone fxhash and debugserver-types notices remain unresolved, not inferred
+from authorship metadata or related terms. No new license exceptions or
+release-rights clearance; verify the exact full graph and packaged notices.
+
 ## Remaining acceptance evidence
 
 Acceptance requires one exact PR head with all applicable native Linux,
