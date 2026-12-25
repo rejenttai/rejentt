@@ -17,6 +17,8 @@ mod permission;
 pub(crate) use self::permission::{
     ActionPermissionGate, PermissionPrompt, ProcessInterruptRegistrar,
 };
+#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+pub(crate) use permission::run_native_managed_tasksession_route;
 
 #[path = "turn/bounded_loop.rs"]
 mod bounded_loop;

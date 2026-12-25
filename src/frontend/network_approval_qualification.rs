@@ -1,6 +1,7 @@
 //! Explicit Linux qualification-only linked frontend boundary. No production
-//! capability negotiation, native route, arbitrary destination, process grant,
-//! provider action or public pending-approval constructor is exposed here.
+//! capability negotiation, arbitrary destination, process grant, provider action
+//! or public pending-approval constructor is exposed here. The additional
+//! linked-native qualification build permits only its fixed disposable fixture.
 use crate::task_lifecycle::CoreApprovalProbe;
 use std::io;
 use uuid::Uuid;
@@ -37,4 +38,12 @@ impl ControlledApprovalProbe {
     pub fn finish(self) -> io::Result<bool> {
         self.0.finish()
     }
+}
+
+/// Run the same fixed native owner-rule/cleanup qualification through a linked library.
+/// Never accepts model input, an arbitrary request, owner path or destination.
+#[doc(hidden)]
+#[cfg(feature = "linked-managed-runtime-qualification")]
+pub fn run_controlled_native_managed_route(retain_for_next_turn: bool) {
+    crate::harness::execution::run_native_managed_tasksession_route(retain_for_next_turn);
 }

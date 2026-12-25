@@ -63,7 +63,11 @@ impl TaskSession {
         )
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     pub(crate) fn prepare_qualified_retained_background_access(
         &mut self,
         policy: TaskExecutionPolicy,
@@ -414,7 +418,11 @@ impl TaskSession {
         )
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn authorize_qualified_background_interaction_once(
         &self,

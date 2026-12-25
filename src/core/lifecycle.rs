@@ -23,7 +23,11 @@ pub use errors::{
 };
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use session::CoreApprovalProbe;
-#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(
+    any(test, feature = "linked-managed-runtime-qualification"),
+    target_os = "linux",
+    feature = "explicit-proxy-host-fixture"
+))]
 pub(crate) use session::QualifiedExecAuthority;
 pub use session::{TaskSession, TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
 

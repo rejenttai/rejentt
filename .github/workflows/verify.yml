@@ -443,6 +443,15 @@ jobs:
           # Controlled linked Core ownership and the existing App Server map.
           # These use a real held Core request, not a native frontend route.
           cargo test --locked --features explicit-proxy-host-fixture --test linked_network_approval
+          # Link the native host route without cfg(test) Core. The fixed
+          # qualification-only boundary grants no ordinary frontend selector.
+          cargo test --locked --features linked-managed-runtime-qualification --test linked_network_approval
+          cargo test --locked --features linked-managed-runtime-qualification --test linked_native_managed_runtime --no-run --message-format=json > "$RUNNER_TEMP/linked-native-managed-route.jsonl"
+          linked_native_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="linked_native_managed_runtime" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/linked-native-managed-route.jsonl")
+          cp "$linked_native_binary" "$fixture_dir/linked-native-fixture"
+          sha256sum "$fixture_dir/linked-native-fixture"
+          bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_route_and_cleanup --ignored --exact --nocapture
+          bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_route_retains_across_build_turns --ignored --exact --nocapture
           cargo test --locked --features app-server,explicit-proxy-host-fixture --bin rejentt-app-server
           # Controlled exact per-attempt authorization tests must execute and pass before native proof.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::exact_identity_responds_once_and_wrong_identity_denies --exact --nocapture
