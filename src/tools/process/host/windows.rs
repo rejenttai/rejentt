@@ -2782,43 +2782,127 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn windows_sandbox_spawn_gate_denial_does_not_start_mxc() {
-        use crate::tools::capture_workspace_root_at;
-        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
+    fn verify_native_spawn_gate_denial(
+        workspace: &crate::tools::WorkspaceRoot,
+        backend: crate::tools::permission_policy::WindowsSandboxMode,
+    ) -> Result<(), String> {
+        use crate::tools::permission_policy::{
+            NetworkPolicy, SandboxMode, TaskExecutionPolicy, WindowsSandboxMode,
+        };
         use std::ops::ControlFlow;
+        use std::sync::atomic::AtomicUsize;
 
-        let temporary = tempfile::tempdir().expect("Windows sandbox authorization fixture");
-        let workspace = capture_workspace_root_at(temporary.path())
-            .expect("capture Windows sandbox authorization workspace");
+        let marker = workspace.path().join("native-gate-must-not-run.txt");
+        if marker.try_exists().map_err(|error| error.to_string())? {
+            return Err("native sandbox authorization fixture marker already exists".into());
+        }
         let request = HostProcessRequest::new(
             "cmd.exe".into(),
-            vec!["/d".into(), "/c".into(), "echo must-not-run".into()],
-            temporary.path().display().to_string(),
+            vec![
+                "/d".into(),
+                "/c".into(),
+                "echo must-not-run&echo must-not-run>native-gate-must-not-run.txt".into(),
+            ],
+            workspace.path().display().to_string(),
         )
-        .expect("valid Windows sandbox authorization request");
+        .map_err(str::to_owned)?;
         let mut observer = |_run_id, _sequence, _stream, _bytes: &[u8]| ControlFlow::Continue(());
+        let gate_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&gate_calls);
         let gate: rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess> =
-            Box::new(|_command, _spawn| Err(SpawnGateError::Denied));
+            Box::new(move |command, _spawn| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                // Verify that the real selected backend reached the product
+                // effect gate. Never invoke the supplied native spawn action.
+                let selected = match backend {
+                    WindowsSandboxMode::Unelevated => {
+                        command.get_program()
+                            == std::ffi::OsStr::new(
+                                "rejentt-windows-unelevated-native-sandbox-session",
+                            )
+                            && command.get_args().next().is_none()
+                    }
+                    WindowsSandboxMode::Mxc => {
+                        std::path::Path::new(command.get_program())
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case("rejentt.exe"))
+                            && command.get_args().eq(std::iter::once(std::ffi::OsStr::new(
+                                rejentt_windows_mxc_sandbox::REJENTT_WINDOWS_MXC_ARG1,
+                            )))
+                    }
+                    _ => false,
+                };
+                if !selected {
+                    return Err(SpawnGateError::Spawn(std::io::Error::other(
+                        "unexpected backend reached the native authorization fixture",
+                    )));
+                }
+                Err(SpawnGateError::Denied)
+            });
 
         let result = run_sandboxed_exec_command_observed(
             &request,
-            &workspace,
+            workspace,
             TaskExecutionPolicy {
                 sandbox: SandboxMode::ReadOnly,
                 network: NetworkPolicy::Enabled,
+                windows_sandbox: backend,
+                // The ordinary fixture specifically exercises the legacy
+                // final gate, without probing a different host backend.
+                windows_mxc_allowed: backend == WindowsSandboxMode::Mxc,
                 ..TaskExecutionPolicy::default()
             },
             Arc::new(AtomicBool::new(false)),
             gate,
             &mut observer,
         );
+        let calls = gate_calls.load(Ordering::SeqCst);
+        let marker_exists = marker.try_exists().map_err(|error| error.to_string())?;
+        if result.outcome != ProcessOutcome::Denied
+            || calls != 1
+            || !result.stdout.is_empty()
+            || !result.stderr.is_empty()
+            || !result.cleanup_confirmed
+            || result.recovery_hold
+            || result.session_id.is_some()
+            || result.sandbox_evidence.is_some()
+            || marker_exists
+        {
+            return Err(format!(
+                "native sandbox authorization denial ({backend:?}): gate calls={calls}, marker exists={marker_exists}, result={result:?}"
+            ));
+        }
+        Ok(())
+    }
 
-        assert_eq!(result.outcome, ProcessOutcome::Denied, "{result:?}");
-        assert!(result.stdout.is_empty(), "{result:?}");
-        assert!(result.stderr.is_empty(), "{result:?}");
-        assert!(result.cleanup_confirmed, "{result:?}");
-        assert!(result.sandbox_evidence.is_none(), "{result:?}");
+    #[test]
+    fn windows_sandbox_spawn_gate_denial_does_not_start_unelevated_backend() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::WindowsSandboxMode;
+
+        // Other ordinary tests temporarily alter the process-owned settings
+        // location. The legacy full-read profile is only admitted when the
+        // selected settings contain no secret-file carveouts.
+        let _lock = lock_environment();
+        let temporary = tempfile::tempdir().expect("Windows sandbox authorization fixture");
+        let home = temporary.path().join("home");
+        let config = temporary.path().join("config");
+        let workspace_path = temporary.path().join("workspace");
+        for path in [&home, &config, &workspace_path] {
+            std::fs::create_dir(path).expect("create isolated authorization fixture directory");
+        }
+        let _home = RestoreEnvironmentVariable::set("HOME", &home);
+        let _profile = RestoreEnvironmentVariable::set("USERPROFILE", &home);
+        let _config = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &config);
+        let settings_home = super::resolve_rejentt_sandbox_home().expect("isolated settings home");
+        assert_eq!(settings_home, config.join("rejentt"));
+        assert!(super::windows_rejentt_secret_paths(&settings_home).is_empty());
+        let workspace = capture_workspace_root_at(&workspace_path)
+            .expect("capture Windows sandbox authorization workspace");
+        verify_native_spawn_gate_denial(&workspace, WindowsSandboxMode::Unelevated)
+            .expect("actual unelevated native spawn gate denies without starting backend");
     }
 
     #[test]
@@ -3057,6 +3141,14 @@ mod tests {
             {
                 return Err(format!("read-only allowed effect failed: {read_result:?}"));
             }
+            // This authorized native fixture has just executed a real MXC
+            // read. Now require the explicitly selected MXC launcher to
+            // reach the same final gate and be denied without a child effect.
+            verify_native_spawn_gate_denial(
+                &workspace,
+                crate::tools::permission_policy::WindowsSandboxMode::Mxc,
+            )?;
+            println!("Native MXC final spawn gate denial verified without starting the workload.");
 
             let session_request = HostProcessRequest::new(
                 "cmd.exe".into(),
