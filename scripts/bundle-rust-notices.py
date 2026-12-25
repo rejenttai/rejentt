@@ -191,6 +191,29 @@ def apply_supplement(root, record, metadata, members, read):
         if len(data) != length or hashlib.sha256(data).hexdigest() != header["sha256"]:
             raise ValueError("supplemental source header mismatch")
         result[f"archive-header:{header['archive_path']}"] = data
+    related = record.get("related_notices", [])
+    if related:
+        # Separate referenced/embedded upstream terms from original package
+        # notices. They require a verified archive witness and do not clear
+        # an unresolved original package notice.
+        if not witnesses or not record.get("unresolved"):
+            raise ValueError("related notice requires source witness and unresolved original notice")
+        for notice in related:
+            url, revision = notice["upstream_repository"], notice["upstream_revision"]
+            digest, path = notice["sha256"], notice["upstream_path"]
+            parsed = PurePosixPath(path)
+            if (not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url)
+                    or not re.fullmatch(r"[a-f0-9]{40}", revision)
+                    or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    or not path or parsed.is_absolute() or ".." in parsed.parts):
+                raise ValueError("invalid related upstream notice identity")
+            key = f"related-upstream:{url}@{revision}/{path}"
+            if key in result:
+                raise ValueError("duplicate related upstream notice identity")
+            data = git_read(root, "show", f"HEAD:vendor/registry-notices/{digest}.txt")
+            if not 0 < len(data) <= MAX_NOTICE or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("related upstream notice content mismatch")
+            result[key] = data
     return result
 
 

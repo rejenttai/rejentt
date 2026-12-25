@@ -13,3 +13,6 @@ vendor/crossterm-0.29.0/** linguist-vendored=true
 
 # Preserve exact original upstream registry notice bytes.
 vendor/registry-notices/*.txt -text whitespace=-blank-at-eof,cr-at-eol linguist-vendored=true
+
+# Retain intentional trailing spaces in the exact Microsoft Node MIT notice.
+vendor/registry-notices/9de0280ebd934658ad5c47972fde59ca8a140d263793fd562b2e70d903a1736e.txt whitespace=-blank-at-eof,-blank-at-eol,cr-at-eol
