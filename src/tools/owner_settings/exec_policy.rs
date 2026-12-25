@@ -8,7 +8,7 @@ use crate::owner_config::MAX_CONFIG_BYTES;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 use crate::tools::owner_settings::authority::verify_trusted_roots_for_writable_workspace;
 use crate::tools::owner_settings::authority::{
-    open_authority_file, read_owner_trust_config, same_native_path,
+    open_authority_file, read_unqualified_command_config, same_native_path,
 };
 #[cfg(test)]
 use crate::tools::owner_settings::authority::{
@@ -30,7 +30,11 @@ pub(crate) fn load_exec_policy_rules_for_workspace(
     config_path: &Path,
     workspace_path: Option<&Path>,
 ) -> io::Result<Policy> {
-    let policy = load_policy(config_path, workspace_path, trusted_project_root)?;
+    let parsed = read_unqualified_command_config(config_path)?;
+    let policy = load_policy(config_path, workspace_path, |_, workspace| match parsed {
+        Some(parsed) => trusted_project_root_from_config(parsed, workspace),
+        None => Ok(None),
+    })?;
     if !policy.network_rules().is_empty() {
         policy
             .validate_compiled_network_domains()
@@ -263,13 +267,6 @@ fn read_rule_file(path: &Path, private: bool) -> io::Result<String> {
     Ok(contents)
 }
 
-fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result<Option<PathBuf>> {
-    match read_owner_trust_config(config_path)? {
-        Some(parsed) => trusted_project_root_from_config(parsed, workspace_path),
-        None => Ok(None),
-    }
-}
-
 fn trusted_project_root_from_config(
     parsed: crate::owner_config::ParsedConfig,
     workspace_path: &Path,
@@ -419,6 +416,58 @@ mod tests {
         let rules = workspace.join(".codex/rules");
         fs::create_dir_all(&rules).unwrap();
         fs::write(rules.join("default.rules"), body).unwrap();
+    }
+
+    #[test]
+    fn ordinary_policy_rejects_private_controller_even_without_network_rules() {
+        let root = private_tempdir();
+        let path = root.path().join("config.toml");
+        for body in [
+            "[features.network_proxy]\nenabled = true\n",
+            "[features.network_proxy]\nenabled = false\n",
+            "[features.network_proxy]\nenabled = [\n",
+            "[features.'network_proxy']\nenabled = true\n",
+            "features.network_proxy.enabled = true\n",
+        ] {
+            write_private_config(&path, body);
+            let error = load_exec_policy_rules_for_workspace(&path, None).unwrap_err();
+            assert!(
+                error.to_string().contains("qualified native runtime"),
+                "{error}"
+            );
+        }
+        for body in [
+            "# [features.network_proxy]\n",
+            "broken = [\n",
+            "features.network_proxy_other = [\n",
+        ] {
+            write_private_config(&path, body);
+            assert!(load_exec_policy_rules_for_workspace(&path, None).is_ok());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_trust_projection_preserves_project_metadata_without_activating_route() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let workspace = private_tempdir();
+        let body = format!(
+            "[features.network_proxy]\nenabled = true\n{}",
+            project_trust_entry(workspace.path(), "trusted")
+        );
+        write_private_config(&config, &body);
+        let parsed = crate::tools::owner_settings::authority::read_owner_trust_config(&config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed.project_trust.get(workspace.path()),
+            Some(&Some(true))
+        );
+        assert!(load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).is_err());
+
+        write_private_config(&config, &format!("{body}\n[features.network_proxy]\n"));
+        assert!(crate::tools::owner_settings::authority::read_owner_trust_config(&config).is_err());
     }
 
     #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -934,7 +983,9 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
                 project_trust_entry(&untrusted, "untrusted")
             ),
         );
-        let parsed = super::read_owner_trust_config(&config).unwrap().unwrap();
+        let parsed = crate::tools::owner_settings::authority::read_owner_trust_config(&config)
+            .unwrap()
+            .unwrap();
         assert!(super::verify_trusted_windows_metadata_root(&parsed, &workspace).is_err());
         assert!(super::verify_trusted_windows_metadata_root(&parsed, &nested).is_ok());
         assert!(super::verify_trusted_windows_metadata_root(&parsed, &untrusted).is_ok());
