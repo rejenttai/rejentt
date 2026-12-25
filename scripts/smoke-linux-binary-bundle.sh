@@ -64,6 +64,9 @@ source_git show "$revision:NOTICE" > "$bundle/NOTICE"
 source_git show "$revision:snapshots/models-dev/LICENSE" > "$bundle/notices/models-dev/LICENSE"
 source_git show "$revision:snapshots/models-dev/metadata.json" > "$bundle/notices/models-dev/metadata.json"
 source_git show "$revision:vendor/crossterm-0.29.0/LICENSE" > "$bundle/notices/crossterm/LICENSE"
+rust_notice_layout=compatibility
+"$python3_path" "$checkout/scripts/bundle-rust-notices.py" --layout "$rust_notice_layout" \
+  --output "$bundle/notices/RUST-THIRD-PARTY.txt"
 source_git show "$revision:crates/rejentt-bwrap/UPSTREAM.md" > "$bundle/notices/bubblewrap/UPSTREAM.md"
 source_git show "$revision:crates/rejentt-bwrap/Cargo.toml" > "$bundle/notices/bubblewrap/Cargo.toml"
 source_git show "$revision:crates/rejentt-bwrap/build.rs" > "$bundle/notices/bubblewrap/build.rs"
@@ -83,6 +86,7 @@ printf '%s\n' "$revision" > "$bundle/SOURCE_COMMIT"
 chmod 0755 "$bundle/bin/rejentt" "$bundle/bin/rejentt-tui" \
   "$bundle/bin/rejentt-sandbox-runner" "$bundle/bin/rejentt-bwrap"
 chmod 0644 "$bundle/LICENSE" "$bundle/NOTICE" "$bundle/VERSION" "$bundle/SOURCE_COMMIT" "$bundle/BWRAP_SHA256" \
+  "$bundle/notices/RUST-THIRD-PARTY.txt" \
   "$bundle/notices/models-dev/LICENSE" "$bundle/notices/models-dev/metadata.json" \
   "$bundle/notices/crossterm/LICENSE" "$bundle/notices/bubblewrap/UPSTREAM.md" \
   "$bundle/notices/bubblewrap/Cargo.toml" "$bundle/notices/bubblewrap/Cargo.lock" \
@@ -120,7 +124,7 @@ else
   printf '%s\n' 'Local bundle SHA-256, layout and private staging verified'
 fi
 for member in bin/rejentt bin/rejentt-tui bin/rejentt-sandbox-runner bin/rejentt-bwrap LICENSE NOTICE \
-  BWRAP_SHA256 notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE \
+  BWRAP_SHA256 notices/RUST-THIRD-PARTY.txt notices/models-dev/LICENSE notices/models-dev/metadata.json notices/crossterm/LICENSE \
   notices/bubblewrap/UPSTREAM.md notices/bubblewrap/Cargo.toml notices/bubblewrap/Cargo.lock \
   notices/bubblewrap/build.rs \
   notices/bubblewrap/src/main.rs notices/bubblewrap/COPYING \

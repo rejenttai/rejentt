@@ -160,6 +160,27 @@ models.dev snapshot, and is not a complete software bill of materials (SBOM)
 or a substitute for the existing dependency audit. Review missing or ambiguous
 declarations and gather the actual package and asset notices before releasing.
 
+## Bundle Cargo source notices
+
+The local Linux and portable ZIP packaging smokes now generate the fixed
+`notices/RUST-THIRD-PARTY.txt` member using Python 3.11+ and the same locked
+Cargo target and feature graphs as the bundled executables and helper builds.
+The collector includes normal and build dependencies conservatively, verifies
+registry archives against the committed lock checksum, and records original
+recursive license/notice texts (including declared registry license files),
+source identities and content hashes. Pinned git and selected tracked path
+notices are taken from their source trees. Existing native and asset notices
+remain separate. The package verifiers require this file within a fixed size
+limit, and the smokes compare extracted bytes with the generated report. No
+network retrieval or dependency change is performed by the collector.
+Earlier local rehearsal archives without this required member are refused by
+the current verifier; this is not a released archive compatibility claim.
+
+The report is not evidence that every graph dependency is retained in a binary,
+that all obligations are captured by named files, or that a release is legally
+cleared. Source-header and embedded-code obligations and any missing or ambiguous
+notice texts still require release review.
+
 ## Distribution checklist
 
 - [x] Root Apache-2.0 license text present and package metadata declared.

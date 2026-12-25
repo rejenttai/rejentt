@@ -16,6 +16,7 @@ MAX_ARCHIVE = 384 * MIB
 COMMON_MEMBERS = {
     "LICENSE": MIB,
     "NOTICE": 16 * 1024,
+    "notices/RUST-THIRD-PARTY.txt": 32 * MIB,
     "SOURCE_COMMIT": 41,
     "VERSION": 128,
     "notices/crossterm/LICENSE": MIB,
