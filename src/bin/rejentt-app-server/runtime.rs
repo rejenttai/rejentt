@@ -19,7 +19,11 @@ use uuid::Uuid;
 
 use super::{protocol, wire};
 
-#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(
+    any(test, feature = "linked-managed-runtime-qualification"),
+    target_os = "linux",
+    feature = "explicit-proxy-host-fixture"
+))]
 mod network_approval_qualification;
 
 #[derive(Clone, Copy)]
@@ -107,10 +111,16 @@ struct HostedThread {
 
 struct ActiveTurn {
     thread_id: Uuid,
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    start_request_id: u32,
     route: SessionModelRoute,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     network_approval_context: Option<network_approval_qualification::TurnContext>,
 }
 
@@ -122,6 +132,12 @@ enum ServerEvent {
         envelope: StreamEnvelope,
     },
     Approval(ApprovalRequest),
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    NetworkApproval {
+        context: network_approval_qualification::TurnContext,
+        pending: rejentt::frontend::network_approval_qualification::PendingNetworkApproval,
+        accepted: std::sync::mpsc::SyncSender<bool>,
+    },
     TurnFinished {
         request_id: u32,
         thread_id: Uuid,
@@ -144,7 +160,11 @@ struct ApprovalRequest {
 // request can occupy it only in the explicit, binary-unit-test qualification.
 enum PendingApproval {
     Workspace(Sender<bool>),
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     Network(network_approval_qualification::Pending),
 }
 
@@ -154,7 +174,11 @@ impl PendingApproval {
             Self::Workspace(reply) => {
                 let _ = reply.send(false);
             }
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             Self::Network(pending) => pending.deny(),
         }
     }
@@ -365,6 +389,15 @@ impl Server<'_> {
                     thread_id,
                     envelope,
                 } => {
+                    #[cfg(all(
+                        target_os = "linux",
+                        feature = "linked-managed-runtime-qualification"
+                    ))]
+                    if let rejentt::streaming::StreamEvent::TurnStarted { task_id, turn_id } =
+                        &envelope.event
+                    {
+                        self.bind_network_turn_started(request_id, thread_id, task_id, turn_id);
+                    }
                     self.write_json(json!({
                         "method": "turn/event",
                         "params": {
@@ -375,6 +408,14 @@ impl Server<'_> {
                     }))?;
                 }
                 ServerEvent::Approval(approval) => self.register_approval(approval)?,
+                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                ServerEvent::NetworkApproval {
+                    context,
+                    pending,
+                    accepted,
+                } => {
+                    self.accept_network_owner_event(context, pending, accepted)?;
+                }
                 ServerEvent::TurnFinished {
                     request_id,
                     thread_id,
@@ -433,7 +474,11 @@ impl Server<'_> {
             "turn/start" => self.start_turn(bytes),
             "turn/interrupt" => self.interrupt_turn(bytes),
             "approval/respond" => self.respond_to_approval(bytes),
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             "network_approval/respond" => self.respond_to_network_approval(bytes),
             "thread/backgroundTerminals/list" => self.list_background(bytes),
             "thread/backgroundTerminals/terminate" => self.terminate_background(bytes),
@@ -536,6 +581,10 @@ impl Server<'_> {
             .is_some_and(|protocol| protocol.supports_background_terminals());
         let approval_events = worker_events.clone();
         let approval_cancellation = worker_cancellation.clone();
+        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        let network_events = worker_events.clone();
+        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        let network_cancellation = worker_cancellation.clone();
         let worker = match thread::Builder::new()
             .name("rejentt-app-server-turn".into())
             .spawn(move || {
@@ -582,20 +631,54 @@ impl Server<'_> {
                         })
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let run = if background {
-                        cli::run_chat_session_background_message_events
-                    } else {
-                        cli::run_chat_session_access_message_events
-                    };
-                    run(
-                        &mut chat.0,
-                        &route,
-                        &message,
-                        access,
-                        &worker_cancellation,
-                        Some(&mut approval),
-                        &mut deliver,
-                    )
+                    #[cfg(all(
+                        target_os = "linux",
+                        feature = "linked-managed-runtime-qualification"
+                    ))]
+                    {
+                        let mut network_owner =
+                            |pending, cancelled: &std::sync::atomic::AtomicBool| {
+                                network_approval_qualification::relay_owner_request(
+                                    &network_events,
+                                    request_id,
+                                    thread_id,
+                                    pending,
+                                    cancelled,
+                                    &network_cancellation,
+                                )
+                            };
+                        cli::run_chat_session_with_network_owner(
+                            &mut chat.0,
+                            &route,
+                            &message,
+                            access,
+                            &worker_cancellation,
+                            Some(&mut approval),
+                            &mut deliver,
+                            background,
+                            &mut network_owner,
+                        )
+                    }
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        feature = "linked-managed-runtime-qualification"
+                    )))]
+                    {
+                        let run = if background {
+                            cli::run_chat_session_background_message_events
+                        } else {
+                            cli::run_chat_session_access_message_events
+                        };
+                        run(
+                            &mut chat.0,
+                            &route,
+                            &message,
+                            access,
+                            &worker_cancellation,
+                            Some(&mut approval),
+                            &mut deliver,
+                        )
+                    }
                 }))
                 .map_err(|_| {
                     // Panic recovery never treats a lost worker as native cleanup.
@@ -637,10 +720,16 @@ impl Server<'_> {
         };
         self.active = Some(ActiveTurn {
             thread_id,
+            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            start_request_id: request_id,
             route: active_route,
             cancellation,
             worker,
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             network_approval_context: None,
         });
         self.write_json(json!({
@@ -748,7 +837,11 @@ impl Server<'_> {
             ));
         }
         let active = self.active.take().expect("active turn checked above");
-        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(
+            any(test, feature = "linked-managed-runtime-qualification"),
+            target_os = "linux",
+            feature = "explicit-proxy-host-fixture"
+        ))]
         self.discard_network_approvals();
         let _ = active.worker.join();
         let route = active.route;

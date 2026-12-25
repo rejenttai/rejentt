@@ -342,6 +342,8 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     workspace_build_prompt: Option<
         &'approval mut crate::harness::execution::PermissionPrompt<'approval>,
     >,
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    network_owner: Option<&'approval mut NetworkOwnerHandler<'approval>>,
     profile_source: Option<ModelDecisionSource>,
     reasoning: Option<bool>,
     frontend_answers: bool,
@@ -362,7 +364,7 @@ pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
             pinned_session: None,
             workspace_build_prompt,
             #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-            network_owner: None,
+            network_owner,
             #[cfg(feature = "interactive-host")]
             reasoning,
             auto_workspace_build: false,
