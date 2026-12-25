@@ -36,3 +36,15 @@ fn preserves_autorun_disable_and_quoted_redirection() {
     let unsupported = ["cmd.exe", "/v:on", "/c", "echo hello"].map(str::to_owned);
     assert_eq!(cmd_script_command_line(&unsupported), None);
 }
+
+#[test]
+fn preserves_guarded_temp_write_and_readback_script() {
+    let script = r#"if /i not "%TEMP%"=="C:\Owned fixture\safe-temp" (set TEMP&exit /b 42)&echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt""#;
+    let argv = ["cmd.exe", "/d", "/c", script].map(str::to_owned);
+    assert_eq!(
+        cmd_script_command_line(&argv).as_deref(),
+        Some(
+            r#""cmd.exe" /d /s /c "if /i not "%TEMP%"=="C:\Owned fixture\safe-temp" (set TEMP&exit /b 42)&echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt"""#
+        )
+    );
+}

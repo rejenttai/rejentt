@@ -2249,6 +2249,12 @@ mod tests {
             .path()
             .to_str()
             .ok_or_else(|| "native temp fixture root is not Unicode".to_owned())?;
+        // This native fixture embeds the owner-created canonical root in a
+        // cmd comparison. Never reinterpret expansion-sensitive characters as
+        // shell syntax; reject such a fixture location before any workload.
+        if expected_child_root.contains(['%', '!', '"', '^', '\r', '\n']) {
+            return Err("native temp fixture path cannot be safely compared in cmd".into());
+        }
         let run_program = |program: &str, args: Vec<String>| -> Result<_, String> {
             let request = HostProcessRequest::new(
                 program.into(),
@@ -2302,16 +2308,18 @@ mod tests {
         {
             let _temp = RestoreEnvironmentVariable::set("TEMP", unsafe_root);
             let _tmp = RestoreEnvironmentVariable::set("TMP", &safe_root);
+            // Guard the same child environment before its first write;
+            // exit 42 on mismatch, reporting only the selected temp value.
             // Keep the actual cmd /d /c redirection proof and read back its
-            // marker from the same native child. No spaces before &&: they
+            // marker from that same native child. No spaces before &&: they
             // can become part of echo's redirected output.
-            let temp_result = run_case(
-                r#"echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt""#.into(),
-            )?;
+            let temp_result = run_case(format!(
+                r#"if /i not "%TEMP%"=="{expected_child_root}" (set TEMP&exit /b 42)&echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt""#,
+            ))?;
             let temp_effect = std::fs::read(&allowed);
-            let tmp_result = run_case(
-                r#"echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt""#.into(),
-            )?;
+            let tmp_result = run_case(format!(
+                r#"if /i not "%TMP%"=="{expected_child_root}" (set TMP&exit /b 42)&echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt""#,
+            ))?;
             let tmp_effect = std::fs::read(&allowed_tmp);
 
             // Independent native control: validate both child environment
