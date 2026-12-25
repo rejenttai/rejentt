@@ -4,9 +4,7 @@ use super::*;
 use rejentt_network_proxy::{
     ManagedProxyRouting, NetworkProxy, NetworkProxyAuditMetadata, NetworkProxyState, Platform,
 };
-use rejentt_sandbox::{
-    ManagedProxyFixtureCancel, ManagedProxyFixtureHost, ManagedProxyFixtureReady,
-};
+use rejentt_sandbox::{ManagedProxyCancel, ManagedProxyHost, ManagedProxyReady};
 use std::net::SocketAddr;
 use std::sync::{mpsc, Mutex};
 use tokio::sync::{oneshot, watch};
@@ -47,7 +45,7 @@ impl ManagedScope {
 
 pub(super) struct RouteControl {
     stop: watch::Sender<bool>,
-    bootstrap: Mutex<Option<ManagedProxyFixtureCancel>>,
+    bootstrap: Mutex<Option<ManagedProxyCancel>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     activated: AtomicBool,
     drained: AtomicBool,
@@ -69,7 +67,7 @@ impl RouteControl {
 
     fn acknowledge(
         &self,
-        ready: ManagedProxyFixtureReady,
+        ready: ManagedProxyReady,
         cancelled: &AtomicBool,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
@@ -104,7 +102,7 @@ impl RouteControl {
         let refused_inner = matches!(result.outcome, ProcessOutcome::Exited(125))
             && result
                 .stderr
-                .starts_with("explicit native route fixture refused before payload:");
+                .starts_with("native proxy route refused before payload:");
         if matches!(result.outcome, ProcessOutcome::Exited(_))
             && (!self.activated() || refused_inner)
         {
@@ -156,7 +154,7 @@ impl RouteControl {
 pub(super) struct ManagedRoute {
     pub(super) control: Arc<RouteControl>,
     endpoints: (SocketAddr, SocketAddr),
-    handoff: Option<oneshot::Sender<ManagedProxyFixtureHost>>,
+    handoff: Option<oneshot::Sender<ManagedProxyHost>>,
 }
 impl Drop for ManagedRoute {
     fn drop(&mut self) {
@@ -265,8 +263,7 @@ impl ManagedRoute {
         spec: rejentt_sandbox::LinuxExecCommandSpec,
     ) -> io::Result<Command> {
         let (http, socks) = self.endpoints;
-        let (command, host) =
-            rejentt_sandbox::build_linux_managed_proxy_fixture(spec, http, socks)?;
+        let (command, host) = rejentt_sandbox::build_linux_managed_proxy(spec, http, socks)?;
         let handle = host.cancellation_handle()?;
         *self
             .control
@@ -306,7 +303,7 @@ async fn run_worker(
     snapshot: ManagedPolicySnapshot,
     scope: ManagedScope,
     endpoints: &mpsc::Sender<io::Result<(SocketAddr, SocketAddr)>>,
-    handoff: oneshot::Receiver<ManagedProxyFixtureHost>,
+    handoff: oneshot::Receiver<ManagedProxyHost>,
     mut stop: watch::Receiver<bool>,
     control: &RouteControl,
     cancelled: Arc<AtomicBool>,

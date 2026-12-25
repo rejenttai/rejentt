@@ -404,16 +404,22 @@ fn build_linux_exec_command_with_path_and_route(
     for protected_path in &read_only_paths {
         validate_workspace_path(&protected_path.relative_path)?;
     }
-    if route.is_some() && !cfg!(feature = "explicit-proxy-host-fixture") {
+    if route.as_ref().is_some_and(|route| {
+        if route.socks.is_some() {
+            !cfg!(feature = "managed-proxy-transport")
+        } else {
+            !cfg!(feature = "explicit-proxy-host-fixture")
+        }
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "explicit route qualification is not enabled",
+            "native proxy transport is not enabled",
         ));
     }
     if route.is_some() && network != LinuxExecNetworkAccess::Restricted {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "proxy fixture requires restricted network policy",
+            "proxy route requires restricted network policy",
         ));
     }
     // The trusted inner helper needs network socket syscalls for verification and the
@@ -572,7 +578,7 @@ fn build_linux_exec_command_with_path_and_route(
         command
             .arg(RUNNER_MOUNT_PATH)
             .arg(if socks.is_some() {
-                "--rejentt-managed-proxy-inner-fixture-v1"
+                "--rejentt-managed-proxy-inner-v1"
             } else {
                 "--rejentt-explicit-proxy-inner-fixture-v1"
             })
@@ -681,16 +687,16 @@ impl ExplicitProxyFixtureHost {
     }
 }
 
-/// Two actual host-owned managed proxy endpoints in a qualification-only launch.
-/// Normal runtime does not call this entry point. The HTTP and SOCKS endpoint
+/// Two actual host-owned managed proxy endpoints in a restricted native launch.
+/// The HTTP and SOCKS endpoint
 /// identity must be selected by the scoped proxy plan, not payload arguments.
-#[cfg(feature = "explicit-proxy-host-fixture")]
+#[cfg(feature = "managed-proxy-transport")]
 #[doc(hidden)]
-pub fn build_linux_managed_proxy_fixture(
+pub fn build_linux_managed_proxy(
     spec: LinuxExecCommandSpec,
     http: std::net::SocketAddr,
     socks: std::net::SocketAddr,
-) -> io::Result<(Command, ManagedProxyFixtureHost)> {
+) -> io::Result<(Command, ManagedProxyHost)> {
     use std::os::unix::fs::MetadataExt;
     if http == socks {
         return Err(io::Error::new(
@@ -717,26 +723,26 @@ pub fn build_linux_managed_proxy_fixture(
             parent_namespace: (ns.dev(), ns.ino()),
         }),
     )?;
-    Ok((command, ManagedProxyFixtureHost([http_host, socks_host])))
+    Ok((command, ManagedProxyHost([http_host, socks_host])))
 }
 
-#[cfg(feature = "explicit-proxy-host-fixture")]
+#[cfg(feature = "managed-proxy-transport")]
 #[doc(hidden)]
-pub struct ManagedProxyFixtureHost([crate::explicit_proxy_route::HostRoute; 2]);
+pub struct ManagedProxyHost([crate::explicit_proxy_route::HostRoute; 2]);
 
-#[cfg(feature = "explicit-proxy-host-fixture")]
+#[cfg(feature = "managed-proxy-transport")]
 #[doc(hidden)]
-pub struct ManagedProxyFixtureReady([crate::explicit_proxy_route::PendingHostReady; 2]);
+pub struct ManagedProxyReady([crate::explicit_proxy_route::PendingHostReady; 2]);
 
 /// A supervisor can interrupt both bootstrap receives without waiting for
 /// their socket timeouts. Drop this duplicate before sending READY: the
 /// trusted inner helper must observe EOF on the original private channel.
-#[cfg(feature = "explicit-proxy-host-fixture")]
+#[cfg(feature = "managed-proxy-transport")]
 #[doc(hidden)]
-pub struct ManagedProxyFixtureCancel([std::os::unix::net::UnixStream; 2]);
+pub struct ManagedProxyCancel([std::os::unix::net::UnixStream; 2]);
 
-#[cfg(feature = "explicit-proxy-host-fixture")]
-impl ManagedProxyFixtureCancel {
+#[cfg(feature = "managed-proxy-transport")]
+impl ManagedProxyCancel {
     pub fn cancel(self) {
         for control in self.0 {
             let _ = control.shutdown(std::net::Shutdown::Both);
@@ -744,10 +750,10 @@ impl ManagedProxyFixtureCancel {
     }
 }
 
-#[cfg(feature = "explicit-proxy-host-fixture")]
-impl ManagedProxyFixtureHost {
-    pub fn cancellation_handle(&self) -> io::Result<ManagedProxyFixtureCancel> {
-        Ok(ManagedProxyFixtureCancel([
+#[cfg(feature = "managed-proxy-transport")]
+impl ManagedProxyHost {
+    pub fn cancellation_handle(&self) -> io::Result<ManagedProxyCancel> {
+        Ok(ManagedProxyCancel([
             self.0[0].clone_control()?,
             self.0[1].clone_control()?,
         ]))
@@ -758,7 +764,7 @@ impl ManagedProxyFixtureHost {
         self,
     ) -> io::Result<(
         std::collections::BTreeMap<std::net::SocketAddr, std::net::TcpListener>,
-        ManagedProxyFixtureReady,
+        ManagedProxyReady,
     )> {
         let [http, socks] = self.0;
         let (http_endpoint, http_listener, http_ready) = http.receive_pending()?;
@@ -768,13 +774,13 @@ impl ManagedProxyFixtureHost {
                 (http_endpoint, http_listener),
                 (socks_endpoint, socks_listener),
             ]),
-            ManagedProxyFixtureReady([http_ready, socks_ready]),
+            ManagedProxyReady([http_ready, socks_ready]),
         ))
     }
 }
 
-#[cfg(feature = "explicit-proxy-host-fixture")]
-impl ManagedProxyFixtureReady {
+#[cfg(feature = "managed-proxy-transport")]
+impl ManagedProxyReady {
     /// Call only after the host-owned bridge accepts and owns the complete set.
     pub fn acknowledge(self) -> io::Result<()> {
         let [http, socks] = self.0;
@@ -1066,7 +1072,7 @@ mod tests {
             .collect::<Vec<_>>();
         let entry = args
             .iter()
-            .position(|arg| arg == "--rejentt-managed-proxy-inner-fixture-v1")
+            .position(|arg| arg == "--rejentt-managed-proxy-inner-v1")
             .unwrap();
         assert_eq!(args[entry + 4], "2");
         assert_eq!(

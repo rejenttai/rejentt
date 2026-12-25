@@ -417,6 +417,8 @@ jobs:
           # Keep the feature-only qualification runner separate from packaged
           # executables; this cannot activate saved rules in the Product runtime.
           export CARGO_TARGET_DIR="$RUNNER_TEMP/explicit-route-target"
+          # Managed-only build contains the same authenticated inner transport, not the echo fixture.
+          cargo test --locked --features managed-proxy-transport --test managed_proxy_transport_boundary
           cargo build --locked --features explicit-proxy-host-fixture --bin rejentt-sandbox-runner
           cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture direct_runner_cannot_activate_without_the_trusted_native_context -- --exact
           cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture --no-run --message-format=json > "$RUNNER_TEMP/explicit-route.jsonl"

@@ -441,9 +441,9 @@ pub(crate) fn compile_general_exec_filter(
 }
 
 /// Compile and apply the staged explicit policy in the single-threaded trusted
-/// inner process. The native fixture verifies namespace and runner identity first.
+/// inner process. The pinned runner verifies namespace and runner identity first.
 #[cfg(all(
-    feature = "explicit-proxy-host-fixture",
+    feature = "managed-proxy-transport",
     target_endian = "little",
     any(
         target_arch = "x86_64",
@@ -451,7 +451,7 @@ pub(crate) fn compile_general_exec_filter(
         target_arch = "riscv64"
     )
 ))]
-pub(crate) fn install_explicit_proxy_fixture_filter(workspace_write: bool) -> io::Result<()> {
+pub(crate) fn install_explicit_proxy_filter(workspace_write: bool) -> io::Result<()> {
     let bytes =
         compile_general_exec_filter_mode(GeneralNetworkMode::ProxyRoutedExplicit, workspace_write)?;
     let (instructions, remainder) = bytes.as_chunks::<8>();
@@ -479,7 +479,7 @@ pub(crate) fn install_explicit_proxy_fixture_filter(workspace_write: bool) -> io
 }
 
 #[cfg(all(
-    feature = "explicit-proxy-host-fixture",
+    feature = "managed-proxy-transport",
     not(all(
         target_endian = "little",
         any(
@@ -489,7 +489,7 @@ pub(crate) fn install_explicit_proxy_fixture_filter(workspace_write: bool) -> io
         )
     ))
 ))]
-pub(crate) fn install_explicit_proxy_fixture_filter(_workspace_write: bool) -> io::Result<()> {
+pub(crate) fn install_explicit_proxy_filter(_workspace_write: bool) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "explicit proxy filter unsupported",
