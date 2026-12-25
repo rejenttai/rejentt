@@ -2336,11 +2336,11 @@ mod tests {
             // marker from that same native child. No spaces before &&: they
             // can become part of echo's redirected output.
             let temp_result = run_case(format!(
-                r#"if /i not "%TEMP%"=="{expected_child_root}" (set TEMP&exit /b 42)&echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt""#,
+                r#"if /i "%TEMP%"=="{expected_child_root}" (echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt") else (set TEMP&exit /b 42)"#,
             ))?;
             let temp_effect = std::fs::read(&allowed);
             let tmp_result = run_case(format!(
-                r#"if /i not "%TMP%"=="{expected_child_root}" (set TMP&exit /b 42)&echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt""#,
+                r#"if /i "%TMP%"=="{expected_child_root}" (echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt") else (set TMP&exit /b 42)"#,
             ))?;
             let tmp_effect = std::fs::read(&allowed_tmp);
 
