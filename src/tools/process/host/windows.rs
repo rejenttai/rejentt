@@ -2449,6 +2449,9 @@ foreach ($label in @('TEMP','TMP')) {
         codex_reference: Option<(&Path, &Path)>,
     ) -> Result<(), String> {
         use crate::test_support::RestoreEnvironmentVariable;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
         let safe_root = fixture_root.join("safe-native-temp");
         std::fs::create_dir_all(&safe_root).map_err(|error| error.to_string())?;
         let denied = unsafe_root.join("ambient-denied.txt");
@@ -2492,7 +2495,29 @@ foreach ($label in @('TEMP','TMP')) {
                 .ok_or_else(|| "native MXC fixture requires an absolute LOCALAPPDATA".to_owned())?;
             let local = crate::tools::capture_workspace_root_at(&local)
                 .map_err(|error| error.message().to_owned())?;
-            Some(local.path().join("Packages"))
+            // Canonical handle capture verifies the LOCALAPPDATA ancestry.
+            // Packages itself must remain a real directory, not an alias.
+            let local_path = local
+                .canonical_verified_path()
+                .map_err(|error| error.to_string())?;
+            let packages_path = local_path.join("Packages");
+            let metadata =
+                std::fs::symlink_metadata(&packages_path).map_err(|error| error.to_string())?;
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err("native MXC Packages root is not a real directory".into());
+            }
+            let packages = crate::tools::capture_workspace_root_at(&packages_path)
+                .map_err(|error| error.message().to_owned())?;
+            let verified = packages
+                .canonical_verified_path()
+                .map_err(|error| error.to_string())?;
+            if !path_within_windows_root(&verified, &packages_path)
+                || !path_within_windows_root(&packages_path, &verified)
+            {
+                return Err("native MXC Packages root resolves through an alias".into());
+            }
+            Some((local, packages))
         } else {
             None
         };
@@ -2504,8 +2529,19 @@ foreach ($label in @('TEMP','TMP')) {
             }
             Ok(())
         };
+        let verify_packages_identity = || {
+            mxc_packages.as_ref().is_none_or(|(local, packages)| {
+                local.canonical_verified_path().is_ok()
+                    && packages.canonical_verified_path().is_ok()
+                    && std::fs::symlink_metadata(packages.path()).is_ok_and(|metadata| {
+                        metadata.is_dir()
+                            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    })
+            })
+        };
         let verify_root_identity = || {
-            expected_root.canonical_verified_path().is_ok()
+            verify_packages_identity()
+                && expected_root.canonical_verified_path().is_ok()
                 && matches!(
                     (
                         expected_root.identity(),
@@ -2613,11 +2649,11 @@ foreach ($label in @('TEMP','TMP')) {
             // expansion, redirection, code-page conversion or newline rules.
             // Both commands target only this owner-created test directory.
             let expected_ps = expected_child_root.replace('\'', "''");
-            let control = if let Some(packages) = &mxc_packages {
+            let control = if let Some((_, packages)) = &mxc_packages {
                 mxc_private_temp_control_script(
                     expected_root.path(),
                     expected_unsafe_root.path(),
-                    packages,
+                    packages.path(),
                     "",
                 )?
             } else {
@@ -2646,10 +2682,10 @@ foreach ($label in @('TEMP','TMP')) {
                 && tmp_result.stdout.lines().any(|line| line == "native-tmp")
                 && tmp_effect.as_deref().ok() == Some(b"native-tmp\r\n")
                 && require_backend(&tmp_result);
-            let child_temp_ok = if let Some(packages) = &mxc_packages {
+            let child_temp_ok = if let Some((_, packages)) = &mxc_packages {
                 verify_mxc_private_temp_output(
                     &control_result.stdout,
-                    packages,
+                    packages.path(),
                     expected_root.path(),
                     expected_unsafe_root.path(),
                 )
@@ -2672,7 +2708,7 @@ foreach ($label in @('TEMP','TMP')) {
         }
 
         verify_absence()?;
-        if let (Some(packages), Some((codex, codex_home))) = (&mxc_packages, codex_reference) {
+        if let (Some((_, packages)), Some((codex, codex_home))) = (&mxc_packages, codex_reference) {
             // The reference receives only the safe owner-created host root,
             // never the rejected native configuration location.
             let _temp = RestoreEnvironmentVariable::set("TEMP", expected_root.path());
@@ -2680,7 +2716,7 @@ foreach ($label in @('TEMP','TMP')) {
             let control = mxc_private_temp_control_script(
                 expected_root.path(),
                 expected_unsafe_root.path(),
-                packages,
+                packages.path(),
                 "codex-",
             )?;
             let reference_temp = safe_root.join("codex-ambient-temp-control.bin");
@@ -2711,7 +2747,7 @@ foreach ($label in @('TEMP','TMP')) {
             if !reference.status.success()
                 || !verify_mxc_private_temp_output(
                     &output,
-                    packages,
+                    packages.path(),
                     expected_root.path(),
                     expected_unsafe_root.path(),
                 )
