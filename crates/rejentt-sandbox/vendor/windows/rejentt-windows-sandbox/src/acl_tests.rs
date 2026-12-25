@@ -177,6 +177,132 @@ fn write_deny_proof_rejects_earlier_overlapping_grants_and_inherited_denies() {
 }
 
 #[test]
+fn concrete_write_deny_preserves_every_pinned_access_right() {
+    let mapping = super::GENERIC_MAPPING {
+        GenericRead: super::FILE_GENERIC_READ,
+        GenericWrite: super::FILE_GENERIC_WRITE,
+        GenericExecute: super::FILE_GENERIC_EXECUTE,
+        GenericAll: super::FILE_ALL_ACCESS,
+    };
+    let mut pinned = super::DenyAceKind::Write.mask();
+    unsafe { super::MapGenericMask(&mut pinned, &mapping) };
+    let concrete = super::DenyAceKind::Write.explicit_mask();
+    assert_eq!(concrete, pinned);
+    assert_eq!(concrete & super::GENERIC_WRITE_MASK, 0);
+    assert_eq!(
+        super::DenyAceKind::Read.explicit_mask(),
+        super::DenyAceKind::Read.mask()
+    );
+}
+
+#[test]
+fn required_directory_write_deny_survives_inherited_parent_grant() {
+    let fixture = tempfile::tempdir().expect("private ACL fixture");
+    let workspace = fixture.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    let cap = LocalSid::from_string("S-1-5-21-10-20-30-41").expect("fixture SID");
+    // Reproduce the restricted-token backend grant on the parent before an
+    // owner creates a protected metadata tree. Scope every ACL update to the
+    // fixture; the capability SID is synthetic.
+    unsafe { super::ensure_allow_write_aces(&workspace, &[cap.as_ptr()]) }
+        .expect("inheritable parent capability grant");
+    let metadata = workspace.join(".codex");
+    let child_directory = metadata.join("nested");
+    std::fs::create_dir_all(&child_directory).expect("create protected metadata");
+    let child_file = child_directory.join("owner.txt");
+    std::fs::write(&child_file, b"owner").expect("write owner fixture");
+    for path in [&metadata, &child_directory, &child_file] {
+        assert!(
+            super::path_mask_allows(path, &[cap.as_ptr()], super::FILE_WRITE_DATA, true)
+                .expect("initial inherited write grant"),
+            "fixture must start inheriting the parent capability"
+        );
+    }
+    assert!(
+        unsafe { super::add_deny_write_ace(&metadata, cap.as_ptr()) }
+            .expect("complete strict deny must be installed on the directory")
+    );
+    let read_handle = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&metadata)
+        .expect("open protected ACL for readback");
+    assert!(
+        unsafe {
+            deny_ace_already_present(
+                &read_handle,
+                &metadata,
+                cap.as_ptr(),
+                super::DenyAceKind::Write,
+            )
+        }
+        .expect("read back full direct inheritable deny")
+    );
+    assert!(
+        !unsafe { super::add_deny_write_ace(&metadata, cap.as_ptr()) }
+            .expect("already proven deny is idempotent")
+    );
+    // Verify propagation to existing descendants. Inherited ACEs are valid
+    // here; only the protection root requires a direct explicit denial. The
+    // inherited denial must precede a matching capability's writable grant.
+    let mutation = super::FILE_WRITE_DATA
+        | super::FILE_APPEND_DATA
+        | super::FILE_WRITE_EA
+        | super::FILE_WRITE_ATTRIBUTES
+        | super::DELETE;
+    let mapping = super::GENERIC_MAPPING {
+        GenericRead: super::FILE_GENERIC_READ,
+        GenericWrite: super::FILE_GENERIC_WRITE,
+        GenericExecute: super::FILE_GENERIC_EXECUTE,
+        GenericAll: super::FILE_ALL_ACCESS,
+    };
+    for path in [&child_directory, &child_file] {
+        let (dacl, descriptor) =
+            unsafe { super::fetch_dacl_handle(path) }.expect("read descendant ACL");
+        let denied = unsafe {
+            let result = (|| {
+                let acl = CheckedAcl::new(dacl)?;
+                for index in 0..acl.ace_count() {
+                    let ace = acl.ace(index)?;
+                    if ace.header.AceFlags & super::INHERIT_ONLY_ACE != 0 {
+                        continue;
+                    }
+                    let sid = ace.sid()?;
+                    if super::EqualSid(sid, cap.as_ptr()) == 0 {
+                        continue;
+                    }
+                    if let Some(allow) = ace.allowed() {
+                        let mut mask = allow.Mask;
+                        super::MapGenericMask(&mut mask, &mapping);
+                        if mask & mutation != 0 {
+                            return Some(false);
+                        }
+                    } else if let Some(deny) = ace.denied() {
+                        let mut mask = deny.Mask;
+                        super::MapGenericMask(&mut mask, &mapping);
+                        if ace.header.AceFlags & super::INHERITED_ACE != 0
+                            && mask & mutation == mutation
+                        {
+                            return Some(true);
+                        }
+                    } else {
+                        return Some(false);
+                    }
+                }
+                Some(false)
+            })();
+            LocalFree(descriptor as HLOCAL);
+            result.unwrap_or(false)
+        };
+        assert!(
+            denied,
+            "existing descendant lacks inherited deny before grant: {path:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&child_file).unwrap(), b"owner");
+}
+
+#[test]
 fn deny_ace_update_failure_is_an_error() {
     let path = std::path::Path::new(r"C:\world-writable");
     let error = acl_api_result(path, "SetNamedSecurityInfoW", ERROR_ACCESS_DENIED)

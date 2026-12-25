@@ -665,7 +665,9 @@ where
     } else {
         runtime.block_on(future)
     };
-    result.map_err(|error| io::Error::other(error.to_string()))
+    // Native ACL and setup errors use alternate Display to retain their
+    // complete cause chain (operation, path, and underlying Win32 error).
+    result.map_err(|error| io::Error::other(format!("{error:#}")))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1777,6 +1779,26 @@ mod tests {
         let executable = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         HostProcessRequest::new(executable, args, std::env::temp_dir().display().to_string())
             .expect("bounded Windows command")
+    }
+
+    #[test]
+    fn native_spawn_bridge_preserves_alternate_error_context() {
+        struct AclFailure;
+        impl std::fmt::Display for AclFailure {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                if formatter.alternate() {
+                    formatter.write_str("required deny-write path: underlying Win32 error")
+                } else {
+                    formatter.write_str("required deny-write path")
+                }
+            }
+        }
+        let error = super::run_windows_spawn_future(async { Err::<(), _>(AclFailure) })
+            .expect_err("native setup failure must remain an error");
+        assert_eq!(
+            error.to_string(),
+            "required deny-write path: underlying Win32 error"
+        );
     }
 
     #[test]

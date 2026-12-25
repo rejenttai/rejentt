@@ -571,8 +571,16 @@ unsafe fn dacl_has_write_deny_for_sid(
     psid: *mut c_void,
     require_inheritance: bool,
 ) -> bool {
+    write_deny_proof(p_dacl, psid, require_inheritance).is_ok()
+}
+
+unsafe fn write_deny_proof(
+    p_dacl: *mut ACL,
+    psid: *mut c_void,
+    require_inheritance: bool,
+) -> Result<(), &'static str> {
     let Some(acl) = (unsafe { CheckedAcl::new(p_dacl) }) else {
-        return false;
+        return Err("invalid or missing DACL");
     };
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
@@ -586,7 +594,7 @@ unsafe fn dacl_has_write_deny_for_sid(
     const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
     for i in 0..acl.ace_count {
         let Some(ace) = (unsafe { acl.ace(i) }) else {
-            return false;
+            return Err("invalid ACE in DACL");
         };
         let flags = ace.header.AceFlags;
         if let Some(allowed) = ace.allowed() {
@@ -597,14 +605,14 @@ unsafe fn dacl_has_write_deny_for_sid(
                 let mut allowed_mask = allowed.Mask;
                 MapGenericMask(&mut allowed_mask, &mapping);
                 if allowed_mask & required_mask != 0 {
-                    return false;
+                    return Err("earlier applicable overlapping allow ACE");
                 }
             }
             continue;
         }
         let Some(denied) = ace.denied() else {
             // Unknown ACE types may grant rights; never use them as proof.
-            return false;
+            return Err("unrecognized ACE before proven deny");
         };
         if flags & (INHERIT_ONLY_ACE | INHERITED_ACE) != 0
             || (require_inheritance
@@ -613,15 +621,15 @@ unsafe fn dacl_has_write_deny_for_sid(
             continue;
         }
         let Some(sid_ptr) = (unsafe { ace.sid() }) else {
-            return false;
+            return Err("invalid deny ACE SID");
         };
         let mut denied_mask = denied.Mask;
         MapGenericMask(&mut denied_mask, &mapping);
         if EqualSid(sid_ptr, psid) != 0 && denied_mask & required_mask == required_mask {
-            return true;
+            return Ok(());
         }
     }
-    false
+    Err("no complete direct deny ACE with required scope and rights")
 }
 
 pub unsafe fn dacl_has_read_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -> bool {
@@ -1125,6 +1133,20 @@ impl DenyAceKind {
         }
     }
 
+    fn explicit_mask(self) -> u32 {
+        match self {
+            Self::Read => self.mask(),
+            Self::Write => {
+                // FILE_GENERIC_WRITE already contains the specific and
+                // standard rights denoted by GENERIC_WRITE for file objects.
+                // Writing the fully concrete equivalent avoids generic-right
+                // inheritance splitting into effective and inherit-only ACEs.
+                // The required proof still maps and checks the full Codex mask.
+                self.mask() & !GENERIC_WRITE_MASK
+            }
+        }
+    }
+
     unsafe fn already_present(
         self,
         p_dacl: *mut ACL,
@@ -1231,15 +1253,22 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
             ptstrName: psid as *mut u16,
         };
         let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();
-        explicit.grfAccessPermissions = kind.mask();
+        explicit.grfAccessPermissions = kind.explicit_mask();
         explicit.grfAccessMode = DENY_ACCESS;
         explicit.grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
         explicit.Trustee = trustee;
         let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
         let code2 = SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl);
-        let result = if let Err(err) = acl_api_result(path, "SetEntriesInAclW", code2) {
-            Err(err)
-        } else {
+        let result = (|| -> Result<bool> {
+            acl_api_result(path, "SetEntriesInAclW", code2)?;
+            if matches!(kind, DenyAceKind::Write) {
+                write_deny_proof(p_new_dacl, psid, require_inheritance).map_err(|reason| {
+                    anyhow!(
+                        "proposed write-denial ACE is not complete for {}: {reason}",
+                        path.display()
+                    )
+                })?;
+            }
             let code3 = SetSecurityInfo(
                 handle.as_raw_handle() as _,
                 1,
@@ -1249,17 +1278,25 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
                 p_new_dacl,
                 std::ptr::null_mut(),
             );
-            acl_api_result(path, "SetSecurityInfo", code3).and_then(|()| {
-                if matches!(kind, DenyAceKind::Write) {
-                    ensure!(
-                        deny_ace_already_present(&handle, path, psid, kind)?,
-                        "required write-denial ACE not confirmed for {}",
-                        path.display()
-                    );
+            acl_api_result(path, "SetSecurityInfo", code3)?;
+            if matches!(kind, DenyAceKind::Write) {
+                // Re-read the ACL on the same open object. Directory identity
+                // and scope were already checked before updating this handle.
+                let (written_dacl, written_sd) = fetch_dacl_from_handle(&handle, path)?;
+                let verified =
+                    write_deny_proof(written_dacl, psid, require_inheritance).map_err(|reason| {
+                        anyhow!(
+                            "required write-denial ACE not confirmed for {}: {reason}",
+                            path.display()
+                        )
+                    });
+                if !written_sd.is_null() {
+                    LocalFree(written_sd as HLOCAL);
                 }
-                Ok(true)
-            })
-        };
+                verified?;
+            }
+            Ok(true)
+        })();
         if !p_new_dacl.is_null() {
             LocalFree(p_new_dacl as HLOCAL);
         }
