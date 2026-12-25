@@ -914,8 +914,23 @@ fn admit_windows_temp_roots(
                     )
                     .is_ok()
             });
-        if let Some(root) = root {
-            safe_value.get_or_insert(value);
+        if let Some((root, child_path)) = root.and_then(|root| {
+            // Use the verified directory's DOS/UNC path, not a raw input alias.
+            // WorkspaceRoot capture already normalizes supported verbatim
+            // paths; reject paths that cannot be represented losslessly in
+            // the child environment or reopened with the same identity.
+            let child_path = root.path().to_str()?.to_owned();
+            let reopened = crate::tools::capture_workspace_root_at(Path::new(&child_path)).ok()?;
+            if !matches!(
+                (root.identity(), reopened.identity()),
+                (Ok(admitted), Ok(child)) if admitted == child
+            ) {
+                return None;
+            }
+            Some((root, child_path))
+        }) {
+            safe_value.get_or_insert_with(|| child_path.clone());
+            environment.insert(key, child_path);
             if !admitted.iter().any(|existing| {
                 path_within_windows_root(existing.path(), root.path())
                     && path_within_windows_root(root.path(), existing.path())
@@ -1790,6 +1805,34 @@ mod tests {
         let native_home = config_home.join("rejentt");
         let roots = [AbsolutePathBuf::from_absolute_path_checked(workspace.path()).unwrap()];
         let value = |path: &Path| path.display().to_string();
+        let canonical_value = |path: &Path| {
+            capture_workspace_root_at(path)
+                .unwrap()
+                .path()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let assert_exact_roots = |actual: &[std::path::PathBuf], expected: &[&Path]| {
+            assert_eq!(actual.len(), expected.len(), "writable roots: {actual:?}");
+            for path in expected {
+                let expected_path = std::fs::canonicalize(path).unwrap();
+                let expected_root = capture_workspace_root_at(path).unwrap();
+                assert!(
+                    actual.iter().any(|entry| {
+                        let actual_path = std::fs::canonicalize(entry).unwrap();
+                        path_within_windows_root(&actual_path, &expected_path)
+                            && path_within_windows_root(&expected_path, &actual_path)
+                            && capture_workspace_root_at(entry)
+                                .unwrap()
+                                .identity()
+                                .unwrap()
+                                == expected_root.identity().unwrap()
+                    }),
+                    "missing exact writable root {expected_path:?}; actual: {actual:?}"
+                );
+            }
+        };
         let check = |mode, temp: &Path, tmp: &Path| {
             let mut env = HashMap::from([
                 ("TEMP".to_owned(), value(temp)),
@@ -1805,68 +1848,50 @@ mod tests {
             )
             .unwrap();
             let (filesystem, _) = profile.to_runtime_permissions();
-            let writable = filesystem.get_writable_roots_with_cwd(workspace.path());
+            let writable = filesystem
+                .get_writable_roots_with_cwd(workspace.path())
+                .into_iter()
+                .map(|entry| entry.root.into_path_buf())
+                .collect::<Vec<_>>();
             (env, admitted, writable)
         };
 
         let (env, admitted, writable) = check(SandboxMode::WorkspaceWrite, &safe_one, &safe_two);
-        assert_eq!(env["TEMP"], value(&safe_one));
-        assert_eq!(env["TMP"], value(&safe_two));
+        assert_eq!(env["TEMP"], canonical_value(&safe_one));
+        assert_eq!(env["TMP"], canonical_value(&safe_two));
         assert_eq!(admitted.len(), 2);
-        for path in [&safe_one, &safe_two] {
-            assert!(writable.iter().any(|entry| {
-                path_within_windows_root(entry.root.as_path(), path)
-                    && path_within_windows_root(path, entry.root.as_path())
-            }));
-        }
+        assert_exact_roots(&writable, &[workspace.path(), &safe_one, &safe_two]);
 
         let (env, admitted, writable) = check(
             SandboxMode::WorkspaceWrite,
             &workspace_path,
             &workspace_path,
         );
-        assert_eq!(env["TEMP"], value(&workspace_path));
-        assert_eq!(env["TMP"], value(&workspace_path));
+        assert_eq!(env["TEMP"], canonical_value(&workspace_path));
+        assert_eq!(env["TMP"], canonical_value(&workspace_path));
         assert_eq!(admitted.len(), 1);
-        assert_eq!(writable.len(), 1);
-        assert!(path_within_windows_root(
-            workspace.path(),
-            writable[0].root.as_path()
-        ));
-        assert!(path_within_windows_root(
-            writable[0].root.as_path(),
-            workspace.path()
-        ));
+        assert_exact_roots(&writable, &[workspace.path()]);
 
         // Even an otherwise authority-disjoint strict ancestor cannot be
         // granted before its nested metadata precedence is qualified.
         let (env, admitted, writable) =
             check(SandboxMode::WorkspaceWrite, &workspace_parent, &safe_two);
-        assert_eq!(env["TEMP"], value(&safe_two));
-        assert_eq!(env["TMP"], value(&safe_two));
+        assert_eq!(env["TEMP"], canonical_value(&safe_two));
+        assert_eq!(env["TMP"], canonical_value(&safe_two));
         assert_eq!(admitted.len(), 1);
-        assert!(!writable
-            .iter()
-            .any(|entry| { path_within_windows_root(&workspace_parent, entry.root.as_path()) }));
+        assert_exact_roots(&writable, &[workspace.path(), &safe_two]);
 
         let (env, admitted, writable) = check(SandboxMode::WorkspaceWrite, &owner_temp, &safe_two);
-        assert_eq!(env["TEMP"], value(&safe_two));
-        assert_eq!(env["TMP"], value(&safe_two));
+        assert_eq!(env["TEMP"], canonical_value(&safe_two));
+        assert_eq!(env["TMP"], canonical_value(&safe_two));
         assert_eq!(admitted.len(), 1);
-        assert!(!writable
-            .iter()
-            .any(|entry| path_within_windows_root(&owner_temp, entry.root.as_path())));
+        assert_exact_roots(&writable, &[workspace.path(), &safe_two]);
 
         let (env, admitted, writable) =
             check(SandboxMode::WorkspaceWrite, temporary.path(), &owner_temp);
         assert!(env.is_empty());
         assert!(admitted.is_empty());
-        assert!(!writable
-            .iter()
-            .any(|entry| path_within_windows_root(&owner_temp, entry.root.as_path())));
-        assert!(writable
-            .iter()
-            .any(|entry| path_within_windows_root(workspace.path(), entry.root.as_path())));
+        assert_exact_roots(&writable, &[workspace.path()]);
 
         let (env, admitted, writable) = check(SandboxMode::ReadOnly, &owner_temp, &safe_two);
         assert_eq!(env["TEMP"], value(&owner_temp));
@@ -2208,6 +2233,7 @@ mod tests {
         std::fs::create_dir_all(&safe_root).map_err(|error| error.to_string())?;
         let denied = unsafe_root.join("ambient-denied.txt");
         let allowed = safe_root.join("ambient-allowed.txt");
+        let allowed_tmp = safe_root.join("ambient-allowed-tmp.txt");
         let run_case = |script: String| -> Result<_, String> {
             let request = HostProcessRequest::new(
                 "cmd.exe".into(),
@@ -2237,6 +2263,10 @@ mod tests {
             let _tmp = RestoreEnvironmentVariable::set("TMP", unsafe_root);
             let result = run_case(format!("echo denied>\"{}\"", denied.display()))?;
             if result.outcome != ProcessOutcome::Exited(1)
+                || !result
+                    .stderr
+                    .to_ascii_lowercase()
+                    .contains("access is denied")
                 || denied.exists()
                 || !require_backend(&result)
             {
@@ -2246,13 +2276,21 @@ mod tests {
         {
             let _temp = RestoreEnvironmentVariable::set("TEMP", unsafe_root);
             let _tmp = RestoreEnvironmentVariable::set("TMP", &safe_root);
-            let result = run_case("echo native-temp>\"%TEMP%\\ambient-allowed.txt\"".into())?;
+            let result = run_case(r#"echo native-temp>"%TEMP%\ambient-allowed.txt""#.into())?;
             if result.outcome != ProcessOutcome::Exited(0)
                 || std::fs::read(&allowed).ok().as_deref() != Some(b"native-temp\r\n")
                 || denied.exists()
                 || !require_backend(&result)
             {
-                return Err(format!("admitted ambient temp failed: {result:?}"));
+                return Err(format!("admitted ambient TEMP failed: {result:?}"));
+            }
+            let result = run_case(r#"echo native-tmp>"%TMP%\ambient-allowed-tmp.txt""#.into())?;
+            if result.outcome != ProcessOutcome::Exited(0)
+                || std::fs::read(&allowed_tmp).ok().as_deref() != Some(b"native-tmp\r\n")
+                || denied.exists()
+                || !require_backend(&result)
+            {
+                return Err(format!("admitted ambient TMP failed: {result:?}"));
             }
         }
         println!(
