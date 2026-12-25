@@ -15,13 +15,35 @@ PLATFORMS = [
 ]
 
 
+def workflow_run(step_name):
+    """Extract only a named literal run block, independent of later jobs."""
+    source = WORKFLOW.read_text(encoding="utf-8").splitlines(keepends=True)
+    header = f"      - name: {step_name}\n"
+    positions = [i for i, line in enumerate(source) if line == header]
+    if len(positions) != 1:
+        raise ValueError(f"expected exactly one workflow step: {step_name}")
+    step = []
+    for line in source[positions[0] + 1:]:
+        if line.strip() and not line.startswith("        "):
+            break
+        step.append(line)
+    start = step.index("        run: |\n") + 1
+    body = []
+    for line in step[start:]:
+        if line.strip() and not line.startswith("          "):
+            break
+        body.append(line)
+    shell = dedent("".join(body))
+    if not shell.strip():
+        raise ValueError(f"empty workflow run block: {step_name}")
+    return shell
+
+
 class WorkflowPauseTests(unittest.TestCase):
     # Exercise the actual planner shell step, rather than a second policy
     # implementation. No checkout, network, or GitHub credentials needed.
     def select(self, event, full="false", paused="true", measure="false"):
-        source = WORKFLOW.read_text(encoding="utf-8")
-        step = source.split("      - name: Select platform verification scope\n", 1)[1]
-        shell = dedent(step.split("        run: |\n", 1)[1].split("  verify-platforms:\n", 1)[0])
+        shell = workflow_run("Select platform verification scope")
         with tempfile.TemporaryDirectory() as tmp:
             out, summary = Path(tmp) / "out", Path(tmp) / "summary"
             env = {
@@ -95,15 +117,17 @@ class AggregateGateTests(unittest.TestCase):
         platform="success",
         event="workflow_dispatch",
         windows11="success",
+        full="false",
+        reference="skipped",
     ):
-        source = WORKFLOW.read_text(encoding="utf-8")
-        step = source.split("      - name: Require all selected platform checks to pass\n", 1)[1]
-        shell = dedent(step.split("        run: |\n", 1)[1])
+        shell = workflow_run("Require all selected platform checks to pass")
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary"
             env = {
                 **os.environ,
                 "PLAN_RESULT": plan,
+                "FULL_PLATFORMS": full,
+                "REFERENCE_RESULT": reference,
                 "RUN_EVENT": event,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
@@ -150,6 +174,21 @@ class AggregateGateTests(unittest.TestCase):
             self.gate("macos-paused", event="push", windows11="skipped")[0],
             0,
         )
+
+    def test_manual_full_requires_successful_pinned_linux_reference(self):
+        self.assertEqual(self.gate("full", full="true", reference="success")[0], 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(reference=result):
+                self.assertNotEqual(
+                    self.gate("full", full="true", reference=result)[0], 0
+                )
+
+    def test_ordinary_runs_do_not_require_linux_reference(self):
+        for event in ("push", "pull_request", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertEqual(
+                    self.gate("macos-paused", event=event, reference="skipped")[0], 0
+                )
 
     def test_manual_aggregate_is_not_the_pr_check(self):
         source = WORKFLOW.read_text(encoding="utf-8")
