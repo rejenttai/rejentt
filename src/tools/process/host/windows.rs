@@ -2234,13 +2234,29 @@ mod tests {
         let denied = unsafe_root.join("ambient-denied.txt");
         let allowed = safe_root.join("ambient-allowed.txt");
         let allowed_tmp = safe_root.join("ambient-allowed-tmp.txt");
-        let run_case = |script: String| -> Result<_, String> {
+        let binary_temp = safe_root.join("ambient-temp-control.bin");
+        let binary_tmp = safe_root.join("ambient-tmp-control.bin");
+        for marker in [&denied, &allowed, &allowed_tmp, &binary_temp, &binary_tmp] {
+            if marker.try_exists().map_err(|error| error.to_string())? {
+                return Err(format!(
+                    "native temp fixture marker already exists: {marker:?}"
+                ));
+            }
+        }
+        let expected_root = crate::tools::capture_workspace_root_at(&safe_root)
+            .map_err(|error| error.message().to_owned())?;
+        let expected_child_root = expected_root
+            .path()
+            .to_str()
+            .ok_or_else(|| "native temp fixture root is not Unicode".to_owned())?;
+        let run_program = |program: &str, args: Vec<String>| -> Result<_, String> {
             let request = HostProcessRequest::new(
-                "cmd.exe".into(),
-                vec!["/d".into(), "/c".into(), script],
+                program.into(),
+                args,
                 workspace.path().display().to_string(),
             )
-            .map_err(str::to_owned)?;
+            .map_err(str::to_owned)?
+            .with_timeout_ms(Some(30_000));
             let mut observer = |_, _, _, _: &[u8]| std::ops::ControlFlow::Continue(());
             Ok(run_sandboxed_exec_command_observed(
                 &request,
@@ -2250,6 +2266,16 @@ mod tests {
                 allow_sandbox_spawn(),
                 &mut observer,
             ))
+        };
+        let run_case =
+            |script: String| run_program("cmd.exe", vec!["/d".into(), "/c".into(), script]);
+        let child_root_matches = |output: &str, label: &str| {
+            output.lines().any(|line| {
+                line.split_once('=').is_some_and(|(key, path)| {
+                    key.eq_ignore_ascii_case(label)
+                        && path.eq_ignore_ascii_case(expected_child_root)
+                })
+            })
         };
         let require_backend = |result: &crate::contracts::process_execution::ProcessResult| {
             result.cleanup_confirmed
@@ -2267,7 +2293,7 @@ mod tests {
                     .stderr
                     .to_ascii_lowercase()
                     .contains("access is denied")
-                || denied.exists()
+                || denied.try_exists().map_err(|error| error.to_string())?
                 || !require_backend(&result)
             {
                 return Err(format!("unsafe ambient temp was not isolated: {result:?}"));
@@ -2276,21 +2302,68 @@ mod tests {
         {
             let _temp = RestoreEnvironmentVariable::set("TEMP", unsafe_root);
             let _tmp = RestoreEnvironmentVariable::set("TMP", &safe_root);
-            let result = run_case(r#"echo native-temp>"%TEMP%\ambient-allowed.txt""#.into())?;
-            if result.outcome != ProcessOutcome::Exited(0)
-                || std::fs::read(&allowed).ok().as_deref() != Some(b"native-temp\r\n")
-                || denied.exists()
-                || !require_backend(&result)
-            {
-                return Err(format!("admitted ambient TEMP failed: {result:?}"));
-            }
-            let result = run_case(r#"echo native-tmp>"%TMP%\ambient-allowed-tmp.txt""#.into())?;
-            if result.outcome != ProcessOutcome::Exited(0)
-                || std::fs::read(&allowed_tmp).ok().as_deref() != Some(b"native-tmp\r\n")
-                || denied.exists()
-                || !require_backend(&result)
-            {
-                return Err(format!("admitted ambient TMP failed: {result:?}"));
+            // Keep the actual cmd /d /c redirection proof and read back its
+            // marker from the same native child. No spaces before &&: they
+            // can become part of echo's redirected output.
+            let temp_result = run_case(
+                r#"echo native-temp>"%TEMP%\ambient-allowed.txt"&&set TEMP&&type "%TEMP%\ambient-allowed.txt""#.into(),
+            )?;
+            let temp_effect = std::fs::read(&allowed);
+            let tmp_result = run_case(
+                r#"echo native-tmp>"%TMP%\ambient-allowed-tmp.txt"&&set TMP&&type "%TMP%\ambient-allowed-tmp.txt""#.into(),
+            )?;
+            let tmp_effect = std::fs::read(&allowed_tmp);
+
+            // Independent native control: validate both child environment
+            // locations before writing deterministic bytes, without cmd
+            // expansion, redirection, code-page conversion or newline rules.
+            // Both commands target only this owner-created test directory.
+            let expected_ps = expected_child_root.replace('\'', "''");
+            let control = format!(
+                r#"$ErrorActionPreference='Stop'; $expected='{expected_ps}'; foreach ($name in @('TEMP','TMP')) {{ $actual=[Environment]::GetEnvironmentVariable($name); [Console]::WriteLine(('REJENTT_'+$name+'='+$actual)); if (-not [string]::Equals($actual,$expected,[StringComparison]::OrdinalIgnoreCase)) {{ exit 42 }} }}; [IO.File]::WriteAllBytes([IO.Path]::Combine($env:TEMP,'ambient-temp-control.bin'),[Text.Encoding]::ASCII.GetBytes('native-temp-binary')); [IO.File]::WriteAllBytes([IO.Path]::Combine($env:TMP,'ambient-tmp-control.bin'),[Text.Encoding]::ASCII.GetBytes('native-tmp-binary'))"#,
+            );
+            let control_result = run_program(
+                "powershell.exe",
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    control,
+                ],
+            )?;
+            let binary_temp_effect = std::fs::read(&binary_temp);
+            let binary_tmp_effect = std::fs::read(&binary_tmp);
+            let temp_ok = temp_result.outcome == ProcessOutcome::Exited(0)
+                && child_root_matches(&temp_result.stdout, "TEMP")
+                && temp_result.stdout.lines().any(|line| line == "native-temp")
+                && temp_effect.as_deref().ok() == Some(b"native-temp\r\n")
+                && require_backend(&temp_result);
+            let tmp_ok = tmp_result.outcome == ProcessOutcome::Exited(0)
+                && child_root_matches(&tmp_result.stdout, "TMP")
+                && tmp_result.stdout.lines().any(|line| line == "native-tmp")
+                && tmp_effect.as_deref().ok() == Some(b"native-tmp\r\n")
+                && require_backend(&tmp_result);
+            let control_ok = control_result.outcome == ProcessOutcome::Exited(0)
+                && child_root_matches(&control_result.stdout, "REJENTT_TEMP")
+                && child_root_matches(&control_result.stdout, "REJENTT_TMP")
+                && binary_temp_effect.as_deref().ok() == Some(b"native-temp-binary")
+                && binary_tmp_effect.as_deref().ok() == Some(b"native-tmp-binary")
+                && require_backend(&control_result);
+            let denied_exists = denied.try_exists().map_err(|error| error.to_string())?;
+            let same_root = expected_root.canonical_verified_path().is_ok()
+                && matches!(
+                    (
+                        expected_root.identity(),
+                        crate::tools::capture_workspace_root_at(&safe_root)
+                            .map_err(|error| std::io::Error::other(error.message().to_owned()))
+                            .and_then(|root| root.identity())
+                    ),
+                    (Ok(initial), Ok(final_identity)) if initial == final_identity
+                );
+            if !temp_ok || !tmp_ok || !control_ok || denied_exists || !same_root {
+                return Err(format!(
+                    "admitted ambient temp evidence failed: expected root {expected_child_root:?}; same root identity={same_root}, denied_exists={denied_exists}; TEMP cmd ok={temp_ok}, host effect={temp_effect:?}, result={temp_result:?}; TMP cmd ok={tmp_ok}, host effect={tmp_effect:?}, result={tmp_result:?}; binary control ok={control_ok}, TEMP effect={binary_temp_effect:?}, TMP effect={binary_tmp_effect:?}, result={control_result:?}"
+                ));
             }
         }
         println!(
