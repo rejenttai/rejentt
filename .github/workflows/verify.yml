@@ -487,6 +487,26 @@ jobs:
           # Separately require actual one-shot approved forwarding to the pinned
           # public source. No direct-Internet capability or fallback in ordinary CI.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::real_linux_managed_tasksession_approved_pinned_public_source_is_one_shot --ignored --exact --nocapture
+      - name: Qualify ordinary managed-network candidate through installed CLI and App Server
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # Candidate only, without the qualification-only echo/host entry.
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/explicit-route-target"
+          test "$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)" = "${REJENTT_BWRAP_SHA256:?missing bundled helper pin}"
+          install -m 0755 target/debug/rejentt-bwrap "$CARGO_TARGET_DIR/debug/rejentt-bwrap"
+          cargo build --locked --features managed-network-runtime,app-server --bin rejentt --bin rejentt-app-server --bin rejentt-sandbox-runner
+          sha256sum "$CARGO_TARGET_DIR/debug/rejentt" "$CARGO_TARGET_DIR/debug/rejentt-app-server" "$CARGO_TARGET_DIR/debug/rejentt-sandbox-runner" "$CARGO_TARGET_DIR/debug/rejentt-bwrap"
+          bash scripts/verify-native-test.sh cargo test --locked --features managed-network-runtime,app-server --test full_access_cli -- ordinary_managed_cli_missing_installed_runner_never_falls_back --exact --nocapture
+          bash scripts/verify-native-test.sh cargo test --locked --features managed-network-runtime,app-server --test full_access_cli -- ordinary_managed_cli_installed_runner_enforces_owner_policy --ignored --exact --nocapture
+          bash scripts/verify-native-test.sh cargo test --locked --features managed-network-runtime,app-server --test app_server -- ordinary_managed_app_server_retains_native_owner_denial_across_turns --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
