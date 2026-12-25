@@ -1745,6 +1745,7 @@ impl TaskSession {
         turn_id: Uuid,
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let task = self.running_workspace_task(task_id, turn_id)?;
         let workspace = task
@@ -1784,6 +1785,7 @@ impl TaskSession {
         );
 
         let session = crate::tools::process::ProcessSessionLaunch {
+            owner_wait,
             registry: &self.process_sessions,
             owner: crate::tools::process::ProcessSessionOwner {
                 task_id,
@@ -1868,12 +1870,23 @@ impl TaskSession {
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.run_exec_command_with_owner_wait(task_id, turn_id, request, observer, None)
+    }
+
+    pub(crate) fn run_exec_command_with_owner_wait(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        observer: &mut dyn crate::ProcessOutputObserver,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let Some(policy) = self.task_execution_policy(task_id) else {
             return Ok(crate::ProcessResult::denied_sandbox_exec_command());
         };
         if policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess {
             return self.run_danger_full_access_exec_command_with_output_observer(
-                task_id, turn_id, request, observer,
+                task_id, turn_id, request, observer, owner_wait,
             );
         }
         let denied = || {
@@ -1964,6 +1977,7 @@ impl TaskSession {
             }
         };
         let process_session = crate::tools::process::ProcessSessionLaunch {
+            owner_wait,
             registry: &self.process_sessions,
             owner: crate::tools::process::ProcessSessionOwner {
                 task_id,
@@ -2101,6 +2115,28 @@ impl TaskSession {
         yield_time_ms: u64,
         max_output_tokens: Option<usize>,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.write_stdin_with_owner_wait(
+            task_id,
+            turn_id,
+            process_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_stdin_with_owner_wait(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+        chars: &str,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let task = self.running_workspace_task(task_id, turn_id)?;
         let background = self.consume_background_interaction(
             task_id,
@@ -2152,22 +2188,33 @@ impl TaskSession {
         if !self.process_sessions.contains(process_id, owner) {
             return Ok(inactive_session());
         }
-        let mut result = match self.process_sessions.poll_with_interaction_cancellation(
-            crate::tools::process::ProcessSessionPoll {
-                process_id,
-                owner,
-                input: Some(chars.as_bytes()),
-                close_stdin: false,
-                yield_time: Some(Duration::from_millis(yield_time_ms)),
-                max_output_tokens,
-                initial_exec: false,
-                empty_poll: chars.is_empty(),
-            },
-            &mut crate::tools::process::discard_process_output,
-            background
-                .as_ref()
-                .map(|(_, cancellation)| cancellation.as_ref()),
-        ) {
+        let request = crate::tools::process::ProcessSessionPoll {
+            process_id,
+            owner,
+            input: Some(chars.as_bytes()),
+            close_stdin: false,
+            yield_time: Some(Duration::from_millis(yield_time_ms)),
+            max_output_tokens,
+            initial_exec: false,
+            empty_poll: chars.is_empty(),
+        };
+        let cancellation = background
+            .as_ref()
+            .map(|(_, cancellation)| cancellation.as_ref());
+        let result = match owner_wait {
+            Some(hook) => self.process_sessions.poll_with_owner_wait(
+                request,
+                &mut crate::tools::process::discard_process_output,
+                cancellation,
+                Some(hook),
+            ),
+            None => self.process_sessions.poll_with_interaction_cancellation(
+                request,
+                &mut crate::tools::process::discard_process_output,
+                cancellation,
+            ),
+        };
+        let mut result = match result {
             Ok(result) => result,
             // An earlier poll or revocation removed the exact entry while this
             // request waited for its interaction lock; no process state is unknown.

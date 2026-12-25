@@ -72,7 +72,7 @@ fn execute_with_extensions(
     action: &super::WorkspaceAction,
     extensions: Option<&TurnExtensions<'_>>,
     expected_revision: Option<&str>,
-    permission_gate: Option<&mut ActionPermissionGate<'_>>,
+    mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
 ) -> Result<ActionExecution, GoalTurnError> {
     #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -110,40 +110,51 @@ fn execute_with_extensions(
             },
         ));
     }
-    let _process_interrupt_registration = if let Some(permission_gate) = permission_gate {
-        let native_build_approval = permission_gate.uses_workspace_build_approval(action);
-        let authorization =
-            permission_gate.authorize_for_dispatch(session, task_id, turn_id, action, extensions);
-        if native_build_approval {
-            // The host prompt can wait after the loop's previous cancellation
-            // check. Honour an actual cancellation before dispatching a write.
-            if session.task_cancellation_requested(task_id) {
-                return Ok(ActionExecution::Cancel);
-            }
-            match authorization {
-                // Denial or an unavailable response terminates this admitted
-                // turn through normal failure reporting, not an early I/O exit.
-                Err(
-                    error @ (GoalTurnError::PermissionDenied { .. }
-                    | GoalTurnError::PermissionPromptFailed { .. }),
-                ) => {
-                    return Ok(ActionExecution::Failed {
-                        observation: WorkspaceObservation::ActionFailed {
-                            action: action.clone(),
-                            error: error.clone(),
-                        },
-                        error,
-                    });
+    let _process_interrupt_registration =
+        if let Some(permission_gate) = permission_gate.as_deref_mut() {
+            let native_build_approval = permission_gate.uses_workspace_build_approval(action);
+            let authorization = permission_gate
+                .authorize_for_dispatch(session, task_id, turn_id, action, extensions);
+            if native_build_approval {
+                // The host prompt can wait after the loop's previous cancellation
+                // check. Honour an actual cancellation before dispatching a write.
+                if session.task_cancellation_requested(task_id) {
+                    return Ok(ActionExecution::Cancel);
                 }
-                result => result?,
+                match authorization {
+                    // Denial or an unavailable response terminates this admitted
+                    // turn through normal failure reporting, not an early I/O exit.
+                    Err(
+                        error @ (GoalTurnError::PermissionDenied { .. }
+                        | GoalTurnError::PermissionPromptFailed { .. }),
+                    ) => {
+                        return Ok(ActionExecution::Failed {
+                            observation: WorkspaceObservation::ActionFailed {
+                                action: action.clone(),
+                                error: error.clone(),
+                            },
+                            error,
+                        });
+                    }
+                    result => result?,
+                }
+            } else {
+                authorization?
             }
         } else {
-            authorization?
-        }
-    } else {
-        None
-    };
-    execute_action_with_revision(session, task_id, turn_id, action, expected_revision)
+            None
+        };
+    let owner_wait = permission_gate
+        .as_deref_mut()
+        .and_then(ActionPermissionGate::owner_wait);
+    execute_action_with_revision(
+        session,
+        task_id,
+        turn_id,
+        action,
+        expected_revision,
+        owner_wait,
+    )
 }
 
 fn extension_dispatch_error_to_goal_turn(error: super::ExtensionDispatchError) -> GoalTurnError {

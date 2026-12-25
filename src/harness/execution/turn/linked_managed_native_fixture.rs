@@ -147,10 +147,24 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
     )
     .unwrap()
     .with_yield_time_ms(250);
+    use super::super::execute_with_extensions;
+    use crate::contracts::goal_turn::WorkspaceObservation;
+    use crate::harness::execution::types::ActionExecution;
+    use std::cell::Cell;
+    use std::ops::ControlFlow;
+
+    let owner_thread = std::thread::current().id();
+    let owner_polls = Cell::new(0);
+    let mut owner_wait = || {
+        assert_eq!(std::thread::current().id(), owner_thread);
+        owner_polls.set(owner_polls.get() + 1);
+        ControlFlow::Continue(())
+    };
     let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
         .with_qualified_exec_policy(&session, task_id, turn_id)
-        .unwrap();
-    gate.authorize_for_dispatch(
+        .unwrap()
+        .with_owner_wait(&mut owner_wait);
+    let initial = execute_with_extensions(
         &session,
         task_id,
         turn_id,
@@ -158,15 +172,28 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
             request: request.clone(),
         },
         None,
+        None,
+        Some(&mut gate),
+        None,
     )
     .unwrap();
-    let started = session
-        .run_exec_command(task_id, turn_id, &request)
-        .unwrap();
+    let started = match initial {
+        ActionExecution::Observation(WorkspaceObservation::ProcessFinished { result })
+        | ActionExecution::Failed {
+            observation: WorkspaceObservation::ProcessFinished { result },
+            ..
+        } => result,
+        _ => panic!("managed qualification must return a process result"),
+    };
+    drop(gate);
     if started.outcome != crate::ProcessOutcome::Running {
         let _ = server.join().unwrap();
         panic!("expected running native managed session: {started:?}");
     }
+    assert!(
+        owner_polls.get() > 0,
+        "silent managed native process must service the exact calling host thread"
+    );
     let process_id = started.session_id.unwrap();
     if cross_turn {
         assert!(session
@@ -209,21 +236,36 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
                 .outcome,
             crate::ProcessOutcome::Denied
         );
-        gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_qualified_exec_policy(&session, task_id, turn_id)
-            .unwrap();
     }
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
+        .with_qualified_exec_policy(&session, task_id, turn_id)
+        .unwrap()
+        .with_owner_wait(&mut owner_wait);
     let action = WorkspaceAction::WriteStdin {
         session_id: process_id,
         chars: "continue\n".into(),
         yield_time_ms: 5_000,
         max_output_tokens: None,
     };
-    gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None)
-        .unwrap();
-    let result = session
-        .write_stdin(task_id, turn_id, process_id, "continue\n", 5_000, None)
-        .unwrap();
+    let resumed = execute_with_extensions(
+        &session,
+        task_id,
+        turn_id,
+        &action,
+        None,
+        None,
+        Some(&mut gate),
+        None,
+    )
+    .unwrap();
+    let result = match resumed {
+        ActionExecution::Observation(WorkspaceObservation::ProcessFinished { result })
+        | ActionExecution::Failed {
+            observation: WorkspaceObservation::ProcessFinished { result },
+            ..
+        } => result,
+        _ => panic!("managed qualification must return a resumed process result"),
+    };
     let origin = server.join().unwrap();
     assert_eq!(
         result.outcome,
