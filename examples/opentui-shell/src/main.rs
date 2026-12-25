@@ -31,12 +31,12 @@ mod provider_menu;
 #[cfg(all(
     test,
     feature = "runtime-host",
-    not(all(target_os = "linux", feature = "linked-approval-fixture"))
+    not(all(target_os = "linux", feature = "managed-network-runtime"))
 ))]
 #[path = "../../../src/contracts/network_approval.rs"]
 mod qualified_network_approval;
-#[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
-use rejentt::frontend::network_approval_qualification as qualified_network_approval;
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+use rejentt::frontend::network_approval as qualified_network_approval;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
 #[cfg(all(feature = "runtime-host", windows))]

@@ -13,9 +13,10 @@ resolver = "2"
 
 [features]
 runtime-host = ["dep:rejentt", "dep:time", "dep:crossterm"]
-# Explicitly linked controlled Linux qualification only. Never selected by
-# the default runtime-host package or a production capability.
-linked-approval-fixture = ["runtime-host", "rejentt/linked-managed-runtime-qualification", "dep:uuid"]
+# The candidate renderer links only the existing host-owned approval channel.
+# Neither this nor the fixed fixture is selected by the default package.
+managed-network-runtime = ["runtime-host", "rejentt/managed-network-runtime", "dep:uuid"]
+linked-approval-fixture = ["managed-network-runtime", "rejentt/linked-managed-runtime-qualification"]
 
 [dependencies]
 opentui = { package = "rejentt-opentui-no-video", path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }

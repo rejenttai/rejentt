@@ -11,7 +11,7 @@ use crate::{
     Shell,
 };
 use opentui::prelude::*;
-#[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+#[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
 use rejentt::cli::run_retained_tui_streaming_message_events;
 use rejentt::cli::{
     session_model_default, tui_full_access_supported, tui_reasoning_options, ChatSession,
@@ -63,7 +63,7 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
-    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     QualifiedNetworkSession(uuid::Uuid),
     CheckpointWarning,
     BackgroundSettlements(Vec<BackgroundSettlementPresentation>),
@@ -74,11 +74,11 @@ enum Update {
         expires_at: Instant,
         response: SyncSender<bool>,
     },
-    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
     QualifiedNetworkApproval(crate::qualified_network_approval::PendingNetworkApproval),
 }
 
-#[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 fn relay_qualified_network_owner(
     tx: &SyncSender<Update>,
     pending: crate::qualified_network_approval::PendingNetworkApproval,
@@ -100,7 +100,7 @@ fn relay_qualified_network_owner(
 
 enum PendingApproval {
     Action(Instant, SyncSender<bool>),
-    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
     QualifiedNetwork(crate::qualified_network_approval::PendingNetworkApproval),
 }
 
@@ -110,7 +110,7 @@ impl PendingApproval {
             Self::Action(_, response) => {
                 let _ = response.try_send(false);
             }
-            #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+            #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
             Self::QualifiedNetwork(pending) => {
                 let identity = pending.view().identity;
                 let _ = pending.respond(identity, false);
@@ -119,7 +119,7 @@ impl PendingApproval {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+#[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
 fn qualified_network_current(
     running: &Running,
     pending: &crate::qualified_network_approval::PendingNetworkApproval,
@@ -159,7 +159,7 @@ struct Running {
 struct Projection {
     task: Option<String>,
     turn: Option<String>,
-    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
     qualified_network_session: Option<uuid::Uuid>,
     terminal: Option<(String, TaskInvocationOutcome)>,
     last_decision: Option<u64>,
@@ -901,14 +901,14 @@ impl Chat {
                         }
                         #[cfg(any(
                             test,
-                            all(target_os = "linux", feature = "linked-approval-fixture")
+                            all(target_os = "linux", feature = "managed-network-runtime")
                         ))]
                         other => other.deny(),
                     }
                 }
                 self.close_menu(app);
             }
-            #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+            #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
             MenuAction::ApproveQualifiedNetwork(allowed) => {
                 if let Some(approval) = self.approval.take() {
                     match approval {
@@ -1317,10 +1317,10 @@ impl Chat {
                         *retained = Some(workspace.new_chat()?);
                     }
                     let session = retained.as_mut().expect("initialized retained chat");
-                    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+                    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                     tx.try_send(Update::QualifiedNetworkSession(session.thread_id()))
                         .map_err(|_| io::Error::other("typed host context unavailable"))?;
-                    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+                    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                     let outcome = {
                         let mut network_owner =
                             |pending, cancelled: &std::sync::atomic::AtomicBool| {
@@ -1348,7 +1348,7 @@ impl Chat {
                             &mut network_owner,
                         )
                     };
-                    #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+                    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
                     let outcome = run_retained_tui_streaming_message_events(
                         &workspace,
                         session,
@@ -1455,7 +1455,7 @@ impl Chat {
             .as_ref()
             .is_some_and(|approval| match approval {
                 PendingApproval::Action(deadline, _) => Instant::now() >= *deadline,
-                #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+                #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
                 PendingApproval::QualifiedNetwork(pending) => {
                     Instant::now() >= pending.view().deadline
                         || self
@@ -1600,7 +1600,7 @@ impl Chat {
                         }
                     }
                 }
-                #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 Ok(Update::QualifiedNetworkSession(session_id)) => {
                     // Trusted worker binds the retained session before any
                     // TurnStarted; queued network requests cannot mint context.
@@ -1632,7 +1632,7 @@ impl Chat {
                         let _ = response.try_send(false);
                     }
                 }
-                #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+                #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
                 Ok(Update::QualifiedNetworkApproval(pending)) => {
                     let valid = qualified_network_current(running, &pending)
                         && self.approval.is_none()
@@ -2279,13 +2279,13 @@ mod tests {
         running.rx = rx;
         // Independently bound host scope, not copied from an incoming
         // request event. The linked test gets this from the actual Core.
-        #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+        #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
         {
             running.projection.qualified_network_session = Some(context.0);
             running.projection.task = Some(context.1.to_string());
             running.projection.turn = Some(context.2.to_string());
         }
-        #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         {
             assert!(tx
                 .try_send(Update::QualifiedNetworkSession(context.0))
@@ -2334,7 +2334,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
     mod qualified_network_presentation {
         use super::*;
         use crate::qualified_network_approval::{
@@ -2718,7 +2718,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
     mod linked_network_presentation {
         use super::*;
-        use crate::qualified_network_approval::ControlledApprovalProbe;
+        use rejentt::frontend::network_approval_qualification::ControlledApprovalProbe;
         use uuid::Uuid;
 
         #[test]

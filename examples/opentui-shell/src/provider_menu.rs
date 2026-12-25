@@ -49,7 +49,7 @@ fn dialog_width(preferred: u16, cols: u16) -> u16 {
     preferred.min(cols.saturating_sub(2)).max(1)
 }
 
-#[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+#[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
 fn qualified_network_preview_fits(preview: &str, cols: u16, rows: u16) -> bool {
     let width = dialog_width(DIALOG_WIDTH, cols);
     let inset = DIALOG_INSET.min(width.saturating_sub(1) / 2);
@@ -910,7 +910,7 @@ pub(crate) enum MenuAction {
     SetFollowUp(FollowUpBehavior),
     SetMode(TuiWorkMode),
     ApproveBuild(bool),
-    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
     ApproveQualifiedNetwork(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
@@ -978,7 +978,7 @@ pub(crate) struct ProviderMenu {
     key_hints: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
-    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
     qualified_network_challenge: Option<String>,
     browse_view: BrowseView,
     active_model: Option<SessionModelRoute>,
@@ -1107,7 +1107,7 @@ impl ProviderMenu {
             key_hints,
             browser,
             page: Page::Closed,
-            #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+            #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
             qualified_network_challenge: None,
             browse_view: BrowseView::Commands,
             active_model: None,
@@ -1227,7 +1227,7 @@ impl ProviderMenu {
 
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
-        #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+        #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
         {
             self.qualified_network_challenge = None;
         }
@@ -1245,7 +1245,7 @@ impl ProviderMenu {
 
     fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
         self.page = Page::Browse;
-        #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+        #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
         {
             self.qualified_network_challenge = None;
         }
@@ -1269,7 +1269,7 @@ impl ProviderMenu {
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
         self.page = page;
-        #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+        #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
         {
             self.qualified_network_challenge = None;
         }
@@ -1753,7 +1753,7 @@ impl ProviderMenu {
     /// Controlled typed network prompt in the existing exclusive approval
     /// menu. Every material field must fit; never truncate or scroll past
     /// an unseen destination or request identity and then approve it.
-    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
     pub(crate) fn open_qualified_network_approval(
         &mut self,
         app: &App,
@@ -1773,7 +1773,7 @@ impl ProviderMenu {
         // The opaque linked view does not expose the internal execution ID;
         // Core checks its attribution before delivering the held request.
         // Detached malformed-view fixtures retain the original local guard.
-        #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+        #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
         if view.execution_id.is_empty() {
             return false;
         }
@@ -2053,7 +2053,7 @@ impl ProviderMenu {
             Page::ReasoningWait => MenuAction::Stay,
             Page::BuildApproval => {
                 let (cols, rows) = app.size();
-                #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
+                #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
                 if let Some(challenge) = self.qualified_network_challenge.as_ref() {
                     return MenuAction::ApproveQualifiedNetwork(
                         qualified_network_preview_fits(&self.details.text(), cols, rows)
