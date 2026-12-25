@@ -122,7 +122,12 @@ fn declares_network_controller(text: &str) -> bool {
         })
     };
     let mut scope = Scope::Root;
-    for line in text.lines().map(str::trim_start) {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         if line.starts_with('[') {
             // Table headings are absolute, even after a different table.
             if canonical(line, "[features.network_proxy") {
@@ -165,6 +170,34 @@ fn declares_network_controller(text: &str) -> bool {
         };
         if managed {
             return true;
+        }
+        // A well-formed multiline string in an otherwise broken document
+        // may contain text that looks like a TOML heading. Recognize its
+        // extent with the actual parser and skip only a validated assignment.
+        if let Some((_, value)) = line.split_once('=') {
+            let value = value.trim_start();
+            if let Some(delimiter) = ["\"\"\"", "'''"].into_iter().find(|d| value.starts_with(d)) {
+                let mut assignment = line.to_owned();
+                let mut remaining = lines.clone();
+                if toml::from_str::<toml::Table>(&assignment).is_ok() {
+                    continue;
+                }
+                let mut complete = false;
+                for next in remaining.by_ref() {
+                    assignment.push('\n');
+                    assignment.push_str(next);
+                    if next.contains(delimiter)
+                        && toml::from_str::<toml::Table>(&assignment).is_ok()
+                    {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
+                    lines = remaining;
+                    continue;
+                }
+            }
         }
     }
     false
