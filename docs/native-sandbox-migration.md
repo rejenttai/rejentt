@@ -274,3 +274,46 @@ candidate archive was 21,598,691 bytes. Combined runtime and renderer changes
 are not a renderer-only size comparison. Resource and native wrapper overhead
 qualification is still required; do not infer final platform parity from these
 observations.
+
+### Managed owner admission boundary (staged)
+
+The linked qualification build shares the existing Runtime action dispatch,
+process registry, and exact-task/turn host approval channel. The CLI terminal
+adapter services the typed owner queue on the calling host thread; the App
+Server relay acknowledges one outstanding typed event through its existing
+pending map; the paired OpenTUI qualification uses the existing bounded
+renderer worker channel and typed dialog. None is a production controller
+selector. A model action, environment flag, renderer message, or serialized
+reply cannot create a managed authority. No-channel, wrong identity, expired,
+cancelled, superseded, and disconnected attempts remain denied. The ordinary
+configuration path continues to refuse managed controller selection.
+
+Before enabling a production route:
+
+- Obtain exact-head native managed-route/cleanup verification, including the
+  actual runner and proxy, matched reference behavior, negative direct
+  networking tests, owner reply attribution and bounded cancellation. Native
+  results from another head, an unavailable host, or compile-only tests are
+  not activation evidence. Qualify Linux, macOS, and Windows independently;
+  an unverified backend must fail closed.
+- Load the controller and command rules only from the existing host-resolved,
+  private owner settings path. Reject unsafe storage, unsupported controller
+  options, an unsupported backend, or missing verified enforcement. Do not
+  infer authority from a model-provided request, an environment variable, the
+  renderer, or a qualification fixture entry.
+- Preflight retained background authority before admitting a new task using
+  the existing owner controller loader and background-policy comparison. At
+  task installation, recheck the exact controller and workspace; semantic
+  mismatch between preflight and install revokes the old route and retains
+  settlement evidence. Do not combine normal and managed policy installation
+  or transfer old generations, approvals, or native process handles.
+- Bind the existing shared action gate and host reviewer to each actual
+  admitted task/turn, preserving per-attempt identity, bounded deadlines,
+  cancellation and cleanup on turn end. Use the same CLI, TUI and App Server
+  path; owner callbacks must not dispatch/reenter the process/session or
+  mutate workspace state while a process poll holds its interaction lease.
+
+The managed transport can be linked without the echo qualification entry,
+but production feature selection must occur only after the relevant native
+backend and installed package have passed those checks. The linked
+qualification build is not a supported production configuration.
