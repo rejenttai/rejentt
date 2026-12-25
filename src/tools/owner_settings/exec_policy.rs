@@ -433,6 +433,7 @@ mod tests {
             "[\"features\".\"network_proxy\"]\nenabled = [\n",
             "features.network_proxy.enabled = true\n",
             "features . 'network_proxy' . enabled = [\n",
+            "features.network_proxy.enabled = \"\"\"true\"\"\"\nbroken = [\n",
             "[features]\n'network_proxy'.enabled = [\n",
             "[windows]\n[features . network_proxy]\nenabled = [\n",
             "[features.network_proxy\n",
@@ -450,6 +451,8 @@ mod tests {
             "features.network_proxy_other = [\n",
             "[windows]\nfeatures.network_proxy.enabled = [\n",
             "[projects.'/tmp/x']\nfeatures.network_proxy.enabled = [\n",
+            "model = \"\"\"\n[features.network_proxy]\n\"\"\"\nbroken = [\n",
+            "model = '''\n[features.network_proxy]\n'''\nbroken = [\n",
         ] {
             write_private_config(&path, body);
             assert!(load_exec_policy_rules_for_workspace(&path, None).is_ok());
