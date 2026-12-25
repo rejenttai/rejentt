@@ -74,7 +74,7 @@ jobs:
     needs: plan-platforms
     if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
     runs-on: ubuntu-22.04
-    timeout-minutes: ${{ inputs.measure_performance && 180 || 100 }}
+    timeout-minutes: ${{ inputs.measure_performance && 210 || 135 }}
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       manifest-digest: ${{ steps.build.outputs.manifest-digest }}
@@ -82,14 +82,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
-          components: rustfmt, clippy
+          toolchain: 1.99.1
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - name: Test reference artifact admission without native effects
-        run: python3 -B -m unittest discover -s scripts/tests -p test_linux_codex_reference.py
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_linux_codex_reference.py
+          python3 -B -m unittest discover -s scripts/tests -p test_linux_codex_v8.py
       - name: Prepare reference build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcap-dev
+      - name: Fetch exact pinned Codex source
+        timeout-minutes: 10
+        shell: bash
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+        run: |
+          set -euo pipefail
+          reference="$RUNNER_TEMP/codex-native-reference"
+          git init "$reference"
+          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
+          git -C "$reference" checkout --detach FETCH_HEAD
+          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
+      - name: Prepare exact upstream verified V8 GNU artifacts
+        id: v8
+        timeout-minutes: 15
+        run: |
+          python3 scripts/prepare-linux-codex-v8.py prepare "$RUNNER_TEMP/codex-native-reference"
+          df -h "$RUNNER_TEMP"
       - name: Build exact pinned Codex Linux reference
         id: build
         timeout-minutes: ${{ inputs.measure_performance && 150 || 70 }}
@@ -98,16 +120,17 @@ jobs:
           CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
           CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
         run: |
           set -euo pipefail
           trap 'rc=$?; df -h "$RUNNER_TEMP"; printf "Pinned Linux reference build exit: %s\n" "$rc" >> "$GITHUB_STEP_SUMMARY"; exit "$rc"' EXIT
           df -h "$RUNNER_TEMP"
           reference="$RUNNER_TEMP/codex-native-reference"
-          git init "$reference"
-          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
-          git -C "$reference" checkout --detach FETCH_HEAD
           test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
+          python3 scripts/prepare-linux-codex-v8.py verify
+          free -h
+          nproc
           cd "$reference/codex-rs"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
           export CARGO_PROFILE_DEV_DEBUG=0
@@ -118,14 +141,14 @@ jobs:
             build_profile+=(--release)
           fi
           rustc -vV
-          cargo build --locked "${build_profile[@]}" -p codex-bwrap --bin bwrap
+          cargo build --locked "${build_profile[@]}" --timings -p codex-bwrap --bin bwrap
           bundle="$RUNNER_TEMP/codex-reference-artifact"
           install -D -m 0755 "$CARGO_TARGET_DIR/$profile/bwrap" "$bundle/codex-resources/bwrap"
           "$bundle/codex-resources/bwrap" --version
           CODEX_BWRAP_SHA256=$(sha256sum "$bundle/codex-resources/bwrap" | cut -d' ' -f1)
           [[ "$CODEX_BWRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
           export CODEX_BWRAP_SHA256
-          cargo build --locked "${build_profile[@]}" -p codex-cli --bin codex
+          cargo build --locked "${build_profile[@]}" --timings -p codex-cli --bin codex
           install -m 0755 "$CARGO_TARGET_DIR/$profile/codex" "$bundle/codex"
           cp Cargo.lock "$bundle/Cargo.lock"
           digest=$(python3 "$GITHUB_WORKSPACE/scripts/qualify-linux-codex-reference.py" seal "$bundle" "$profile" "$reference")
@@ -143,11 +166,12 @@ jobs:
       - name: Record reference qualification build disposition
         if: always()
         env:
+          V8_OUTCOME: ${{ steps.v8.outcome }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: |
           df -h "$RUNNER_TEMP"
-          printf 'Linux Codex reference: build=%s upload=%s\n' "$BUILD_OUTCOME" "$UPLOAD_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Linux Codex reference: v8=%s build=%s upload=%s\n' "$V8_OUTCOME" "$BUILD_OUTCOME" "$UPLOAD_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: [plan-platforms, build-linux-codex-reference]
     # Ordinary runs need no reference. A failed manual build is an explicit
