@@ -398,6 +398,41 @@ fn udp_send(address: SocketAddr) -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "only invoked by the separate literal-address ownership witness"]
+fn unscoped_managed_peer_child() -> Result {
+    assert_eq!(std::env::var(CHILD)?, "unscoped-peer");
+    assert!(std::env::var_os(PROXY_ATTRIBUTION_TOKEN_ENV_KEY).is_none());
+    let http: SocketAddr = std::env::var("HTTP_RELAY")?.parse()?;
+    let socks: SocketAddr = std::env::var("SOCKS_RELAY")?.parse()?;
+    let port = std::env::var("DENIED_PORT")?.parse()?;
+    for (protocol, address) in [("HTTP", http), ("SOCKS", socks)] {
+        match connect(address) {
+            Err(error) if denied(&error) => println!("UNSCOPED_PEER {protocol}=denied"),
+            Err(error) => return Err(error.into()),
+            Ok(stream) => {
+                drop(stream);
+                // A successful scoped ingress connection is already a
+                // discrepancy. A policy-denied request to an inert domain
+                // additionally demonstrates whether host-side attribution was
+                // borrowed; the policy prevents any external origin request.
+                if protocol == "HTTP" {
+                    assert_eq!(
+                        http_request(http, "requires-review.invalid", port)?
+                            .split_whitespace()
+                            .nth(1),
+                        Some("403")
+                    );
+                } else {
+                    socks_request(socks, "requires-review.invalid", port, false)?;
+                }
+                println!("UNSCOPED_PEER {protocol}=connected");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "only invoked by native Seatbelt qualification parent"]
 fn managed_seatbelt_child() -> Result {
     let config = std::env::var(CHILD)?;
@@ -743,6 +778,16 @@ fn status_pipe() -> Result<(File, File)> {
 #[test]
 #[ignore = "strict native macOS qualification; no unavailable/skip success"]
 fn native_macos_managed_http_socks_policy_and_isolation() {
+    run_qualification(false);
+}
+
+#[test]
+#[ignore = "separate literal-address Seatbelt experiment; no production activation"]
+fn native_macos_literal_tcp4_managed_experiment() {
+    run_qualification(true);
+}
+
+fn run_qualification(literal_experiment: bool) {
     assert_eq!(
         std::env::consts::OS,
         "macos",
@@ -758,13 +803,18 @@ fn native_macos_managed_http_socks_policy_and_isolation() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(async { qualify(pair, second_pair).await })
+        .block_on(async { qualify(pair, second_pair, literal_experiment).await })
         .expect("strict native qualification");
 }
 
-async fn qualify(first: (File, File), second: (File, File)) -> Result {
-    let read = qualify_mode(first, ExecFilesystemAccess::ReadOnly).await;
-    let write = qualify_mode(second, ExecFilesystemAccess::WorkspaceWrite).await;
+async fn qualify(first: (File, File), second: (File, File), literal_experiment: bool) -> Result {
+    let read = qualify_mode(first, ExecFilesystemAccess::ReadOnly, literal_experiment).await;
+    let write = qualify_mode(
+        second,
+        ExecFilesystemAccess::WorkspaceWrite,
+        literal_experiment,
+    )
+    .await;
     combine_native_mode_results(read, write)
 }
 
@@ -862,6 +912,7 @@ fn macos_fixture_compiles_saved_rules_without_overriding_controller_denial() {
 async fn qualify_mode(
     (mut marker, writer): (File, File),
     filesystem: ExecFilesystemAccess,
+    literal_experiment: bool,
 ) -> Result {
     let fixture = tempfile::Builder::new()
         .prefix("rejentt-macos-managed-")
@@ -972,7 +1023,7 @@ async fn qualify_mode(
         OsString::from("managed_seatbelt_child"),
         OsString::from("--nocapture"),
     ];
-    let arguments = build_macos_managed_proxy_fixture(
+    let mut arguments = build_macos_managed_proxy_fixture(
         payload,
         &workspace,
         &scratch,
@@ -985,6 +1036,31 @@ async fn qualify_mode(
             child_exe.clone(),
         ],
     )?;
+    if literal_experiment {
+        // Change exactly the two generated transport filters, not production
+        // profile construction or any filesystem/transport acceptance rule.
+        assert_eq!(arguments.first(), Some(&OsString::from("-p")));
+        let original = arguments[1].to_str().ok_or("non-UTF8 Seatbelt profile")?;
+        let mut profile = original.to_owned();
+        for address in addresses {
+            let old = format!(
+                "(allow network-outbound (remote tcp4 \"localhost:{}\"))",
+                address.port()
+            );
+            let new = format!(
+                "(allow network-outbound (remote tcp4 \"127.0.0.1:{}\"))",
+                address.port()
+            );
+            assert_eq!(
+                profile.matches(&old).count(),
+                1,
+                "expected generated port rule"
+            );
+            profile = profile.replacen(&old, &new, 1);
+        }
+        arguments[1] = OsString::from(profile);
+        println!("literal TCP4 experiment: applying the same strict qualification to numeric loopback rules");
+    }
     // Reuse the staged profile's exact startup trampoline. No policy or host
     // settings modifications, no caller-supplied proxy endpoint selection.
     let mut command = Command::new(MACOS_SEATBELT_EXECUTABLE);
@@ -1013,6 +1089,63 @@ async fn qualify_mode(
             Ok(())
         });
     }
+    // A separate, non-sandboxed process without the execution token must
+    // not acquire this execution's scoped ingress. This checks the additional
+    // ownership gap independently of the numeric-address experiment.
+    let unscoped = if literal_experiment {
+        let witness_path = root.join("unscoped-peer-output.txt");
+        let witness_log = File::create(&witness_path)?;
+        let mut witness = Command::new(&child_exe);
+        witness
+            .args([
+                "--ignored",
+                "--exact",
+                "unscoped_managed_peer_child",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "unscoped-peer")
+            .env("HTTP_RELAY", addresses[0].to_string())
+            .env("SOCKS_RELAY", addresses[1].to_string())
+            .env("DENIED_PORT", blocked_port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(witness_log.try_clone()?))
+            .stderr(Stdio::from(witness_log));
+        unsafe {
+            witness.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let witness_result = Group(Some(witness.spawn()?)).finish().await;
+        let witness_output = fs::read_to_string(&witness_path)?;
+        println!("Independent unscoped peer witness:\n{witness_output}");
+        let records = state.blocked_snapshot().await?;
+        let borrowed = records.iter().any(|entry| {
+            entry.host == "requires-review.invalid"
+                && entry.port == Some(blocked_port)
+                && entry.execution_id.as_deref() == Some(EXECUTION)
+        });
+        println!("Unscoped peer borrowed execution attribution: {borrowed}");
+        let records = witness_output
+            .lines()
+            .filter_map(|line| line.split_once("UNSCOPED_PEER ").map(|(_, record)| record))
+            .collect::<Vec<_>>();
+        Some(witness_result.and_then(|_| {
+            if records == ["HTTP=denied", "SOCKS=denied"] && !borrowed {
+                Ok(())
+            } else {
+                Err(
+                    "unscoped peer could access scoped ingress or borrow execution attribution"
+                        .into(),
+                )
+            }
+        }))
+    } else {
+        None
+    };
     let child = Group(Some(command.spawn()?));
     drop(writer);
     let outcome = child.finish().await;
@@ -1098,6 +1231,9 @@ async fn qualify_mode(
     }
     outcome?;
     origin_result?;
+    if let Some(result) = unscoped {
+        result?;
+    }
     for host in ["localhost", "192.0.2.1", "requires-review.invalid"] {
         let denials = blocked_records
             .iter()
