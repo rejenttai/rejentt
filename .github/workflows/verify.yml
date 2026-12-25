@@ -217,8 +217,7 @@ jobs:
           set -euo pipefail
           profile=debug
           if [[ "$MEASURE_PERFORMANCE" == true ]]; then profile=release; fi
-          bundle="$RUNNER_TEMP/codex-reference-artifact"
-          python3 scripts/qualify-linux-codex-reference.py verify "$bundle" "$profile" "$MANIFEST_DIGEST"
+          python3 scripts/qualify-linux-codex-reference.py verify-download "$RUNNER_TEMP/codex-reference-artifact" "$profile" "$MANIFEST_DIGEST"
           printf 'Verified exact same-run Linux reference manifest %s\n' "$MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -664,8 +663,7 @@ jobs:
           set -euo pipefail
           profile=debug
           if [[ "$MEASURE_PERFORMANCE" == true ]]; then profile=release; fi
-          bundle="$RUNNER_TEMP/codex-reference-artifact"
-          python3 scripts/qualify-linux-codex-reference.py verify "$bundle" "$profile" "$MANIFEST_DIGEST"
+          bundle=$(python3 scripts/qualify-linux-codex-reference.py verify-download "$RUNNER_TEMP/codex-reference-artifact" "$profile" "$MANIFEST_DIGEST")
           printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$bundle/codex" >> "$GITHUB_ENV"
           printf 'Verified exact same-run Linux reference manifest %s\n' "$MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - name: Build the pinned Codex reference for the Unix comparison

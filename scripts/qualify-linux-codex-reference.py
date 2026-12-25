@@ -76,14 +76,33 @@ def verify(root, profile, expected_digest):
         (root / name).chmod(0o755)
 
 
+def verify_download(download_root, profile, expected_digest):
+    # Pinned download-artifact v4 extracts an ID-only download (without
+    # merge-multiple) below its artifact name, not directly into path.
+    metadata = context(profile)
+    run_id = metadata["GITHUB_RUN_ID"]
+    attempt = metadata["GITHUB_RUN_ATTEMPT"]
+    if not all(value.isascii() and value.isdecimal() for value in (run_id, attempt)):
+        raise ValueError("invalid reference run identity")
+    artifact = download_root / f"codex-linux-reference-{run_id}-{attempt}"
+    if (download_root.is_symlink() or not download_root.is_dir()
+            or artifact.is_symlink() or not artifact.is_dir()
+            or set(download_root.iterdir()) != {artifact}):
+        raise ValueError("missing or unexpected same-run reference artifact directory")
+    verify(artifact, profile, expected_digest)
+    return artifact
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("seal", "verify"))
+    parser.add_argument("mode", choices=("seal", "verify", "verify-download"))
     parser.add_argument("root", type=Path)
     parser.add_argument("profile", choices=("debug", "release"))
     parser.add_argument("identity")
     args = parser.parse_args()
     if args.mode == "seal":
         seal(args.root, args.profile, Path(args.identity))
-    else:
+    elif args.mode == "verify":
         verify(args.root, args.profile, args.identity)
+    else:
+        print(verify_download(args.root, args.profile, args.identity))
