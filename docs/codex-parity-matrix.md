@@ -611,8 +611,13 @@ tests retain the exact grammar; no safety classification change. Independent
 classifier/approval 81/81 passed on both trees. The dependency review retained
 Starlark and the pinned optional proxy dependencies: source traces show actual
 policy evaluator, proxy transport and credential references; no demonstrated
-safe additional deletion. Exact full-package measurements after this change
-remain pending. The combined `45c26dd4bd5ab3c3bfa3fa11f2540def0362c185`
+safe additional deletion. A separate opt-in bounded fixed-count workload now samples actual process-tree
+RSS and CPU progression during the live session using equivalent payloads, with
+exact completion and cleanup required. Samples can include stdin waiting; a
+positive same-shell CPU delta proves some CPU progression, not continuous busy
+execution, and sampled maximum RSS is not lifetime peak memory. Native
+measurements for that extension and exact full-package measurements after the
+change remain pending. The combined `45c26dd4bd5ab3c3bfa3fa11f2540def0362c185`
 [Audit](https://github.com/rejenttai/rejentt/actions/runs/51803132642) passed all
 advisories, bans, licenses and sources checks; its
 [full native/performance run](https://github.com/rejenttai/rejentt/actions/runs/51803083438)
