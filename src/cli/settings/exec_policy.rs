@@ -366,6 +366,24 @@ fn verify_trusted_roots_for_writable_workspace(
 pub(crate) fn verify_writable_workspace_owner_authority(
     workspace: &crate::tools::WorkspaceRoot,
 ) -> Result<(), &'static str> {
+    verify_writable_workspace_owner_authority_with_native_metadata(workspace, false)
+}
+
+/// Windows ACL backends protect existing metadata objects, not absent paths.
+/// MXC emits a readonly path for missing metadata, but first-creation native
+/// enforcement has not yet been qualified. No native writable process may
+/// supply its own rule source for the exact owner-trusted workspace.
+#[cfg(windows)]
+pub(crate) fn verify_windows_native_writable_workspace_authority(
+    workspace: &crate::tools::WorkspaceRoot,
+) -> Result<(), &'static str> {
+    verify_writable_workspace_owner_authority_with_native_metadata(workspace, true)
+}
+
+fn verify_writable_workspace_owner_authority_with_native_metadata(
+    workspace: &crate::tools::WorkspaceRoot,
+    require_existing_native_metadata: bool,
+) -> Result<(), &'static str> {
     let named = crate::tools::capture_workspace_root_at(workspace.path())
         .map_err(|_| "writable workspace path is unavailable")?;
     if named
@@ -385,6 +403,40 @@ pub(crate) fn verify_writable_workspace_owner_authority(
         if let Some(parsed) = parsed {
             verify_trusted_roots_for_writable_workspace(&parsed, workspace)
                 .map_err(|_| "a separately trusted project overlaps the writable task workspace")?;
+            if require_existing_native_metadata {
+                verify_trusted_windows_metadata_root(&parsed, workspace).map_err(|_| {
+                    "Windows native workspace-write requires an existing direct .codex directory in the owner-trusted workspace; create it as the owner or select ReadOnly"
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_trusted_windows_metadata_root(
+    parsed: &crate::cli::config::ParsedConfig,
+    workspace: &Path,
+) -> io::Result<()> {
+    let workspace = fs::canonicalize(workspace)?;
+    for (configured_path, trusted) in &parsed.project_trust {
+        if *trusted != Some(true) {
+            continue;
+        }
+        let configured_path = match fs::canonicalize(configured_path) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if same_native_path(&workspace, &configured_path) {
+            // Do not create filesystem objects on the owner's behalf. The
+            // owner must supply a real non-reparse metadata directory before
+            // legacy ACL-based or unqualified MXC first-creation execution.
+            let metadata = fs::symlink_metadata(workspace.join(".codex"))?;
+            if !metadata.is_dir() || is_link(&metadata) {
+                return Err(io::Error::other(
+                    "owner-trusted workspace metadata is not a direct directory",
+                ));
+            }
         }
     }
     Ok(())
@@ -1007,6 +1059,42 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
                 .rules()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn windows_native_metadata_admission_requires_only_exact_owner_trusted_roots() {
+        let root = private_tempdir();
+        let config = root.path().join("config.toml");
+        let workspace = root.path().join("workspace");
+        let nested = workspace.join("nested");
+        let untrusted = root.path().join("untrusted");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&untrusted).unwrap();
+        write_private_config(
+            &config,
+            &format!(
+                "{}\n{}",
+                project_trust_entry(&workspace, "trusted"),
+                project_trust_entry(&untrusted, "untrusted")
+            ),
+        );
+        let parsed = super::read_owner_trust_config(&config).unwrap().unwrap();
+        assert!(super::verify_trusted_windows_metadata_root(&parsed, &workspace).is_err());
+        assert!(super::verify_trusted_windows_metadata_root(&parsed, &nested).is_ok());
+        assert!(super::verify_trusted_windows_metadata_root(&parsed, &untrusted).is_ok());
+        assert!(!workspace.join(".codex").exists());
+        fs::write(workspace.join(".codex"), b"not a metadata directory").unwrap();
+        assert!(super::verify_trusted_windows_metadata_root(&parsed, &workspace).is_err());
+        fs::remove_file(workspace.join(".codex")).unwrap();
+        fs::create_dir(workspace.join(".codex")).unwrap();
+        assert!(super::verify_trusted_windows_metadata_root(&parsed, &workspace).is_ok());
+        assert!(!workspace.join(".codex/rules").exists());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(workspace.join(".codex")).unwrap();
+            std::os::unix::fs::symlink(&untrusted, workspace.join(".codex")).unwrap();
+            assert!(super::verify_trusted_windows_metadata_root(&parsed, &workspace).is_err());
+        }
     }
 
     #[test]

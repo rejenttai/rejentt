@@ -35,7 +35,7 @@ use anyhow::Context;
 use anyhow::Result;
 use rejentt_absolute_path::AbsolutePathBuf;
 use rejentt_sandbox_permissions::models::PermissionProfile;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::path::PathBuf;
@@ -248,6 +248,36 @@ fn deny_root_capabilities_for_path<'a>(
     }
 }
 
+fn require_root_refresh_for_denies(
+    root: &Path,
+    deny: &HashSet<PathBuf>,
+    refreshed: Result<bool>,
+) -> Result<()> {
+    if deny
+        .iter()
+        .any(|protected| workspace_write_root_overlaps_path(root, protected))
+    {
+        // The refreshed write-root ACE removes stale FILE_DELETE_CHILD, which
+        // could otherwise bypass the protected child's direct deny-write ACE.
+        refreshed.with_context(|| {
+            format!("remove parent delete-child bypass for {}", root.display())
+        })?;
+    }
+    Ok(())
+}
+
+fn apply_required_deny_write_aces(
+    path: &Path,
+    root_sids: &[RootCapabilitySid],
+    mut apply: impl FnMut(&Path, *mut c_void) -> Result<bool>,
+) -> Result<()> {
+    for root_sid in deny_root_capabilities_for_path(path, root_sids) {
+        apply(path, root_sid.sid.as_ptr())
+            .with_context(|| format!("enforce required deny-write path {}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn allow_null_device_for_workspace_write(is_workspace_write: bool) {
     if !is_workspace_write {
         return;
@@ -296,13 +326,16 @@ pub(crate) fn apply_legacy_session_acl_rules(
                 let Some(root_sid) = matching_root_capability(p, acl_sids.write_root_sids) else {
                     continue;
                 };
-                let _ = ensure_allow_write_aces(p, &[root_sid.sid.as_ptr()]);
+                let refreshed = ensure_allow_write_aces(p, &[root_sid.sid.as_ptr()]);
+                require_root_refresh_for_denies(p, &deny, refreshed)?;
             }
         }
         for p in &deny {
-            for root_sid in deny_root_capabilities_for_path(p, acl_sids.write_root_sids) {
-                let _ = add_deny_write_ace(p, root_sid.sid.as_ptr());
-            }
+            // A failed required protection cannot be treated as an ordinary
+            // successful sandbox setup. Ok(false) is an existing deny ACE.
+            apply_required_deny_write_aces(p, acl_sids.write_root_sids, |path, sid| {
+                add_deny_write_ace(path, sid)
+            })?;
         }
         if !additional_deny_read_paths.is_empty() {
             if let Some(readonly_sid) = acl_sids.readonly_sid {
@@ -640,6 +673,57 @@ mod tests {
         assert!(sid_strs.contains(&active_sid));
         assert!(!sid_strs.contains(&stale_sid));
         assert!(!sid_strs.contains(&caps.workspace));
+    }
+
+    #[test]
+    fn legacy_root_refresh_failure_is_fatal_only_for_required_protected_paths() {
+        let temp = TempDir::new().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let protected = workspace.join(".codex");
+        let unrelated = temp.path().join("unrelated");
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        let deny = std::collections::HashSet::from([protected]);
+        let error = super::require_root_refresh_for_denies(
+            &workspace,
+            &deny,
+            Err(anyhow::anyhow!("injected parent ACL refresh failure")),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("injected parent ACL refresh failure"));
+        assert!(super::require_root_refresh_for_denies(
+            &unrelated,
+            &deny,
+            Err(anyhow::anyhow!("optional root refresh failure")),
+        )
+        .is_ok());
+        assert!(super::require_root_refresh_for_denies(&workspace, &deny, Ok(false)).is_ok());
+    }
+
+    #[test]
+    fn legacy_required_deny_write_ace_error_is_not_ignored() {
+        let temp = TempDir::new().expect("tempdir");
+        let rejentt_home = temp.path().join("rejentt-home");
+        let workspace = temp.path().join("workspace");
+        let protected_dir = workspace.join(".codex");
+        std::fs::create_dir_all(&rejentt_home).unwrap();
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        let root_sids = root_capability_sids(&rejentt_home, &workspace, vec![workspace.clone()])
+            .expect("root capabilities");
+        // No host ACL is altered: inject a deterministic failure at the
+        // required deny-write operation, before the native payload spawn.
+        let mut attempts = 0;
+        let error = super::apply_required_deny_write_aces(&protected_dir, &root_sids, |_, _| {
+            attempts += 1;
+            anyhow::bail!("injected deny-write ACL failure");
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(format!("{error:#}").contains("injected deny-write ACL failure"));
+        assert!(super::apply_required_deny_write_aces(&protected_dir, &root_sids, |_, _| {
+            Ok(false)
+        })
+        .is_ok());
     }
 
     #[test]

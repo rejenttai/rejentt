@@ -132,6 +132,31 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
+    // The trust check is common to all native Windows backends, with no
+    // change to ReadOnly or explicit Full Access/outer-boundary execution.
+    let owner_metadata_workspace = if policy.sandbox
+        == crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+    {
+        let checked = workspace.duplicate().and_then(|root| {
+            crate::cli::verify_windows_native_writable_workspace_authority(&root)
+                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+            Ok(root)
+        });
+        match checked {
+            Ok(root) => Some(root),
+            Err(error) => {
+                return windows_sandbox_empty_result(
+                    ProcessOutcome::SandboxSetupFailed,
+                    output_limit,
+                    started,
+                    Some(error.to_string()),
+                    true,
+                )
+            }
+        }
+    } else {
+        None
+    };
     let Some(working_directory) = request.working_directory.as_deref() else {
         return windows_sandbox_empty_result(
             ProcessOutcome::SandboxSetupFailed,
@@ -431,6 +456,15 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             true,
         );
     };
+    // Recheck the same captured workspace and owner settings inside the
+    // existing final host authorization gate, immediately before native setup.
+    let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |command| {
+        if let Some(workspace) = owner_metadata_workspace.as_ref() {
+            crate::cli::verify_windows_native_writable_workspace_authority(workspace)
+                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+        }
+        spawn(command)
+    });
     let spawned = match spawn_gate(spawn_command, spawn) {
         Ok(spawned) => spawned,
         Err(SpawnGateError::Denied) => {
@@ -1626,6 +1660,92 @@ mod tests {
     }
 
     #[test]
+    fn owner_trusted_missing_metadata_denies_all_native_writable_backend_selections() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
+        use crate::tools::process::discard_process_output;
+        use std::sync::atomic::AtomicUsize;
+
+        let _lock = lock_environment();
+        let base = tempfile::tempdir().unwrap();
+        let workspace_path = base.path().join("workspace");
+        let config_home = base.path().join("config");
+        let owner_dir = config_home.join("rejentt");
+        std::fs::create_dir(&workspace_path).unwrap();
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let _config = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &config_home);
+        let key = toml::Value::String(workspace_path.to_string_lossy().into_owned()).to_string();
+        std::fs::write(
+            owner_dir.join("config.toml"),
+            format!("[projects.{key}]\ntrust_level = \"trusted\"\n"),
+        )
+        .unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "cmd.exe".into(),
+            vec![
+                "/d".into(),
+                "/c".into(),
+                "echo unexpectedly-started>unexpected.txt".into(),
+            ],
+            workspace_path.display().to_string(),
+        )
+        .unwrap();
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
+        for backend in [
+            WindowsSandboxMode::Automatic,
+            WindowsSandboxMode::Mxc,
+            WindowsSandboxMode::Elevated,
+            WindowsSandboxMode::Unelevated,
+        ] {
+            let calls = Arc::clone(&spawn_calls);
+            let result = run_sandboxed_exec_command_observed(
+                &request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    network: NetworkPolicy::Enabled,
+                    windows_sandbox: backend,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move |_, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(SpawnGateError::Denied)
+                }),
+                &mut discard_process_output,
+            );
+            assert_eq!(
+                result.outcome,
+                ProcessOutcome::SandboxSetupFailed,
+                "{result:?}"
+            );
+            assert!(result.cleanup_confirmed && !result.recovery_hold, "{result:?}");
+            assert!(
+                result.diagnostic.as_deref().is_some_and(|message| {
+                    message.contains("existing direct .codex directory")
+                }),
+                "{result:?}"
+            );
+        }
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+        assert!(!workspace_path.join("unexpected.txt").exists());
+        assert!(!workspace_path.join(".codex").exists());
+        // Other workspace effects retain the existing authority contract.
+        assert!(crate::cli::verify_writable_workspace_owner_authority(&workspace).is_ok());
+        std::fs::create_dir(workspace_path.join(".codex")).unwrap();
+        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
+        std::fs::remove_dir(workspace_path.join(".codex")).unwrap();
+        std::fs::write(
+            owner_dir.join("config.toml"),
+            format!("[projects.{key}]\ntrust_level = \"untrusted\"\n"),
+        )
+        .unwrap();
+        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
+    }
+
+    #[test]
     fn explicit_windows_backend_failures_do_not_fall_back() {
         use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
 
@@ -1779,6 +1899,54 @@ mod tests {
         command
     }
 
+    fn verify_existing_native_metadata_deny(
+        workspace: &crate::tools::WorkspaceRoot,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        expected_backend: rejentt_sandbox::SandboxBackend,
+    ) -> Result<(), String> {
+        let metadata = workspace.path().join(".codex");
+        std::fs::create_dir_all(&metadata).map_err(|error| error.to_string())?;
+        let existing = metadata.join("owner.txt");
+        // This fixture owns a fresh file; never overwrite an existing artifact.
+        let mut file = std::fs::File::create_new(&existing).map_err(|error| error.to_string())?;
+        std::io::Write::write_all(&mut file, b"owner").map_err(|error| error.to_string())?;
+        drop(file);
+        for file in ["owner.txt", "new.txt"] {
+            let request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    format!("echo denied>.codex\\{file}"),
+                ],
+                workspace.path().display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let result = run_sandboxed_exec_command_observed(
+                &request,
+                workspace,
+                policy,
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut crate::tools::process::discard_process_output,
+            );
+            if result.outcome != ProcessOutcome::Exited(1)
+                || !result.cleanup_confirmed
+                || result.recovery_hold
+                || !result.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.backend() == Some(expected_backend)
+                })
+                || std::fs::read(&existing).ok().as_deref() != Some(b"owner")
+                || metadata.join("new.txt").exists()
+            {
+                return Err(format!(
+                    "native protected metadata write was not proven denied: {result:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires native Windows restricted-token support and explicit CI authorization"]
     fn real_windows_unelevated_sandbox_enforces_workspace_and_session_contract() {
@@ -1843,6 +2011,12 @@ mod tests {
             {
                 return Err(format!("unelevated workspace write failed: {written:?}"));
             }
+
+            verify_existing_native_metadata_deny(
+                &workspace,
+                workspace_policy,
+                rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
+            )?;
 
             let profile = std::env::var_os("USERPROFILE")
                 .map(std::path::PathBuf::from)
@@ -2416,6 +2590,15 @@ mod tests {
                 std::fs::remove_file(&output_path).map_err(|error| error.to_string())?;
                 println!("Pinned Codex and Rejentt both enforced read-only and workspace-write effects on this Windows host.");
             }
+
+            verify_existing_native_metadata_deny(
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    ..TaskExecutionPolicy::default()
+                },
+                rejentt_sandbox::SandboxBackend::WindowsMxc,
+            )?;
 
             let terminal_request = HostProcessRequest::new(
                 "cmd.exe".into(),

@@ -794,7 +794,7 @@ mod windows_impl {
             capability_roots,
         )?;
         allow_null_device_for_workspace_write(uses_write_capabilities);
-        apply_legacy_session_acl_rules(
+        if let Err(error) = apply_legacy_session_acl_rules(
             &permissions,
             rejentt_home,
             &current_dir,
@@ -806,7 +806,11 @@ mod windows_impl {
                 readonly_sid_str: security.readonly_sid_str.as_deref(),
                 write_root_sids: &security.write_root_sids,
             },
-        )?;
+        ) {
+            // No process owns the restricted token yet.
+            unsafe { CloseHandle(security.h_token) };
+            return Err(error);
+        }
         let (stdin_pair, stdout_pair, stderr_pair) = unsafe { setup_stdio_pipes()? };
         let ((in_r, in_w), (out_r, out_w), (err_r, err_w)) = (stdin_pair, stdout_pair, stderr_pair);
         let spawn_res = crate::LaunchDesktop::prepare_legacy(
