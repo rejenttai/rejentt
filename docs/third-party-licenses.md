@@ -77,16 +77,23 @@ notices from those sources and keeps them with the binaries. See the
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 
 The isolated [`examples/opentui-shell`](../examples/opentui-shell/Cargo.toml)
-qualification executable has a separately locked and audited dependency graph
-and is not included in the Rejentt package. Its CI check uses OpenTUI 0.9.18's Linux native archive; the
-upstream release publishes that archive with its own license and notice files,
-which CI extracts outside the checkout. Those crates and native notices remain
-under their respective upstream terms. Before distributing this optional
-frontend, inventory its separate locked graph and retain the OpenTUI archive's
-required notices with the artifact. OpenTUI's native library statically links
-an LGPL-2.1-or-later FFmpeg build, so distribution of that frontend requires a
-separate LGPL compliance review; the current qualification workflow only builds
-and tests it and does not publish an executable.
+companion has a separately locked and audited dependency graph. A local
+CLI/TUI bundle includes `rejentt-tui` built with the ordinary `runtime-host`
+feature, alongside `rejentt` and the applicable native sandbox helpers. The
+bundle builder uses the pinned OpenTUI 0.9.19 source-only Rust bindings and a
+matching, verified native archive built with `-Dvideo=false`, not the stock
+FFmpeg-enabled release archive. It checks native archive members, symbols and
+the no-video behavior, checks the linked executable, and retains the
+target-specific native notices with the bundle.
+
+The stock published OpenTUI FFI package declares compound MIT and LGPL-2.1-or-later
+licensing for its release contents. The disposable registry audit view restores
+that exact 0.9.19 registry identity for advisory and yank checks only; it is
+never built or packaged. The actual no-video path crates and all-features
+dependency graph are audited separately with the unchanged license policy.
+There is no OpenTUI LGPL waiver. Preserve the native notices and dependency
+inventory for every intended distribution. These are local qualification
+bundles, not approval to publish a release.
 
 The license decision relies on crate-supplied metadata when available; the check cannot verify that metadata against every license or notice in the package contents. It also does not verify project-code ownership, contributor authorization, every bundled source file's notice, or the notice bundle for a specific distribution. Do not treat a passing check as legal clearance.
 
@@ -111,9 +118,11 @@ below match the targets checked by [the dependency audit](../deny.toml):
 - macOS Apple Silicon: `aarch64-apple-darwin`
 - Windows x86-64 MSVC: `x86_64-pc-windows-msvc`
 
-If needed, cache the locked packages first with
-`cargo fetch --locked --target <target>`, replacing `<target>` with the value
-above. The inventory writes nothing into the checkout. It compares the
+If needed, cache the locked packages for both workspaces first with
+`cargo fetch --locked --target <target>` and
+`cargo fetch --locked --manifest-path examples/opentui-shell/Cargo.toml --target <target>`,
+replacing `<target>` with the value above. The inventory writes nothing into
+the checkout. It compares the
 renderer-free CLI graph with the native companion graph, without development-only
 edges. Cargo can resolve these graphs from the same host; this is not a
 cross-compiled build or proof a binary works on the selected target.

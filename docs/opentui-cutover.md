@@ -70,12 +70,16 @@ the companion to begin an empty thread. The native renderer still has no
 thread list/resume or generated-title consumer; the durable first-message
 title fallback is available without issuing a separate metadata request.
 
-The retained host also closes its task/turn-scoped process authority before a
-terminal turn returns. Naturally exited results are collected, still-running
-processes are stopped and a premature completion fails; uncertain cleanup
-prevents new submissions in the current live chat. Same-turn yield and resume
-remain available. Codex session-level background lifetime is not yet supported
-by this task/turn-scoped authority model.
+The retained host uses the shared Runtime's session-owned background process
+registry for compatible Build access. The process's initiating task, turn,
+permission generation and executed profile remain immutable; interactions
+from a later turn require fresh host-selected authorization. Completed results
+remain available until collected. Before incompatible access, Plan, changed
+connection or workspace, the host must close and collect the old processes;
+uncertain cleanup blocks new incompatible work. No checkpoint restores a
+process handle or grant. Same-turn yield and resume remain available. The
+controlled managed-network route is qualification-only; this session lifetime
+contract does not establish complete Codex or all-platform parity.
 
 Linux loopback PTY verifies same-connection history, stored canonical
 exchanges, rejected writes, cancellation and fresh submissions. This is
