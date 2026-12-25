@@ -29,11 +29,6 @@ mod providers;
 mod settings;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use settings::load_qualified_network_policy;
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) use settings::verify_ambient_writable_authority;
-#[cfg(windows)]
-pub(crate) use settings::verify_windows_native_writable_workspace_authority;
-pub(crate) use settings::verify_writable_workspace_owner_authority;
 mod setup;
 #[cfg(feature = "interactive-host")]
 pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};

@@ -508,7 +508,7 @@ fn begin_managed_workspace_mutation<'a>(
         .begin_mutation()
         .map_err(|_| "workspace revision state is unavailable")?;
     if !owner_full_access {
-        crate::cli::verify_writable_workspace_owner_authority(root)?;
+        crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(root)?;
     }
     Ok(lease)
 }

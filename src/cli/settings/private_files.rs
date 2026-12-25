@@ -1,6 +1,8 @@
 //! Shared private-file operations for per-user settings.
 
 use super::{PrivateFileWriteError, PrivatePermissionsError};
+#[cfg(unix)]
+use crate::tools::owner_settings::private_files::{current_user_id, open_private_directory};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -200,80 +202,6 @@ pub(in crate::cli) fn remove_file_if_present(
     }
 }
 
-pub(in crate::cli) fn ensure_private_permissions_with_source(
-    path: &Path,
-    metadata: &fs::Metadata,
-    description: &str,
-) -> Result<(), PrivatePermissionsError> {
-    #[cfg(unix)]
-    {
-        let current_uid = current_user_id();
-        ensure_private_metadata_for_user(path, metadata, current_uid, description)?;
-        if let Some(parent) = path.parent() {
-            let parent_directory = open_private_directory(parent).map_err(|cause| {
-                PrivatePermissionsError::io(
-                    "cannot inspect user configuration directory",
-                    parent,
-                    cause,
-                )
-            })?;
-            let parent_metadata = parent_directory.metadata().map_err(|cause| {
-                PrivatePermissionsError::io(
-                    "cannot inspect user configuration directory",
-                    parent,
-                    cause,
-                )
-            })?;
-            if !parent_metadata.is_dir() {
-                return Err(PrivatePermissionsError::Message(format!(
-                    "user configuration directory '{}' must be private to the current user",
-                    parent.display()
-                )));
-            }
-            ensure_private_metadata_for_user(
-                parent,
-                &parent_metadata,
-                current_uid,
-                "user configuration directory",
-            )?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (path, metadata, description);
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(super) fn ensure_private_metadata_for_user(
-    path: &Path,
-    metadata: &fs::Metadata,
-    expected_uid: u32,
-    description: &str,
-) -> Result<(), PrivatePermissionsError> {
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::fs::PermissionsExt;
-
-    if metadata.uid() != expected_uid {
-        return Err(PrivatePermissionsError::Message(format!(
-            "{description} '{}' is not owned by the current user",
-            path.display()
-        )));
-    }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(PrivatePermissionsError::Message(format!(
-            "{description} '{}' is accessible by other users; restrict its permissions or run `rejentt setup --reset`",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn current_user_id() -> u32 {
-    // SAFETY: geteuid has no preconditions and returns the effective uid of this process.
-    unsafe { libc::geteuid() }
-}
-
 pub(in crate::cli) fn set_private_directory_permissions(
     path: &Path,
 ) -> Result<(), PrivatePermissionsError> {
@@ -325,27 +253,4 @@ fn set_private_file_permissions(path: &Path) -> Result<(), PrivatePermissionsErr
     }
     let _ = path;
     Ok(())
-}
-
-#[cfg(unix)]
-pub(in crate::cli) fn open_private_file(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(unix)]
-fn open_private_directory(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-pub(in crate::cli) fn open_private_file(path: &Path) -> io::Result<File> {
-    File::open(path)
 }

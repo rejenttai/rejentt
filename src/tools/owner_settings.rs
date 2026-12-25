@@ -1,6 +1,9 @@
 //! The ordinary owner configuration path is shared by the loader and workspace effect gate.
 //! A workspace must not supply writable authority to a later confined task.
 
+pub(crate) mod authority;
+pub(crate) mod private_files;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -14,6 +17,12 @@ pub(crate) fn ordinary_config_path(
         return Some(base.join("rejentt").join("config.toml"));
     }
     absolute_directory(home).map(|base| base.join(".config").join("rejentt").join("config.toml"))
+}
+
+/// Resolve only the ordinary owner configuration path, never a task override.
+pub(crate) fn current_ordinary_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    ordinary_config_path(std::env::var_os("XDG_CONFIG_HOME"), home)
 }
 
 fn absolute_directory(value: Option<OsString>) -> Option<PathBuf> {
@@ -44,8 +53,7 @@ pub(crate) fn verify_current_owner_settings_disjoint(workspace: &Path) -> Result
     {
         return Err("workspace metadata paths cannot be modified");
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    if let Some(config) = ordinary_config_path(std::env::var_os("XDG_CONFIG_HOME"), home) {
+    if let Some(config) = current_ordinary_config_path() {
         let owner = config
             .parent()
             .ok_or("owner settings path is unavailable")?;
