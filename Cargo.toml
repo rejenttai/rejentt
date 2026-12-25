@@ -66,6 +66,8 @@ app-server = []
 tui = ["dep:crossterm", "dep:ratatui"]
 bounded-workspace-host-fixture = ["rejentt-sandbox/bounded-workspace-host-fixture"]
 explicit-proxy-host-fixture = ["rejentt-sandbox/explicit-proxy-host-fixture", "dep:rejentt-network-proxy", "rejentt-network-proxy/macos-host-fixture"]
+# Native linked-library qualification only; never enabled by a distribution build.
+linked-managed-runtime-qualification = ["explicit-proxy-host-fixture"]
 
 [dependencies]
 crossterm = { version = "0.29", optional = true }

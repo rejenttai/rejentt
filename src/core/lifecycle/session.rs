@@ -169,7 +169,11 @@ struct ConsumedExecAuthorization {
     generation: u64,
     cancellation: Arc<AtomicBool>,
     sandbox_bypass: bool,
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 }
 
@@ -473,7 +477,11 @@ impl TaskSession {
         Ok((rules, snapshot))
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     pub(crate) fn load_qualified_background_controller(
         &self,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
@@ -786,7 +794,11 @@ impl TaskSession {
         )
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     pub(crate) fn authorize_qualified_exec_command_once(
         &self,
         task_id: Uuid,
@@ -968,16 +980,20 @@ impl TaskSession {
             )?;
         }
         // Metadata/approval qualification in a linked frontend must not make
-        // native managed execution reachable outside the existing unit fixture.
+        // native managed execution reachable outside unit tests or the fixed linked-native qualification.
         #[cfg(all(
-            not(test),
+            not(any(test, feature = "linked-managed-runtime-qualification")),
             target_os = "linux",
             feature = "explicit-proxy-host-fixture"
         ))]
         if snapshot.managed_network.is_some() {
             return Err("native managed execution remains unavailable in this qualification build");
         }
-        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(
+            any(test, feature = "linked-managed-runtime-qualification"),
+            target_os = "linux",
+            feature = "explicit-proxy-host-fixture"
+        ))]
         if snapshot.managed_network.is_some() && sandbox_bypass {
             return Err("managed network policy cannot authorize a sandbox bypass");
         }
@@ -989,7 +1005,11 @@ impl TaskSession {
             generation,
             cancellation,
             sandbox_bypass,
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             managed_network: snapshot.managed_network.clone(),
         })
     }
@@ -1890,7 +1910,11 @@ impl TaskSession {
             generation,
             cancellation,
             sandbox_bypass,
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             managed_network,
         } = match self.consume_exec_command_authorization(
             task_id,
@@ -1908,7 +1932,11 @@ impl TaskSession {
             turn_id,
             generation,
             expected_policy: policy,
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             managed_network: managed_network.clone(),
             request: request.clone(),
             sandbox_bypass,
@@ -1948,53 +1976,71 @@ impl TaskSession {
             sandbox_evidence: None,
             guard: Some(Box::new(lease)),
         };
-        let mut result = if policy.sandbox
-            == crate::tools::permission_policy::SandboxMode::ExternalSandbox
-        {
-            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-            crate::tools::process::run_external_sandbox_exec_command_with_session(
-                &resolved_request,
-                policy.resources,
-                Arc::clone(&cancellation),
-                spawn_gate,
-                observer,
-                Some(process_session),
-            )
-        } else if sandbox_bypass {
-            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-            crate::tools::process::run_host_process_with_session(
-                &resolved_request,
-                policy.resources,
-                Arc::clone(&cancellation),
-                spawn_gate,
-                observer,
-                Some(process_session),
-            )
-        } else {
-            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-            if let Some(managed) = managed_network {
-                crate::tools::process::run_qualified_managed_exec_command_with_session(
+        let mut result =
+            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_external_sandbox_exec_command_with_session(
                     &resolved_request,
-                    root,
-                    policy,
+                    policy.resources,
                     Arc::clone(&cancellation),
                     spawn_gate,
                     observer,
-                    process_session,
-                    (*managed).clone(),
-                    Some(self.qualified_network_approval_factory(
-                        QualifiedExecAuthority {
-                            session_id: self.id,
-                            task_id,
-                            turn_id,
-                            generation,
-                            managed_network: Arc::clone(&managed),
-                        },
-                        policy,
-                    )),
+                    Some(process_session),
+                )
+            } else if sandbox_bypass {
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_host_process_with_session(
+                    &resolved_request,
+                    policy.resources,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                    Some(process_session),
                 )
             } else {
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+                #[cfg(all(
+                    any(test, feature = "linked-managed-runtime-qualification"),
+                    target_os = "linux",
+                    feature = "explicit-proxy-host-fixture"
+                ))]
+                if let Some(managed) = managed_network {
+                    crate::tools::process::run_qualified_managed_exec_command_with_session(
+                        &resolved_request,
+                        root,
+                        policy,
+                        Arc::clone(&cancellation),
+                        spawn_gate,
+                        observer,
+                        process_session,
+                        (*managed).clone(),
+                        Some(self.qualified_network_approval_factory(
+                            QualifiedExecAuthority {
+                                session_id: self.id,
+                                task_id,
+                                turn_id,
+                                generation,
+                                managed_network: Arc::clone(&managed),
+                            },
+                            policy,
+                        )),
+                    )
+                } else {
+                    crate::tools::process::run_sandboxed_exec_command_with_session(
+                        &resolved_request,
+                        root,
+                        policy,
+                        Arc::clone(&cancellation),
+                        spawn_gate,
+                        observer,
+                        Some(process_session),
+                    )
+                }
+                #[cfg(not(all(
+                    any(test, feature = "linked-managed-runtime-qualification"),
+                    target_os = "linux",
+                    feature = "explicit-proxy-host-fixture"
+                )))]
                 crate::tools::process::run_sandboxed_exec_command_with_session(
                     &resolved_request,
                     root,
@@ -2004,18 +2050,7 @@ impl TaskSession {
                     observer,
                     Some(process_session),
                 )
-            }
-            #[cfg(not(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture")))]
-            crate::tools::process::run_sandboxed_exec_command_with_session(
-                &resolved_request,
-                root,
-                policy,
-                Arc::clone(&cancellation),
-                spawn_gate,
-                observer,
-                Some(process_session),
-            )
-        };
+            };
         drop(revision_lease);
 
         if result.outcome != crate::ProcessOutcome::Running
@@ -2463,7 +2498,11 @@ struct ExecCommandSpawnGateContext {
     turn_id: Uuid,
     generation: u64,
     expected_policy: crate::tools::permission_policy::TaskExecutionPolicy,
-    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
     managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 
     request: crate::tools::process::HostProcessRequest,
@@ -2482,7 +2521,11 @@ fn exec_command_spawn_gate<T: 'static>(
         turn_id,
         generation,
         expected_policy,
-        #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+        #[cfg(all(
+            any(test, feature = "linked-managed-runtime-qualification"),
+            target_os = "linux",
+            feature = "explicit-proxy-host-fixture"
+        ))]
         managed_network,
 
         request,
@@ -2496,7 +2539,11 @@ fn exec_command_spawn_gate<T: 'static>(
             return Err(SpawnGateError::Denied);
         };
         let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
-            #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(
+                any(test, feature = "linked-managed-runtime-qualification"),
+                target_os = "linux",
+                feature = "explicit-proxy-host-fixture"
+            ))]
             if snapshot.managed_network != managed_network
                 || (snapshot.managed_network.is_some()
                     && (sandbox_bypass

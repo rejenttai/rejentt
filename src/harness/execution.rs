@@ -17,6 +17,8 @@ mod brain_corrections;
 mod dispatch;
 mod planned;
 mod turn;
+#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+pub(crate) use turn::run_native_managed_tasksession_route;
 mod types;
 
 #[cfg(test)]
