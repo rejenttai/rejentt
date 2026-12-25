@@ -189,6 +189,49 @@ class LockedNoticesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source equivalence is incomplete"):
             NOTICES.apply_supplement(self.root, record, {"repository": record["archive_repository"]}, members, content.__getitem__)
 
+    def test_related_upstream_terms_keep_original_notice_unresolved(self):
+        identity = self.make_archive()
+        source = b"code should not be emitted"
+        text = b"referenced license text\r\n"
+        digest = hashlib.sha256(text).hexdigest()
+        revision = "b" * 40
+        url = "https://github.com/other/upstream"
+        record = {
+            "archive_repository": None, "archive_vcs": None, "notices": [], "headers": [],
+            "witnesses": [{"archive_path": "src/lib.rs", "sha256": hashlib.sha256(source).hexdigest()}],
+            "unresolved": "Original package notice missing.",
+            "related_notices": [{"upstream_repository": url, "upstream_revision": revision,
+                                 "upstream_path": "LICENSE", "sha256": digest}],
+        }
+
+        def report():
+            return NOTICES.render_report(self.root, "x86_64-unknown-linux-gnu", "opentui",
+                                         {identity: {"cli"}}, self.cache, {identity: record})
+
+        with patch.object(NOTICES, "git_read", return_value=text) as read_notice:
+            data = report()
+            read_notice.assert_called_once_with(
+                self.root, "show", f"HEAD:vendor/registry-notices/{digest}.txt")
+            self.assertIn(f"related-upstream:{url}@{revision}/LICENSE".encode(), data)
+            self.assertIn(text, data)
+            self.assertIn(b"UNRESOLVED: Original package notice missing.", data)
+            self.assertNotIn(source, data)
+        with patch.object(NOTICES, "git_read", return_value=b"changed"):
+            with self.assertRaisesRegex(ValueError, "related upstream notice content mismatch"):
+                report()
+        with patch.object(NOTICES, "git_read", return_value=text):
+            record["witnesses"][0]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "source witness mismatch"):
+                report()
+            record["witnesses"][0]["sha256"] = hashlib.sha256(source).hexdigest()
+            record["unresolved"] = ""
+            with self.assertRaisesRegex(ValueError, "requires source witness and unresolved"):
+                report()
+            record["unresolved"] = "Original package notice missing."
+            record["related_notices"] *= 2
+            with self.assertRaisesRegex(ValueError, "duplicate related upstream notice"):
+                report()
+
     def test_git_notice_source_uses_full_locked_revision_and_original_object(self):
         checkout = self.cache / "git/checkouts/source-1/abc1234"
         checkout.mkdir(parents=True)

@@ -103,10 +103,30 @@
     "lock_sha256": "2bf6834a70ed14e8e4e41882df27190bea150f1f6ecf461f1033f8739cd8af4a",
     "name": "debugserver-types",
     "notices": [],
+    "related_notices": [
+      {
+        "sha256": "8f1242d5b277faab16d63f91b381b185ab3a12435341ad80c0478cb4226cdb91",
+        "upstream_path": "License.txt",
+        "upstream_repository": "https://github.com/microsoft/debug-adapter-protocol",
+        "upstream_revision": "4102c794ea44a36ec7153dfa3cc1609f1a0e792d"
+      },
+      {
+        "sha256": "9de0280ebd934658ad5c47972fde59ca8a140d263793fd562b2e70d903a1736e",
+        "upstream_path": "License.txt",
+        "upstream_repository": "https://github.com/microsoft/vscode-debugadapter-node",
+        "upstream_revision": "4672359e8d27a78f88a4ff944ffa19a2d3ad10c1"
+      }
+    ],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete original package MIT text at the published source revision. Embedded schema is equivalent modulo CRLF/LF to official Microsoft Debug Adapter Protocol revision 4102c794ea44a36ec7153dfa3cc1609f1a0e792d and vscode-debugadapter-node revision 4672359e8d27a78f88a4ff944ffa19a2d3ad10c1; original notices declare documentation CC Attribution 3.0 US and code MIT in DAP, MIT in the Node repository. Review applicable embedded schema and package notice obligations before distribution.",
+    "unresolved": "No verified complete original package MIT text at the published source revision; Cargo.toml names Markus Westerlind as author, not a verified copyright notice. Embedded schema equivalent modulo CRLF/LF to official Microsoft DAP and Node sources; their original notices are retained separately (DAP documentation CC Attribution 3.0 US and code MIT; Node MIT). Review applicable embedded schema and package notice obligations before distribution.",
     "version": "0.5.0",
-    "witnesses": []
+    "witnesses": [
+      {
+        "archive_path": "src/schema.json",
+        "sha256": "732f72c4b2fea24a0cbf1129f6a572a143384fa51b7eb315f6152095170ee833",
+        "upstream_path": "src/schema.json"
+      }
+    ]
   },
   {
     "archive_repository": "https://github.com/facebookincubator/gazebo",
@@ -155,10 +175,30 @@
     "lock_sha256": "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c",
     "name": "fxhash",
     "notices": [],
+    "related_notices": [
+      {
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "upstream_path": "LICENSE-APACHE",
+        "upstream_repository": "https://github.com/rust-lang/rust",
+        "upstream_revision": "0ade339411587887bf01bcfa2e9ae4414c8900d4"
+      },
+      {
+        "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720",
+        "upstream_path": "LICENSE-MIT",
+        "upstream_repository": "https://github.com/rust-lang/rust",
+        "upstream_revision": "0ade339411587887bf01bcfa2e9ae4414c8900d4"
+      }
+    ],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "Original archive copyright header retained. Both Rust files and Cargo.toml.orig exactly match official fxhash commit 537570af68de22d2f4bbdd5bee5d6e07268e6f42; its complete Git tree contains no standalone license text. Release review required.",
+    "unresolved": "Original archive copyright header retained. Both Rust files and Cargo.toml.orig exactly match official fxhash commit 537570af68de22d2f4bbdd5bee5d6e07268e6f42; its complete Git tree contains no standalone license text. The Rust Project license texts referenced by the original header are retained separately from Rust 1.19.0, not represented as an original fxhash-specific file. Review remaining contributor notice obligations before distribution.",
     "version": "0.2.1",
-    "witnesses": []
+    "witnesses": [
+      {
+        "archive_path": "lib.rs",
+        "sha256": "885b72a1c977dc1c3ff4e0652719e62b6d8c3e713403e571afd581283f72df7b",
+        "upstream_path": "lib.rs"
+      }
+    ]
   },
   {
     "archive_repository": "https://github.com/facebook/buck2",
