@@ -245,14 +245,7 @@ impl ChatSession {
             ));
         }
         if let Some(paths) = user_settings_paths() {
-            if let Err(cause) =
-                crate::tools::owner_settings::authority::read_unqualified_command_config(
-                    &paths.model,
-                )
-            {
-                self.close_background_for_transition()?;
-                return Err(cause);
-            }
+            crate::tools::owner_settings::authority::read_unqualified_command_config(&paths.model)?;
         }
         self.background_settlements = self
             .session
@@ -292,6 +285,21 @@ impl ChatSession {
             .map_err(io::Error::other)?;
         if self.session.retained_process_cleanup_pending() {
             return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
+    }
+
+    // An owner-controller refusal is a policy transition even if the new
+    // turn was never delivered. Keep normal unadmitted transport failures
+    // distinct: they do not revoke a previously compatible background.
+    pub(super) fn settle_unadmitted_owner_refusal(
+        &mut self,
+        cause: Option<&io::Error>,
+    ) -> io::Result<()> {
+        if cause
+            .is_some_and(crate::tools::owner_settings::authority::is_unqualified_network_controller)
+        {
+            self.close_background_for_transition()?;
         }
         Ok(())
     }
@@ -1491,6 +1499,83 @@ mod tests {
                 "{transition}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unadmitted_controller_change_drains_earlier_background_before_rollback() {
+        use crate::tools::owner_settings::{
+            authority::read_unqualified_command_config,
+            exec_policy::load_exec_policy_rules_for_workspace,
+        };
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = TempDir::with_prefix("rejentt-chat-policy-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-policy-state-");
+        let owner = TempDir::with_prefix("rejentt-chat-policy-owner-");
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = owner.path().join("config.toml");
+        let mut chat =
+            ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+        chat.prepare_background_policy(policy, true).unwrap();
+        let (first, turn) = chat.begin_submission("Earlier background").unwrap();
+        chat.session()
+            .set_task_execution_policy(first, policy)
+            .unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            "printf ready; IFS= read -r line".into(),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_yield_time_ms(100);
+        let started = chat
+            .session()
+            .run_exec_command(first, turn, &request)
+            .unwrap();
+        assert_eq!(started.outcome, crate::ProcessOutcome::Running);
+        assert!(chat
+            .session()
+            .retain_completed_turn_processes(first, turn)
+            .unwrap());
+        finish(&mut chat, first, turn);
+        chat.save().unwrap();
+
+        // Same ordinary policy initially allows the retained lifetime.
+        assert!(read_unqualified_command_config(&config).unwrap().is_none());
+        chat.prepare_background_policy(policy, true).unwrap();
+        chat.settle_unadmitted_owner_refusal(Some(&io::Error::other("unrelated error")))
+            .unwrap();
+        assert_eq!(chat.background_processes().unwrap().len(), 1);
+        let previous_count = chat.session().list_tasks().len();
+        chat.begin_submission("Unadmitted task").unwrap();
+        // Replace private owner settings between preflight and the same rule
+        // loader used by the task runner, before any task event is delivered.
+        std::fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refusal =
+            load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).unwrap_err();
+        assert!(
+            crate::tools::owner_settings::authority::is_unqualified_network_controller(&refusal)
+        );
+        chat.settle_unadmitted_owner_refusal(Some(&refusal))
+            .unwrap();
+        chat.restore_unadmitted(previous_count, false).unwrap();
+        let drained = chat.take_background_settlements();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].outcome, crate::ProcessOutcome::Cancelled);
+        assert!(drained[0].cleanup_confirmed && !drained[0].recovery_hold);
+        assert!(chat.background_processes().unwrap().is_empty());
+        assert!(!chat.background_cleanup_pending());
+        assert_eq!(chat.session().list_tasks().len(), previous_count);
+        assert_eq!(
+            chat.session().get_task(first).unwrap().state(),
+            TaskState::Succeeded
+        );
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
     }
 
     #[cfg(unix)]

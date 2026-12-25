@@ -101,14 +101,30 @@ fn read_owner_config_text(config_path: &Path) -> io::Result<Option<String>> {
 // too, and recognize a malformed supported table header without changing the
 // ordinary behavior for unrelated invalid configuration.
 fn declares_network_controller(text: &str) -> bool {
-    match toml::from_str::<toml::Table>(text) {
-        Ok(values) => values
+    fn contains_controller(values: &toml::Table) -> bool {
+        values
             .get("features")
             .and_then(toml::Value::as_table)
-            .is_some_and(|features| features.contains_key("network_proxy")),
-        Err(_) => text.lines().any(|line| {
-            let line = line.trim_start();
-            ["[features.network_proxy", "features.network_proxy"]
+            .is_some_and(|features| features.contains_key("network_proxy"))
+    }
+    if let Ok(values) = toml::from_str::<toml::Table>(text) {
+        return contains_controller(&values);
+    }
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        // A malformed body cannot obscure an otherwise valid owner table
+        // header. Use the same TOML parser for whitespace or quoted keys.
+        let declaration = if line.starts_with('[') {
+            toml::from_str::<toml::Table>(line).ok()
+        } else if let Some((key, _)) = line.split_once('=') {
+            // Parse only the assignment key; the value itself may be malformed.
+            toml::from_str::<toml::Table>(&format!("{key} = true")).ok()
+        } else {
+            None
+        };
+        declaration.as_ref().is_some_and(contains_controller)
+            // Also recognize incomplete supported canonical headings/keys.
+            || ["[features.network_proxy", "features.network_proxy"]
                 .iter()
                 .any(|prefix| {
                     line.strip_prefix(*prefix).is_some_and(|suffix| {
@@ -116,8 +132,24 @@ fn declares_network_controller(text: &str) -> bool {
                         suffix.is_empty() || suffix.starts_with([']', '.', '='])
                     })
                 })
-        }),
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct UnqualifiedNetworkController;
+
+impl std::fmt::Display for UnqualifiedNetworkController {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("managed network controller requires a qualified native runtime")
     }
+}
+
+impl std::error::Error for UnqualifiedNetworkController {}
+
+pub(crate) fn is_unqualified_network_controller(cause: &io::Error) -> bool {
+    cause
+        .get_ref()
+        .is_some_and(|error| error.is::<UnqualifiedNetworkController>())
 }
 
 pub(crate) fn read_unqualified_command_config(
@@ -128,8 +160,9 @@ pub(crate) fn read_unqualified_command_config(
     };
     match parse_config(&text) {
         Ok(parsed) => Ok(Some(parsed)),
-        Err(_) if declares_network_controller(&text) => Err(io::Error::other(
-            "managed network controller requires a qualified native runtime",
+        Err(_) if declares_network_controller(&text) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            UnqualifiedNetworkController,
         )),
         Err(_) => Ok(None),
     }
