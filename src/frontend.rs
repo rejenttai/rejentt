@@ -6,6 +6,16 @@
 pub mod configured_models;
 #[cfg(feature = "interactive-host")]
 pub mod event_viewer;
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+pub mod network_approval {
+    //! Host-owned opaque network approval handles. Frontends cannot construct
+    //! authority, and each response remains bound to its live request.
+    pub use crate::contracts::network_approval::{
+        NetworkApprovalIdentity, NetworkApprovalProtocol, NetworkApprovalResponseError,
+        NetworkApprovalView, PendingNetworkApproval,
+    };
+}
+
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 #[doc(hidden)]
 pub mod network_approval_qualification;

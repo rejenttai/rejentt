@@ -11,15 +11,11 @@ pub(crate) struct OfflinePermissionPrompter {
     enabled: bool,
 }
 
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 mod network_approval;
-#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use network_approval::NetworkApprovalHostTurn;
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use network_approval::{NetworkApprovalOwnerPump, NetworkOwnerHandler};
 
 impl OfflinePermissionPrompter {

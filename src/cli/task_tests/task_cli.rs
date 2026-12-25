@@ -452,7 +452,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 reasoning: None,
                 auto_workspace_build: false,
                 workspace_build_prompt: None,
-                #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
                 network_owner: None,
                 pinned_session: Some(session),
                 retained_chat: None,

@@ -63,8 +63,10 @@ opentui-launcher = []
 bounded-workspace-host-fixture = ["rejentt-sandbox/bounded-workspace-host-fixture"]
 # Compile the authenticated managed transport separately from test-only echo and macOS fixtures.
 managed-proxy-transport = ["rejentt-sandbox/managed-proxy-transport", "dep:rejentt-network-proxy"]
-explicit-proxy-host-fixture = ["managed-proxy-transport", "rejentt-sandbox/explicit-proxy-host-fixture", "rejentt-network-proxy/macos-host-fixture"]
-# Native linked-library qualification only; never enabled by a distribution build.
+explicit-proxy-host-fixture = ["managed-network-runtime", "rejentt-sandbox/explicit-proxy-host-fixture", "rejentt-network-proxy/macos-host-fixture"]
+# Candidate host-owned Linux runtime; not selected by distribution/default builds.
+managed-network-runtime = ["managed-proxy-transport"]
+# Native linked-library qualification also links the candidate runtime and fixed fixtures.
 linked-managed-runtime-qualification = ["explicit-proxy-host-fixture"]
 
 [dependencies]

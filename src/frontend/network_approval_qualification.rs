@@ -6,10 +6,7 @@ use crate::task_lifecycle::CoreApprovalProbe;
 use std::io;
 use uuid::Uuid;
 
-pub use crate::contracts::network_approval::{
-    NetworkApprovalIdentity, NetworkApprovalProtocol, NetworkApprovalResponseError,
-    NetworkApprovalView, PendingNetworkApproval,
-};
+pub use super::network_approval::*;
 
 /// Owns a controlled live TaskSession approval registration and its exact
 /// one-attempt evaluator. This is not a native command or proxy transport.

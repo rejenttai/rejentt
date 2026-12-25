@@ -1,4 +1,4 @@
-//! Qualification-only, host-owned approval contract for existing native
+//! Host-owned approval contract for existing native
 //! network approval attempts. It does not register a model action, grant
 //! network policy, or restore an approval from serialized data.
 
@@ -80,7 +80,11 @@ impl PendingNetworkApproval {
     }
 
     pub fn is_live(&self) -> bool {
-        Instant::now() < self.view.deadline && (self.live)()
+        !self.view.execution_id.is_empty()
+            && self.view.execution_id.len() <= 256
+            && !self.view.execution_id.chars().any(char::is_control)
+            && Instant::now() < self.view.deadline
+            && (self.live)()
     }
 
     /// Consume this one-shot response even on an error. Dropping the sender

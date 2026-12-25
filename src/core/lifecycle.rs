@@ -21,15 +21,11 @@ pub use errors::{
     WorkspaceGuidanceReadError, WorkspaceListError, WorkspaceReadError, WorkspaceReplaceError,
     WorkspaceSearchError, WorkspaceSearchLocation, WorkspaceWriteError,
 };
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use session::ApprovalRegistration;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use session::CoreApprovalProbe;
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use session::QualifiedExecAuthority;
 pub use session::{TaskSession, TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
 

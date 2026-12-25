@@ -885,9 +885,9 @@ impl TaskSession {
             close_processes_on_turn_end: false,
             recovered_process_cleanup_pending: false,
             background_policy: None,
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             background_managed_network: None,
-            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             network_approval_turn: Default::default(),
             background_interaction: Default::default(),
             #[cfg(test)]

@@ -46,7 +46,7 @@ impl ApprovalRegistration {
     /// A same-thread host event pump can take one actual pending attempt
     /// without blocking a process poll or receiving model-supplied authority.
     /// Does not re-enter TaskSession or acquire workspace revision locks.
-    #[cfg(any(test, feature = "linked-managed-runtime-qualification"))]
+    #[cfg(any(test, feature = "managed-network-runtime"))]
     pub(crate) fn try_recv(&mut self) -> Result<PendingNetworkApproval, mpsc::error::TryRecvError> {
         self.requests.try_recv()
     }
@@ -417,6 +417,7 @@ impl ApprovalScope {
 // The only linked cross-binary qualification producer. It exercises the real
 // TaskSession owner policy, registration, scope and bounded one-shot without
 // consuming a process authorization or opening any proxy/native socket.
+#[cfg(feature = "explicit-proxy-host-fixture")]
 pub(crate) struct CoreApprovalProbe {
     context: (Uuid, Uuid, Uuid),
     run_id: Uuid,
@@ -429,6 +430,7 @@ pub(crate) struct CoreApprovalProbe {
     _owner: tempfile::TempDir,
 }
 
+#[cfg(feature = "explicit-proxy-host-fixture")]
 impl CoreApprovalProbe {
     pub(crate) fn start() -> std::io::Result<Self> {
         use crate::core::task::{TaskState, TurnState};
@@ -616,6 +618,7 @@ impl CoreApprovalProbe {
     }
 }
 
+#[cfg(feature = "explicit-proxy-host-fixture")]
 impl Drop for CoreApprovalProbe {
     fn drop(&mut self) {
         self.stop.send_replace(true);

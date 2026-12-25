@@ -34,25 +34,21 @@ pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstC
 pub use setup::PendingCatalogProfile;
 mod setup_probe;
 mod task;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "linked-managed-runtime-qualification"
-))]
+#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use task::NetworkApprovalOwnerPump;
-#[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use task::{NetworkApprovalHostTurn, OfflinePermissionPrompter};
 mod task_args;
 mod task_history;
 mod thread_title;
 pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
 mod session_host;
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub use session_host::run_chat_session_with_network_owner;
 #[cfg(all(
     target_os = "linux",
     feature = "interactive-host",
-    feature = "linked-managed-runtime-qualification"
+    feature = "managed-network-runtime"
 ))]
 pub use session_host::run_retained_tui_with_network_owner;
 #[cfg(feature = "interactive-host")]
