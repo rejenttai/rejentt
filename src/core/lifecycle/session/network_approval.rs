@@ -37,9 +37,19 @@ pub(in crate::core::lifecycle) struct ApprovalTurn {
     requests: NetworkApprovalSink,
 }
 
-pub(super) struct ApprovalRegistration {
+pub(crate) struct ApprovalRegistration {
     turn: Arc<ApprovalTurn>,
     pub(super) requests: mpsc::Receiver<PendingNetworkApproval>,
+}
+
+impl ApprovalRegistration {
+    /// A same-thread host event pump can take one actual pending attempt
+    /// without blocking a process poll or receiving model-supplied authority.
+    /// Does not re-enter TaskSession or acquire workspace revision locks.
+    #[cfg(any(test, feature = "linked-managed-runtime-qualification"))]
+    pub(crate) fn try_recv(&mut self) -> Result<PendingNetworkApproval, mpsc::error::TryRecvError> {
+        self.requests.try_recv()
+    }
 }
 
 impl Drop for ApprovalRegistration {
@@ -51,7 +61,7 @@ impl Drop for ApprovalRegistration {
 impl TaskSession {
     /// The host must already have established a live qualified task/turn.
     /// No provider call can register a reviewer or inject its replies.
-    pub(super) fn register_qualified_network_approval(
+    pub(crate) fn register_qualified_network_approval(
         &self,
         authority: &QualifiedExecAuthority,
     ) -> Result<ApprovalRegistration, &'static str> {
