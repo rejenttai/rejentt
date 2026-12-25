@@ -24,10 +24,12 @@ retained in the root NOTICE.
   upstream files retain their original contents.
 - The source-derived TLS-provider initializer installs a process-global
   AWS-LC rustls provider if none is already present. The existing Product HTTP
-  client uses its own explicit ring provider and is not changed in this
-  workspace-only adoption. Linking/activation requires regressions for that
-  global-provider interaction and existing HTTP/TLS behavior; the locked
-  graph now activates AWS-LC alongside ring, not a package version upgrade.
+  client uses its own explicit ring provider and is not changed by the
+  source adaptation. The original source-only adoption added AWS-LC alongside
+  ring, not a package version upgrade. Explicit qualification builds now link
+  the transport; the ordinary Product runtime still excludes it. Before
+  production activation, verify the global-provider interaction and existing
+  HTTP/TLS behavior independently of the controlled fixtures.
 - This is an internal transport source adoption only. It does not authorize
   network routes, relax existing restrictions, or expose a new user-facing
   interface. The Windows-only upstream stable-ingress fixture is retained as a test target with Rejentt crate aliases and a minimized inherited host environment; it requires Windows native verification. Native enforced routing and shared-runtime ownership remain
@@ -44,14 +46,22 @@ offline Linux build on Rust 1.94.1 succeeded after the already-adapted
 model-facing ID utility's equivalent `Vec::push`/index replacement for
 `Vec::push_mut`.
 
-The embedded Rejentt library reuses existing compatible Product dependencies:
-its Cargo lock retains all 496 prior package IDs and adds 141 (including this
-workspace crate), with no existing package removed or upgraded. New Rama and
-mandatory AWS package versions remain pinned to the upstream selection.
-The complete workspace metadata reports no declared MSRV above 1.94.1.
-The isolated renderer lock is unchanged because the proxy is not yet a root
-binary dependency. This is not a claim about an eventual linked executable's
-size or runtime overhead.
+At the original source-only adoption checkpoint, the embedded Rejentt library
+reused existing compatible Product dependencies: its Cargo lock retained all
+496 prior package IDs and added 141 (including this workspace crate), with no
+existing package removed or upgraded. New Rama and mandatory AWS package
+versions remained pinned to the upstream selection. The complete workspace
+metadata reported no declared MSRV above 1.94.1; the isolated renderer lock was
+unchanged at that checkpoint. These are historical dependency measurements,
+not a claim about the current qualification lock or linked executable size.
+
+The current root manifest exposes the optional proxy only through
+`explicit-proxy-host-fixture` for Linux and macOS qualification. The ordinary
+Product build does not link it or activate saved-domain routes. A separate
+renderer qualification graph, when coordinated with the native companion,
+must retain the same approved transport dependencies, without changing its
+ordinary shipped graph. Transport tests and controlled linked Core approval
+tests are not proof of a production native managed-route grant.
 
 The pinned upstream license is retained verbatim in `LICENSE`
 (SHA-256 `d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc`).
@@ -67,9 +77,10 @@ SHA-256 values matching the lock:
 Preserve origin, mark altered source and retain the original notice when
 redistributing source. Original notices are retained under `notices/`.
 The approved entries are limited to these exact versions; no other Zlib
-package is approved by this decision. The proxy package has its own
-locked dependency audit while it is not linked to the Product root.
-With cargo-deny 0.22.2 and the exact locked proxy graph, the original policy
+package is approved by this decision. The proxy package has its own locked
+dependency audit in addition to the all-features Product audit, including the
+optional qualification link. With cargo-deny 0.22.2 and the original exact
+locked proxy graph, the original policy
 rejected both Zlib packages (exit 4); the approved two version-specific
 entries pass license, bans and source checks (exit 0). No global license
 allowlist or existing exception was changed.

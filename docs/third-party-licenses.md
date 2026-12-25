@@ -34,8 +34,11 @@ network-policy types and TLS-provider utility, reusing existing Rejentt path
 helpers. The source-derived saved-policy adapter maps
 `core/src/config/network_proxy_spec.rs::with_exec_policy_network_rules` to
 `src/saved_rules.rs`, retaining controller denials and failing closed on
-invalid batches. The new library is a workspace-only package, not a linked
-runtime dependency or grant of network access. See its
+invalid batches. The adapted library is an optional dependency of the explicit
+`explicit-proxy-host-fixture` qualification feature on Linux and macOS. The
+ordinary Product runtime excludes it; linking the feature alone does not
+activate production managed routes or grant network access. Strict fixtures
+exercise only their controlled native routes. See its
 [provenance, license and verification record](../crates/rejentt-network-proxy/UPSTREAM.md).
 The Linux explicit proxy bootstrap and corresponding staged seccomp mode in
 `crates/rejentt-sandbox/src/explicit_proxy_route.rs` and `seccomp.rs` adapt
