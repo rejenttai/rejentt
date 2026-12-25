@@ -893,9 +893,20 @@ fn admit_windows_temp_roots(
             .then(|| crate::tools::capture_workspace_root_at(path).ok())
             .flatten()
             .filter(|root| {
-                // An ambient ancestor of the selected workspace could
-                // override the workspace's own protected metadata carveouts.
-                !path_within_windows_root(workspace.path(), root.path())
+                // An ambient strict ancestor of the selected workspace could
+                // override its protected metadata carveouts. Legacy ACLs
+                // cannot protect missing paths; broad-ancestor precedence
+                // remains unqualified. An exact, already admitted workspace
+                // may retain temp variables without any extra write rule,
+                // provided its captured identity and authority agree.
+                let encompasses_workspace = path_within_windows_root(workspace.path(), root.path());
+                let is_same_workspace = encompasses_workspace
+                    && path_within_windows_root(root.path(), workspace.path())
+                    && matches!(
+                        (root.identity(), workspace.identity()),
+                        (Ok(ambient), Ok(selected)) if ambient == selected
+                    );
+                (!encompasses_workspace || is_same_workspace)
                     && verify_windows_ambient_root(root, native_settings_home).is_ok()
                     && rejentt_sandbox::WindowsSandboxAbsolutePathBuf::from_absolute_path_checked(
                         root.path(),
@@ -1764,7 +1775,8 @@ mod tests {
 
         let _environment = lock_environment();
         let temporary = tempfile::tempdir().unwrap();
-        let workspace_path = temporary.path().join("workspace");
+        let workspace_parent = temporary.path().join("workspace-parent");
+        let workspace_path = workspace_parent.join("workspace");
         let owner_temp = temporary.path().join("owner-temp");
         let config_home = owner_temp.join("config");
         let safe_one = temporary.path().join("safe-one");
@@ -1806,6 +1818,35 @@ mod tests {
                     && path_within_windows_root(path, entry.root.as_path())
             }));
         }
+
+        let (env, admitted, writable) = check(
+            SandboxMode::WorkspaceWrite,
+            &workspace_path,
+            &workspace_path,
+        );
+        assert_eq!(env["TEMP"], value(&workspace_path));
+        assert_eq!(env["TMP"], value(&workspace_path));
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(writable.len(), 1);
+        assert!(path_within_windows_root(
+            workspace.path(),
+            writable[0].root.as_path()
+        ));
+        assert!(path_within_windows_root(
+            writable[0].root.as_path(),
+            workspace.path()
+        ));
+
+        // Even an otherwise authority-disjoint strict ancestor cannot be
+        // granted before its nested metadata precedence is qualified.
+        let (env, admitted, writable) =
+            check(SandboxMode::WorkspaceWrite, &workspace_parent, &safe_two);
+        assert_eq!(env["TEMP"], value(&safe_two));
+        assert_eq!(env["TMP"], value(&safe_two));
+        assert_eq!(admitted.len(), 1);
+        assert!(!writable
+            .iter()
+            .any(|entry| { path_within_windows_root(&workspace_parent, entry.root.as_path()) }));
 
         let (env, admitted, writable) = check(SandboxMode::WorkspaceWrite, &owner_temp, &safe_two);
         assert_eq!(env["TEMP"], value(&safe_two));
