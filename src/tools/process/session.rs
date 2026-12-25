@@ -513,9 +513,10 @@ impl ProcessSessionRegistry {
         processes: Vec<Arc<ManagedProcess>>,
     ) -> Result<Vec<(ProcessSessionOwner, ProcessResult)>, &'static str> {
         for process in &processes {
-            if !process.handle.has_exited() {
-                process.request_termination(ProcessOutcome::Cancelled);
-            }
+            // An exited leader can still own descendants holding the output
+            // pipes. Preserve its observed exit while revoking the group until
+            // cleanup is confirmed.
+            process.request_termination(ProcessOutcome::Cancelled);
         }
         let deadline = Instant::now() + SESSION_SETUP_CLEANUP_TIMEOUT;
         let mut results = Vec::with_capacity(processes.len());
@@ -2440,6 +2441,17 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     #[test]
     fn managed_revocation_stops_real_descendant_holding_eof_after_leader_exit() {
+        check_retained_descendant_after_leader_exit(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_retained_descendant_after_leader_exit_preserves_terminal_result() {
+        check_retained_descendant_after_leader_exit(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_retained_descendant_after_leader_exit(close_directly: bool) {
         use std::os::unix::process::CommandExt;
         use std::sync::atomic::{AtomicI32, AtomicUsize};
         use std::thread;
@@ -2536,25 +2548,49 @@ mod tests {
         assert_eq!(process.handle.exit_code(), Some(23));
         assert!(process.state.lock().unwrap().streams_closed < 2);
         assert!(!process.cleanup_confirmed.load(Ordering::Acquire));
-        registry
-            .cancel_task_preserving_results(owner.task_id)
-            .unwrap();
-        // Actual owner revocation must issue the owned group's signal now,
-        // before the watchdog runs or the descendant naturally exits.
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(signalled.load(Ordering::SeqCst), 0);
-        assert!(process.state.lock().unwrap().forced_outcome.is_none());
+        // Both owner revocation and an explicit close must issue the owned
+        // group's signal before watchdog fallback, preserving the recorded
+        // leader exit. Exercise the close's own settlement, not a preceding
+        // cancellation that would mask a missed revocation.
+        let direct_results = if close_directly {
+            let results = registry
+                .settle_background(Some(process.process_id))
+                .unwrap();
+            Some((results, registry.has_unsettled()))
+        } else {
+            registry
+                .cancel_task_preserving_results(owner.task_id)
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(signalled.load(Ordering::SeqCst), 0);
+            assert!(process.state.lock().unwrap().forced_outcome.is_none());
+            None
+        };
         output_thread.join().unwrap();
         error_thread.join().unwrap();
         super::watch_process(Arc::clone(&process));
-        let results = registry
-            .settle_background(Some(process.process_id))
-            .unwrap();
+        let (results, unsettled_after_close) = if let Some((results, unsettled)) = direct_results {
+            // On the old path the first settlement reports unknown and
+            // retains the entry. Drain it after the actual child is gone so
+            // the negative regression cannot leave a live owner or guard.
+            if registry.has_unsettled() {
+                registry
+                    .settle_background(Some(process.process_id))
+                    .unwrap();
+            }
+            (results, unsettled)
+        } else {
+            let results = registry
+                .settle_background(Some(process.process_id))
+                .unwrap();
+            (results, registry.has_unsettled())
+        };
         assert_eq!(results.len(), 1);
         let result = &results[0].1;
         assert_eq!(result.outcome, ProcessOutcome::Exited(23), "{result:?}");
         assert_eq!(result.stdout, "retained-descendant");
         assert!(result.cleanup_confirmed && !result.recovery_hold);
+        assert!(!unsettled_after_close);
         assert!(!registry.has_unsettled());
         drop(process);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
