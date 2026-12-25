@@ -10,11 +10,6 @@ pub(super) use credential_transaction::CredentialRecoveryOutcome;
 pub(super) use exec_policy::load_exec_policy_rules_for_workspace;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use exec_policy::load_qualified_network_policy;
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) use exec_policy::verify_ambient_writable_authority;
-#[cfg(windows)]
-pub(crate) use exec_policy::verify_windows_native_writable_workspace_authority;
-pub(crate) use exec_policy::verify_writable_workspace_owner_authority;
 
 use self::credential_transaction::{
     credential_journal_path, recover_credential_transaction, remove_credentials_unlocked,
@@ -33,21 +28,21 @@ pub(super) use self::offline_process::{
 use self::offline_process::{
     prepare_offline_process_configuration, OfflineProcessSettings, OFFLINE_PROCESS_SETTINGS_VERSION,
 };
-pub(super) use permission_mode::{load_permission_mode, save_permission_mode};
 #[cfg(all(test, unix))]
-use private_files::ensure_private_metadata_for_user;
+use crate::tools::owner_settings::private_files::ensure_private_metadata_for_user;
+pub(super) use crate::tools::owner_settings::private_files::{
+    ensure_private_permissions_with_source, open_private_file, PrivatePermissionsError,
+};
+pub(super) use permission_mode::{load_permission_mode, save_permission_mode};
 #[cfg(test)]
 pub(super) use private_files::write_private_file;
 pub(super) use private_files::{
-    create_private_directory, ensure_private_permissions_with_source, open_private_file,
-    persist_private_file, persist_private_file_with, remove_file_if_present,
-    set_private_directory_permissions, SettingsFileRemovalError,
+    create_private_directory, persist_private_file, persist_private_file_with,
+    remove_file_if_present, set_private_directory_permissions, SettingsFileRemovalError,
 };
 use private_files::{sync_parent_directory, write_private_file_with_outcome};
 
-use super::config::{
-    ordinary_config_path, validate_route_settings, RoutingMode, MAX_FALLBACK_BUDGET_MICRO_USD,
-};
+use super::config::{validate_route_settings, RoutingMode, MAX_FALLBACK_BUDGET_MICRO_USD};
 use super::credential_vault::{self, CredentialsEnvelope, MasterKeyStore, SecretBytes, VaultError};
 use crate::brain::{is_provider_credential_name, validate_model_name_for_provider, ModelProvider};
 use fs2::FileExt;
@@ -120,60 +115,6 @@ impl SettingsIoAction {
             Self::Read => "read",
             Self::Remove => "remove",
             Self::SyncParent => "synchronize the parent directory of the",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(super) enum PrivatePermissionsError {
-    Message(String),
-    Io {
-        action: &'static str,
-        path: PathBuf,
-        source: io::Error,
-    },
-}
-
-impl PrivatePermissionsError {
-    fn io(action: &'static str, path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            action,
-            path: path.to_owned(),
-            source,
-        }
-    }
-
-    fn into_io_source(self) -> Option<io::Error> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Message(_) => None,
-        }
-    }
-}
-
-impl fmt::Display for PrivatePermissionsError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Message(message) => formatter.write_str(message),
-            Self::Io {
-                action,
-                path,
-                source,
-            } => write!(
-                formatter,
-                "{action} '{}': {}",
-                path.display(),
-                source.kind()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PrivatePermissionsError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Message(_) => None,
         }
     }
 }
@@ -528,8 +469,7 @@ pub(super) struct UserSettingsPaths {
 /// Returns the ordinary per-user paths. This deliberately ignores
 /// `REJENTT_CONFIG`, which can point inside a project and is only a read override for task defaults.
 pub(super) fn user_settings_paths() -> Option<UserSettingsPaths> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let model = ordinary_config_path(std::env::var_os("XDG_CONFIG_HOME"), home)?;
+    let model = crate::tools::owner_settings::current_ordinary_config_path()?;
     Some(UserSettingsPaths {
         credentials: model.with_file_name(CREDENTIALS_FILE),
         permission_mode: model.with_file_name(PERMISSION_MODE_FILE),

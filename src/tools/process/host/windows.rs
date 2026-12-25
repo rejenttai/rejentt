@@ -133,28 +133,29 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     };
     // The trust check is common to all native Windows backends, with no
     // change to ReadOnly or explicit Full Access/outer-boundary execution.
-    let owner_metadata_workspace =
-        if policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite {
-            let checked = workspace.duplicate().and_then(|root| {
-                crate::cli::verify_windows_native_writable_workspace_authority(&root)
+    let owner_metadata_workspace = if policy.sandbox
+        == crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+    {
+        let checked = workspace.duplicate().and_then(|root| {
+                crate::tools::owner_settings::authority::verify_windows_native_writable_workspace_authority(&root)
                     .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
                 Ok(root)
             });
-            match checked {
-                Ok(root) => Some(root),
-                Err(error) => {
-                    return windows_sandbox_empty_result(
-                        ProcessOutcome::SandboxSetupFailed,
-                        output_limit,
-                        started,
-                        Some(error.to_string()),
-                        true,
-                    )
-                }
+        match checked {
+            Ok(root) => Some(root),
+            Err(error) => {
+                return windows_sandbox_empty_result(
+                    ProcessOutcome::SandboxSetupFailed,
+                    output_limit,
+                    started,
+                    Some(error.to_string()),
+                    true,
+                )
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     let Some(working_directory) = request.working_directory.as_deref() else {
         return windows_sandbox_empty_result(
             ProcessOutcome::SandboxSetupFailed,
@@ -486,7 +487,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     // existing final host authorization gate, immediately before native setup.
     let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |command| {
         if let Some(workspace) = owner_metadata_workspace.as_ref() {
-            crate::cli::verify_windows_native_writable_workspace_authority(workspace)
+            crate::tools::owner_settings::authority::verify_windows_native_writable_workspace_authority(workspace)
                 .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
             verify_windows_native_settings_disjoint(workspace, &workspace_authority_home)
                 .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
@@ -855,7 +856,7 @@ fn verify_windows_ambient_root(
     root: &crate::tools::WorkspaceRoot,
     native_settings_home: &Path,
 ) -> Result<(), &'static str> {
-    crate::cli::verify_ambient_writable_authority(root)?;
+    crate::tools::owner_settings::authority::verify_ambient_writable_authority(root)?;
     verify_windows_native_settings_disjoint(root, native_settings_home)
 }
 
@@ -1984,9 +1985,9 @@ mod tests {
         assert!(!native_home.exists());
         let workspace = capture_workspace_root_at(&workspace_path).unwrap();
         let safe = capture_workspace_root_at(&safe_path).unwrap();
-        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
+        assert!(crate::tools::owner_settings::authority::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
         assert!(super::verify_windows_native_settings_disjoint(&workspace, &native_home).is_err());
-        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&safe).is_ok());
+        assert!(crate::tools::owner_settings::authority::verify_windows_native_writable_workspace_authority(&safe).is_ok());
         assert!(super::verify_windows_native_settings_disjoint(&safe, &native_home).is_ok());
 
         let request = HostProcessRequest::new(
@@ -2119,16 +2120,21 @@ mod tests {
         assert!(!workspace_path.join("unexpected.txt").exists());
         assert!(!workspace_path.join(".codex").exists());
         // Other workspace effects retain the existing authority contract.
-        assert!(crate::cli::verify_writable_workspace_owner_authority(&workspace).is_ok());
+        assert!(
+            crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
+                &workspace
+            )
+            .is_ok()
+        );
         std::fs::create_dir(workspace_path.join(".codex")).unwrap();
-        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
+        assert!(crate::tools::owner_settings::authority::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
         std::fs::remove_dir(workspace_path.join(".codex")).unwrap();
         std::fs::write(
             owner_dir.join("config.toml"),
             format!("[projects.{key}]\ntrust_level = \"untrusted\"\n"),
         )
         .unwrap();
-        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
+        assert!(crate::tools::owner_settings::authority::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
     }
 
     #[test]

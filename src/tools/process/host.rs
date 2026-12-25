@@ -1757,7 +1757,9 @@ fn run_sandboxed_exec_command_with_session_hook(
         Ok(root) => root,
         Err(_) => return setup_failed("private sandbox temporary directory is unavailable".into()),
     };
-    if let Err(message) = crate::cli::verify_ambient_writable_authority(&ambient_root) {
+    if let Err(message) =
+        crate::tools::owner_settings::authority::verify_ambient_writable_authority(&ambient_root)
+    {
         return setup_failed(message.into());
     }
     let home_directory = temp_directory_path.join("home");

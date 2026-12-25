@@ -507,7 +507,9 @@ impl TaskSession {
                 | crate::tools::permission_policy::SandboxMode::ExternalSandbox
         ) {
             let workspace = self.task_workspace_root(task_id)?;
-            crate::cli::verify_writable_workspace_owner_authority(workspace)?;
+            crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
+                workspace,
+            )?;
         }
         if self
             .background_policy
@@ -906,7 +908,9 @@ impl TaskSession {
                     | crate::tools::permission_policy::SandboxMode::ExternalSandbox
             )
         {
-            crate::cli::verify_writable_workspace_owner_authority(root)?;
+            crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
+                root,
+            )?;
         }
         // Metadata/approval qualification in a linked frontend must not make
         // native managed execution reachable outside the existing unit fixture.
