@@ -936,6 +936,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod linux_exec;
 #[cfg(target_os = "linux")]
+mod linux_metadata;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_metadata::LinuxMetadataGuard;
+#[cfg(target_os = "linux")]
 mod sandbox;
 #[cfg(target_os = "linux")]
 mod seccomp;
