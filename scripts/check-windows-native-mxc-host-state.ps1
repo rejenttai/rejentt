@@ -828,6 +828,101 @@ public static class RejenttWfpCleanup
     [RejenttWfpCleanup]::Remove($SubLayerKeys, $ProviderContextKeys, $ProviderKeys, $FilterKeys)
 }
 
+function Get-WfpDiagnosticMessage {
+    param(
+        [Parameter(Mandatory)][string]$Phase,
+        [Parameter(Mandatory)][ValidateSet('PointInTime', 'SavedPreEffect')][string]$Evidence,
+        [Parameter(Mandatory)][string]$BeforeHash,
+        [Parameter(Mandatory)][string]$ObservedHash,
+        [Parameter(Mandatory)][int]$ObjectCount,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Baseline,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Observed
+    )
+
+    # Only fixed labels and actual hash prefixes may reach CI output. Verify
+    # even the persisted identity records before forming printable buckets.
+    $categories = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
+    $owners = @('rejentt', 'codex', 'mxc', 'windows', 'other')
+    if ($Phase -cnotin @('IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated') -or
+        $BeforeHash -cnotmatch '^[0-9A-F]{64}$' -or $ObservedHash -cnotmatch '^[0-9A-F]{64}$' -or
+        $ObjectCount -ne $Observed.Count) {
+        throw 'Invalid WFP diagnostic comparison metadata.'
+    }
+    $beforeCounts = @{}
+    $observedCounts = @{}
+    foreach ($entry in @(
+        @{ Identities = $Baseline; Counts = $beforeCounts },
+        @{ Identities = $Observed; Counts = $observedCounts }
+    )) {
+        foreach ($identity in $entry.Identities) {
+            if ($identity.Category -isnot [string] -or $identity.Owner -isnot [string] -or
+                $identity.Fingerprint -isnot [string] -or $identity.Category -cnotin $categories -or
+                $identity.Owner -cnotin $owners -or $identity.Fingerprint -cnotmatch '^[0-9A-F]{64}$') {
+                throw 'Invalid WFP diagnostic identity metadata.'
+            }
+            # Multiplicity is semantic: generated WFP object handles, display
+            # names, account information and raw XML never enter the message.
+            $key = "$($identity.Category)|$($identity.Owner)|$($identity.Fingerprint)"
+            $entry.Counts[$key] = [int]$entry.Counts[$key] + 1
+        }
+    }
+    $buckets = @{}
+    foreach ($key in @(@($beforeCounts.Keys) + @($observedCounts.Keys) | Sort-Object -Unique)) {
+        $delta = [int]$observedCounts[$key] - [int]$beforeCounts[$key]
+        if ($delta -ne 0) {
+            $parts = $key.Split('|')
+            $category = $parts[0]
+            $owner = $parts[1]
+            $direction = if ($delta -gt 0) { 'added' } else { 'removed' }
+            $bucket = "$direction/$category/$owner"
+            $buckets[$bucket] = [int]$buckets[$bucket] + [Math]::Abs($delta)
+        }
+    }
+    $changes = @($buckets.Keys | Sort-Object | ForEach-Object { "$_=$($buckets[$_])" })
+    $description = if ($Evidence -ceq 'SavedPreEffect') {
+        'saved pre-effect comparison, not qualification or cleanup evidence'
+    } else {
+        'point-in-time, not stability or cleanup evidence'
+    }
+    return "WFP diagnostic $Phase ($description): objects=$ObjectCount, fingerprint=$($ObservedHash.Substring(0,12)), baseline=$($BeforeHash.Substring(0,12)), deltas=$($changes -join ', ')"
+}
+
+function Test-WfpDiagnosticMessage {
+    # Deterministic semantic multiplicity, order and redaction checks without
+    # capturing WFP state or reading any real host identity.
+    $privateCanary = 'PRIVATE-WFP-IDENTIFIER-DO-NOT-LOG'
+    $first = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'mxc'; Fingerprint = ('1' * 64)
+        DisplayName = $privateCanary; Key = $privateCanary; ProviderKey = $privateCanary
+    }
+    $second = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'windows'; Fingerprint = ('2' * 64)
+        DisplayName = $privateCanary; Key = $privateCanary; ProviderKey = $privateCanary
+    }
+    $before = ('A' * 64)
+    $observed = ('B' * 64)
+    $message = Get-WfpDiagnosticMessage -Phase BeforeNativeEffects -Evidence SavedPreEffect -BeforeHash $before -ObservedHash $observed -ObjectCount 3 -Baseline @($first, $first) -Observed @($second, $first, $second)
+    $expected = 'WFP diagnostic BeforeNativeEffects (saved pre-effect comparison, not qualification or cleanup evidence): objects=3, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=added/filters/windows=2, removed/filters/mxc=1'
+    if ($message -cne $expected -or $message.Contains($privateCanary) -or $message.Contains($before) -or $message.Contains($observed)) {
+        throw 'WFP diagnostic semantic multiplicity or redaction regression.'
+    }
+    $unchanged = Get-WfpDiagnosticMessage -Phase IdleControl -Evidence PointInTime -BeforeHash $before -ObservedHash $before -ObjectCount 2 -Baseline @($first, $second) -Observed @($second, $first)
+    if ($unchanged -cne 'WFP diagnostic IdleControl (point-in-time, not stability or cleanup evidence): objects=2, fingerprint=AAAAAAAAAAAA, baseline=AAAAAAAAAAAA, deltas=') {
+        throw 'WFP diagnostic order or checkpoint behavior regression.'
+    }
+    $rejected = $false
+    try {
+        $invalid = [PSCustomObject]@{ Category = $privateCanary; Owner = 'mxc'; Fingerprint = ('3' * 64) }
+        $null = Get-WfpDiagnosticMessage -Phase BeforeNativeEffects -Evidence SavedPreEffect -BeforeHash $before -ObservedHash $observed -ObjectCount 1 -Baseline @($first) -Observed @($invalid)
+    } catch {
+        if ($_.Exception.Message -cne 'Invalid WFP diagnostic identity metadata.') {
+            throw 'WFP diagnostic rejected metadata without safe redaction.'
+        }
+        $rejected = $true
+    }
+    if (!$rejected) { throw 'WFP diagnostic accepted an unrecognized identity label.' }
+}
+
 function Write-WfpDiagnosticCheckpoint {
     param(
         [Parameter(Mandatory)][string]$Phase,
@@ -849,31 +944,7 @@ function Write-WfpDiagnosticCheckpoint {
             throw 'Could not record point-in-time WFP checkpoint.'
         }
         $sample = Get-WfpPolicyFingerprint -Path $samplePath
-        # Count semantic identity multiplicity separately from handle IDs.
-        # Only category/owner buckets and hash prefixes are logged, never XML,
-        # object identifiers, account names or raw registrations.
-        $beforeCounts = @{}
-        $sampleCounts = @{}
-        foreach ($identity in $baseline) {
-            $key = "$($identity.Category)|$($identity.Owner)|$($identity.Fingerprint)"
-            $beforeCounts[$key] = [int]$beforeCounts[$key] + 1
-        }
-        foreach ($identity in $sample.Identities) {
-            $key = "$($identity.Category)|$($identity.Owner)|$($identity.Fingerprint)"
-            $sampleCounts[$key] = [int]$sampleCounts[$key] + 1
-        }
-        $buckets = @{}
-        foreach ($key in @(@($beforeCounts.Keys) + @($sampleCounts.Keys) | Sort-Object -Unique)) {
-            $delta = [int]$sampleCounts[$key] - [int]$beforeCounts[$key]
-            if ($delta -ne 0) {
-                $category, $owner, $fingerprint = $key.Split('|')
-                $direction = if ($delta -gt 0) { 'added' } else { 'removed' }
-                $bucket = "$direction/$category/$owner"
-                $buckets[$bucket] = [int]$buckets[$bucket] + [Math]::Abs($delta)
-            }
-        }
-        $changes = @($buckets.Keys | Sort-Object | ForEach-Object { "$_=$($buckets[$_])" })
-        $message = "WFP diagnostic $Phase (point-in-time, not stability or cleanup evidence): objects=$($sample.ObjectCount), fingerprint=$($sample.Hash.Substring(0,12)), baseline=$($beforeHash.Substring(0,12)), deltas=$($changes -join ', ')"
+        $message = Get-WfpDiagnosticMessage -Phase $Phase -Evidence PointInTime -BeforeHash $beforeHash -ObservedHash $sample.Hash -ObjectCount $sample.ObjectCount -Baseline $baseline -Observed $sample.Identities
         Write-Output $message
         $message >> $env:GITHUB_STEP_SUMMARY
         if ($RequireBaseline -and $sample.Hash -cne $beforeHash) {
@@ -904,6 +975,7 @@ if ($Action -eq 'Capture') {
     if (Test-Path -LiteralPath $testRoot) { throw 'Refusing to reuse a native MXC fixture directory' }
     New-Item -ItemType Directory -Path $stateDir | Out-Null
     try {
+        Test-WfpDiagnosticMessage
         Test-WfpPreflightStability
         $candidate = Get-WfpPreflightCandidate
         Save-WindowsHostState -Suffix before
@@ -948,6 +1020,22 @@ if ($Action -eq 'VerifyPreEffect') {
         $before = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw).Trim()
         $observed = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.sha256') -Raw).Trim()
         if ($before -cne $observed) {
+            # Diagnose precisely the two immutable inventories that failed
+            # admission. Never capture another WFP sample on this branch.
+            try {
+                $beforeIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
+                $observedIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.identities.json') -Raw | ConvertFrom-Json)
+                $observedCount = [int](Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.count') -Raw).Trim()
+                $message = Get-WfpDiagnosticMessage -Phase BeforeNativeEffects -Evidence SavedPreEffect -BeforeHash $before -ObservedHash $observed -ObjectCount $observedCount -Baseline $beforeIdentities -Observed $observedIdentities
+                Write-Output $message
+                if ($env:GITHUB_STEP_SUMMARY) { $message >> $env:GITHUB_STEP_SUMMARY }
+            } catch {
+                # Never print exceptions or raw inventory content; diagnostic
+                # unavailability cannot replace the original strict failure.
+                $message = 'WFP diagnostic BeforeNativeEffects INCONCLUSIVE: saved comparison unavailable.'
+                Write-Output $message
+                try { if ($env:GITHUB_STEP_SUMMARY) { $message >> $env:GITHUB_STEP_SUMMARY } } catch {}
+            }
             throw 'WFP inventory changed before native effects; native qualification was not started.'
         }
         Write-WfpDiagnosticCheckpoint -Phase BeforeNativeEffects -RequireBaseline
