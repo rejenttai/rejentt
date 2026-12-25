@@ -70,8 +70,89 @@ jobs:
           echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
           echo 'scope=full' >> "$GITHUB_OUTPUT"
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
-  verify-platforms:
+  build-linux-codex-reference:
     needs: plan-platforms
+    if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
+    runs-on: ubuntu-22.04
+    timeout-minutes: ${{ inputs.measure_performance && 180 || 100 }}
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      manifest-digest: ${{ steps.build.outputs.manifest-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Test reference artifact admission without native effects
+        run: python3 -B -m unittest discover -s scripts/tests -p test_linux_codex_reference.py
+      - name: Prepare reference build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev
+      - name: Build exact pinned Codex Linux reference
+        id: build
+        timeout-minutes: ${{ inputs.measure_performance && 150 || 70 }}
+        shell: bash
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          CARGO_INCREMENTAL: '0'
+          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; df -h "$RUNNER_TEMP"; printf "Pinned Linux reference build exit: %s\n" "$rc" >> "$GITHUB_STEP_SUMMARY"; exit "$rc"' EXIT
+          df -h "$RUNNER_TEMP"
+          reference="$RUNNER_TEMP/codex-native-reference"
+          git init "$reference"
+          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
+          git -C "$reference" checkout --detach FETCH_HEAD
+          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
+          cd "$reference/codex-rs"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
+          export CARGO_PROFILE_DEV_DEBUG=0
+          profile=debug
+          build_profile=()
+          if [[ "$MEASURE_PERFORMANCE" == true ]]; then
+            profile=release
+            build_profile+=(--release)
+          fi
+          rustc -vV
+          cargo build --locked "${build_profile[@]}" -p codex-bwrap --bin bwrap
+          bundle="$RUNNER_TEMP/codex-reference-artifact"
+          install -D -m 0755 "$CARGO_TARGET_DIR/$profile/bwrap" "$bundle/codex-resources/bwrap"
+          "$bundle/codex-resources/bwrap" --version
+          CODEX_BWRAP_SHA256=$(sha256sum "$bundle/codex-resources/bwrap" | cut -d' ' -f1)
+          [[ "$CODEX_BWRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          export CODEX_BWRAP_SHA256
+          cargo build --locked "${build_profile[@]}" -p codex-cli --bin codex
+          install -m 0755 "$CARGO_TARGET_DIR/$profile/codex" "$bundle/codex"
+          cp Cargo.lock "$bundle/Cargo.lock"
+          digest=$(python3 "$GITHUB_WORKSPACE/scripts/qualify-linux-codex-reference.py" seal "$bundle" "$profile" "$reference")
+          printf 'manifest-digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Pinned Codex source: %s, profile: %s, helper SHA-256: %s, manifest: %s\n' "$CODEX_REFERENCE_COMMIT" "$profile" "$CODEX_BWRAP_SHA256" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload immutable same-run reference artifact
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: codex-linux-reference-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-reference-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Record reference qualification build disposition
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          df -h "$RUNNER_TEMP"
+          printf 'Linux Codex reference: build=%s upload=%s\n' "$BUILD_OUTCOME" "$UPLOAD_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+  verify-platforms:
+    needs: [plan-platforms, build-linux-codex-reference]
+    # Ordinary runs need no reference. A failed manual build is an explicit
+    # Linux qualification failure, not a skip of the other platform tests.
+    if: always() && !cancelled() && needs.plan-platforms.result == 'success'
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && (inputs.measure_performance && 240 || matrix.os != 'windows-latest' && 120) || 65 }}
     strategy:
       fail-fast: false
@@ -86,6 +167,35 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      - name: Require successful same-run Linux reference build
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        env:
+          REFERENCE_RESULT: ${{ needs.build-linux-codex-reference.result }}
+          ARTIFACT_ID: ${{ needs.build-linux-codex-reference.outputs.artifact-id }}
+          MANIFEST_DIGEST: ${{ needs.build-linux-codex-reference.outputs.manifest-digest }}
+        run: |
+          test "$REFERENCE_RESULT" = success
+          test -n "$ARTIFACT_ID"
+          test -n "$MANIFEST_DIGEST"
+      - name: Download only the same-run Linux reference
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build-linux-codex-reference.outputs.artifact-id }}
+          path: ${{ runner.temp }}/codex-reference-artifact
+      - name: Admit exact same-run Linux reference before product build
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        env:
+          MANIFEST_DIGEST: ${{ needs.build-linux-codex-reference.outputs.manifest-digest }}
+          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile=debug
+          if [[ "$MEASURE_PERFORMANCE" == true ]]; then profile=release; fi
+          bundle="$RUNNER_TEMP/codex-reference-artifact"
+          python3 scripts/qualify-linux-codex-reference.py verify "$bundle" "$profile" "$MANIFEST_DIGEST"
+          printf 'Verified exact same-run Linux reference manifest %s\n' "$MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -520,8 +630,22 @@ jobs:
           bash scripts/verify-native-test.sh "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
+      - name: Verify exact Linux reference provenance before native comparison
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        env:
+          MANIFEST_DIGEST: ${{ needs.build-linux-codex-reference.outputs.manifest-digest }}
+          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile=debug
+          if [[ "$MEASURE_PERFORMANCE" == true ]]; then profile=release; fi
+          bundle="$RUNNER_TEMP/codex-reference-artifact"
+          python3 scripts/qualify-linux-codex-reference.py verify "$bundle" "$profile" "$MANIFEST_DIGEST"
+          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$bundle/codex" >> "$GITHUB_ENV"
+          printf 'Verified exact same-run Linux reference manifest %s\n' "$MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - name: Build the pinned Codex reference for the Unix comparison
-        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: ${{ inputs.measure_performance && 150 || 70 }}
         shell: bash
         env:
@@ -1173,18 +1297,27 @@ jobs:
     # Manual runs must not publish the PR's required/advisory check name.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-windows11-native-sandbox]
+    needs: [plan-platforms, build-linux-codex-reference, verify-platforms, verify-windows11-native-sandbox]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
+          REFERENCE_RESULT: ${{ needs.build-linux-codex-reference.result }}
+          FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           RUN_EVENT: ${{ github.event_name }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
           WINDOWS11_NATIVE_SANDBOX_RESULT: ${{ needs.verify-windows11-native-sandbox.result }}
         run: |
+          if [ "$RUN_EVENT" = "workflow_dispatch" ] && [ "$FULL_PLATFORMS" = "true" ]; then
+            printf '### Linux pinned Codex reference build: %s\n' "$REFERENCE_RESULT" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$REFERENCE_RESULT" != "success" ]; then
+              echo "::error::Required same-run Linux reference build did not pass."
+              exit 1
+            fi
+          fi
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
           if [ "$PLATFORM_SCOPE" = "full" ] || [ "$RUN_EVENT" = "pull_request" ]; then
             printf '### Windows 11 native MXC verification: %s\n' "$WINDOWS11_NATIVE_SANDBOX_RESULT" >> "$GITHUB_STEP_SUMMARY"
