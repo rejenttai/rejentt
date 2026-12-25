@@ -119,6 +119,82 @@ fn darwin_interface_address_requires_complete_header_and_ipv4_record() {
     );
 }
 
+/// The peer must be the exact positive-control connection, never an arbitrary
+/// accepted connection. A completed connect can precede accept readiness.
+fn accept_expected_peer(
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    expected: SocketAddr,
+    wait: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match accept() {
+            Ok((_accepted, peer)) if peer == expected => return Ok(()),
+            Ok(_) => return Err(io::Error::other("unexpected positive-control peer")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "positive-control peer was not accepted before deadline",
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[test]
+fn positive_control_accept_waits_for_exact_peer() -> Result {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let control = connect(listener.local_addr()?)?;
+    let expected = control.local_addr()?;
+    let mut calls = 0;
+    accept_expected_peer(
+        || {
+            calls += 1;
+            if calls == 1 {
+                // Deterministically reproduce delayed accept readiness with
+                // an actual matching TCP connection already established.
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            listener.accept()
+        },
+        expected,
+        WAIT,
+    )?;
+    assert!(calls >= 2);
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    Ok(())
+}
+
+#[test]
+fn positive_control_accept_rejects_wrong_peer_and_timeout() -> Result {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let control = connect(listener.local_addr()?)?;
+    assert_ne!(control.local_addr()?, listener.local_addr()?);
+    let error =
+        accept_expected_peer(|| listener.accept(), listener.local_addr()?, WAIT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    let error = accept_expected_peer(
+        || Err(io::ErrorKind::WouldBlock.into()),
+        control.local_addr()?,
+        Duration::from_millis(10),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    Ok(())
+}
+
 /// Hold a real same-port collider at another local IPv4 address, without
 /// adding an interface or changing host policy. Prefer a configured alternate
 /// IPv4 address; use a bindable loopback alias only when no alternate address
@@ -188,12 +264,10 @@ fn alternate_ipv4_canaries(ports: [u16; 2]) -> Result<(Ipv4Addr, Vec<TcpListener
                         break;
                     }
                 };
-                match listener.accept() {
-                    Ok((_accepted, peer)) if peer == control.local_addr()? => {}
-                    _ => {
-                        reachable = false;
-                        break;
-                    }
+                if accept_expected_peer(|| listener.accept(), control.local_addr()?, WAIT).is_err()
+                {
+                    reachable = false;
+                    break;
                 }
             }
             if reachable {
