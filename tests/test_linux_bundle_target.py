@@ -27,6 +27,29 @@ def elf_header(machine, *, kind=3):
 
 
 class LinuxBundleTargetTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and all(shutil.which(t) for t in PACKAGING_TOOLS), "Linux packaging tools")
+    def test_packager_refuses_old_python_before_source_or_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            tools = root / "tools"
+            staging = root / "staging"
+            tools.mkdir()
+            staging.mkdir()
+            # Simulate an old interpreter failing only the version probe;
+            # cargo is not invoked by this preflight at all.
+            for name in ("python3", "cargo"):
+                path = tools / name
+                path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                path.chmod(0o700)
+            env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ.get("PATH", os.defpath),
+                   "TMPDIR": str(staging)}
+            result = subprocess.run(["bash", str(PACKAGER), str(root / "unavailable-input")],
+                                    env=env, capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("Binary bundle packaging requires Python 3.11 or newer", result.stderr)
+            self.assertFalse(result.stdout)
+            self.assertEqual(list(staging.iterdir()), [])
+
     def invoke(self, architecture, *headers):
         with tempfile.TemporaryDirectory() as directory:
             paths = []

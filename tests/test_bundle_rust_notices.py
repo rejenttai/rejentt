@@ -5,6 +5,7 @@ import importlib.util
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -15,6 +16,19 @@ SPEC = importlib.util.spec_from_file_location("bundle_rust_notices", SCRIPT)
 NOTICES = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(NOTICES)
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+class NoticeBuildPythonTest(unittest.TestCase):
+    def test_unsupported_python_fails_before_loading_tomllib(self):
+        # Exercise the start of the actual script with a simulated 3.10
+        # version. The guard must run before importing the unavailable module.
+        code = "import sys; sys.version_info = (3, 10, 0); import runpy; runpy.run_path(sys.argv[1])"
+        result = subprocess.run([sys.executable, "-c", code, str(SCRIPT)],
+                                capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Binary bundle packaging requires Python 3.11 or newer", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("ModuleNotFoundError", result.stderr)
 
 
 class LockedNoticesTest(unittest.TestCase):

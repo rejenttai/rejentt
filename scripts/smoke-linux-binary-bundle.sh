@@ -12,6 +12,11 @@ for tool in git cargo python3 gzip tar chmod sha256sum; do
     exit 1
   fi
 done
+python3_path="$(command -v python3)"
+if ! "$python3_path" -c 'import sys; raise SystemExit(sys.version_info < (3, 11))'; then
+  printf '%s\n' 'Binary bundle packaging requires Python 3.11 or newer; select a supported build-host Python interpreter on PATH.' >&2
+  exit 1
+fi
 checkout="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source_git() {
   env -i PATH="$PATH" git -C "$checkout" --no-replace-objects "$@"
@@ -30,7 +35,6 @@ for executable in rejentt rejentt-tui rejentt-sandbox-runner rejentt-bwrap; do
   fi
 done
 bwrap_digest="$(sha256sum "$bin/rejentt-bwrap" | cut -d' ' -f1)"
-python3_path="$(command -v python3)"
 architecture="$(uname -m)"
 check_bundle_target() {
   # Preserve the existing dry-run behavior on other Linux architectures.

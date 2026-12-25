@@ -222,6 +222,8 @@ def rehearse_local_install(archive, expected_digest, work, platform_name, script
 
 
 def main():
+    if sys.version_info < (3, 11):
+        raise SystemExit("Binary bundle packaging requires Python 3.11 or newer; select a supported build-host Python interpreter on PATH.")
     from portable_zip_verifier import verified_snapshot
     from opentui_notices import NATIVE_NOTICE_FILES, WINDOWS_NATIVE_NOTICE_FILES
 
