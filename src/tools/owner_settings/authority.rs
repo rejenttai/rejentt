@@ -110,29 +110,64 @@ fn declares_network_controller(text: &str) -> bool {
     if let Ok(values) = toml::from_str::<toml::Table>(text) {
         return contains_controller(&values);
     }
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        // A malformed body cannot obscure an otherwise valid owner table
-        // header. Use the same TOML parser for whitespace or quoted keys.
-        let declaration = if line.starts_with('[') {
-            toml::from_str::<toml::Table>(line).ok()
-        } else if let Some((key, _)) = line.split_once('=') {
-            // Parse only the assignment key; the value itself may be malformed.
-            toml::from_str::<toml::Table>(&format!("{key} = true")).ok()
-        } else {
-            None
+    enum Scope {
+        Root,
+        Features,
+        Other,
+    }
+    let canonical = |line: &str, prefix: &str| {
+        line.strip_prefix(prefix).is_some_and(|suffix| {
+            let suffix = suffix.trim_start();
+            suffix.is_empty() || suffix.starts_with([']', '.', '='])
+        })
+    };
+    let mut scope = Scope::Root;
+    for line in text.lines().map(str::trim_start) {
+        if line.starts_with('[') {
+            // Table headings are absolute, even after a different table.
+            if canonical(line, "[features.network_proxy") {
+                return true;
+            }
+            if let Ok(values) = toml::from_str::<toml::Table>(line) {
+                if contains_controller(&values) {
+                    return true;
+                }
+                scope = if values
+                    .get("features")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(toml::Table::is_empty)
+                {
+                    Scope::Features
+                } else {
+                    Scope::Other
+                };
+            }
+            continue;
+        }
+        // Assignment keys are relative to the current table. Parsing an
+        // unrelated nested key as a root declaration would revoke valid
+        // retained work on otherwise unrelated malformed owner settings.
+        let declaration = line
+            .split_once('=')
+            .and_then(|(key, _)| toml::from_str::<toml::Table>(&format!("{key} = true")).ok());
+        let managed = match scope {
+            Scope::Root => {
+                canonical(line, "features.network_proxy")
+                    || declaration.as_ref().is_some_and(contains_controller)
+            }
+            Scope::Features => {
+                canonical(line, "network_proxy")
+                    || declaration
+                        .as_ref()
+                        .is_some_and(|values| values.contains_key("network_proxy"))
+            }
+            Scope::Other => false,
         };
-        declaration.as_ref().is_some_and(contains_controller)
-            // Also recognize incomplete supported canonical headings/keys.
-            || ["[features.network_proxy", "features.network_proxy"]
-                .iter()
-                .any(|prefix| {
-                    line.strip_prefix(*prefix).is_some_and(|suffix| {
-                        let suffix = suffix.trim_start();
-                        suffix.is_empty() || suffix.starts_with([']', '.', '='])
-                    })
-                })
-    })
+        if managed {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug)]
