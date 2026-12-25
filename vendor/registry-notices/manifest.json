@@ -104,7 +104,7 @@
     "name": "debugserver-types",
     "notices": [],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "unresolved": "No verified complete original package MIT text at the published source revision. Embedded schema is equivalent modulo CRLF/LF to official Microsoft Debug Adapter Protocol revision 4102c794ea44a36ec7153dfa3cc1609f1a0e792d and vscode-debugadapter-node revision 4672359e8d27a78f88a4ff944ffa19a2d3ad10c1; original notices declare documentation CC Attribution 3.0 US and code MIT in DAP, MIT in the Node repository. Review applicable embedded schema and package notice obligations before distribution.",
     "version": "0.5.0",
     "witnesses": []
   },
@@ -120,11 +120,27 @@
     ],
     "lock_sha256": "0a110a75c96bedec8e65823dea00a1d710288b7a369d95fd8a0f5127639466fa",
     "name": "display_container",
-    "notices": [],
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "upstream_repository": "https://github.com/facebookincubator/gazebo",
+    "upstream_revision": "e867865433b6ca061f347ea4275e03faf8f8389c",
     "version": "0.9.0",
-    "witnesses": []
+    "witnesses": [
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "13db2d71c93e61a6e9bdf52597a204f1ca6d017f68d0efb15c0598084b96add5",
+        "upstream_path": "display_container/src/lib.rs"
+      }
+    ]
   },
   {
     "archive_repository": "https://github.com/cbreeden/fxhash",
@@ -140,7 +156,7 @@
     "name": "fxhash",
     "notices": [],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "unresolved": "Original archive copyright header retained. Both Rust files and Cargo.toml.orig exactly match official fxhash commit 537570af68de22d2f4bbdd5bee5d6e07268e6f42; its complete Git tree contains no standalone license text. Release review required.",
     "version": "0.2.1",
     "witnesses": []
   },
@@ -156,11 +172,52 @@
     ],
     "lock_sha256": "ebf3631712f5b790675292ff827af269f5d9f920c920b77dc41d0485e3719612",
     "name": "lock_free_hashtable",
-    "notices": [],
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "upstream_repository": "https://github.com/facebook/buck2",
+    "upstream_revision": "48ae5c61c93c808e0831b27104d3bc7262f06bd4",
     "version": "0.1.4",
-    "witnesses": []
+    "witnesses": [
+      {
+        "archive_path": "examples/stress.rs",
+        "sha256": "b17d7cc6a889eb11cf263a64250b158698425b5b95cd82cde0828852dd8f2fce",
+        "upstream_path": "shed/lock_free_hashtable/examples/stress.rs"
+      },
+      {
+        "archive_path": "src/atomic_value.rs",
+        "sha256": "54403a2f1cc51036368ffae012b1a6ff6cc21e8cf875a763daebae1a0a0522d3",
+        "upstream_path": "shed/lock_free_hashtable/src/atomic_value.rs"
+      },
+      {
+        "archive_path": "src/fixed_cap.rs",
+        "sha256": "8b2225ded8534e07ce1f1c694b2b9a81c0db9ad5b2c2f093a69b857c323acc4b",
+        "upstream_path": "shed/lock_free_hashtable/src/fixed_cap.rs"
+      },
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "fbb09de705f0221006441738152312dc1254b922a087ded4c2f66ba828aedd4a",
+        "upstream_path": "shed/lock_free_hashtable/src/lib.rs"
+      },
+      {
+        "archive_path": "src/raw.rs",
+        "sha256": "0611935a6364e40dad51b0a2298b42acdcf771fd9db9b42be089fbd9786838ed",
+        "upstream_path": "shed/lock_free_hashtable/src/raw.rs"
+      },
+      {
+        "archive_path": "src/sharded.rs",
+        "sha256": "e8eb717ab98eaf378eed284098be2f49c8f87d5a455ba24b7264cb52d95b4a49",
+        "upstream_path": "shed/lock_free_hashtable/src/sharded.rs"
+      }
+    ]
   },
   {
     "archive_repository": "https://github.com/facebook/starlark-rust",
@@ -406,11 +463,42 @@
     ],
     "lock_sha256": "0831334aea34390b6b6ec7af0a27f9ee6324ad3a69463e6b240d83d6b7bce9c9",
     "name": "strong_hash",
-    "notices": [],
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "upstream_repository": "https://github.com/facebook/buck2",
+    "upstream_revision": "af3200de22dadb3a87c6ef19ad87e4c3ee877179",
     "version": "0.1.0",
-    "witnesses": []
+    "witnesses": [
+      {
+        "archive_path": "src/impls.rs",
+        "sha256": "8453f587171bb1ba46211263be07ac595ff86284fc2edb1466df641db009c1b1",
+        "upstream_path": "gazebo/strong_hash/src/impls.rs"
+      },
+      {
+        "archive_path": "src/impls/num_bigint.rs",
+        "sha256": "11decb596ea5e7268d751a2067b7d9b7b1176fa672f5afb251f33f49b7d5c160",
+        "upstream_path": "gazebo/strong_hash/src/impls/num_bigint.rs"
+      },
+      {
+        "archive_path": "src/impls/triomphe.rs",
+        "sha256": "c5c26079af2237e8b318dcdb1952292fd7895ac266e0f02026aee8b30052ba16",
+        "upstream_path": "gazebo/strong_hash/src/impls/triomphe.rs"
+      },
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "f5fa77466c86ef7b8d7a5af2f034067a543431fd1047d38d9fcf66cb4ede43d7",
+        "upstream_path": "gazebo/strong_hash/src/lib.rs"
+      }
+    ]
   },
   {
     "archive_repository": "https://github.com/facebook/buck2",
@@ -424,11 +512,27 @@
     ],
     "lock_sha256": "ace6b48b7c4383a39bd3b966cca41bc999003aab9f690a2f355525c924296928",
     "name": "strong_hash_derive",
-    "notices": [],
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "upstream_repository": "https://github.com/facebook/buck2",
+    "upstream_revision": "e70bc31b87465f74ded2feacf2937b32597b3659",
     "version": "0.1.0",
-    "witnesses": []
+    "witnesses": [
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "391f35b3f1387f7408b135b95458d52eab89713f52f76553254c4dddc54a6185",
+        "upstream_path": "gazebo/strong_hash_derive/src/lib.rs"
+      }
+    ]
   },
   {
     "archive_repository": "https://github.com/tree-sitter/tree-sitter",
