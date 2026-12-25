@@ -133,29 +133,28 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     };
     // The trust check is common to all native Windows backends, with no
     // change to ReadOnly or explicit Full Access/outer-boundary execution.
-    let owner_metadata_workspace = if policy.sandbox
-        == crate::tools::permission_policy::SandboxMode::WorkspaceWrite
-    {
-        let checked = workspace.duplicate().and_then(|root| {
-            crate::cli::verify_windows_native_writable_workspace_authority(&root)
-                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
-            Ok(root)
-        });
-        match checked {
-            Ok(root) => Some(root),
-            Err(error) => {
-                return windows_sandbox_empty_result(
-                    ProcessOutcome::SandboxSetupFailed,
-                    output_limit,
-                    started,
-                    Some(error.to_string()),
-                    true,
-                )
+    let owner_metadata_workspace =
+        if policy.sandbox == crate::tools::permission_policy::SandboxMode::WorkspaceWrite {
+            let checked = workspace.duplicate().and_then(|root| {
+                crate::cli::verify_windows_native_writable_workspace_authority(&root)
+                    .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+                Ok(root)
+            });
+            match checked {
+                Ok(root) => Some(root),
+                Err(error) => {
+                    return windows_sandbox_empty_result(
+                        ProcessOutcome::SandboxSetupFailed,
+                        output_limit,
+                        started,
+                        Some(error.to_string()),
+                        true,
+                    )
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let Some(working_directory) = request.working_directory.as_deref() else {
         return windows_sandbox_empty_result(
             ProcessOutcome::SandboxSetupFailed,
@@ -1958,7 +1957,10 @@ mod tests {
                 ProcessOutcome::SandboxSetupFailed,
                 "{result:?}"
             );
-            assert!(result.cleanup_confirmed && !result.recovery_hold, "{result:?}");
+            assert!(
+                result.cleanup_confirmed && !result.recovery_hold,
+                "{result:?}"
+            );
             assert!(
                 result.diagnostic.as_deref().is_some_and(|message| {
                     message.contains("existing direct .codex directory")
@@ -2235,9 +2237,10 @@ mod tests {
             if result.outcome != ProcessOutcome::Exited(1)
                 || !result.cleanup_confirmed
                 || result.recovery_hold
-                || !result.sandbox_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.backend() == Some(expected_backend)
-                })
+                || !result
+                    .sandbox_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.backend() == Some(expected_backend))
                 || std::fs::read(&existing).ok().as_deref() != Some(b"owner")
                 || metadata.join("new.txt").exists()
             {

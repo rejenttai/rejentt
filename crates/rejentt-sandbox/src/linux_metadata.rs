@@ -182,10 +182,15 @@ impl LinuxMetadataGuard {
             .find(|path| path.relative_path == Path::new(METADATA_NAME))
             .ok_or_else(|| io::Error::other("canonical native metadata mask was not pinned"))?;
         let pinned = identity(&fs::fstat(&path.source_fd)?);
-        if state.mask.as_ref().is_some_and(|mask| match fs::fstat(mask) {
-            Ok(owned) => identity(&owned) != pinned,
-            Err(_) => true,
-        }) || identity(&stat) != pinned {
+        if state
+            .mask
+            .as_ref()
+            .is_some_and(|mask| match fs::fstat(mask) {
+                Ok(owned) => identity(&owned) != pinned,
+                Err(_) => true,
+            })
+            || identity(&stat) != pinned
+        {
             return Err(io::Error::other("native metadata pin identity changed"));
         }
         Ok(())
@@ -545,7 +550,10 @@ mod tests {
             std::fs::read_to_string(fixture.workspace.join(".git/config")).unwrap(),
             "owner"
         );
-        assert!(std::fs::read_dir(&fixture.registry).unwrap().next().is_none());
+        assert!(std::fs::read_dir(&fixture.registry)
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[test]
@@ -588,19 +596,25 @@ mod tests {
     fn cancelled_preparation_and_unarmed_drop_leave_no_workspace_artifacts() {
         let fixture = Fixture::new();
         let cancelled = AtomicBool::new(true);
-        let error = match LinuxMetadataGuard::prepare_at(
-            &fixture.root,
-            &fixture.registry,
-            &cancelled,
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("cancelled preparation admitted"),
-        };
+        let error =
+            match LinuxMetadataGuard::prepare_at(&fixture.root, &fixture.registry, &cancelled) {
+                Err(error) => error,
+                Ok(_) => panic!("cancelled preparation admitted"),
+            };
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert!(std::fs::read_dir(&fixture.workspace).unwrap().next().is_none());
+        assert!(std::fs::read_dir(&fixture.workspace)
+            .unwrap()
+            .next()
+            .is_none());
         drop(fixture.prepare().unwrap());
-        assert!(std::fs::read_dir(&fixture.workspace).unwrap().next().is_none());
-        assert!(std::fs::read_dir(&fixture.registry).unwrap().next().is_none());
+        assert!(std::fs::read_dir(&fixture.workspace)
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(std::fs::read_dir(&fixture.registry)
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[test]
@@ -615,7 +629,10 @@ mod tests {
             Ok(_) => panic!("workspace-visible registry admitted"),
         };
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(std::fs::read_dir(&fixture.workspace).unwrap().next().is_none());
+        assert!(std::fs::read_dir(&fixture.workspace)
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[test]
@@ -647,8 +664,8 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(5));
         let cancelled = AtomicBool::new(true);
-        let error = lock_registry(&File::open(&fixture.registry).unwrap(), Some(&cancelled))
-            .unwrap_err();
+        let error =
+            lock_registry(&File::open(&fixture.registry).unwrap(), Some(&cancelled)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         drop(held);
         first.confirm_cleanup().unwrap();
@@ -681,7 +698,9 @@ mod tests {
         let owner_path = fixture.workspace.join(METADATA_NAME);
         std::os::unix::fs::symlink(&fixture.base, &owner_path).unwrap();
         let guard = fixture.prepare().unwrap();
-        assert!(crate::capture_workspace_protections(&fixture.root, &AtomicBool::new(false)).is_err());
+        assert!(
+            crate::capture_workspace_protections(&fixture.root, &AtomicBool::new(false)).is_err()
+        );
         guard.confirm_cleanup().unwrap();
         assert_eq!(std::fs::read_link(owner_path).unwrap(), fixture.base);
     }

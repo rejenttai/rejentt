@@ -316,17 +316,15 @@ mod tests {
 
     #[test]
     fn protected_project_metadata_mount_aliases_are_recognized() {
-        let input = format!(
-            "{ROOT_MOUNT}2 1 8:1 /work/.codex/rules /work/alias rw - ext4 /dev/root rw\n"
-        );
+        let input =
+            format!("{ROOT_MOUNT}2 1 8:1 /work/.codex/rules /work/alias rw - ext4 /dev/root rw\n");
         assert!(super::contains_codex_mount_alias_in_mountinfo(
             input.as_bytes(),
             Path::new("/work")
         )
         .unwrap());
-        let input = format!(
-            "{ROOT_MOUNT}2 1 8:1 /project/.codex/rules /work rw - ext4 /dev/root rw\n"
-        );
+        let input =
+            format!("{ROOT_MOUNT}2 1 8:1 /project/.codex/rules /work rw - ext4 /dev/root rw\n");
         assert!(super::contains_codex_mount_alias_in_mountinfo(
             input.as_bytes(),
             Path::new("/work")

@@ -8,12 +8,12 @@ mod private_files;
 
 pub(super) use credential_transaction::CredentialRecoveryOutcome;
 pub(super) use exec_policy::load_exec_policy_rules_for_workspace;
-#[cfg(windows)]
-pub(crate) use exec_policy::verify_windows_native_writable_workspace_authority;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use exec_policy::load_qualified_network_policy;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use exec_policy::verify_ambient_writable_authority;
+#[cfg(windows)]
+pub(crate) use exec_policy::verify_windows_native_writable_workspace_authority;
 pub(crate) use exec_policy::verify_writable_workspace_owner_authority;
 
 use self::credential_transaction::{

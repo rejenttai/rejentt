@@ -85,7 +85,9 @@ pub(crate) fn paths_overlap_with_mounts(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn contains_codex_mount_alias(workspace: &std::path::Path) -> Result<bool, &'static str> {
+pub(crate) fn contains_codex_mount_alias(
+    workspace: &std::path::Path,
+) -> Result<bool, &'static str> {
     mount_info::contains_codex_mount_alias(workspace)
 }
 
