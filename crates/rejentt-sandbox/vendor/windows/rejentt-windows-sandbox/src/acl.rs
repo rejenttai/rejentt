@@ -588,11 +588,27 @@ unsafe fn dacl_has_write_deny_for_sid(
         let Some(ace) = (unsafe { acl.ace(i) }) else {
             return false;
         };
-        let Some(denied) = ace.denied() else {
-            continue;
-        };
         let flags = ace.header.AceFlags;
-        if flags & INHERIT_ONLY_ACE != 0
+        if let Some(allowed) = ace.allowed() {
+            // Windows evaluates DACL entries in order. Without the complete
+            // token SID set, any earlier applicable overlapping grant means
+            // this ACL cannot prove a required write denial.
+            if flags & INHERIT_ONLY_ACE == 0
+                || (require_inheritance && flags & inheritable != 0)
+            {
+                let mut allowed_mask = allowed.Mask;
+                MapGenericMask(&mut allowed_mask, &mapping);
+                if allowed_mask & required_mask != 0 {
+                    return false;
+                }
+            }
+            continue;
+        }
+        let Some(denied) = ace.denied() else {
+            // Unknown ACE types may grant rights; never use them as proof.
+            return false;
+        };
+        if flags & (INHERIT_ONLY_ACE | INHERITED_ACE) != 0
             || (require_inheritance
                 && (flags & inheritable != inheritable || flags & NO_PROPAGATE_INHERIT_ACE != 0))
         {

@@ -116,6 +116,67 @@ fn write_deny_proof_requires_full_mask_and_directory_inheritance() {
 }
 
 #[test]
+fn write_deny_proof_rejects_earlier_overlapping_grants_and_inherited_denies() {
+    use windows_sys::Win32::Security::AddAccessAllowedAceEx;
+    use windows_sys::Win32::Security::AddAccessDeniedAceEx;
+    use windows_sys::Win32::Security::InitializeAcl;
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+
+    let sid = LocalSid::from_string("S-1-5-21-10-20-30-40").expect("test SID");
+    let other = LocalSid::from_string("S-1-5-21-10-20-30-41").expect("other SID");
+    let full = super::DenyAceKind::Write.mask();
+    let both = super::CONTAINER_INHERIT_ACE | super::OBJECT_INHERIT_ACE;
+    for (allow_first, inherited, grant_other_sid, expected) in [
+        (true, false, false, false),
+        (true, false, true, false),
+        (false, false, false, true),
+        (false, true, false, false),
+        (true, true, false, false),
+    ] {
+        let mut storage = [0_u32; 64];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        unsafe {
+            assert_ne!(
+                InitializeAcl(acl, std::mem::size_of_val(&storage) as u32, ACL_REVISION),
+                0
+            );
+            let add_allow = || {
+                let grant_sid = if grant_other_sid {
+                    other.as_ptr()
+                } else {
+                    sid.as_ptr()
+                };
+                assert_ne!(
+                    AddAccessAllowedAceEx(acl, ACL_REVISION, both, FILE_WRITE_DATA, grant_sid),
+                    0
+                );
+            };
+            if allow_first {
+                add_allow();
+            }
+            let deny_flags = both
+                | if inherited {
+                    u32::from(super::INHERITED_ACE)
+                } else {
+                    0
+                };
+            assert_ne!(
+                AddAccessDeniedAceEx(acl, ACL_REVISION, deny_flags, full, sid.as_ptr()),
+                0
+            );
+            if !allow_first {
+                add_allow();
+            }
+            assert_eq!(
+                super::dacl_has_write_deny_for_sid(acl, sid.as_ptr(), true),
+                expected,
+                "allow_first={allow_first}, inherited={inherited}, other={grant_other_sid}"
+            );
+        }
+    }
+}
+
+#[test]
 fn deny_ace_update_failure_is_an_error() {
     let path = std::path::Path::new(r"C:\world-writable");
     let error = acl_api_result(path, "SetNamedSecurityInfoW", ERROR_ACCESS_DENIED)
