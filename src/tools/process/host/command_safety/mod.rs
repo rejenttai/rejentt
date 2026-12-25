@@ -6,4 +6,5 @@
 
 mod bash;
 pub(crate) mod is_dangerous_command;
+#[cfg(any(windows, test))]
 mod powershell_tree_sitter;
