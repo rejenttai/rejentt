@@ -18,8 +18,9 @@ class ReferenceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        (self.root / "codex-resources").mkdir()
+        self.download = Path(self.temp.name) / "codex-reference-artifact"
+        self.root = self.download / "codex-linux-reference-123-1"
+        (self.root / "codex-resources").mkdir(parents=True)
         (self.root / "codex").write_bytes(b"codex-fixture")
         (self.root / "codex-resources/bwrap").write_bytes(b"helper-fixture")
         lock = b"fixture-lock"
@@ -45,6 +46,37 @@ class ReferenceTests(unittest.TestCase):
     def test_valid(self):
         self.verify()
         self.assertEqual((self.root / "codex").stat().st_mode & 0o777, 0o755)
+
+    def test_id_only_download_nested_layout_and_late_reverification(self):
+        self.assertEqual(REF.verify_download(self.download, "debug", self.digest), self.root)
+        self.assertEqual(REF.verify_download(self.download, "debug", self.digest), self.root)
+        (self.root / "codex-resources/bwrap").write_bytes(b"late mutation")
+        with self.assertRaises(ValueError):
+            REF.verify_download(self.download, "debug", self.digest)
+
+    def test_wrong_or_additional_artifact_directory_rejected(self):
+        wrong = self.download / "codex-linux-reference-123-2"
+        self.root.rename(wrong)
+        with self.assertRaises(ValueError):
+            REF.verify_download(self.download, "debug", self.digest)
+        wrong.rename(self.root)
+        wrong.mkdir()
+        with self.assertRaises(ValueError):
+            REF.verify_download(self.download, "debug", self.digest)
+
+    def test_no_flat_layout_fallback(self):
+        for child in self.root.iterdir():
+            child.rename(self.download / child.name)
+        self.root.rmdir()
+        with self.assertRaises(ValueError):
+            REF.verify_download(self.download, "debug", self.digest)
+
+    def test_download_directory_symlink_rejected(self):
+        actual = self.download.parent / "another-location"
+        self.root.rename(actual)
+        self.root.symlink_to(actual, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            REF.verify_download(self.download, "debug", self.digest)
 
     def test_missing_file(self):
         (self.root / "codex").unlink()
