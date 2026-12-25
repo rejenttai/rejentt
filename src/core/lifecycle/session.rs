@@ -70,6 +70,41 @@ pub struct TaskSession {
         std::cell::RefCell<std::collections::HashMap<Uuid, Vec<Option<String>>>>,
 }
 
+/// Preserve the owner-authority refusal at host admission without conflating
+/// policy/state failures with an authorization denial.
+#[derive(Debug, Clone, Copy)]
+enum TaskPolicyInstallError {
+    Other(&'static str),
+    AuthorityDenied(&'static str),
+}
+
+impl From<&'static str> for TaskPolicyInstallError {
+    fn from(message: &'static str) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl TaskPolicyInstallError {
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "explicit-proxy-host-fixture")
+    ))]
+    fn message(self) -> &'static str {
+        match self {
+            Self::Other(message) | Self::AuthorityDenied(message) => message,
+        }
+    }
+
+    fn into_host_error(self) -> std::io::Error {
+        match self {
+            Self::Other(message) => std::io::Error::other(message),
+            Self::AuthorityDenied(message) => {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TaskPermissionSnapshot {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
@@ -325,6 +360,7 @@ impl TaskSession {
 
     /// Installs the shared task policy chosen by trusted host code. Sandbox, approval, network,
     /// and resource controls stay independent; model actions cannot change this snapshot.
+    #[cfg(test)]
     pub(crate) fn set_task_execution_policy(
         &self,
         task_id: Uuid,
@@ -336,6 +372,22 @@ impl TaskSession {
             #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
             None,
         )
+        .map_err(TaskPolicyInstallError::message)
+    }
+
+    /// Host admission preserves explicit authority refusal as a typed I/O error.
+    pub(crate) fn set_task_execution_policy_for_host(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    ) -> std::io::Result<()> {
+        self.install_task_execution_policy(
+            task_id,
+            policy,
+            #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+            None,
+        )
+        .map_err(TaskPolicyInstallError::into_host_error)
     }
 
     #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
@@ -366,7 +418,8 @@ impl TaskSession {
             } else if !self.retained_background_entries()?.is_empty() {
                 return Err("close incompatible retained background processes before setting a managed controller");
             }
-            self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
+            self.install_task_execution_policy(task_id, policy, Some(snapshot))
+                .map_err(TaskPolicyInstallError::message)?;
             Ok(rules)
         })();
         if result.is_err() {
@@ -496,9 +549,9 @@ impl TaskSession {
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
         #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         managed_update: Option<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), TaskPolicyInstallError> {
         if self.get_task(task_id).is_none() {
-            return Err("task not found");
+            return Err("task not found".into());
         }
         policy.validate()?;
         if matches!(
@@ -509,14 +562,16 @@ impl TaskSession {
             let workspace = self.task_workspace_root(task_id)?;
             crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
                 workspace,
-            )?;
+            )
+            .map_err(TaskPolicyInstallError::AuthorityDenied)?;
         }
         if self
             .background_policy
             .is_some_and(|selected| selected != policy)
         {
             return Err(
-                "close incompatible retained background processes before selecting this policy",
+                "close incompatible retained background processes before selecting this policy"
+                    .into(),
             );
         }
         let mut snapshots = self
@@ -534,7 +589,7 @@ impl TaskSession {
                     .values()
                     .any(TaskPermissionSnapshot::host_cleanup_pending))
         {
-            return Err("previous retained process cleanup is pending");
+            return Err("previous retained process cleanup is pending".into());
         }
         #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         let managed_network = managed_update.unwrap_or_else(|| {
@@ -544,7 +599,7 @@ impl TaskSession {
         });
         #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         if self.background_policy.is_some() && self.background_managed_network != managed_network {
-            return Err("managed background controller differs from current task");
+            return Err("managed background controller differs from current task".into());
         }
         #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         if (self.recovered_process_cleanup_pending
@@ -557,7 +612,7 @@ impl TaskSession {
                     snapshot.managed_network.is_some() && snapshot.host_process_recovery_hold
                 }))
         {
-            return Err("managed background cleanup is unconfirmed");
+            return Err("managed background cleanup is unconfirmed".into());
         }
         #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         if managed_network.is_some()
@@ -568,7 +623,7 @@ impl TaskSession {
                         | crate::tools::permission_policy::SandboxMode::WorkspaceWrite
                 ))
         {
-            return Err("managed network policy requires restricted native sandbox");
+            return Err("managed network policy requires restricted native sandbox".into());
         }
         let changed = snapshots
             .get(&task_id)

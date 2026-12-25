@@ -540,9 +540,22 @@ mod tests {
             (task.id(), turn_id)
         };
         let writable = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
-        assert!(session
-            .set_task_execution_policy(task_id, writable)
-            .is_err());
+        let message = "owner settings must be outside the writable task workspace";
+        assert_eq!(
+            session.set_task_execution_policy(task_id, writable),
+            Err(message)
+        );
+        let error = session
+            .set_task_execution_policy_for_host(task_id, writable)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), message);
+        assert!(session.task_cancellation_flag(task_id).is_none());
+        let missing_task = session
+            .set_task_execution_policy_for_host(Uuid::new_v4(), writable)
+            .unwrap_err();
+        assert_eq!(missing_task.kind(), std::io::ErrorKind::Other);
+        assert_eq!(missing_task.to_string(), "task not found");
         assert!(session
             .set_task_execution_policy(
                 task_id,

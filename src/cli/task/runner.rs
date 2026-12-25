@@ -405,9 +405,7 @@ User request:
             return usage_error(error, Some("task"), message);
         }
     }
-    session
-        .set_task_execution_policy(task_id, execution_policy)
-        .map_err(io::Error::other)?;
+    session.set_task_execution_policy_for_host(task_id, execution_policy)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
         bind(Arc::clone(flag))?;

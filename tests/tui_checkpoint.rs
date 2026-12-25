@@ -745,9 +745,9 @@ mod local_read_host {
         assert_ne!(original_marker, replacement_marker);
         let replacement_before = marker_pair(&replacement_marker);
 
-        // Lifetime admission rejects a changed root before starting a task
-        // turn or claiming private state for the replacement. In-memory task
-        // preparation is not admission and produces no terminal outcome.
+        // Owner-authority admission rejects the changed captured root before
+        // binding cancellation or claiming lifetime state for the replacement.
+        // In-memory task preparation is not admission and produces no outcome.
         let mut output = Vec::new();
         let control = LocalReadCancellation::default();
         let error = run_tui_local_read_cancellable(
@@ -757,12 +757,13 @@ mod local_read_host {
             &control,
         )
         .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         assert_eq!(
             error.to_string(),
-            "private process lifetime state must be outside the task workspace"
+            "writable workspace path no longer names the captured workspace"
         );
         assert!(output.is_empty());
+        assert!(!control.task_was_bound());
         assert_eq!(marker_pair(&original_marker), original_before);
         assert_eq!(marker_pair(&replacement_marker), replacement_before);
         assert_eq!(
