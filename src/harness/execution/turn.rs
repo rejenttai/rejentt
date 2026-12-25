@@ -146,9 +146,7 @@ fn execute_with_extensions(
         } else {
             None
         };
-    let owner_wait = permission_gate
-        .as_deref_mut()
-        .and_then(ActionPermissionGate::owner_wait);
+    let owner_wait = permission_gate.and_then(ActionPermissionGate::owner_wait);
     execute_action_with_revision(
         session,
         task_id,
