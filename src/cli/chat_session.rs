@@ -244,13 +244,28 @@ impl ChatSession {
                 "collect retained background cleanup evidence before starting another task",
             ));
         }
-        if let Some(paths) = user_settings_paths() {
-            crate::tools::owner_settings::authority::read_unqualified_command_config(&paths.model)?;
-        }
-        self.background_settlements = self
-            .session
-            .prepare_retained_background_access(policy, allow)
-            .map_err(io::Error::other)?;
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        let results = if let Some(paths) = user_settings_paths() {
+            let controller = self
+                .session
+                .load_owner_background_controller(policy, &paths.model)?;
+            self.session
+                .prepare_qualified_retained_background_access(policy, allow, controller)
+        } else {
+            self.session
+                .prepare_retained_background_access(policy, allow)
+        };
+        #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
+        let results = {
+            if let Some(paths) = user_settings_paths() {
+                crate::tools::owner_settings::authority::read_unqualified_command_config(
+                    &paths.model,
+                )?;
+            }
+            self.session
+                .prepare_retained_background_access(policy, allow)
+        };
+        self.background_settlements = results.map_err(io::Error::other)?;
         if self.session.retained_process_cleanup_pending() {
             return Err(io::Error::other(ChatProcessCleanupPending));
         }

@@ -389,76 +389,146 @@ impl TaskSession {
         .map_err(TaskPolicyInstallError::into_host_error)
     }
 
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "managed-network-runtime",
+        any(test, feature = "explicit-proxy-host-fixture")
+    ))]
     pub(crate) fn set_task_qualified_network_policy_from_owner_settings(
         &self,
         task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
         config_path: &std::path::Path,
     ) -> Result<rejentt_execpolicy::Policy, &'static str> {
-        if self.get_task(task_id).is_none() {
-            return Err("task not found");
-        }
         let result = (|| {
             policy.validate()?;
             let workspace = self
                 .task_workspace_root(task_id)
                 .map_err(|_| "task workspace unavailable")?;
-            let (rules, mut snapshot) =
-                Self::load_qualified_owner_policy(workspace.path(), policy, config_path)?;
-            if self.background_policy.is_some() {
-                if self.background_managed_network != snapshot {
-                    return Err(
-                        "prepare the retained background controller before selecting another task",
-                    );
-                }
-                // Reuse the exact live session identity after semantic equality.
-                snapshot = self.background_managed_network.clone();
-            } else if !self.retained_background_entries()?.is_empty() {
-                return Err("close incompatible retained background processes before setting a managed controller");
-            }
-            self.install_task_execution_policy(task_id, policy, Some(snapshot))
-                .map_err(TaskPolicyInstallError::message)?;
-            Ok(rules)
+            let (rules, snapshot) =
+                Self::load_owner_policy(workspace.path(), policy, config_path, true)
+                    .map_err(|_| "qualified network controller unavailable")?;
+            self.install_owner_snapshot(task_id, policy, rules, snapshot)
+                .map_err(TaskPolicyInstallError::message)
         })();
         if result.is_err() {
-            self.invalidate_qualified_network_authority(task_id)?;
-            // A config change between background admission preflight and
-            // task installation must not leave the old route running.
-            // The existing retained registry preserves terminal effects;
-            // the next host preflight drains them before another admission.
-            if self.background_managed_network.is_some() {
-                for entry in self.retained_background_entries()? {
-                    if entry.owner.task_id != task_id {
-                        self.invalidate_qualified_network_authority(entry.owner.task_id)?;
-                    }
-                }
-            }
+            self.invalidate_owner_transition(task_id)?;
         }
         result
     }
 
+    /// The ordinary host path uses the same evaluator and per-task snapshot
+    /// as qualification. Only the owner-resolved settings path supplies it.
     #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    fn load_qualified_owner_policy(
-        workspace_path: &std::path::Path,
+    pub(crate) fn set_task_owner_execution_policy_for_host(
+        &self,
+        task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &std::path::Path,
-    ) -> Result<
-        (
-            rejentt_execpolicy::Policy,
-            Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
-        ),
-        &'static str,
-    > {
-        policy.validate()?;
-        let (rules, controller) =
-            crate::tools::owner_settings::exec_policy::load_qualified_network_policy(
+        config_path: &Path,
+    ) -> std::io::Result<rejentt_execpolicy::Policy> {
+        use crate::tools::owner_settings::authority::managed_network_admission_refused;
+        let result = (|| {
+            policy.validate().map_err(std::io::Error::other)?;
+            let workspace = self
+                .task_workspace_root(task_id)
+                .map_err(std::io::Error::other)?;
+            let (rules, snapshot) =
+                Self::load_owner_policy(workspace.path(), policy, config_path, false)?;
+            let managed_transition =
+                snapshot.is_some() || self.background_managed_network.is_some();
+            self.install_owner_snapshot(task_id, policy, rules, snapshot)
+                .map_err(|cause| {
+                    if managed_transition {
+                        managed_network_admission_refused(cause.message())
+                    } else {
+                        cause.into_host_error()
+                    }
+                })
+        })();
+        if result.is_err() {
+            self.invalidate_owner_transition(task_id)
+                .map_err(std::io::Error::other)?;
+        }
+        result.map_err(|cause| {
+            if self.background_managed_network.is_some()
+                && !crate::tools::owner_settings::authority::is_unqualified_network_controller(
+                    &cause,
+                )
+            {
+                managed_network_admission_refused(
+                    "retained managed network owner policy changed or became unavailable",
+                )
+            } else {
+                cause
+            }
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    fn install_owner_snapshot(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        rules: rejentt_execpolicy::Policy,
+        mut snapshot: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
+    ) -> Result<rejentt_execpolicy::Policy, TaskPolicyInstallError> {
+        if self.background_policy.is_some() {
+            if self.background_managed_network != snapshot {
+                return Err(
+                    "prepare the retained background controller before selecting another task"
+                        .into(),
+                );
+            }
+            // Reuse the exact live session identity after semantic equality.
+            snapshot = self.background_managed_network.clone();
+        } else if !self.retained_background_entries()?.is_empty() {
+            return Err("close incompatible retained background processes before setting a managed controller".into());
+        }
+        self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
+        Ok(rules)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    fn invalidate_owner_transition(&self, task_id: Uuid) -> Result<(), &'static str> {
+        self.invalidate_qualified_network_authority(task_id)?;
+        // A config change between background admission preflight and task
+        // installation must not leave the old route running. The retained
+        // registry preserves terminal effects until the host settles them.
+        if self.background_managed_network.is_some() {
+            for entry in self.retained_background_entries()? {
+                if entry.owner.task_id != task_id {
+                    self.invalidate_qualified_network_authority(entry.owner.task_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    fn load_owner_policy(
+        workspace_path: &Path,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        config_path: &Path,
+        strict_fixture: bool,
+    ) -> std::io::Result<(
+        rejentt_execpolicy::Policy,
+        Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
+    )> {
+        use crate::tools::owner_settings::{
+            authority::managed_network_admission_refused,
+            exec_policy::{load_host_network_policy, load_qualified_network_policy},
+        };
+        policy.validate().map_err(std::io::Error::other)?;
+        let (rules, controller) = if strict_fixture {
+            load_qualified_network_policy(
                 config_path,
                 Some(workspace_path),
                 policy,
                 rejentt_network_proxy::Platform::native(),
-            )
-            .map_err(|_| "qualified network controller unavailable")?;
+            )?
+        } else {
+            load_host_network_policy(config_path, workspace_path, policy)?
+        };
         let snapshot = controller
             .map(|config| {
                 crate::tools::process::ManagedPolicySnapshot::compile(
@@ -468,23 +538,57 @@ impl TaskSession {
                 )
             })
             .transpose()
-            .map_err(|_| "qualified managed network snapshot unavailable")?
+            .map_err(|_| {
+                managed_network_admission_refused("qualified managed network snapshot unavailable")
+            })?
             .map(Arc::new);
         Ok((rules, snapshot))
     }
 
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "managed-network-runtime",
+        any(test, feature = "explicit-proxy-host-fixture")
+    ))]
     pub(crate) fn load_qualified_background_controller(
         &self,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &std::path::Path,
+        config_path: &Path,
     ) -> Result<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>, &'static str> {
         let workspace = self
             .workspace_root
             .as_ref()
             .ok_or("session workspace unavailable")?;
-        Self::load_qualified_owner_policy(workspace.path(), policy, config_path)
+        Self::load_owner_policy(workspace.path(), policy, config_path, true)
             .map(|(_, snapshot)| snapshot)
+            .map_err(|_| "qualified network controller unavailable")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    pub(crate) fn load_owner_background_controller(
+        &self,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        config_path: &Path,
+    ) -> std::io::Result<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>> {
+        let workspace = self
+            .workspace_root
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("session workspace unavailable"))?;
+        Self::load_owner_policy(workspace.path(), policy, config_path, false)
+            .map(|(_, snapshot)| snapshot)
+            .map_err(|cause| {
+                if self.background_managed_network.is_some()
+                    && !crate::tools::owner_settings::authority::is_unqualified_network_controller(
+                        &cause,
+                    )
+                {
+                    crate::tools::owner_settings::authority::managed_network_admission_refused(
+                        "retained managed network owner policy changed or became unavailable",
+                    )
+                } else {
+                    cause
+                }
+            })
     }
 
     #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]

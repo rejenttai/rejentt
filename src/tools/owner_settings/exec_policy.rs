@@ -77,6 +77,44 @@ pub(crate) fn load_qualified_network_policy(
     execution: crate::tools::permission_policy::TaskExecutionPolicy,
     platform: rejentt_network_proxy::Platform,
 ) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
+    load_qualified_network_policy_inner(config_path, workspace_path, execution, platform, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+pub(crate) fn load_host_network_policy(
+    config_path: &Path,
+    workspace_path: &Path,
+    execution: crate::tools::permission_policy::TaskExecutionPolicy,
+) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
+    use super::authority::{is_unqualified_network_controller, managed_network_admission_refused};
+    match load_exec_policy_rules_for_workspace(config_path, Some(workspace_path)) {
+        Ok(rules) => Ok((rules, None)),
+        Err(cause) if is_unqualified_network_controller(&cause) => {
+            load_qualified_network_policy_inner(
+                config_path,
+                Some(workspace_path),
+                execution,
+                rejentt_network_proxy::Platform::native(),
+                true,
+            )
+            .map_err(|_| {
+                managed_network_admission_refused(
+                    "managed network owner settings are invalid, unsafe, changed or unsupported",
+                )
+            })
+        }
+        Err(cause) => Err(cause),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+fn load_qualified_network_policy_inner(
+    config_path: &Path,
+    workspace_path: Option<&Path>,
+    execution: crate::tools::permission_policy::TaskExecutionPolicy,
+    platform: rejentt_network_proxy::Platform,
+    require_declared: bool,
+) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
     use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
     use rejentt_network_proxy::{compile_saved_domain_policy, NetworkProxyConstraints, Platform};
 
@@ -137,6 +175,11 @@ pub(crate) fn load_qualified_network_policy(
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => (Default::default(), None),
         Err(cause) => return Err(cause),
     };
+    if require_declared && controller.is_none() {
+        return Err(io::Error::other(
+            "owner controller changed before admission",
+        ));
+    }
     if let Some(workspace) = workspace_path {
         if matches!(
             execution.sandbox,

@@ -120,7 +120,11 @@ impl<'a> ActionPermissionGate<'a> {
         self
     }
 
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture",
+        any(test, feature = "linked-managed-runtime-qualification")
+    ))]
     fn with_qualified_exec_policy(
         mut self,
         session: &TaskSession,

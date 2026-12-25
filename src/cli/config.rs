@@ -132,7 +132,21 @@ pub(super) fn load_model_defaults(path: &Path) -> Result<Option<ModelDefaults>, 
     let Some(text) = read_config_text(path)? else {
         return Ok(None);
     };
-    let parsed = parse_config(&text).map_err(|problem| ConfigLoadError::Invalid {
+    let parsed = parse_config(&text);
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let parsed = parsed.or_else(|problem| {
+        use crate::tools::owner_settings::{
+            authority::read_owner_config_text, current_ordinary_config_path,
+        };
+        if current_ordinary_config_path().as_deref() == Some(path)
+            && read_owner_config_text(path).ok().flatten().as_deref() == Some(text.as_str())
+        {
+            crate::owner_config::parse_qualified_network_controller(&text).map(|(parsed, _)| parsed)
+        } else {
+            Err(problem)
+        }
+    });
+    let parsed = parsed.map_err(|problem| ConfigLoadError::Invalid {
         path: path.to_path_buf(),
         problem,
     })?;
