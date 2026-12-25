@@ -10,6 +10,16 @@
 fn managed_only_runner_rejects_untrusted_native_and_omits_echo_entry() {
     use std::process::Command;
     let runner = env!("CARGO_BIN_EXE_rejentt-sandbox-runner");
+    let malformed = Command::new(runner)
+        .env_clear()
+        .arg("--rejentt-managed-proxy-inner-v1")
+        .output()
+        .unwrap();
+    assert_eq!(malformed.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&malformed.stderr)
+        .starts_with("native proxy route refused before payload: invalid native proxy route"));
+    assert!(malformed.stdout.is_empty());
+
     use std::os::unix::fs::MetadataExt;
     let namespace = std::fs::metadata("/proc/self/ns/net").unwrap();
     let image = std::fs::metadata(runner).unwrap();
@@ -23,16 +33,17 @@ fn managed_only_runner_rejects_untrusted_native_and_omits_echo_entry() {
             "2",
             "--",
             "/bin/echo",
-            "INVALID_PAYLOAD",
+            "INVALID_PAYLOAD_RAN",
         ])
         .output()
         .unwrap();
     assert_eq!(managed.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&managed.stderr)
-        .starts_with("native proxy route refused before payload:"));
+        .starts_with("native proxy route refused before payload: invalid native proxy route"));
     assert!(managed.stdout.is_empty());
 
     let echo = Command::new(runner)
+        .env_clear()
         .arg("--rejentt-explicit-proxy-inner-fixture-v1")
         .output()
         .unwrap();
