@@ -1101,6 +1101,126 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "linked-managed-runtime-qualification")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn common_owner_pump_uses_actual_cli_pty_and_exact_typed_reply() {
+        use crate::cli::{NetworkApprovalOwnerPump, OfflinePermissionPrompter};
+        use std::io::{Read, Write};
+        use std::ops::ControlFlow;
+
+        for mode in ["allow", "wrong", "cancel", "disconnect"] {
+            let (session, authority, policy, _workspace, _owner) = fixture();
+            let (_stop, stop_rx) = watch::channel(false);
+            let evaluator = decider(&session, &authority, policy, "owner-pty", stop_rx, None);
+            let (master, mut terminal) = approval_terminal();
+            let mut master = Some(master);
+            let cancellation = session.task_cancellation_flag(authority.task_id).unwrap();
+            let before = terminal_settings(&terminal);
+            let caller = std::thread::current().id();
+            let mut prompter = OfflinePermissionPrompter::new(true);
+            let mut handler = |context, pending: PendingNetworkApproval, cancelled: &AtomicBool| {
+                assert_eq!(std::thread::current().id(), caller);
+                let identity = pending.view().identity;
+                let mut input_master = master.take().unwrap();
+                let host_cancel = Arc::clone(&cancellation);
+                let input = std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut transcript = Vec::new();
+                    let mut bytes = [0_u8; 1024];
+                    let prompt = format!(
+                        "Type yes {} to approve this attempt only: ",
+                        identity.request_id
+                    );
+                    while !String::from_utf8_lossy(&transcript).contains(&prompt) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "PTY did not display the exact typed request"
+                        );
+                        match input_master.read(&mut bytes) {
+                            Ok(0) => panic!("PTY closed before prompt"),
+                            Ok(count) => transcript.extend_from_slice(&bytes[..count]),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(error) => panic!("PTY read failed: {error}"),
+                        }
+                    }
+                    assert!(String::from_utf8_lossy(&transcript).contains("example.invalid"));
+                    match mode {
+                        "allow" => input_master
+                            .write_all(format!("yes {}\n", identity.request_id).as_bytes())
+                            .unwrap(),
+                        "wrong" => input_master
+                            .write_all(format!("yes {}\n", Uuid::new_v4()).as_bytes())
+                            .unwrap(),
+                        "cancel" => {
+                            host_cancel.store(true, Ordering::SeqCst);
+                            input_master
+                                .write_all(format!("yes {}\n", identity.request_id).as_bytes())
+                                .unwrap();
+                        }
+                        "disconnect" => return None,
+                        _ => unreachable!(),
+                    }
+                    // Preserve the disposable PTY master until the actual
+                    // terminal handler has finished reading/validating.
+                    Some(input_master)
+                });
+                let response = prompter.confirm_qualified_network_with_terminal(
+                    &mut terminal,
+                    context,
+                    pending,
+                    cancelled,
+                );
+                master = input.join().unwrap();
+                if mode != "disconnect" {
+                    let after = terminal_settings(&terminal);
+                    assert_eq!(
+                        (
+                            before.c_iflag,
+                            before.c_oflag,
+                            before.c_cflag,
+                            before.c_lflag
+                        ),
+                        (after.c_iflag, after.c_oflag, after.c_cflag, after.c_lflag)
+                    );
+                }
+                response.map(|_| ())
+            };
+            let pump = NetworkApprovalOwnerPump::new(&mut handler);
+            let guard = pump
+                .begin_turn(&session, authority.task_id, authority.turn_id)
+                .unwrap();
+            let future = evaluator.decide(request(&authority, "owner-pty", "example.invalid", 443));
+            tokio::pin!(future);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    future.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            let flow = pump.poll();
+            assert_eq!(
+                flow,
+                if matches!(mode, "allow" | "wrong") {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                },
+                "{mode}"
+            );
+            let result = tokio::time::timeout(Duration::from_secs(2), future)
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(result, NetworkDecision::Allow),
+                mode == "allow",
+                "{mode}: {result:?}"
+            );
+            drop(guard);
+        }
+    }
+
     #[tokio::test]
     async fn qualified_attempt_approval_deduplicates_only_inflight_exact_execution() {
         let (session, authority, policy, _workspace, _owner) = fixture();
