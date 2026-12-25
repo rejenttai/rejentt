@@ -376,7 +376,11 @@ network_rule(host = "127.0.0.2", protocol = "http", decision = "deny")"#,
         String::from_utf8_lossy(&output.stderr)
     );
     if native {
-        responder.unwrap().join().unwrap().unwrap();
+        responder
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{error}; {transcript}"));
         assert_eq!(
             fs::read_to_string(fixture.workspace.join("managed-proof.txt")).unwrap(),
             "qualified",

@@ -282,17 +282,23 @@ process registry, and exact-task/turn host approval channel. The CLI terminal
 adapter services the typed owner queue on the calling host thread; the App
 Server relay acknowledges one outstanding typed event through its existing
 pending map; the paired OpenTUI qualification uses the existing bounded
-renderer worker channel and typed dialog. None is a production controller
-selector. A model action, environment flag, renderer message, or serialized
+renderer worker channel and typed dialog. The ordinary controller selector is available only in the separate opt-in
+`managed-network-runtime` candidate, excluded from default and distribution
+builds. A model action, environment flag, renderer message, or serialized
 reply cannot create a managed authority. No-channel, wrong identity, expired,
 cancelled, superseded, and disconnected attempts remain denied. The ordinary
-configuration path continues to refuse managed controller selection.
+configuration path in default builds continues to refuse managed controller
+selection. The candidate uses the same host-owned policy and authorization
+route, not the qualification-only entry. Linux launch independently requires
+the installed sibling runner pin and rejects workspace mount aliases.
 
-Ordinary task admission refuses a declared private owner controller even
+Default task admission refuses a declared private owner controller even
 when model defaults are bypassed with `--no-config`. This option does not
-override the owner authorization path. In the qualification-only loader, a
-validated disabled controller with no saved network rules selects no managed
-route; it does not authorize production managed execution. If an owner
+override the owner authorization path. In the opt-in candidate and the
+qualification loader, an absent controller or a validated disabled controller
+with no saved network rules selects no managed route. Invalid configuration,
+unsupported platforms, and unavailable enforcement fail closed without
+ordinary-process fallback. If an owner
 controller change causes refusal between retained preflight and the task
 policy recheck, the host settles the earlier background lifetime before
 rolling back the unadmitted turn, retains actual cleanup evidence and holds

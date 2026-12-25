@@ -1229,7 +1229,7 @@ fn verify_native_sandbox(background: bool, managed: bool) {
     if managed {
         assert!(
             network_denied,
-            "native managed request never reached actual App Server owner"
+            "native managed request never reached actual App Server owner: completed={completed}; observed phases={observed_phases:?}; observed events={observed_events:?}"
         );
     }
     let completed = if background {
