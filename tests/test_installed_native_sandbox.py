@@ -243,6 +243,52 @@ class ActiveNativeMemoryHarnessTest(unittest.TestCase):
             self.assertGreaterEqual(sample["seconds_after_sampling_window_after_snapshot"],
                                     sample["seconds_after_sampling_window_before_snapshot"])
 
+    def test_busy_cpu_formats_and_strict_progress(self):
+        for raw, expected in (("00:00:01", 1), ("0:01.23", 1.23),
+                              ("1-02:03:04", 93784), ("01:02:03", 3723)):
+            self.assertAlmostEqual(SMOKE.parse_cpu_seconds(raw), expected)
+        for malformed in ("", "NaN", "0:inf", "-1:00"):
+            with self.assertRaises(ValueError):
+                SMOKE.parse_cpu_seconds(malformed)
+        def samples(*clocks):
+            return [{"shell_cpu_seconds": clock} for clock in clocks]
+        self.assertEqual(SMOKE.require_busy_cpu_progress(
+            samples({"5": 0}, {"5": 1}, {"5": 2})), 2)
+        for invalid in (samples({"5": 1}, {"5": 1}),
+                        samples({"5": 1}, {"6": 2}),
+                        samples({"5": 0}, {"6": 1}, {"5": 2}),
+                        samples({"5": 1}, {"5": 0}, {"5": 2}),
+                        samples({"5": 0})):
+            with self.assertRaises(RuntimeError):
+                SMOKE.require_busy_cpu_progress(invalid)
+
+    def test_actual_host_busy_helper_without_native_claim(self):
+        # Real harmless local shell only: not native qualification.
+        count, calibration = SMOKE.calibrate_busy_iterations()
+        self.assertGreater(calibration, 0)
+        self.assertLessEqual(count, SMOKE.BUSY_MAX_ITERATIONS)
+        command = ('printf "%s%s\\n" NATIVE_RSS_ READY_V1; '
+                   + SMOKE.busy_loop(count) + SMOKE.PROCESS_SESSION_COMMAND)
+        self.assertNotIn(SMOKE.ACTIVE_MEMORY_MARKER, command)
+        self.assertNotIn(f"busy:{count}", command)
+        with SMOKE.bounded_fixture_process(
+            ["/bin/sh", "-c", command],
+            stdin=SMOKE.subprocess.PIPE, stdout=SMOKE.subprocess.PIPE,
+            stderr=SMOKE.subprocess.PIPE,
+        ) as child:
+            try:
+                SMOKE.read_active_marker(child)
+                samples = SMOKE.active_memory_samples(child, require_descendant=False, busy=True)
+            finally:
+                stdout, stderr = child.communicate(input=b"process-session-input\n", timeout=15)
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual(stdout, f"busy:{count}\nstdin:process-session-input\nprocess-stdout-marker\n".encode())
+            self.assertEqual(stderr, b"process-stderr-marker\n")
+        self.assertEqual([s["target_seconds"] for s in samples], list(SMOKE.BUSY_SAMPLE_SECONDS))
+        self.assertTrue(all(s["sum_resident_bytes"] > 0 for s in samples))
+        self.assertGreater(SMOKE.require_busy_cpu_progress(samples), 0)
+        print(f"HOST_HELPER_ONLY iterations={count} calibration={calibration:.6f}s samples={samples}")
+
     def test_missing_shell_and_missing_tree_are_not_zero_rss(self):
         with SMOKE.subprocess.Popen(
             [sys.executable, "-c", "import sys; sys.stdin.read()"],

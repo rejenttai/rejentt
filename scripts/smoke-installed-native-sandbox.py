@@ -40,6 +40,71 @@ ACTIVE_MEMORY_COMMAND = (
     'printf "%s%s\\n" NATIVE_RSS_ READY_V1; ' + PROCESS_SESSION_COMMAND
 )
 ACTIVE_SAMPLE_SECONDS = (0.25, 0.75, 1.25)
+
+BUSY_SAMPLE_SECONDS = (0.25, 1.0, 1.75)
+BUSY_CALIBRATION_ITERATIONS = 500_000
+BUSY_TARGET_SECONDS = 3.5
+BUSY_MAX_ITERATIONS = 12_000_000
+
+
+def busy_loop(iterations):
+    # Fixed shell arithmetic count, identical on both native backends.
+    if not 1 <= iterations <= BUSY_MAX_ITERATIONS:
+        raise ValueError("busy fixture iteration count out of bounds")
+    return (
+        'n=0; while [ "$n" -lt ' + str(iterations) + ' ]; do n=$((n+1)); done; '
+        'printf "busy:%s\\n" "$n"; '
+    )
+
+
+def calibrate_busy_iterations():
+    """Choose one fixed count on this host, outside the timed/sampled runs."""
+    started = perf_counter_ns()
+    result = subprocess.run(
+        ["/bin/sh", "-c", busy_loop(BUSY_CALIBRATION_ITERATIONS)],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    elapsed = (perf_counter_ns() - started) / 1e9
+    if result.stdout != f"busy:{BUSY_CALIBRATION_ITERATIONS}\n" or result.stderr:
+        raise RuntimeError("busy workload calibration did not complete exactly")
+    iterations = max(1, round(BUSY_CALIBRATION_ITERATIONS * BUSY_TARGET_SECONDS / elapsed))
+    return min(iterations, BUSY_MAX_ITERATIONS), elapsed
+
+
+def parse_cpu_seconds(value):
+    # Linux ps time: [days-]hh:mm:ss; macOS: mm:ss.cc.
+    days, sep, clock = value.partition("-")
+    total = int(days) * 86400 if sep else 0
+    fields = (clock if sep else days).split(":")
+    if not 2 <= len(fields) <= 3:
+        raise ValueError(f"invalid ps CPU time: {value!r}")
+    for i, field in enumerate(reversed(fields)):
+        total += float(field) * 60 ** i
+    if total < 0 or not math.isfinite(total):
+        raise ValueError(f"invalid ps CPU time: {value!r}")
+    return total
+
+
+def require_busy_cpu_progress(samples):
+    # Only a shell PID observed at both ends proves progress. Launcher CPU alone
+    # and process creation/exit must not masquerade as busy payload CPU.
+    if len(samples) < 2:
+        raise RuntimeError("busy measurement requires multiple samples")
+    clocks = [sample["shell_cpu_seconds"] for sample in samples]
+    common = set.intersection(*(set(clock) for clock in clocks))
+    if not common:
+        raise RuntimeError("busy native shell did not survive the sampling window")
+    deltas = []
+    for pid in common:
+        values = [clock[pid] for clock in clocks]
+        if any(after < before for before, after in zip(values, values[1:])):
+            raise RuntimeError("busy native shell CPU clock regressed")
+        deltas.append(values[-1] - values[0])
+    delta = max(deltas)
+    if delta <= 0:
+        raise RuntimeError("busy native shell CPU did not increase in the sampling window")
+    return delta
+
 UDP_PROBE_RS = r'''
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -364,21 +429,31 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False, timing_det
             return elapsed, reference_elapsed
 
 
-def active_memory_samples(child, require_descendant):
+def active_memory_samples(child, require_descendant, busy=False):
     # Share the existing benchmark's tree membership/RSS accounting.
     started = perf_counter_ns()
     memory = runpy.run_path(str(Path(__file__).with_name("benchmark-app-server.py")))
     samples = []
-    for seconds in ACTIVE_SAMPLE_SECONDS:
+    for seconds in (BUSY_SAMPLE_SECONDS if busy else ACTIVE_SAMPLE_SECONDS):
         sleep(max(0, seconds - (perf_counter_ns() - started) / 1e9))
         before = perf_counter_ns()
         if child.poll() is not None:
             raise RuntimeError("native process tree exited before RSS sampling")
-        raw = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,comm="],
-                                      text=True, timeout=0.6)
-        parsed = [(int(pid), int(parent), int(rss) * 1024, command)
-                  for pid, parent, rss, command in
-                  (line.split(maxsplit=3) for line in raw.splitlines())]
+        raw = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,rss=,time=,comm=" if busy else "pid=,ppid=,rss=,comm="],
+            text=True, timeout=0.6,
+        )
+        cpu = {}
+        if busy:
+            parsed = []
+            for line in raw.splitlines():
+                pid, parent, rss, cpu_time, command = line.split(maxsplit=4)
+                cpu[int(pid)] = parse_cpu_seconds(cpu_time)
+                parsed.append((int(pid), int(parent), int(rss) * 1024, command))
+        else:
+            parsed = [(int(pid), int(parent), int(rss) * 1024, command)
+                      for pid, parent, rss, command in
+                      (line.split(maxsplit=3) for line in raw.splitlines())]
         rows = [(pid, parent, size) for pid, parent, size, _ in parsed]
         members = memory["tree_members"](rows, child.pid)
         shells = [pid for pid, _, size, command in parsed
@@ -391,7 +466,12 @@ def active_memory_samples(child, require_descendant):
                    seconds_after_sampling_window_before_snapshot=(before - started) / 1e9,
                    seconds_after_sampling_window_after_snapshot=(perf_counter_ns() - started) / 1e9,
                    shell_count=len(shells))
+        if busy:
+            rss["shell_cpu_seconds"] = {str(pid): cpu[pid] for pid in shells}
+            rss["live_tree_cpu_seconds"] = sum(cpu[pid] for pid in members)
         samples.append(rss)
+    if busy:
+        require_busy_cpu_progress(samples)
     return samples
 
 
@@ -459,11 +539,19 @@ def bounded_fixture_process(*args, **kwargs):
             close_fixture_streams(child)
 
 
-def verify_process_session(cli, bundle_only, codex, active_memory=False):
+def verify_process_session(cli, bundle_only, codex, active_memory=False, busy_iterations=None):
     """Compare a real resumed direct-argv session with the pinned native launcher."""
     expected_stdout = "stdin:process-session-input\nprocess-stdout-marker\n"
     expected_stderr = "process-stderr-marker\n"
-    command = ACTIVE_MEMORY_COMMAND if active_memory else PROCESS_SESSION_COMMAND
+    busy = busy_iterations is not None
+    if busy and (not active_memory or codex is None):
+        raise ValueError("busy workload requires matched native resource measurement")
+    if busy:
+        expected_stdout = f"busy:{busy_iterations}\n" + expected_stdout
+        command = 'printf "%s%s\\n" NATIVE_RSS_ READY_V1; ' + busy_loop(busy_iterations) + PROCESS_SESSION_COMMAND
+    else:
+        command = ACTIVE_MEMORY_COMMAND if active_memory else PROCESS_SESSION_COMMAND
+    sample_count = len(BUSY_SAMPLE_SECONDS if busy else ACTIVE_SAMPLE_SECONDS)
     active_samples = {}
     sampling_errors = []
     with tempfile.TemporaryDirectory(prefix="rejentt-native-process-session-") as directory:
@@ -479,7 +567,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                     "executable": "/bin/sh",
                     "argv": ["-c", command],
                     "yield_time_ms": 500 if active_memory else 250,
-                    **({"timeout_ms": 8000} if active_memory else {}),
+                    **({"timeout_ms": 15000 if busy else 8000} if active_memory else {}),
                 },
             ),
             (
@@ -490,7 +578,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                     # returned by exec_command is the one resumed here.
                     "session_id": 1000,
                     "chars": "process-session-input\n",
-                    "yield_time_ms": 250,
+                    "yield_time_ms": 5000 if busy else 250,
                 },
             ),
             ("complete_task", {"result": PROCESS_SESSION_COMPLETION}),
@@ -503,12 +591,13 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                 "process-stdout-marker",
                 "process-stderr-marker",
                 "stdin_write_queued",
+                *((f"busy:{busy_iterations}",) if busy else ()),
             ),
         ]
         def before_reply(index):
             if index == 1:
                 try:
-                    active_samples["rejentt"] = active_memory_samples(child, require_descendant=True)
+                    active_samples["rejentt"] = active_memory_samples(child, require_descendant=True, busy=busy)
                 except Exception as error:
                     # Release stdin and let the existing task finish/clean up even if sampling fails.
                     sampling_errors.append(error)
@@ -583,7 +672,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                 )
             if active_memory:
                 if ("sandboxed command Exited(0); cleanup=true recovery_hold=false" not in stdout
-                        or sampling_errors or len(active_samples.get("rejentt", ())) != len(ACTIVE_SAMPLE_SECONDS)):
+                        or sampling_errors or len(active_samples.get("rejentt", ())) != sample_count):
                     raise RuntimeError(f"active Rejentt native sample or cleanup incomplete: {sampling_errors!r}")
 
     if codex is None:
@@ -609,7 +698,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                                   stderr=subprocess.PIPE) as child:
                 try:
                     read_active_marker(child)
-                    active_samples["codex"] = active_memory_samples(child, require_descendant=False)
+                    active_samples["codex"] = active_memory_samples(child, require_descendant=False, busy=busy)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     sampling_errors.append(error)
                 finally:
@@ -622,7 +711,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                 result = subprocess.CompletedProcess(args, child.returncode,
                                                      stdout.decode(errors="replace"),
                                                      stderr.decode(errors="replace"))
-            if sampling_errors or len(active_samples.get("codex", ())) != len(ACTIVE_SAMPLE_SECONDS):
+            if sampling_errors or len(active_samples.get("codex", ())) != sample_count:
                 raise RuntimeError(f"active pinned Codex native sample incomplete: {sampling_errors!r}")
         else:
             result = subprocess.run(
@@ -643,6 +732,23 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
         "Pinned Codex and installed Rejentt both delivered stdin and matched direct-command stdout/stderr on this host.",
         flush=True,
     )
+
+    if busy:
+        print("NATIVE_BUSY_RESOURCES " + json.dumps({
+            "platform": platform.platform(), "machine": platform.machine(),
+            "bundled_bwrap": bundle_only, "iterations": busy_iterations,
+            "scope": "same fixed-count POSIX shell arithmetic loop and resumed stdin workload; installed Rejentt CLI+local driver versus pinned Codex launcher, not pure backend",
+            "memory_scope": "peak of sampled live-tree RSS, not lifetime high-water; shared pages may be counted more than once",
+            "cpu_scope": "CPU seconds reported by ps for still-live processes; exited descendants excluded, coarse host counter precision",
+            "boundary": "payload marker before sampling; exact busy count, stdio, Rejentt terminal exit and cleanup required; Codex launcher exit is not independent cleanup telemetry",
+            "sample_target_seconds": BUSY_SAMPLE_SECONDS,
+            "peak_sampled_rss_bytes": {role: max(s["sum_resident_bytes"] for s in samples)
+                                       for role, samples in active_samples.items()},
+            "busy_shell_cpu_delta_seconds": {role: require_busy_cpu_progress(samples)
+                                              for role, samples in active_samples.items()},
+            "samples": active_samples,
+        }, sort_keys=True), flush=True)
+        return active_samples
 
     if active_memory:
         print("NATIVE_ACTIVE_MEMORY " + json.dumps({
@@ -1000,6 +1106,15 @@ def main():
             "phase_scope": "Rejentt diagnostic offsets from the existing start boundary; includes fixture instrumentation overhead, not pure native backend timing",
         }, sort_keys=True), flush=True)
         verify_process_session(cli, args.bundled_bwrap, codex, active_memory=True)
+        iterations, calibration_seconds = calibrate_busy_iterations()
+        print("NATIVE_BUSY_CALIBRATION " + json.dumps({
+            "iterations": BUSY_CALIBRATION_ITERATIONS,
+            "elapsed_seconds": calibration_seconds,
+            "selected_fixed_iterations": iterations,
+            "target_seconds": BUSY_TARGET_SECONDS,
+        }, sort_keys=True), flush=True)
+        verify_process_session(cli, args.bundled_bwrap, codex, active_memory=True,
+                               busy_iterations=iterations)
 
 
 if __name__ == "__main__":
