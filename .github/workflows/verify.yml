@@ -449,6 +449,7 @@ jobs:
           # qualification-only boundary grants no ordinary frontend selector.
           cargo test --locked --features linked-managed-runtime-qualification --test linked_network_approval
           bash scripts/verify-native-test.sh cargo test --locked --features linked-managed-runtime-qualification --lib -- core::lifecycle::session::network_approval::tests::common_owner_pump_denies_wrong_cancelled_disconnected_and_stale_attempts --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features linked-managed-runtime-qualification --lib -- core::lifecycle::session::network_approval::tests::common_owner_pump_uses_actual_cli_pty_and_exact_typed_reply --exact
           cargo test --locked --features linked-managed-runtime-qualification --test linked_native_managed_runtime --no-run --message-format=json > "$RUNNER_TEMP/linked-native-managed-route.jsonl"
           linked_native_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="linked_native_managed_runtime" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/linked-native-managed-route.jsonl")
           cp "$linked_native_binary" "$fixture_dir/linked-native-fixture"
