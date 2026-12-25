@@ -2292,7 +2292,7 @@ foreach ($root in @($hostRoot,$unsafeRoot)) {
         $private.StartsWith($root+'\',$comparison) -or
         $root.StartsWith($private+'\',$comparison)) { exit 44 }
 };
-foreach ($dir in @($package,$ac,$private)) {
+foreach ($dir in @($packages,$package,$ac,$private)) {
     if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         exit 45
     }
