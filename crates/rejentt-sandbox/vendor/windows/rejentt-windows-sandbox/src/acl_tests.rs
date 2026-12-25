@@ -75,6 +75,47 @@ fn checked_acl_rejects_truncated_ace_before_reading_typed_fields() {
 }
 
 #[test]
+fn write_deny_proof_requires_full_mask_and_directory_inheritance() {
+    use windows_sys::Win32::Security::AddAccessDeniedAceEx;
+    use windows_sys::Win32::Security::InitializeAcl;
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+
+    let sid = LocalSid::from_string("S-1-5-21-10-20-30-40").expect("test SID");
+    let full = super::DenyAceKind::Write.mask();
+    let both = super::CONTAINER_INHERIT_ACE | super::OBJECT_INHERIT_ACE;
+    for (mask, flags, is_directory, expected) in [
+        (FILE_WRITE_DATA, both, true, false),
+        (full, 0, true, false),
+        (full, super::CONTAINER_INHERIT_ACE, true, false),
+        (full, super::OBJECT_INHERIT_ACE, true, false),
+        (full, both | 0x04, true, false), // no-propagate
+        (full, both | 0x08, true, false), // inherit-only
+        (full, both, true, true),
+        (full & !super::GENERIC_WRITE_MASK, both, true, true),
+        (full, 0, false, true), // files have no descendants
+        (FILE_WRITE_DATA, 0, false, false),
+    ] {
+        let mut storage = [0_u32; 64];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        unsafe {
+            assert_ne!(
+                InitializeAcl(acl, std::mem::size_of_val(&storage) as u32, ACL_REVISION),
+                0
+            );
+            assert_ne!(
+                AddAccessDeniedAceEx(acl, ACL_REVISION, flags, mask, sid.as_ptr()),
+                0
+            );
+            assert_eq!(
+                super::dacl_has_write_deny_for_sid(acl, sid.as_ptr(), is_directory),
+                expected,
+                "mask={mask:#x}, flags={flags:#x}, directory={is_directory}"
+            );
+        }
+    }
+}
+
+#[test]
 fn deny_ace_update_failure_is_an_error() {
     let path = std::path::Path::new(r"C:\world-writable");
     let error = acl_api_result(path, "SetNamedSecurityInfoW", ERROR_ACCESS_DENIED)
