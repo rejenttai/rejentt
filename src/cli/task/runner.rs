@@ -379,6 +379,16 @@ User request:
                 .map(|workspace_root| workspace_root.path());
             match load_exec_policy_rules_for_workspace(&paths.model, workspace_path) {
                 Ok(policy) => policy,
+                Err(cause)
+                    if !standalone
+                        && crate::tools::owner_settings::authority::is_unqualified_network_controller(
+                            &cause,
+                        ) =>
+                {
+                    // Preserve the typed refusal for retained host cleanup,
+                    // including a controller change after preflight.
+                    return Err(cause);
+                }
                 Err(cause) => {
                     return usage_error(
                         error,

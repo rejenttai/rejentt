@@ -427,7 +427,13 @@ mod tests {
             "[features.network_proxy]\nenabled = false\n",
             "[features.network_proxy]\nenabled = [\n",
             "[features.'network_proxy']\nenabled = true\n",
+            "[features.'network_proxy']\nenabled = [\n",
+            "[features . network_proxy]\nenabled = [\n",
+            "[features . 'network_proxy']\nenabled = [\n",
+            "[\"features\".\"network_proxy\"]\nenabled = [\n",
             "features.network_proxy.enabled = true\n",
+            "features . 'network_proxy' . enabled = [\n",
+            "[features.network_proxy\n",
         ] {
             write_private_config(&path, body);
             let error = load_exec_policy_rules_for_workspace(&path, None).unwrap_err();

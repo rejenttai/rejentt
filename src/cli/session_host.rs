@@ -1504,6 +1504,11 @@ fn run_chat_session_message_events_internal<'approval>(
         reasoning,
         frontend_answers,
     );
+    let unadmitted_policy_cleanup = if !admitted.get() {
+        chat.settle_unadmitted_owner_refusal(execution.as_ref().err())
+    } else {
+        Ok(())
+    };
     if !admitted.get() {
         // No decision or title request can run before the initial delivery
         // succeeds. Roll back only the new, unexecuted task.
@@ -1515,7 +1520,7 @@ fn run_chat_session_message_events_internal<'approval>(
             let background_cleanup = if admitted.get() {
                 chat.close_background_for_transition()
             } else {
-                Ok(())
+                unadmitted_policy_cleanup
             };
             // Even if cleanup evidence is uncertain, finish recording the
             // actual admitted task failure and keep the durable marker.
