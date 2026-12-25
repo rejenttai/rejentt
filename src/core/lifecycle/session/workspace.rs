@@ -235,12 +235,15 @@ impl TaskSession {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             }
         })?;
-        let _mutation =
-            begin_managed_workspace_mutation(&task.workspace_revision, root).map_err(|_| {
-                WorkspaceCreateDirectoryError::Directory {
-                    message: "workspace revision state is unavailable".into(),
-                }
-            })?;
+        let _mutation = begin_managed_workspace_mutation(
+            &task.workspace_revision,
+            root,
+            self.task_sandbox_mode(task_id)
+                == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess),
+        )
+        .map_err(|message| WorkspaceCreateDirectoryError::Directory {
+            message: message.into(),
+        })?;
         create_directory_at(root, path.as_os_str()).map_err(|error| {
             WorkspaceCreateDirectoryError::Directory {
                 message: error.message().to_owned(),
@@ -323,12 +326,15 @@ impl TaskSession {
             .map_err(|error| WorkspaceWriteError::File {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
-        let _mutation =
-            begin_managed_workspace_mutation(&task.workspace_revision, root).map_err(|_| {
-                WorkspaceWriteError::File {
-                    message: "workspace revision state is unavailable".into(),
-                }
-            })?;
+        let _mutation = begin_managed_workspace_mutation(
+            &task.workspace_revision,
+            root,
+            self.task_sandbox_mode(task_id)
+                == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess),
+        )
+        .map_err(|message| WorkspaceWriteError::File {
+            message: message.into(),
+        })?;
         create_text_file_at(root, path.as_os_str(), text).map_err(|error| {
             WorkspaceWriteError::File {
                 message: error.message().to_owned(),
@@ -379,12 +385,15 @@ impl TaskSession {
             .map_err(|error| WorkspaceReplaceError::File {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
-        let _mutation =
-            begin_managed_workspace_mutation(&task.workspace_revision, root).map_err(|_| {
-                WorkspaceReplaceError::File {
-                    message: "workspace revision state is unavailable".into(),
-                }
-            })?;
+        let _mutation = begin_managed_workspace_mutation(
+            &task.workspace_revision,
+            root,
+            self.task_sandbox_mode(task_id)
+                == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess),
+        )
+        .map_err(|message| WorkspaceReplaceError::File {
+            message: message.into(),
+        })?;
         replace_text_file_at_with_revision(
             root,
             path.as_os_str(),
@@ -419,12 +428,15 @@ impl TaskSession {
             .map_err(|error| WorkspaceReplaceError::File {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
-        let _mutation =
-            begin_managed_workspace_mutation(&task.workspace_revision, root).map_err(|_| {
-                WorkspaceReplaceError::File {
-                    message: "workspace revision state is unavailable".into(),
-                }
-            })?;
+        let _mutation = begin_managed_workspace_mutation(
+            &task.workspace_revision,
+            root,
+            self.task_sandbox_mode(task_id)
+                == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess),
+        )
+        .map_err(|message| WorkspaceReplaceError::File {
+            message: message.into(),
+        })?;
         apply_patch_file_at_with_revision(root, path.as_os_str(), patch, expected_revision).map_err(
             |error| WorkspaceReplaceError::File {
                 message: error.message().to_owned(),
@@ -487,11 +499,18 @@ fn workspace_search_locations(
 fn begin_managed_workspace_mutation<'a>(
     revision: &'a Arc<WorkspaceRevisionFence>,
     root: &WorkspaceRoot,
-) -> Result<RwLockWriteGuard<'a, ()>, ()> {
+    owner_full_access: bool,
+) -> Result<RwLockWriteGuard<'a, ()>, &'static str> {
     if !super::workspace_revision_fence_is_registered_for_root(revision, root) {
-        return Err(());
+        return Err("workspace revision state is unavailable");
     }
-    revision.begin_mutation()
+    let lease = revision
+        .begin_mutation()
+        .map_err(|_| "workspace revision state is unavailable")?;
+    if !owner_full_access {
+        crate::cli::verify_writable_workspace_owner_authority(root)?;
+    }
+    Ok(lease)
 }
 
 #[cfg(test)]
@@ -500,6 +519,115 @@ mod tests {
     use crate::core::lifecycle::WorkspaceReadError;
     use crate::core::task::{TaskState, TurnState};
     use uuid::Uuid;
+
+    #[test]
+    fn confined_writable_tasks_refuse_owner_settings_in_the_workspace() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use crate::tools::permission_policy::{ApprovalPolicy, SandboxMode, TaskExecutionPolicy};
+
+        let _lock = lock_environment();
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let _config_home =
+            RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", workspace.join("absent"));
+        let mut session = TaskSession::new_in_workspace(&workspace).unwrap();
+        let (task_id, turn_id) = {
+            let task = session.create_task("bounded workspace");
+            task.transition(TaskState::Running).unwrap();
+            let turn_id = task.create_turn().unwrap();
+            task.transition_turn(turn_id, TurnState::Running).unwrap();
+            (task.id(), turn_id)
+        };
+        let writable = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
+        assert!(session.set_task_execution_policy(task_id, writable).is_err());
+        assert!(session
+            .set_task_execution_policy(
+                task_id,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::ExternalSandbox,
+                    ..writable
+                },
+            )
+            .is_err());
+        assert!(session
+            .create_workspace_directory(task_id, turn_id, std::path::Path::new("absent"))
+            .is_err());
+        assert!(!workspace.join("absent").exists());
+        session
+            .set_task_execution_policy(task_id, TaskExecutionPolicy::default())
+            .unwrap();
+        session
+            .set_task_execution_policy(
+                task_id,
+                TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+            )
+            .unwrap();
+
+        // Separate owner settings and workspace retain the ordinary confined mode.
+        let _other_home =
+            RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", base.path().join("owner"));
+        session.set_task_execution_policy(task_id, writable).unwrap();
+    }
+
+    #[test]
+    fn writable_parent_cannot_create_rules_for_a_separately_trusted_descendant() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+
+        let _lock = lock_environment();
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        let nested = workspace.join("nested");
+        let config_home = base.path().join("owner");
+        let settings = config_home.join("rejentt");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let _config_home = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", config_home);
+        let config = settings.join("config.toml");
+        let write_trust = |project: &std::path::Path| {
+            let key = toml::Value::String(project.to_string_lossy().into_owned()).to_string();
+            std::fs::write(
+                &config,
+                format!("[projects.{key}]\ntrust_level = \"trusted\"\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+        // The configured descendant does not have to exist yet.
+        write_trust(&nested);
+        let writable = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
+        let mut parent = TaskSession::new_in_workspace(&workspace).unwrap();
+        let parent_task = parent.create_task("writable parent").id();
+        assert!(parent.set_task_execution_policy(parent_task, writable).is_err());
+        parent
+            .set_task_execution_policy(parent_task, TaskExecutionPolicy::default())
+            .unwrap();
+        parent
+            .set_task_execution_policy(
+                parent_task,
+                TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+            )
+            .unwrap();
+
+        std::fs::create_dir(&nested).unwrap();
+        assert!(parent.set_task_execution_policy(parent_task, writable).is_err());
+        let mut child = TaskSession::new_in_workspace(&nested).unwrap();
+        let child_task = child.create_task("independently trusted child").id();
+        child.set_task_execution_policy(child_task, writable).unwrap();
+
+        write_trust(&workspace);
+        parent.set_task_execution_policy(parent_task, writable).unwrap();
+        // A trusted enclosing root remains applicable to nested work, but its
+        // own policy source is outside the nested writable workspace.
+        child.set_task_execution_policy(child_task, writable).unwrap();
+    }
 
     #[test]
     fn validate_running_turn_preserves_task_and_turn_ownership_errors() {

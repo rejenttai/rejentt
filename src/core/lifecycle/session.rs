@@ -501,6 +501,14 @@ impl TaskSession {
             return Err("task not found");
         }
         policy.validate()?;
+        if matches!(
+            policy.sandbox,
+            crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                | crate::tools::permission_policy::SandboxMode::ExternalSandbox
+        ) {
+            let workspace = self.task_workspace_root(task_id)?;
+            crate::cli::verify_writable_workspace_owner_authority(workspace)?;
+        }
         if self
             .background_policy
             .is_some_and(|selected| selected != policy)
@@ -891,6 +899,15 @@ impl TaskSession {
             return Err("exec command authorization is stale, mismatched, or expired");
         }
         let sandbox_bypass = grant.sandbox_bypass;
+        if !sandbox_bypass
+            && matches!(
+                snapshot.policy.sandbox,
+                crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                    | crate::tools::permission_policy::SandboxMode::ExternalSandbox
+            )
+        {
+            crate::cli::verify_writable_workspace_owner_authority(root)?;
+        }
         // Metadata/approval qualification in a linked frontend must not make
         // native managed execution reachable outside the existing unit fixture.
         #[cfg(all(

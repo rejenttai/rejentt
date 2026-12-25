@@ -27,6 +27,7 @@ mod outcome;
 mod provider_profiles;
 mod providers;
 mod settings;
+pub(crate) use settings::verify_writable_workspace_owner_authority;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use settings::load_qualified_network_policy;
 mod setup;

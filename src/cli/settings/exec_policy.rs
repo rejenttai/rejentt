@@ -1,6 +1,9 @@
 //! Loads the user's Codex-compatible command rules for the shared task runtime.
 
-use super::{ensure_private_permissions_with_source, open_private_file};
+use super::ensure_private_permissions_with_source;
+#[cfg(not(windows))]
+use super::open_private_file;
+use crate::tools::owner_settings::is_link;
 use crate::cli::config::{parse_config, MAX_CONFIG_BYTES};
 use rejentt_execpolicy::{Policy, PolicyParser};
 use std::fs;
@@ -17,7 +20,7 @@ pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
     config_path: &Path,
     workspace_path: Option<&Path>,
 ) -> io::Result<Policy> {
-    let policy = load_policy(config_path, workspace_path, trusted_project_root, false)?;
+    let policy = load_policy(config_path, workspace_path, trusted_project_root)?;
     if !policy.network_rules().is_empty() {
         policy
             .validate_compiled_network_domains()
@@ -33,7 +36,6 @@ fn load_policy(
     config_path: &Path,
     workspace_path: Option<&Path>,
     project_root: impl FnOnce(&Path, &Path) -> io::Result<Option<PathBuf>>,
-    require_single_link_private_rules: bool,
 ) -> io::Result<Policy> {
     let user_rules_dir = config_path
         .parent()
@@ -41,14 +43,13 @@ fn load_policy(
         .join(RULES_DIRECTORY);
     let mut parser = PolicyParser::new();
     if let Some(paths) = load_rule_paths(&user_rules_dir, true)? {
-        parse_rule_paths(&mut parser, paths, true, require_single_link_private_rules)?;
+        parse_rule_paths(&mut parser, paths, true)?;
     }
     if let Some(workspace_path) = workspace_path {
         if let Some(project_root) = project_root(config_path, workspace_path)? {
-            for rules_dir in project_rule_directories(&project_root, workspace_path)? {
-                if let Some(paths) = load_rule_paths(&rules_dir, false)? {
-                    parse_rule_paths(&mut parser, paths, false, false)?;
-                }
+            let rules_dir = project_rule_directory(&project_root, workspace_path)?;
+            if let Some(paths) = load_rule_paths(&rules_dir, false)? {
+                parse_rule_paths(&mut parser, paths, false)?;
             }
         }
     }
@@ -69,7 +70,6 @@ pub(crate) fn load_qualified_network_policy(
     // user's settings directory. Resolve aliases and refuse physical overlap
     // with the entire owner config/rules root before reading any authority.
     if let Some(workspace) = workspace_path {
-        let workspace = fs::canonicalize(workspace)?;
         let owner_root = config_path
             .parent()
             .ok_or_else(|| io::Error::other("network controller config has no parent"))?;
@@ -92,14 +92,10 @@ pub(crate) fn load_qualified_network_policy(
                 ));
             }
         }
-        let owner_root = fs::canonicalize(owner_root)?;
-        if crate::tools::process::paths_overlap_with_mounts(&workspace, &owner_root)
-            .map_err(io::Error::other)?
-        {
-            return Err(io::Error::other(
-                "network controller settings root overlaps the task workspace",
-            ));
-        }
+        crate::tools::owner_settings::verify_owner_settings_disjoint(workspace, owner_root)
+            .map_err(|_| {
+                io::Error::other("network controller settings root overlaps the task workspace")
+            })?;
     }
     // Same ordinary owner settings path and permissions as the existing trust
     // source. No project or REJENTT_CONFIG override supplies controller authority.
@@ -127,12 +123,17 @@ pub(crate) fn load_qualified_network_policy(
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => (Default::default(), None),
         Err(cause) => return Err(cause),
     };
-    let policy = load_policy(
-        config_path,
-        workspace_path,
-        |_, workspace| trusted_project_root_from_config(parsed, workspace),
-        true,
-    )?;
+    if let Some(workspace) = workspace_path {
+        if matches!(
+            execution.sandbox,
+            SandboxMode::WorkspaceWrite | SandboxMode::ExternalSandbox
+        ) {
+            verify_trusted_roots_for_writable_workspace(&parsed, workspace)?;
+        }
+    }
+    let policy = load_policy(config_path, workspace_path, |_, workspace| {
+        trusted_project_root_from_config(parsed, workspace)
+    })?;
     policy
         .validate_compiled_network_domains()
         .map_err(io::Error::other)?;
@@ -177,7 +178,7 @@ fn load_rule_paths(directory: &Path, private: bool) -> io::Result<Option<Vec<Pat
             ));
         };
         match fs::symlink_metadata(project_config_dir) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(metadata) if metadata.file_type().is_dir() && !is_link(&metadata) => {}
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -196,7 +197,7 @@ fn load_rule_paths(directory: &Path, private: bool) -> io::Result<Option<Vec<Pat
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(cause) => return Err(cause),
     };
-    if !directory_metadata.file_type().is_dir() {
+    if !directory_metadata.file_type().is_dir() || is_link(&directory_metadata) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -220,14 +221,9 @@ fn load_rule_paths(directory: &Path, private: bool) -> io::Result<Option<Vec<Pat
     Ok(Some(paths))
 }
 
-fn parse_rule_paths(
-    parser: &mut PolicyParser,
-    paths: Vec<PathBuf>,
-    private: bool,
-    require_single_link: bool,
-) -> io::Result<()> {
+fn parse_rule_paths(parser: &mut PolicyParser, paths: Vec<PathBuf>, private: bool) -> io::Result<()> {
     for path in paths {
-        let contents = read_rule_file(&path, private, require_single_link)?;
+        let contents = read_rule_file(&path, private)?;
         let identifier = path.to_string_lossy();
         parser.parse(&identifier, &contents).map_err(|cause| {
             io::Error::other(format!(
@@ -239,33 +235,68 @@ fn parse_rule_paths(
     Ok(())
 }
 
-fn read_rule_file(path: &Path, private: bool, require_single_link: bool) -> io::Result<String> {
+// Rules and the trust configuration are authority, not merely workspace text.
+// Require a direct regular file with no hard-link aliases. This checks the
+// opened object, not just a pathname snapshot.
+fn open_authority_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
     let file = open_private_file(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "execution policy path '{}' is not a regular file",
-                path.display()
-            ),
-        ));
-    }
-    if require_single_link {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return Err(io::Error::other(
-                    "owner execution policy file has hard-link aliases",
-                ));
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
+    if !metadata.is_file() || is_link(&metadata) {
         return Err(io::Error::other(
-            "owner rule alias verification unavailable",
+            "execution policy authority is not a direct regular file",
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(io::Error::other(
+                "execution policy authority has hard-link aliases",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the file handle is live and the output is writable for this call.
+        if unsafe {
+            GetFileInformationByHandle(file.as_raw_handle().cast(), information.as_mut_ptr())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful call initialized the entire output.
+        if unsafe { information.assume_init() }.nNumberOfLinks != 1 {
+            return Err(io::Error::other(
+                "execution policy authority has hard-link aliases",
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    return Err(io::Error::other(
+        "execution policy authority alias verification is unavailable",
+    ));
+    #[cfg(any(unix, windows))]
+    Ok(file)
+}
+
+fn read_rule_file(path: &Path, private: bool) -> io::Result<String> {
+    let file = open_authority_file(path)?;
+    let metadata = file.metadata()?;
     if private {
         ensure_private_permissions_with_source(path, &metadata, "execution policy file").map_err(
             |cause| io::Error::other(format!("unsafe execution policy file: {cause:?}")),
@@ -277,8 +308,8 @@ fn read_rule_file(path: &Path, private: bool, require_single_link: bool) -> io::
     Ok(contents)
 }
 
-fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result<Option<PathBuf>> {
-    let file = match open_private_file(config_path) {
+fn read_owner_trust_config(config_path: &Path) -> io::Result<Option<crate::cli::config::ParsedConfig>> {
+    let file = match open_authority_file(config_path) {
         Ok(file) => file,
         // An unavailable or unsafe trust source cannot authorize project
         // rules; user rules and the selected sandbox remain usable.
@@ -308,7 +339,55 @@ fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result
     let Ok(parsed) = parse_config(&text) else {
         return Ok(None);
     };
-    trusted_project_root_from_config(parsed, workspace_path)
+    Ok(Some(parsed))
+}
+
+fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result<Option<PathBuf>> {
+    match read_owner_trust_config(config_path)? {
+        Some(parsed) => trusted_project_root_from_config(parsed, workspace_path),
+        None => Ok(None),
+    }
+}
+
+fn verify_trusted_roots_for_writable_workspace(
+    parsed: &crate::cli::config::ParsedConfig,
+    workspace: &Path,
+) -> io::Result<()> {
+    for (path, trust) in &parsed.project_trust {
+        if *trust == Some(true) {
+            crate::tools::owner_settings::verify_no_trusted_descendant(workspace, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Shared host effect admission. Use the same validated ordinary owner trust
+/// settings as the command rule loader, not task/project-supplied settings.
+pub(crate) fn verify_writable_workspace_owner_authority(
+    workspace: &crate::tools::WorkspaceRoot,
+) -> Result<(), &'static str> {
+    let named = crate::tools::capture_workspace_root_at(workspace.path())
+        .map_err(|_| "writable workspace path is unavailable")?;
+    if named
+        .identity()
+        .map_err(|_| "workspace identity is unavailable")?
+        != workspace
+            .identity()
+            .map_err(|_| "workspace identity is unavailable")?
+    {
+        return Err("writable workspace path no longer names the captured workspace");
+    }
+    let workspace = workspace.path();
+    crate::tools::owner_settings::verify_current_owner_settings_disjoint(workspace)?;
+    if let Some(paths) = super::user_settings_paths() {
+        let parsed = read_owner_trust_config(&paths.model)
+            .map_err(|_| "owner project trust source is unavailable")?;
+        if let Some(parsed) = parsed {
+            verify_trusted_roots_for_writable_workspace(&parsed, workspace)
+                .map_err(|_| "a separately trusted project overlaps the writable task workspace")?;
+        }
+    }
+    Ok(())
 }
 
 fn trusted_project_root_from_config(
@@ -385,26 +464,23 @@ fn same_native_path(left: &Path, right: &Path) -> bool {
     left == right
 }
 
-fn project_rule_directories(root: &Path, workspace: &Path) -> io::Result<Vec<PathBuf>> {
+fn project_rule_directory(root: &Path, workspace: &Path) -> io::Result<PathBuf> {
     // `trusted_project_root` compares canonical paths. Resolve the workspace
     // again here before deriving relative rule directories so aliases such as
     // macOS `/var` -> `/private/var` cannot make the trusted root appear to be
     // outside the workspace.
     let workspace = fs::canonicalize(workspace)?;
     let root = fs::canonicalize(root)?;
-    let relative = workspace.strip_prefix(&root).map_err(|_| {
+    workspace.strip_prefix(&root).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "trusted project root is outside the task workspace",
         )
     })?;
-    let mut directories = vec![root.join(".codex").join(RULES_DIRECTORY)];
-    let mut current = root;
-    for component in relative.components() {
-        current.push(component);
-        directories.push(current.join(".codex").join(RULES_DIRECTORY));
-    }
-    Ok(directories)
+    // Trust in an enclosing project authorizes that project's own rule source,
+    // not arbitrary new rule layers in writable descendants. A separately
+    // owner-trusted selected workspace still supplies its own rule source.
+    Ok(root.join(".codex").join(RULES_DIRECTORY))
 }
 
 fn collect_policy_paths(directory: &Path) -> io::Result<Vec<PathBuf>> {
@@ -777,6 +853,162 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
         assert!(load_exec_policy_rules_for_workspace(&config, None).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn confined_task_mutations_cannot_change_project_rule_authority() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::task_lifecycle::TaskSession;
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use std::path::Path;
+
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = lock_environment();
+        let owner = private_tempdir();
+        let workspace = private_tempdir();
+        let settings = owner.path().join("rejentt");
+        fs::create_dir(&settings).unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o700)).unwrap();
+        let _config_home = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", owner.path());
+        let config = settings.join("config.toml");
+        write_private_config(&config, &project_trust_entry(workspace.path(), "trusted"));
+        let policy_text =
+            "prefix_rule(pattern = [\"fixture-rule\"], decision = \"forbidden\")\n";
+        write_project_rule(workspace.path(), policy_text);
+        write_rule(
+            &config,
+            "owner.rules",
+            "prefix_rule(pattern = [\"owner-tool\"], decision = \"allow\")\n",
+        );
+        let owner_rule = ["owner-tool".to_owned()];
+        let project_rule = ["fixture-rule".to_owned()];
+        let attempted_rule = ["other-fixture-tool".to_owned()];
+        let check = |policy: &rejentt_execpolicy::Policy, command: &[String]| {
+            policy
+                .check_with_options(
+                    command,
+                    &|_| rejentt_execpolicy::Decision::Prompt,
+                    &rejentt_execpolicy::MatchOptions::default(),
+                )
+                .decision
+        };
+
+        let before = load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).unwrap();
+        assert_eq!(
+            check(&before, &owner_rule),
+            rejentt_execpolicy::Decision::Allow
+        );
+        assert_eq!(
+            check(&before, &project_rule),
+            rejentt_execpolicy::Decision::Forbidden
+        );
+        assert_eq!(
+            check(&before, &attempted_rule),
+            rejentt_execpolicy::Decision::Prompt
+        );
+
+        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let (task_id, turn_id) = {
+            let task = session.create_task("bounded workspace fixture");
+            task.transition(TaskState::Running).unwrap();
+            let turn_id = task.create_turn().unwrap();
+            task.transition_turn(turn_id, TurnState::Running).unwrap();
+            (task.id(), turn_id)
+        };
+        session
+            .set_task_execution_policy(
+                task_id,
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+            )
+            .unwrap();
+        let original = Path::new(".codex/rules/default.rules");
+        let proposed = Path::new(".codex/rules/other.rules");
+        let text = "prefix_rule(pattern = [\"other-fixture-tool\"], decision = \"allow\")\n";
+        assert!(session
+            .create_workspace_file(task_id, turn_id, proposed, text)
+            .is_err());
+        assert!(session
+            .create_workspace_directory(task_id, turn_id, Path::new(".codex/new"))
+            .is_err());
+        assert!(session
+            .replace_workspace_text(task_id, turn_id, original, "forbidden", "allow")
+            .is_err());
+        let patch = format!(
+            "--- a/.codex/rules/default.rules\n+++ b/.codex/rules/default.rules\n@@ -1 +1 @@\n-{policy_text}+{}",
+            policy_text.replace("forbidden", "allow"),
+        );
+        assert!(session
+            .apply_workspace_patch_with_revision(task_id, turn_id, original, &patch, None)
+            .is_err());
+        session
+            .create_workspace_file(task_id, turn_id, Path::new("ordinary.txt"), "ordinary")
+            .unwrap();
+        assert!(!workspace.path().join(proposed).exists());
+        assert_eq!(
+            fs::read_to_string(workspace.path().join(original)).unwrap(),
+            policy_text
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("ordinary.txt")).unwrap(),
+            "ordinary"
+        );
+
+        // A fresh policy load, as used to configure a later task, observes
+        // only the original host-written rules, not rejected tool requests.
+        let after = load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).unwrap();
+        assert_eq!(
+            check(&after, &owner_rule),
+            rejentt_execpolicy::Decision::Allow
+        );
+        assert_eq!(
+            check(&after, &project_rule),
+            rejentt_execpolicy::Decision::Forbidden
+        );
+        assert_eq!(
+            check(&after, &attempted_rule),
+            rejentt_execpolicy::Decision::Prompt
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn ordinary_rule_loader_rejects_hardlinked_user_and_project_authority() {
+        let owner = private_tempdir();
+        let workspace = private_tempdir();
+        let config = owner.path().join("config.toml");
+        write_private_config(&config, &project_trust_entry(workspace.path(), "trusted"));
+        let rule = "prefix_rule(pattern = [\"fixture-rule\"], decision = \"allow\")\n";
+        write_rule(&config, "user.rules", rule);
+        let alias = workspace.path().join("alias");
+        fs::hard_link(owner.path().join("rules/user.rules"), &alias).unwrap();
+        assert!(load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).is_err());
+        fs::remove_file(&alias).unwrap();
+        assert!(load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).is_ok());
+        fs::remove_file(owner.path().join("rules/user.rules")).unwrap();
+
+        write_project_rule(workspace.path(), rule);
+        fs::hard_link(workspace.path().join(".codex/rules/default.rules"), &alias).unwrap();
+        assert!(load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).is_err());
+        fs::remove_file(&alias).unwrap();
+        assert_eq!(
+            load_exec_policy_rules_for_workspace(&config, Some(workspace.path()))
+                .unwrap()
+                .rules()
+                .len(),
+            1
+        );
+
+        // Hardlinked trust configuration cannot authorize project rules.
+        fs::hard_link(&config, alias).unwrap();
+        assert!(
+            load_exec_policy_rules_for_workspace(&config, Some(workspace.path()))
+                .unwrap()
+                .rules()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn explicitly_trusted_project_rules_are_loaded_after_user_rules() {
         let root = private_tempdir();
@@ -838,9 +1070,37 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
             "prefix_rule(pattern = [\"trusted-project-tool\"], decision = \"allow\")\n",
         );
 
+        write_project_rule(
+            &nested,
+            "prefix_rule(pattern = [\"nested-project-tool\"], decision = \"allow\")\n",
+        );
         write_private_config(&config, &project_trust_entry(&repository, "trusted"));
         let inherited = load_exec_policy_rules_for_workspace(&config, Some(&nested)).unwrap();
         assert_eq!(inherited.rules().len(), 1);
+        let nested_command = ["nested-project-tool".to_owned()];
+        let check = |policy: &rejentt_execpolicy::Policy| {
+            policy
+                .check_with_options(
+                    &nested_command,
+                    &|_| rejentt_execpolicy::Decision::Prompt,
+                    &rejentt_execpolicy::MatchOptions::default(),
+                )
+                .decision
+        };
+        assert_eq!(check(&inherited), rejentt_execpolicy::Decision::Prompt);
+
+        write_private_config(
+            &config,
+            &format!(
+                "{}{}",
+                project_trust_entry(&repository, "trusted"),
+                project_trust_entry(&nested, "trusted")
+            ),
+        );
+        let explicitly_trusted =
+            load_exec_policy_rules_for_workspace(&config, Some(&nested)).unwrap();
+        assert_eq!(explicitly_trusted.rules().len(), 1);
+        assert_eq!(check(&explicitly_trusted), rejentt_execpolicy::Decision::Allow);
 
         write_private_config(
             &config,

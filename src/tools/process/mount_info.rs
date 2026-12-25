@@ -31,6 +31,28 @@ pub(super) fn paths_overlap_with_mounts(left: &Path, right: &Path) -> Result<boo
     paths_overlap_in_mountinfo(&contents, left, right)
 }
 
+/// Detect a workspace mount whose backing directory contains protected policy
+/// metadata even when its presentation path has another name.
+pub(super) fn contains_codex_mount_alias(workspace: &Path) -> Result<bool, &'static str> {
+    let contents = std::fs::read("/proc/self/mountinfo")
+        .map_err(|_| "Linux mount information is unavailable")?;
+    contains_codex_mount_alias_in_mountinfo(&contents, workspace)
+}
+
+fn contains_codex_mount_alias_in_mountinfo(
+    contents: &[u8],
+    workspace: &Path,
+) -> Result<bool, &'static str> {
+    let mounts = parse_mountinfo(contents)?;
+    for path in root_and_nested_mountpoints(workspace, &mounts) {
+        let backing = backing_path(&path, &mounts)?;
+        if crate::tools::owner_settings::inside_codex_metadata(&backing.path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn paths_overlap_in_mountinfo(
     contents: &[u8],
     left: &Path,
@@ -290,6 +312,31 @@ mod tests {
             "{ROOT_MOUNT}2 1 8:1 /opt/toolchain /opt/registry/toolchain-view rw - ext4 /dev/root rw\n"
         );
         assert!(paths_overlap_with_mounts_from(&input, "/opt/toolchain", "/opt/registry").unwrap());
+    }
+
+    #[test]
+    fn protected_project_metadata_mount_aliases_are_recognized() {
+        let input = format!(
+            "{ROOT_MOUNT}2 1 8:1 /work/.codex/rules /work/alias rw - ext4 /dev/root rw\n"
+        );
+        assert!(super::contains_codex_mount_alias_in_mountinfo(
+            input.as_bytes(),
+            Path::new("/work")
+        )
+        .unwrap());
+        let input = format!(
+            "{ROOT_MOUNT}2 1 8:1 /project/.codex/rules /work rw - ext4 /dev/root rw\n"
+        );
+        assert!(super::contains_codex_mount_alias_in_mountinfo(
+            input.as_bytes(),
+            Path::new("/work")
+        )
+        .unwrap());
+        assert!(!super::contains_codex_mount_alias_in_mountinfo(
+            ROOT_MOUNT.as_bytes(),
+            Path::new("/work")
+        )
+        .unwrap());
     }
 
     #[test]

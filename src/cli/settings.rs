@@ -8,6 +8,7 @@ mod private_files;
 
 pub(super) use credential_transaction::CredentialRecoveryOutcome;
 pub(super) use exec_policy::load_exec_policy_rules_for_workspace;
+pub(crate) use exec_policy::verify_writable_workspace_owner_authority;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use exec_policy::load_qualified_network_policy;
 
