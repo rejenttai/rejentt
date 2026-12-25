@@ -712,7 +712,7 @@ pub fn build_linux_managed_proxy(
     };
     let (http_host, inner) = pair(http)?;
     let (socks_host, socks) = pair(socks)?;
-    let pin = crate::runner_pin::SandboxRunnerPin::resolve_sibling()?;
+    let pin = crate::runner_pin::SandboxRunnerPin::resolve_managed_sibling(&spec.workspace_fd)?;
     let ns = std::fs::metadata("/proc/self/ns/net")?;
     let command = build_linux_exec_command_with_route(
         spec,

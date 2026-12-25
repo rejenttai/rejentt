@@ -2,7 +2,11 @@
 
 mod options;
 mod permissions;
-#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "linked-managed-runtime-qualification"
+))]
 pub(crate) use permissions::NetworkApprovalOwnerPump;
 #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub(crate) use permissions::NetworkOwnerHandler;

@@ -16,6 +16,116 @@ impl SandboxRunnerPin {
         Self::resolve_for_host(&std::env::current_exe()?)
     }
 
+    /// The real managed route trusts only the running host image's direct
+    /// sibling on an owner-controlled path, disjoint from the task workspace.
+    /// The fixed Cargo test layout remains available only in fixture builds.
+    #[cfg(feature = "managed-proxy-transport")]
+    pub(crate) fn resolve_managed_sibling(workspace: &File) -> io::Result<Self> {
+        Self::resolve_managed_for_host(
+            &std::env::current_exe()?,
+            &std::fs::metadata("/proc/self/exe")?,
+            workspace,
+        )
+    }
+
+    #[cfg(feature = "managed-proxy-transport")]
+    fn resolve_managed_for_host(
+        host: &std::path::Path,
+        actual: &std::fs::Metadata,
+        workspace: &File,
+    ) -> io::Result<Self> {
+        use rustix::fs::{openat, Mode, OFlags};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let denied = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "managed runner install path is not trusted and disjoint",
+            )
+        };
+        // A named host image must still refer to the image actually executing.
+        let named = std::fs::symlink_metadata(host)?;
+        // SAFETY: geteuid has no preconditions.
+        let owner = unsafe { libc::geteuid() };
+        let trusted_owner = |uid| uid == owner || uid == 0;
+        let same_inode =
+            |a: &std::fs::Metadata, b: &std::fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+        if !named.is_file()
+            || !same_inode(actual, &named)
+            || !trusted_owner(named.uid())
+            || named.permissions().mode() & 0o022 != 0
+        {
+            return Err(denied());
+        }
+        let parent = host.parent().ok_or_else(denied)?;
+        let workspace_path =
+            std::fs::read_link(format!("/proc/self/fd/{}", workspace.as_raw_fd()))?;
+        let workspace_metadata = workspace.metadata()?;
+        if !workspace_path.is_absolute() || !parent.is_absolute() {
+            return Err(denied());
+        }
+        let validate_parent = |directory: &std::path::Path| -> io::Result<()> {
+            if directory.starts_with(&workspace_path) {
+                return Err(denied());
+            }
+            for current in directory.ancestors() {
+                let info = std::fs::symlink_metadata(current)?;
+                if !info.is_dir()
+                    || !trusted_owner(info.uid())
+                    || same_inode(&info, &workspace_metadata)
+                    || (info.permissions().mode() & 0o022 != 0
+                        && info.permissions().mode() & 0o1000 == 0)
+                {
+                    return Err(denied());
+                }
+            }
+            Ok(())
+        };
+        let open_sibling = |directory: &std::path::Path,
+                            fixture_layout: bool|
+         -> io::Result<Self> {
+            validate_parent(directory)?;
+            let pinned_parent = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(directory)?;
+            if !same_inode(
+                &pinned_parent.metadata()?,
+                &std::fs::symlink_metadata(directory)?,
+            ) {
+                return Err(denied());
+            }
+            let fd = openat(
+                &pinned_parent,
+                "rejentt-sandbox-runner",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let file = File::from(fd);
+            let info = file.metadata()?;
+            let named_runner = std::fs::symlink_metadata(directory.join("rejentt-sandbox-runner"))?;
+            if !same_inode(&info, &named_runner)
+                || !trusted_owner(info.uid())
+                || info.permissions().mode() & 0o022 != 0
+                || (!fixture_layout && info.nlink() != 1)
+            {
+                return Err(denied());
+            }
+            Self::from_open_file(file)
+        };
+        match open_sibling(parent, false) {
+            Ok(pin) => Ok(pin),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+                #[cfg(feature = "explicit-proxy-host-fixture")]
+                if let Some(directory) = Self::cargo_test_directory(host) {
+                    return open_sibling(directory, true);
+                }
+                Err(cause)
+            }
+            Err(cause) => Err(cause),
+        }
+    }
+
     fn resolve_for_host(host: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -25,7 +135,7 @@ impl SandboxRunnerPin {
         let open_candidate = |directory: &std::path::Path| {
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .open(directory.join("rejentt-sandbox-runner"))
         };
         match open_candidate(parent) {
@@ -141,6 +251,76 @@ mod tests {
         }
     }
     const HOST: &str = "debug/build/rejentt/0123456789abcdef/out/rejentt-0123456789abcdef";
+
+    #[test]
+    fn fifo_sibling_fails_without_waiting_for_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = Fixture::new();
+        let host = fixture.host("installed/rejentt");
+        let runner = host.parent().unwrap().join("rejentt-sandbox-runner");
+        let path = std::ffi::CString::new(runner.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a valid NUL-terminated filename, mode is an ordinary FIFO mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o700) }, 0);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(SandboxRunnerPin::resolve_for_host(&host).is_err());
+        });
+        assert_eq!(
+            receive.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(true)
+        );
+        worker.join().unwrap();
+    }
+
+    #[cfg(feature = "managed-proxy-transport")]
+    #[test]
+    fn managed_runner_requires_direct_trusted_sibling_outside_workspace() {
+        let fixture = Fixture::new();
+        let host = fixture.host("installed/rejentt");
+        fixture.elf(&host);
+        let runner = host.parent().unwrap().join("rejentt-sandbox-runner");
+        fixture.elf(&runner);
+        let workspace = fixture.0.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let actual = std::fs::metadata(&host).unwrap();
+        let workspace_fd = File::open(&workspace).unwrap();
+        let resolve = || SandboxRunnerPin::resolve_managed_for_host(&host, &actual, &workspace_fd);
+        let pin = resolve().unwrap();
+        assert_eq!(
+            pin.executable().metadata().unwrap().ino(),
+            std::fs::metadata(&runner).unwrap().ino()
+        );
+        let install_fd = File::open(host.parent().unwrap()).unwrap();
+        assert!(SandboxRunnerPin::resolve_managed_for_host(&host, &actual, &install_fd).is_err());
+        let whole_fd = File::open(&fixture.0).unwrap();
+        assert!(SandboxRunnerPin::resolve_managed_for_host(&host, &actual, &whole_fd).is_err());
+        std::fs::hard_link(&runner, workspace.join("runner-alias")).unwrap();
+        assert!(resolve().is_err());
+        std::fs::remove_file(workspace.join("runner-alias")).unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o722)).unwrap();
+        assert!(resolve().is_err());
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            host.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(resolve().is_err());
+        std::fs::set_permissions(
+            host.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::rename(&runner, runner.with_extension("old")).unwrap();
+        symlink(runner.with_extension("old"), &runner).unwrap();
+        assert!(resolve().is_err());
+        std::fs::remove_file(&runner).unwrap();
+        fixture.elf(&runner);
+        assert!(resolve().is_ok());
+        std::fs::rename(&host, host.with_extension("old")).unwrap();
+        fixture.elf(&host);
+        assert!(resolve().is_err());
+    }
 
     #[test]
     fn cargo_build_layout_opens_and_pins_runner() {

@@ -228,6 +228,186 @@ impl FullAccessCliWorkspaceFixture {
     }
 }
 
+// Reuse the existing local model provider and workspace fixtures, but execute
+// an ordinary installed CLI under the candidate managed owner policy. No
+// qualification feature, fixture-only host grant, or ambient proxy override.
+#[cfg(feature = "managed-network-runtime")]
+fn managed_installed_cli_fixture(native: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = FullAccessCliWorkspaceFixture::new(b"outside-canary");
+    let install = fixture.root.path().join("installed");
+    fs::create_dir(&install).unwrap();
+    set_private_directory(&install);
+    let cli = install.join("rejentt");
+    fs::copy(env!("CARGO_BIN_EXE_rejentt"), &cli).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    if native {
+        let source = Path::new(env!("CARGO_BIN_EXE_rejentt-sandbox-runner"));
+        let runner = install.join("rejentt-sandbox-runner");
+        fs::copy(source, &runner).unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        let bundled = source.with_file_name("rejentt-bwrap");
+        if bundled.is_file() {
+            fs::copy(&bundled, install.join("rejentt-bwrap")).unwrap();
+        }
+    }
+
+    let (allowed, allowed_address) = bind_loopback_listener();
+    let denied = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+    denied.set_nonblocking(true).unwrap();
+    let denied_address = denied.local_addr().unwrap();
+    let payload = if native {
+        format!(
+            r#"
+import os,socket,urllib.parse
+proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+def request(ip,port):
+    with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
+        conn.sendall(f"GET http://{{ip}}:{{port}}/ HTTP/1.1\r\nHost: {{ip}}:{{port}}\r\nConnection: close\r\n\r\n".encode())
+        data=b""
+        while True:
+            buf=conn.recv(4096)
+            if not buf: break
+            data+=buf
+        return data
+assert request("127.0.0.1",{}).endswith(b"ok")
+assert request("127.0.0.2",{}).split()[1]==b"403"
+try:
+    direct=socket.create_connection(("127.0.0.2",{}),timeout=0.5)
+except OSError: pass
+else:
+    direct.close()
+    raise AssertionError("direct network escaped")
+with open("managed-proof.txt","w") as f: f.write("qualified")
+print("MANAGED_INSTALLED_CLI_OK")
+"#,
+            allowed_address.port(),
+            denied_address.port(),
+            denied_address.port()
+        )
+    } else {
+        "with open('managed-proof.txt','w') as f: f.write('unexpected fallback')".to_owned()
+    };
+    let exec = format!("/usr/bin/python3 -c {}", shell_quote(&payload));
+    let model = FullAccessCliNetworkFixture::with_action(
+        &fixture.config_home,
+        "exec_command",
+        json!({
+            "cmd":exec, "workdir":fixture.workspace,
+        }),
+    );
+    let owner = fixture.config_home.join("rejentt");
+    let config = owner.join("config.toml");
+    fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
+    set_private_file(&config);
+    let rules = owner.join("rules");
+    fs::create_dir(&rules).unwrap();
+    set_private_directory(&rules);
+    let rule = rules.join("owner.rules");
+    fs::write(
+        &rule,
+        r#"prefix_rule(pattern = ["/usr/bin/python3"], decision = "allow")
+network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")
+network_rule(host = "127.0.0.2", protocol = "http", decision = "deny")"#,
+    )
+    .unwrap();
+    set_private_file(&rule);
+    let responder = native.then(|| {
+        thread::spawn(move || -> io::Result<()> {
+            let mut stream = accept_before(&allowed, Duration::from_secs(15))
+                .ok_or_else(|| io::Error::other("managed HTTP did not reach allowed listener"))?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte)?;
+                request.push(byte[0]);
+            }
+            if !request.starts_with(b"GET /") || !request.ends_with(b"\r\n\r\n") {
+                return Err(io::Error::other("unexpected managed HTTP request"));
+            }
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )?;
+            stream.flush()
+        })
+    });
+    let output = Command::new(&cli)
+        .args([
+            "task",
+            "--goal",
+            "Verify owner-selected managed network",
+            "--max-actions",
+            "2",
+            "--workspace",
+        ])
+        .arg(&fixture.workspace)
+        .args([
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--approval-policy",
+            "never",
+            "--sandbox-mode",
+            "workspace-write",
+            "--network-policy",
+            "restricted",
+            "--no-config",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fixture.root.path().join("home"))
+        .env("XDG_CONFIG_HOME", &fixture.config_home)
+        .env(
+            "REJENTT_CONFIG",
+            fixture.root.path().join("ignored-model-defaults.toml"),
+        )
+        .output()
+        .unwrap();
+    model.provider.control.send(ProviderCommand::Stop).unwrap();
+    let requests = model.provider.server.join().unwrap();
+    assert!(!requests.is_empty(), "{:?}", output);
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if native {
+        responder.unwrap().join().unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(fixture.workspace.join("managed-proof.txt")).unwrap(),
+            "qualified",
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("MANAGED_INSTALLED_CLI_OK"),
+            "{transcript}"
+        );
+    } else {
+        assert!(
+            !fixture.workspace.join("managed-proof.txt").exists(),
+            "{transcript}"
+        );
+        assert!(transcript.contains("SandboxSetupFailed"), "{transcript}");
+    }
+    assert!(accept_before(&denied, Duration::from_millis(100)).is_none());
+}
+
+#[cfg(feature = "managed-network-runtime")]
+#[test]
+fn ordinary_managed_cli_missing_installed_runner_never_falls_back() {
+    managed_installed_cli_fixture(false);
+}
+
+#[cfg(feature = "managed-network-runtime")]
+#[test]
+#[ignore = "requires a suitable native Linux host and installed runner"]
+fn ordinary_managed_cli_installed_runner_enforces_owner_policy() {
+    managed_installed_cli_fixture(true);
+}
+
 fn spawn_full_access_cli(
     fixture: &FullAccessCliFixture<'_>,
     goal: &str,
