@@ -22,6 +22,42 @@ The current exact-head run and its actual job outcomes are linked from the
 generic build does not prove native confinement. Only tests that actually run
 and pass count as evidence.
 
+## Observed qualification, 2026-12-25 (prior heads)
+
+The runtime-only head `9fc1acb6d4e126e8d1409691b618fed721380bad` and
+paired no-video integration head `effb90f7c4be8c667ce88b7d6367101d7fc7f146`
+were tested separately. These observations do not qualify a later revision.
+
+| Exact evidence | Observed result and limits |
+| --- | --- |
+| [Runtime Verify](https://github.com/rejenttai/rejentt/actions/runs/51754274854) | Ordinary Linux and Windows passed. Native Windows 11 failed the strict WFP host-state verification after actual App Server execution; the preceding head's pass is not a pass on this head. Isolated OpenTUI 0.9.18 Audit failed. |
+| [Paired Linux](https://github.com/rejenttai/rejentt/actions/runs/51754378680/job/160025653007) | Passed actual App Server 17/17, native bundled Bubblewrap filesystem/network/process sessions and explicit proxy fixture, and extracted CLI/TUI package. Both bundled and distribution Bubblewrap 0.6.1 (without bundled fallback) matched pinned Codex read/write filesystem, 16 TCP/UDP IPv4/IPv6 loopback effects and direct process stdin/stdout/stderr on the same host. The reference fixture home correction resolved the prior distribution comparison failure. |
+| [Paired native Windows 11](https://github.com/rejenttai/rejentt/actions/runs/51754378680/job/159994455307) | Rejentt candidate integrated execution, managed transport fixture, cleanup and host-state checks passed. Pinned Codex strict comparison failed: alternate same-port IPv4/IPv6 connections and local bind/inbound were possible. Reference cleanup and host verification passed. The stricter Rejentt effect is retained; this is not a matched strict comparison pass. |
+| [Paired macOS](https://github.com/rejenttai/rejentt/actions/runs/51754378680/job/160025653027) | Native Seatbelt managed transport strict qualification failed: both candidate and pinned reference permitted alternate same-port IPv4 TCP in read and write profiles. Native managed production authorization is still refused. Later packaging/metrics did not execute in this job. |
+| [Paired Windows package](https://github.com/rejenttai/rejentt/actions/runs/51754378680/job/160025653033) | Passed actual installed ConPTY stream/cancel/resize/caret restoration, release sandbox and extracted no-video ZIP smoke. Archive 64,037,478 B; SHA-256 `34d7b61708c2681a48cf9f6dfa7bd0f360661486c037e477f190bb6e5b49f312`. CLI 29,722,624 B; TUI 31,473,152 B. This does not prove final retained MSVC attribution mapping. |
+| [Paired Audit](https://github.com/rejenttai/rejentt/actions/runs/51754510279) and [installed package](https://github.com/rejenttai/rejentt/actions/runs/51754594461) | Both passed, including original source rebuild and license audit; no OpenTUI LGPL exception. Linux archive 21,595,852 B; SHA-256 `6e5e620d0d6ef7ed6ebf3ddb25e695c4fd3d045aa1d68db34eedf902d6ed682e`. Passing these historical checks does not prove complete linked-source attribution or release legal approval. |
+
+Linux x86_64 release native-wrapper measurements from the paired full run used
+30 alternating measured pairs after five warm-ups per profile. Median/p95
+milliseconds, pinned Codex → Rejentt: read-only 41.962/43.029 → 17.841/18.503;
+workspace-write 48.655/49.796 → 19.353/35.478. One Rejentt write sample was
+232.626 ms, with delays before the first fixture request and after the last
+fixture reply; independent phase review did not establish a reproducible
+Runtime defect. Rejentt measures CLI plus local model driver and cleanup,
+while Codex measures its launcher. This is not pure backend overhead.
+
+Same-host stock → paired package renderer comparison: CLI 21,454,664 →
+37,655,016 B; TUI 29,684,640 → 42,335,408 B; warm ready startup median
+22.098 → 23.2435 ms; draft echo median 17.290 → 17.2895 ms; ready idle RSS
+10,792,960 → 13,778,944 B. The standalone App Server's 50 measured initialize
+requests yielded Linux median/p95 1.556/1.612 ms and idle ready RSS 7,270,400 B;
+Windows median/p95 12.628/14.150 ms and idle working set 8,613,888 B. These
+are one-process initialize-only measurements, no provider calls or installed
+App Server package membership. They do not establish active memory or equivalent
+workload latency. Independent reviews identified further authority and package
+notice corrections; new exact-head qualification and active-session evidence
+remain required. The aggregate full run failed; no merge or release is implied.
+
 ## Observed qualification at `f9970b0`
 
 The [ordinary Verify run](https://github.com/rejenttai/rejentt/actions/runs/51337849759)
@@ -74,7 +110,7 @@ This measures short startup/handshake only, not resident interactive or
 sandboxed execution overhead. The cloud host did not have libcap development
 files; these local binary builds did not qualify the separate bundled
 Bubblewrap helper. The complete installed-package tests are the hosted runs
-above. Core-01 bundled-helper compatibility, equivalent process-launch and
+above. Owner-managed host bundled-helper compatibility, equivalent process-launch and
 steady-state resource measurements, and final combined package footprint
 still require evidence. No host security setting was changed.
 
@@ -115,7 +151,7 @@ or duplicate that migration here.
   helper but did not establish that the pinned Codex reference selected its bundled
   helper. Bundled-to-bundled qualification requires the reference helper built first,
   its digest pinned at CLI compilation, and actual selection evidence under a
-  controlled lookup path. Core-01 bundled availability is not established.
+  controlled lookup path. Bundled availability on the owner-managed host is not established.
 - Follow-up local Rust 1.89 regressions demonstrated that a FIFO at the installed
   helper name blocked before file-type validation and that two queued polls could
   return the same terminal result twice. The nonblocking open and interaction-lock
