@@ -564,18 +564,26 @@ pub unsafe fn dacl_has_write_allow_for_sid(p_dacl: *mut ACL, psid: *mut c_void) 
     false
 }
 
-pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -> bool {
+// A write carveout must cover all required mutation rights. On directories it
+// must also apply to both file and directory descendants without depth limits.
+unsafe fn dacl_has_write_deny_for_sid(
+    p_dacl: *mut ACL,
+    psid: *mut c_void,
+    require_inheritance: bool,
+) -> bool {
     let Some(acl) = (unsafe { CheckedAcl::new(p_dacl) }) else {
         return false;
     };
-    let deny_write_mask = FILE_GENERIC_WRITE
-        | FILE_WRITE_DATA
-        | FILE_APPEND_DATA
-        | FILE_WRITE_EA
-        | FILE_WRITE_ATTRIBUTES
-        | GENERIC_WRITE_MASK
-        | DELETE
-        | FILE_DELETE_CHILD;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    let mut required_mask = DenyAceKind::Write.mask();
+    MapGenericMask(&mut required_mask, &mapping);
+    let inheritable = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
+    const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
     for i in 0..acl.ace_count {
         let Some(ace) = (unsafe { acl.ace(i) }) else {
             return false;
@@ -583,13 +591,19 @@ pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -
         let Some(denied) = ace.denied() else {
             continue;
         };
-        if (ace.header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+        let flags = ace.header.AceFlags;
+        if flags & INHERIT_ONLY_ACE != 0
+            || (require_inheritance
+                && (flags & inheritable != inheritable || flags & NO_PROPAGATE_INHERIT_ACE != 0))
+        {
             continue;
         }
         let Some(sid_ptr) = (unsafe { ace.sid() }) else {
             return false;
         };
-        if EqualSid(sid_ptr, psid) != 0 && (denied.Mask & deny_write_mask) != 0 {
+        let mut denied_mask = denied.Mask;
+        MapGenericMask(&mut denied_mask, &mapping);
+        if EqualSid(sid_ptr, psid) != 0 && denied_mask & required_mask == required_mask {
             return true;
         }
     }
@@ -1097,10 +1111,15 @@ impl DenyAceKind {
         }
     }
 
-    unsafe fn already_present(self, p_dacl: *mut ACL, psid: *mut c_void) -> bool {
+    unsafe fn already_present(
+        self,
+        p_dacl: *mut ACL,
+        psid: *mut c_void,
+        require_inheritance: bool,
+    ) -> bool {
         match self {
             Self::Read => dacl_has_read_deny_for_sid(p_dacl, psid),
-            Self::Write => dacl_has_write_deny_for_sid(p_dacl, psid),
+            Self::Write => dacl_has_write_deny_for_sid(p_dacl, psid, require_inheritance),
         }
     }
 }
@@ -1111,6 +1130,11 @@ unsafe fn deny_ace_already_present(
     psid: *mut c_void,
     kind: DenyAceKind,
 ) -> Result<bool> {
+    let require_inheritance = matches!(kind, DenyAceKind::Write)
+        && handle
+            .metadata()
+            .context("inspect deny ACL target")?
+            .is_dir();
     let (mut p_dacl, mut p_sd) = (std::ptr::null_mut(), std::ptr::null_mut());
     let code = GetSecurityInfo(
         handle.as_raw_handle() as _,
@@ -1122,8 +1146,8 @@ unsafe fn deny_ace_already_present(
         std::ptr::null_mut(),
         &mut p_sd,
     );
-    let result =
-        acl_api_result(path, "GetSecurityInfo", code).map(|()| kind.already_present(p_dacl, psid));
+    let result = acl_api_result(path, "GetSecurityInfo", code)
+        .map(|()| kind.already_present(p_dacl, psid, require_inheritance));
     if !p_sd.is_null() {
         LocalFree(p_sd as HLOCAL);
     }
@@ -1156,6 +1180,11 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
     if matches!(kind, DenyAceKind::Read) {
         ensure_handle_is_not_filesystem_root(&handle, path)?;
     }
+    let require_inheritance = matches!(kind, DenyAceKind::Write)
+        && handle
+            .metadata()
+            .context("inspect deny ACL target")?
+            .is_dir();
     let mut p_sd: *mut c_void = std::ptr::null_mut();
     let mut p_dacl: *mut ACL = std::ptr::null_mut();
     let code = GetSecurityInfo(
@@ -1177,7 +1206,7 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
             path.display()
         ));
     }
-    let result = if kind.already_present(p_dacl, psid) {
+    let result = if kind.already_present(p_dacl, psid, require_inheritance) {
         Ok(false)
     } else {
         let trustee = TRUSTEE_W {
@@ -1206,7 +1235,16 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
                 p_new_dacl,
                 std::ptr::null_mut(),
             );
-            acl_api_result(path, "SetSecurityInfo", code3).map(|()| true)
+            acl_api_result(path, "SetSecurityInfo", code3).and_then(|()| {
+                if matches!(kind, DenyAceKind::Write) {
+                    ensure!(
+                        deny_ace_already_present(&handle, path, psid, kind)?,
+                        "required write-denial ACE not confirmed for {}",
+                        path.display()
+                    );
+                }
+                Ok(true)
+            })
         };
         if !p_new_dacl.is_null() {
             LocalFree(p_new_dacl as HLOCAL);
