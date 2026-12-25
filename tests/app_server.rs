@@ -297,17 +297,74 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
         );
         std::thread::sleep(Duration::from_millis(20));
     };
+    // The pending marker is published inside the admission-lock transaction.
+    // Wait for the original owner to finish that transaction; observing the
+    // marker alone does not prove that the lock is available to a contender.
+    let lock_path = marker.with_extension("process-workspace-lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let lock_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            first.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "first standalone host exited before overlap"
+        );
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => break,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                assert!(
+                    Instant::now() < lock_deadline,
+                    "standalone admission transaction did not release its lock"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("could not inspect standalone admission lock: {error}"),
+        }
+    }
+    let pending = std::fs::read_to_string(&marker).unwrap();
+    assert!(pending.starts_with("REJENTT_WORKSPACE_PROCESS_PENDING_V1 "));
     let run = |config: &std::path::Path, launch_home: &std::path::Path| {
-        let mut child = launch(config, launch_home);
-        if let Some(mut input) = child.stdin.take() {
+        let mut child = KillOnDrop(Some(launch(config, launch_home)));
+        if let Some(mut input) = child.0.as_mut().unwrap().stdin.take() {
             let _ = input.write_all(b"create protected.txt fixture\ncomplete done\n");
         }
-        child.wait_with_output().unwrap()
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "standalone contender did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output()
     };
+    // A contender while the transaction lock is held must fail closed
+    // independently of the durable pending-owner check that follows.
     let denied = run(&second_config, &home);
-    assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("unconfirmed process cleanup"));
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success(),
+        "busy admission unexpectedly succeeded"
+    );
+    assert!(
+        stderr.contains("workspace process admission is busy"),
+        "{stderr}"
+    );
     assert!(!workspace.join("protected.txt").exists());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), pending);
+    fs2::FileExt::unlock(&lock).unwrap();
+    drop(lock);
+    assert!(first.0.as_mut().unwrap().try_wait().unwrap().is_none());
+
+    let denied = run(&second_config, &home);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(!denied.status.success());
+    assert!(stderr.contains("unconfirmed process cleanup"), "{stderr}");
+    assert!(!workspace.join("protected.txt").exists());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), pending);
     let home_alias = root.path().join("alias-home");
     std::os::unix::fs::symlink(&home, &home_alias).unwrap();
     let denied = run(&second_config, &home_alias);
@@ -315,8 +372,11 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
         !denied.status.success(),
         "same physical home alias bypassed durable claim"
     );
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("unconfirmed process cleanup"));
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("unconfirmed process cleanup"), "{stderr}");
     assert!(!workspace.join("protected.txt").exists());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), pending);
+    assert!(first.0.as_mut().unwrap().try_wait().unwrap().is_none());
     first_input.write_all(b"complete first\n").unwrap();
     drop(first_input);
     assert!(first.wait_with_output().status.success());
