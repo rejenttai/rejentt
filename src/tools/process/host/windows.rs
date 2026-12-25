@@ -1663,7 +1663,9 @@ mod tests {
     fn owner_trusted_missing_metadata_denies_all_native_writable_backend_selections() {
         use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
         use crate::tools::capture_workspace_root_at;
-        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode, TaskExecutionPolicy};
+        use crate::tools::permission_policy::{
+            NetworkPolicy, SandboxMode, TaskExecutionPolicy, WindowsSandboxMode,
+        };
         use crate::tools::process::discard_process_output;
         use std::sync::atomic::AtomicUsize;
 
