@@ -260,6 +260,18 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
+    if let Some(root) = owner_metadata_workspace.as_ref() {
+        if let Err(message) = verify_windows_native_settings_disjoint(root, &rejentt_home) {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(message.into()),
+                true,
+            );
+        }
+    }
+    let workspace_authority_home = rejentt_home.clone();
     let mut env_map = restricted_windows_environment();
     let (permission_profile, admitted_temp_roots) = match native_windows_permission_profile(
         policy.sandbox,
@@ -475,6 +487,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |command| {
         if let Some(workspace) = owner_metadata_workspace.as_ref() {
             crate::cli::verify_windows_native_writable_workspace_authority(workspace)
+                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+            verify_windows_native_settings_disjoint(workspace, &workspace_authority_home)
                 .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         }
         spawn(command)
@@ -842,10 +856,18 @@ fn verify_windows_ambient_root(
     native_settings_home: &Path,
 ) -> Result<(), &'static str> {
     crate::cli::verify_ambient_writable_authority(root)?;
-    // Windows native sandbox setup has its own concrete settings location.
-    // Protect it even when USERPROFILE and HOME select different host paths.
+    verify_windows_native_settings_disjoint(root, native_settings_home)
+}
+
+fn verify_windows_native_settings_disjoint(
+    root: &crate::tools::WorkspaceRoot,
+    native_settings_home: &Path,
+) -> Result<(), &'static str> {
+    // Native setup has its own concrete authority location. The ordinary
+    // owner loader prefers HOME, while native setup prefers USERPROFILE.
+    // Protect both paths for every admitted native writable root.
     crate::tools::owner_settings::verify_owner_settings_disjoint(root.path(), native_settings_home)
-        .map_err(|_| "ambient writable directory overlaps native sandbox settings")
+        .map_err(|_| "writable directory overlaps native sandbox settings")
 }
 
 fn admit_windows_temp_roots(
@@ -1891,6 +1913,90 @@ mod tests {
             ),
             Ok(SelectedWindowsSandboxBackend::Elevated)
         );
+    }
+
+    #[test]
+    fn native_workspace_cannot_encompass_a_distinct_native_settings_home() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use crate::tools::capture_workspace_root_at;
+        use crate::tools::permission_policy::{
+            NetworkPolicy, SandboxMode, TaskExecutionPolicy, WindowsSandboxMode,
+        };
+        use crate::tools::process::discard_process_output;
+        use std::sync::atomic::AtomicUsize;
+
+        let _lock = lock_environment();
+        let base = tempfile::tempdir().unwrap();
+        let workspace_path = base.path().join("workspace");
+        let native_profile = workspace_path.join("native-profile");
+        let ordinary_home = base.path().join("ordinary-home");
+        let safe_path = base.path().join("safe");
+        for path in [&native_profile, &ordinary_home, &safe_path] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let _xdg = RestoreEnvironmentVariable::remove("XDG_CONFIG_HOME");
+        let _home = RestoreEnvironmentVariable::set("HOME", &ordinary_home);
+        let _profile = RestoreEnvironmentVariable::set("USERPROFILE", &native_profile);
+        let native_home = super::resolve_rejentt_sandbox_home().unwrap();
+        assert_eq!(native_home, native_profile.join(".config").join("rejentt"));
+        // Also covers a not-yet-created native authority directory.
+        assert!(!native_home.exists());
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let safe = capture_workspace_root_at(&safe_path).unwrap();
+        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&workspace).is_ok());
+        assert!(super::verify_windows_native_settings_disjoint(&workspace, &native_home).is_err());
+        assert!(crate::cli::verify_windows_native_writable_workspace_authority(&safe).is_ok());
+        assert!(super::verify_windows_native_settings_disjoint(&safe, &native_home).is_ok());
+
+        let request = HostProcessRequest::new(
+            "cmd.exe".into(),
+            vec!["/d".into(), "/c".into(), "echo should-not-spawn".into()],
+            workspace_path.display().to_string(),
+        )
+        .unwrap();
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
+        for backend in [
+            WindowsSandboxMode::Automatic,
+            WindowsSandboxMode::Mxc,
+            WindowsSandboxMode::Elevated,
+            WindowsSandboxMode::Unelevated,
+        ] {
+            let calls = Arc::clone(&spawn_calls);
+            let result = run_sandboxed_exec_command_observed(
+                &request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    network: NetworkPolicy::Enabled,
+                    windows_sandbox: backend,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move |_, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(SpawnGateError::Denied)
+                }),
+                &mut discard_process_output,
+            );
+            assert_eq!(
+                result.outcome,
+                ProcessOutcome::SandboxSetupFailed,
+                "{result:?}"
+            );
+            assert!(
+                result.cleanup_confirmed && !result.recovery_hold,
+                "{result:?}"
+            );
+            assert!(
+                result
+                    .diagnostic
+                    .as_deref()
+                    .is_some_and(|message| message.contains("native sandbox settings")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+        assert!(!native_home.exists());
     }
 
     #[test]
