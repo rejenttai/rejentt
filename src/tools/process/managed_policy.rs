@@ -1,4 +1,4 @@
-//! Shared qualification-only immutable policy; native execution remains test gated.
+//! Immutable owner policy for the staged managed native execution path.
 use rejentt_network_proxy::{
     compile_saved_domain_policy, NetworkProxyConfig, NetworkProxyConstraints, Platform,
 };
@@ -73,7 +73,7 @@ impl ManagedPolicySnapshot {
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "managed route policy cannot be enforced by qualification backend",
+                "managed route policy cannot be enforced by selected native backend",
             ));
         }
         let (allowed, denied) = policy.compiled_network_domains();
