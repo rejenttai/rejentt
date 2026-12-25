@@ -644,7 +644,7 @@ fn restarted_app_server_cannot_bypass_persisted_workspace_lifetime() {
     ignore = "requires native MXC; full Windows qualification runs this exact fixture"
 )]
 fn task_execution_uses_the_host_selected_native_sandbox() {
-    verify_native_sandbox(false);
+    verify_native_sandbox(false, false);
 }
 
 #[test]
@@ -653,7 +653,14 @@ fn task_execution_uses_the_host_selected_native_sandbox() {
     ignore = "requires native MXC; full Windows qualification runs this exact fixture"
 )]
 fn background_terminals_use_the_same_native_sandbox_across_turns() {
-    verify_native_sandbox(true);
+    verify_native_sandbox(true, false);
+}
+
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+#[test]
+#[ignore = "requires a suitable native Linux host and installed runner"]
+fn ordinary_managed_app_server_retains_native_owner_denial_across_turns() {
+    verify_native_sandbox(true, true);
 }
 
 // Both ignored Windows native fixtures may provision host state. They
@@ -806,7 +813,7 @@ fn windows_native_app_server_fixture_gate_refuses_uncaptured_host_state() {
     assert!(!root.exists());
 }
 
-fn verify_native_sandbox(background: bool) {
+fn verify_native_sandbox(background: bool, managed: bool) {
     static FIXTURE_PORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _port = FIXTURE_PORT
         .lock()
@@ -863,7 +870,11 @@ fn verify_native_sandbox(background: bool) {
     std::fs::create_dir_all(config_home.join("rejentt")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     let config_path = config_home.join("rejentt/config.toml");
-    let model_config = b"provider = \"ollama\"\nmodel = \"qwen3\"\n";
+    let model_config: &[u8] = if managed {
+        b"provider = \"ollama\"\nmodel = \"qwen3\"\n[features.network_proxy]\nenabled = true\n"
+    } else {
+        b"provider = \"ollama\"\nmodel = \"qwen3\"\n"
+    };
     match std::fs::symlink_metadata(&config_path) {
         Ok(metadata) => {
             assert!(metadata.is_file() && !fixture_path_is_link(&metadata));
@@ -884,6 +895,26 @@ fn verify_native_sandbox(background: bool) {
         }
         Err(cause) => panic!("cannot verify fixture config: {cause}"),
     }
+    #[cfg(unix)]
+    if managed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            config_home.join("rejentt"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rules = config_home.join("rejentt/rules");
+        std::fs::create_dir(&rules).unwrap();
+        std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rule = rules.join("owner.rules");
+        std::fs::write(
+            &rule,
+            r#"network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&rule, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let provider = bind_native_model_fixture();
     provider.set_nonblocking(true).unwrap();
     let (stop_provider, stop_receiver) = mpsc::channel::<()>();
@@ -895,7 +926,10 @@ fn verify_native_sandbox(background: bool) {
         let mut requests = Vec::new();
         let mut paths = Vec::new();
         let mut task_requests = 0;
-        let mut native_model = NativeModelFixture::default();
+        let mut native_model = NativeModelFixture {
+            managed,
+            ..NativeModelFixture::default()
+        };
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match stop_receiver.try_recv() {
@@ -997,7 +1031,30 @@ fn verify_native_sandbox(background: bool) {
         worker: Some(provider_thread),
     };
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rejentt-app-server"));
+    let app_server = std::path::PathBuf::from(env!("CARGO_BIN_EXE_rejentt-app-server"));
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let app_server = if managed {
+        use std::os::unix::fs::PermissionsExt;
+        let install = root.join("installed");
+        std::fs::create_dir(&install).unwrap();
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let installed_server = install.join("rejentt-app-server");
+        std::fs::copy(&app_server, &installed_server).unwrap();
+        std::fs::set_permissions(&installed_server, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let source = std::path::Path::new(env!("CARGO_BIN_EXE_rejentt-sandbox-runner"));
+        let runner = install.join("rejentt-sandbox-runner");
+        std::fs::copy(source, &runner).unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bundled = source.with_file_name("rejentt-bwrap");
+        if bundled.is_file() {
+            std::fs::copy(&bundled, install.join("rejentt-bwrap")).unwrap();
+        }
+        installed_server
+    } else {
+        app_server
+    };
+    let mut command = Command::new(app_server);
     command
         .args([
             "--sandbox-mode",
@@ -1105,6 +1162,7 @@ fn verify_native_sandbox(background: bool) {
     );
 
     let mut approval_requested = false;
+    let mut network_denied = false;
     let mut exec_command_selected = false;
     let mut observed_phases = Vec::new();
     let mut observed_events = Vec::new();
@@ -1135,10 +1193,45 @@ fn verify_native_sandbox(background: bool) {
                 );
                 assert_eq!(next_message(&line_receiver, &mut child)["accepted"], true);
             }
+            Some("network_approval/requested") if managed => {
+                assert!(!network_denied, "one live unknown destination request");
+                network_denied = true;
+                let params = &message["params"];
+                assert_eq!(params["host"], "owner-review.invalid");
+                assert_eq!(params["port"], 443);
+                assert_eq!(params["turnRequestId"], 3);
+                assert_eq!(params["sessionId"], thread_id);
+                assert_eq!(params["currentTaskId"], params["originTaskId"]);
+                assert_eq!(params["currentTurnId"], params["originTurnId"]);
+                write_frame(
+                    &mut stdin,
+                    json!({
+                        "request_id": 400, "method":"network_approval/respond",
+                        "params": {
+                            "approvalId":params["approvalId"],
+                            "turnRequestId":params["turnRequestId"],
+                            "sessionId":params["sessionId"],
+                            "currentTaskId":params["currentTaskId"],
+                            "currentTurnId":params["currentTurnId"],
+                            "originTaskId":params["originTaskId"],
+                            "originTurnId":params["originTurnId"],
+                            "runId":params["runId"],
+                            "approved":false
+                        }
+                    }),
+                );
+                assert_eq!(next_message(&line_receiver, &mut child)["accepted"], true);
+            }
             Some("turn/completed") => break message,
             _ => {}
         }
     };
+    if managed {
+        assert!(
+            network_denied,
+            "native managed request never reached actual App Server owner"
+        );
+    }
     let completed = if background {
         assert_eq!(
             completed["params"]["result"]["status"], "completed",
@@ -1353,6 +1446,14 @@ fn verify_native_sandbox(background: bool) {
         "the process result returned to Runtime; requests={}, completed={completed}",
         requests.len()
     );
+    if managed {
+        assert!(
+            requests
+                .iter()
+                .any(|request| contains_text(request, "MANAGED_OWNER_DENIED")),
+            "actual managed owner denial missing from process output"
+        );
+    }
     if background {
         assert!(
             requests
@@ -1448,6 +1549,7 @@ impl Drop for NativeProviderWorker {
 
 #[derive(Default)]
 struct NativeModelFixture {
+    managed: bool,
     retained_id: Option<i64>,
     termination_id: Option<i64>,
 }
@@ -1545,7 +1647,28 @@ impl NativeModelFixture {
             )
         };
         match (background, goal, observations.len()) {
-            (_, NativeGoal::Start, 0) => ("exec_command", process_action(workspace, false)),
+            (_, NativeGoal::Start, 0) => ("exec_command", if self.managed {
+                json!({
+                    "executable":"/usr/bin/python3",
+                    "argv":["-c", r#"
+import os,socket,sys,urllib.parse
+proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
+    conn.sendall(b"CONNECT owner-review.invalid:443 HTTP/1.1\r\nHost: owner-review.invalid:443\r\nConnection: close\r\n\r\n")
+    data=b""
+    while not data.endswith(b"\r\n\r\n"):
+        byte=conn.recv(1)
+        if not byte: break
+        data+=byte
+    assert data.split()[1]==b"403", data
+print("MANAGED_OWNER_DENIED", flush=True)
+value=sys.stdin.readline().strip()
+print("app-server-native-"+value, flush=True)
+"#],
+                    "workdir":workspace.display().to_string(),
+                    "yield_time_ms":2000
+                })
+            } else { process_action(workspace, false) }),
             (true, NativeGoal::Start, 1) => {
                 let id = native_running_id(&observations);
                 assert!(self.retained_id.replace(id).is_none());

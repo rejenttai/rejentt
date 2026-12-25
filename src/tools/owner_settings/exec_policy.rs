@@ -461,6 +461,42 @@ mod tests {
         fs::write(rules.join("default.rules"), body).unwrap();
     }
 
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[test]
+    fn actual_owner_selection_preserves_absent_and_disabled_without_granting_network_rules() {
+        use crate::tools::permission_policy::{NetworkPolicy, TaskExecutionPolicy};
+        let root = private_tempdir();
+        let workspace = private_tempdir();
+        let config = root.path().join("absent-owner").join("config.toml");
+        let load = |policy| super::load_host_network_policy(&config, workspace.path(), policy);
+        let policy = TaskExecutionPolicy::default();
+        assert!(load(policy).unwrap().1.is_none());
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(config.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        write_private_config(&config, "model = 'fixture'\n");
+        assert!(load(policy).unwrap().1.is_none());
+        write_private_config(&config, "[features.network_proxy]\nenabled = false\n");
+        assert!(load(policy).unwrap().1.is_none());
+        write_rule(
+            &config,
+            "owner.rules",
+            r#"network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")"#,
+        );
+        assert!(load(policy).is_err());
+        write_private_config(&config, "[features.network_proxy]\nenabled = true\n");
+        let (rules, snapshot) = load(policy).unwrap();
+        assert_eq!(rules.network_rules().len(), 1);
+        assert!(snapshot.unwrap().enabled);
+        assert!(load(TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..policy
+        })
+        .is_err());
+        write_private_config(&config, "[features.network_proxy]\nenabled = [\n");
+        assert!(load(policy).is_err());
+    }
+
     #[test]
     fn ordinary_policy_rejects_private_controller_even_without_network_rules() {
         let root = private_tempdir();
