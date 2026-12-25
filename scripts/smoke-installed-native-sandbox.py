@@ -1,6 +1,7 @@
 """Verify native confinement and process sessions through an installed Unix CLI."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import platform
 import json
@@ -148,6 +149,21 @@ class LoopbackProbe:
             return
 
 
+@contextmanager
+def isolated_reference_home():
+    # The pinned release launcher refuses CODEX_HOME beneath its system
+    # temporary directory. Keep the actual workspace and HOME test roots
+    # unchanged, but give each reference invocation a fresh private home.
+    parent = Path(os.environ.get("RUNNER_TEMP") or Path.home()).resolve(strict=True)
+    system_temps = {Path("/tmp").resolve(), Path("/var/tmp").resolve()}
+    if sys.platform == "darwin":
+        system_temps.add(Path("/var/folders").resolve())
+    if not parent.is_dir() or any(parent.is_relative_to(temp) for temp in system_temps):
+        raise RuntimeError("Codex reference requires an existing writable non-system-temp parent")
+    with tempfile.TemporaryDirectory(prefix="rejentt-codex-reference-", dir=parent) as directory:
+        yield Path(directory).resolve(strict=True)
+
+
 def reference_environment(root, codex_home, bundle_only):
     # Pinned Codex searches only PATH for system bwrap. Use an actual empty
     # directory (not an empty PATH entry, which denotes the working directory).
@@ -167,12 +183,13 @@ def verify_bundled_reference_pin(codex):
     helper = codex.parent / "codex-resources" / "bwrap"
     if not helper.is_file():
         raise RuntimeError("pinned Codex bundled helper is missing")
-    with tempfile.TemporaryDirectory(prefix="codex-bwrap-pin-control-") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="codex-bwrap-pin-control-") as directory,
+        isolated_reference_home() as codex_home,
+    ):
         root = Path(directory).resolve()
         workspace = root / "workspace"
         workspace.mkdir()
-        codex_home = root / "codex-home"
-        codex_home.mkdir(mode=0o700)
         isolated = root / "reference"
         isolated.mkdir(mode=0o700)
         binary = isolated / "codex"
@@ -203,17 +220,16 @@ def verify_bundled_reference_pin(codex):
 
 def verify_reference(codex, workspace, root, writable, bundle_only):
     profile = ":workspace" if writable else ":read-only"
-    codex_home = root / "codex-reference"
-    codex_home.mkdir(mode=0o700)
     effect = workspace / OUTPUT_NAME
-    started = perf_counter_ns()
-    result = subprocess.run(
-        [str(codex), "sandbox", "-P", profile, "--cd", str(workspace),
-         "--", "/usr/bin/touch", OUTPUT_NAME],
-        cwd=workspace, env=reference_environment(root, codex_home, bundle_only),
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
-    )
-    elapsed = perf_counter_ns() - started
+    with isolated_reference_home() as codex_home:
+        started = perf_counter_ns()
+        result = subprocess.run(
+            [str(codex), "sandbox", "-P", profile, "--cd", str(workspace),
+             "--", "/usr/bin/touch", OUTPUT_NAME],
+            cwd=workspace, env=reference_environment(root, codex_home, bundle_only),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        elapsed = perf_counter_ns() - started
     if writable:
         passed = result.returncode == 0 and effect.is_file()
     else:
@@ -450,12 +466,13 @@ def verify_process_session(cli, bundle_only, codex):
         )
         return
 
-    with tempfile.TemporaryDirectory(prefix="codex-native-process-session-") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="codex-native-process-session-") as directory,
+        isolated_reference_home() as codex_home,
+    ):
         root = Path(directory).resolve()
         workspace = root / "workspace"
         workspace.mkdir()
-        codex_home = root / "codex-reference"
-        codex_home.mkdir(mode=0o700)
         result = subprocess.run(
             [
                 str(codex),
@@ -630,13 +647,14 @@ def verify_network_policy(
         return
 
     with LoopbackProbe(address, transport) as codex_probe:
-        with tempfile.TemporaryDirectory(prefix="codex-native-network-") as directory:
+        with (
+            tempfile.TemporaryDirectory(prefix="codex-native-network-") as directory,
+            isolated_reference_home() as codex_home,
+        ):
             root = Path(directory).resolve()
             workspace = root / "workspace"
             workspace.mkdir()
             command = command_for(codex_probe.port, workspace)
-            codex_home = root / "codex-reference"
-            codex_home.mkdir(mode=0o700)
             base_profile = ":workspace" if mode == "workspace-write" else ":read-only"
             profile_name = base_profile
             if network_enabled:
