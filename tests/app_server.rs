@@ -251,7 +251,7 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
     let second_config = root.path().join("config-two");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let launch = |config: &std::path::Path, launch_home: &std::path::Path| {
+    let launch = |config: &std::path::Path, launch_home: &std::path::Path, sandbox: &str| {
         Command::new(env!("CARGO_BIN_EXE_rejentt"))
             .args([
                 "task",
@@ -260,6 +260,8 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
                 "stable workspace marker",
                 "--max-actions",
                 "2",
+                "--sandbox-mode",
+                sandbox,
             ])
             .current_dir(&workspace)
             .env_clear()
@@ -271,7 +273,7 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
             .spawn()
             .unwrap()
     };
-    let mut first = KillOnDrop(Some(launch(&first_config, &home)));
+    let mut first = KillOnDrop(Some(launch(&first_config, &home, "workspace-write")));
     let mut first_input = first.0.as_mut().unwrap().stdin.take().unwrap();
     let state = home.join(".config/rejentt/sessions");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -326,20 +328,24 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
     }
     let pending = std::fs::read_to_string(&marker).unwrap();
     assert!(pending.starts_with("REJENTT_WORKSPACE_PROCESS_PENDING_V1 "));
+    let run_with_sandbox =
+        |config: &std::path::Path, launch_home: &std::path::Path, sandbox: &str| {
+            let mut child = KillOnDrop(Some(launch(config, launch_home, sandbox)));
+            if let Some(mut input) = child.0.as_mut().unwrap().stdin.take() {
+                let _ = input.write_all(b"create protected.txt fixture\ncomplete done\n");
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "standalone contender did not exit"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child.wait_with_output()
+        };
     let run = |config: &std::path::Path, launch_home: &std::path::Path| {
-        let mut child = KillOnDrop(Some(launch(config, launch_home)));
-        if let Some(mut input) = child.0.as_mut().unwrap().stdin.take() {
-            let _ = input.write_all(b"create protected.txt fixture\ncomplete done\n");
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "standalone contender did not exit"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        child.wait_with_output()
+        run_with_sandbox(config, launch_home, "workspace-write")
     };
     // A contender while the transaction lock is held must fail closed
     // independently of the durable pending-owner check that follows.
@@ -384,23 +390,66 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
         std::fs::read_to_string(&marker).unwrap(),
         "REJENTT_PROCESS_LIFETIME_CLEAR_V1\n"
     );
+    let clear = "REJENTT_PROCESS_LIFETIME_CLEAR_V1\n";
     let inside = workspace.join("unsafe-config");
-    let denied = run(&inside, &home);
-    assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr)
-        .contains("private process lifetime state must be outside"));
-    assert!(!workspace.join("protected.txt").exists());
+    // Writable task admission now independently protects owner settings
+    // before the standalone lifetime transaction. Read-only admission
+    // skips that writable-authority guard, so it must still be refused by
+    // the private lifetime boundary itself.
+    for (sandbox, expected) in [
+        (
+            "workspace-write",
+            "owner settings must be outside the writable task workspace",
+        ),
+        (
+            "read-only",
+            "private process lifetime state must be outside the task workspace",
+        ),
+    ] {
+        let denied = run_with_sandbox(&inside, &home, sandbox);
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(!denied.status.success(), "{sandbox}: {stderr}");
+        assert!(stderr.contains(expected), "{sandbox}: {stderr}");
+        assert!(
+            !inside.exists(),
+            "{sandbox} created private state inside workspace"
+        );
+        assert!(!workspace.join("protected.txt").exists());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), clear);
+    }
     std::fs::create_dir(&inside).unwrap();
     let alias = root.path().join("alias-config");
     std::os::unix::fs::symlink(&inside, &alias).unwrap();
-    let denied = run(&alias, &home);
-    assert!(!denied.status.success());
+    for (sandbox, expected) in [
+        (
+            "workspace-write",
+            "owner settings must be outside the writable task workspace",
+        ),
+        (
+            "read-only",
+            "private process lifetime state must be outside the task workspace",
+        ),
+    ] {
+        let denied = run_with_sandbox(&alias, &home, sandbox);
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(!denied.status.success(), "{sandbox}: {stderr}");
+        assert!(stderr.contains(expected), "{sandbox}: {stderr}");
+        assert_eq!(std::fs::read_link(&alias).unwrap(), inside);
+        assert!(std::fs::read_dir(&inside).unwrap().next().is_none());
+        assert!(!workspace.join("protected.txt").exists());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), clear);
+    }
+    let unsafe_home = workspace.join("unsafe-home");
+    let denied = run(&second_config, &unsafe_home);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(!denied.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("private process lifetime state must be outside the task workspace"),
+        "{stderr}"
+    );
+    assert!(!unsafe_home.exists());
     assert!(!workspace.join("protected.txt").exists());
-    let denied = run(&second_config, &workspace.join("unsafe-home"));
-    assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr)
-        .contains("private process lifetime state must be outside"));
-    assert!(!workspace.join("protected.txt").exists());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), clear);
     // The final target is outside, but the writable middle link would let
     // a model retarget the supposedly stable home/claim path.
     let chooser = workspace.join("chooser");
@@ -412,9 +461,15 @@ fn standalone_lifetime_claim_is_stable_across_config_roots_and_rejects_overlap()
         !denied.status.success(),
         "chained HOME path enters workspace"
     );
-    assert!(String::from_utf8_lossy(&denied.stderr)
-        .contains("private process lifetime state must be outside"));
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        stderr.contains("private process lifetime state must be outside the task workspace"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_link(&chooser).unwrap(), home);
+    assert_eq!(std::fs::read_link(&chained_home).unwrap(), chooser);
     assert!(!workspace.join("protected.txt").exists());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), clear);
     let success = run(&second_config, &home);
     assert!(
         success.status.success(),
