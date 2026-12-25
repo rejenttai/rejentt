@@ -1,0 +1,502 @@
+[
+  {
+    "archive_repository": "https://github.com/whatisinternet/inflector",
+    "archive_vcs": {
+      "git": {
+        "sha1": "a4a95eac75043f4bffb127c7c8ec886b5b106053"
+      }
+    },
+    "headers": [],
+    "lock_sha256": "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3",
+    "name": "Inflector",
+    "notices": [
+      {
+        "sha256": "03d1bd5bfbee8d44651e7f57faf9e5b4eda4233f0d4eda36a716f2f0533d230b",
+        "upstream_path": "LICENSE.md"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/whatisinternet/inflector",
+    "upstream_revision": "a4a95eac75043f4bffb127c7c8ec886b5b106053",
+    "version": "0.11.4",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/buck2",
+    "archive_vcs": {
+      "git": {
+        "sha1": "becbbf440f3d3c16523b5af62b350cb7a4626469"
+      },
+      "path_in_vcs": "allocative/allocative"
+    },
+    "headers": [],
+    "lock_sha256": "6fffa22cfabc0cec55c8eef8e950504374bf61872681e8f82fc35227c426605f",
+    "name": "allocative",
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/buck2",
+    "upstream_revision": "becbbf440f3d3c16523b5af62b350cb7a4626469",
+    "version": "0.3.7",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebookexperimental/allocative",
+    "archive_vcs": null,
+    "headers": [
+      {
+        "archive_path": "src/lib.rs",
+        "bytes": 391,
+        "sha256": "b26f6338741265dfe17c0f56d34a3058e7ac784908122acbe89729a5cdea0871"
+      }
+    ],
+    "lock_sha256": "614043c56c1173b800acb007b81fd0cbc0a0d7d717b71ba705fc2230d0760a23",
+    "name": "allocative_derive",
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebookexperimental/allocative",
+    "upstream_revision": "c256f0bb074252ded51614aaa73a9a41cb38a2a4",
+    "version": "0.3.6",
+    "witnesses": [
+      {
+        "archive_path": "src/derive_allocative.rs",
+        "sha256": "b8ffab726d363ffab1beebf645a3c6f68c8ab68ea769d0eef49776c30ff2ccfa",
+        "upstream_path": "allocative_derive/src/derive_allocative.rs"
+      },
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "369248b0133e83f17685b29786c185a41bc6b93fd4fac6abd6f751436a26e778",
+        "upstream_path": "allocative_derive/src/lib.rs"
+      },
+      {
+        "archive_path": "src/root.rs",
+        "sha256": "3074c1355708f45ed82beefbf392b7a3f3d0da0fdc479af20e74c302960f5d28",
+        "upstream_path": "allocative_derive/src/root.rs"
+      }
+    ]
+  },
+  {
+    "archive_repository": "https://github.com/Marwes/debugserver-types",
+    "archive_vcs": {
+      "git": {
+        "sha1": "d444f163123af5b4fbce7375d1afead7e9b8a224"
+      }
+    },
+    "headers": [],
+    "lock_sha256": "2bf6834a70ed14e8e4e41882df27190bea150f1f6ecf461f1033f8739cd8af4a",
+    "name": "debugserver-types",
+    "notices": [],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "version": "0.5.0",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebookincubator/gazebo",
+    "archive_vcs": null,
+    "headers": [
+      {
+        "archive_path": "src/lib.rs",
+        "bytes": 316,
+        "sha256": "b9c31b3ea28f921ee78084f32b81c9b89c19e4d79017522f00c252bfdb9afbd1"
+      }
+    ],
+    "lock_sha256": "0a110a75c96bedec8e65823dea00a1d710288b7a369d95fd8a0f5127639466fa",
+    "name": "display_container",
+    "notices": [],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "version": "0.9.0",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/cbreeden/fxhash",
+    "archive_vcs": null,
+    "headers": [
+      {
+        "archive_path": "lib.rs",
+        "bytes": 466,
+        "sha256": "5d392ff1ac69a18c9beb41720ecbfd56f7792a1ec4321428e73757d4283f5a61"
+      }
+    ],
+    "lock_sha256": "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c",
+    "name": "fxhash",
+    "notices": [],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "version": "0.2.1",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/buck2",
+    "archive_vcs": null,
+    "headers": [
+      {
+        "archive_path": "src/lib.rs",
+        "bytes": 391,
+        "sha256": "b26f6338741265dfe17c0f56d34a3058e7ac784908122acbe89729a5cdea0871"
+      }
+    ],
+    "lock_sha256": "ebf3631712f5b790675292ff827af269f5d9f920c920b77dc41d0485e3719612",
+    "name": "lock_free_hashtable",
+    "notices": [],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "version": "0.1.4",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/starlark-rust",
+    "archive_vcs": {
+      "git": {
+        "sha1": "7764eea4c3c99d6a9b416131435d0dfa16e78420"
+      },
+      "path_in_vcs": "pagable"
+    },
+    "headers": [],
+    "lock_sha256": "f2b6c3024f51bd32fc2fbadedb27783151515348f24cdf2e0ad83270b844f449",
+    "name": "pagable",
+    "notices": [
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/starlark-rust",
+    "upstream_revision": "7764eea4c3c99d6a9b416131435d0dfa16e78420",
+    "version": "0.4.2",
+    "witnesses": []
+  },
+  {
+    "archive_repository": null,
+    "archive_vcs": {
+      "git": {
+        "sha1": "7764eea4c3c99d6a9b416131435d0dfa16e78420"
+      },
+      "path_in_vcs": "pagable_derive"
+    },
+    "headers": [],
+    "lock_sha256": "7332d8709796f21d6ffd1b0565e2846717cb56700f3cc1b1a3d0ba242c0b1512",
+    "name": "pagable_derive",
+    "notices": [
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/starlark-rust",
+    "upstream_revision": "7764eea4c3c99d6a9b416131435d0dfa16e78420",
+    "version": "0.4.2",
+    "witnesses": [
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "d5a6ac09935f885f642c9d71b6b02a18d8fe4553ec46d322b76ddb3eb29d87b0",
+        "upstream_path": "pagable_derive/src/lib.rs"
+      }
+    ]
+  },
+  {
+    "archive_repository": "https://github.com/Marwes/schemafy",
+    "archive_vcs": {
+      "git": {
+        "sha1": "5f835025d16d691f168315dda93efc52ae1e4e5e"
+      }
+    },
+    "headers": [],
+    "lock_sha256": "41781ae092f4fd52c9287efb74456aea0d3b90032d2ecad272bd14dbbcb0511b",
+    "name": "schemafy_core",
+    "notices": [
+      {
+        "sha256": "a11232911aa0d746688b560af367728021184084eeb6328a1922d60925c5eda0",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/Marwes/schemafy",
+    "upstream_revision": "5f835025d16d691f168315dda93efc52ae1e4e5e",
+    "version": "0.5.2",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/Marwes/schemafy",
+    "archive_vcs": {
+      "git": {
+        "sha1": "5f835025d16d691f168315dda93efc52ae1e4e5e"
+      }
+    },
+    "headers": [],
+    "lock_sha256": "e953db32579999ca98c451d80801b6f6a7ecba6127196c5387ec0774c528befa",
+    "name": "schemafy_lib",
+    "notices": [
+      {
+        "sha256": "a11232911aa0d746688b560af367728021184084eeb6328a1922d60925c5eda0",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/Marwes/schemafy",
+    "upstream_revision": "5f835025d16d691f168315dda93efc52ae1e4e5e",
+    "version": "0.5.2",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebookexperimental/rust-shed",
+    "archive_vcs": {
+      "git": {
+        "sha1": "756ae7daba100d194aa0260131937b7d96672549"
+      },
+      "path_in_vcs": "shed/sorted_vector_map"
+    },
+    "headers": [],
+    "lock_sha256": "94bf565ee1681b4473aa5a9d71d807347c28021bd1d8947cb626b02f42a0141f",
+    "name": "sorted_vector_map",
+    "notices": [
+      {
+        "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "bb28c48e3e078166e91cfc2b6db7ffebb8a0973b9e23b3df060561292d8d69ec",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebookexperimental/rust-shed",
+    "upstream_revision": "756ae7daba100d194aa0260131937b7d96672549",
+    "version": "0.2.1",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/starlark-rust",
+    "archive_vcs": {
+      "git": {
+        "sha1": "0c8d107ab963362ba47ee3ab9e0173bc39bd101d"
+      },
+      "path_in_vcs": "starlark"
+    },
+    "headers": [],
+    "lock_sha256": "9062e866918dc4c9701c98ac99f7f4fa9e4b3b4edce306e147393bc75458c4fc",
+    "name": "starlark",
+    "notices": [
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/starlark-rust",
+    "upstream_revision": "0c8d107ab963362ba47ee3ab9e0173bc39bd101d",
+    "version": "0.14.2",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/starlark-rust",
+    "archive_vcs": {
+      "git": {
+        "sha1": "0c8d107ab963362ba47ee3ab9e0173bc39bd101d"
+      },
+      "path_in_vcs": "starlark_derive"
+    },
+    "headers": [],
+    "lock_sha256": "797e235eb70936bfa14fabf490bf7453e6f0caaf6b9c56fe4c9aff02aee7e66d",
+    "name": "starlark_derive",
+    "notices": [
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/starlark-rust",
+    "upstream_revision": "0c8d107ab963362ba47ee3ab9e0173bc39bd101d",
+    "version": "0.14.2",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/starlark-rust",
+    "archive_vcs": {
+      "git": {
+        "sha1": "0c8d107ab963362ba47ee3ab9e0173bc39bd101d"
+      },
+      "path_in_vcs": "starlark_map"
+    },
+    "headers": [],
+    "lock_sha256": "234877898fd216af93b2f5798b08cbbdc1a2e8f16a622a258b1db23a61a1c4ba",
+    "name": "starlark_map",
+    "notices": [
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/starlark-rust",
+    "upstream_revision": "0c8d107ab963362ba47ee3ab9e0173bc39bd101d",
+    "version": "0.14.2",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/buck2",
+    "archive_vcs": {
+      "git": {
+        "dirty": true,
+        "sha1": "f90bfd1dc4376ecdad40048d7644cdac809f328b"
+      },
+      "path_in_vcs": "shed/static_interner"
+    },
+    "headers": [
+      {
+        "archive_path": "src/lib.rs",
+        "bytes": 391,
+        "sha256": "b26f6338741265dfe17c0f56d34a3058e7ac784908122acbe89729a5cdea0871"
+      }
+    ],
+    "lock_sha256": "c0a72d2480db611b8ee9287b4a2e0adc63c4d7fdd647d2a1a65d529fc234fd16",
+    "name": "static_interner",
+    "notices": [
+      {
+        "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+        "upstream_path": "LICENSE-MIT"
+      },
+      {
+        "sha256": "50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a",
+        "upstream_path": "LICENSE-APACHE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/facebook/buck2",
+    "upstream_revision": "f90bfd1dc4376ecdad40048d7644cdac809f328b",
+    "version": "0.1.3",
+    "witnesses": [
+      {
+        "archive_path": "src/lib.rs",
+        "sha256": "f8859299d67a5478a2038910f446e1104447c47314dc3bb276746e3924df06ac",
+        "upstream_path": "shed/static_interner/src/lib.rs"
+      }
+    ]
+  },
+  {
+    "archive_repository": "https://github.com/facebook/buck2",
+    "archive_vcs": null,
+    "headers": [
+      {
+        "archive_path": "src/lib.rs",
+        "bytes": 391,
+        "sha256": "b26f6338741265dfe17c0f56d34a3058e7ac784908122acbe89729a5cdea0871"
+      }
+    ],
+    "lock_sha256": "0831334aea34390b6b6ec7af0a27f9ee6324ad3a69463e6b240d83d6b7bce9c9",
+    "name": "strong_hash",
+    "notices": [],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "version": "0.1.0",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/facebook/buck2",
+    "archive_vcs": null,
+    "headers": [
+      {
+        "archive_path": "src/lib.rs",
+        "bytes": 391,
+        "sha256": "b26f6338741265dfe17c0f56d34a3058e7ac784908122acbe89729a5cdea0871"
+      }
+    ],
+    "lock_sha256": "ace6b48b7c4383a39bd3b966cca41bc999003aab9f690a2f355525c924296928",
+    "name": "strong_hash_derive",
+    "notices": [],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "unresolved": "No verified complete upstream license text for this published source; any included archive header is partial only.",
+    "version": "0.1.0",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/tree-sitter/tree-sitter",
+    "archive_vcs": {
+      "git": {
+        "sha1": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406"
+      },
+      "path_in_vcs": "lib"
+    },
+    "headers": [],
+    "lock_sha256": "78f873475d258561b06f1c595d93308a7ed124d9977cb26b148c2084a4a3cc87",
+    "name": "tree-sitter",
+    "notices": [
+      {
+        "sha256": "5f9cf9fb6acb1972b35ae29119ce563bb60ec097656bc4b69b9bac2d04c7a147",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/tree-sitter/tree-sitter",
+    "upstream_revision": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406",
+    "version": "0.25.10",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/Aleph-Alpha/ts-rs",
+    "archive_vcs": {
+      "git": {
+        "sha1": "1dce5297090804082e9639d2b7d851ba815aa359"
+      },
+      "path_in_vcs": "ts-rs"
+    },
+    "headers": [],
+    "lock_sha256": "4994acea2522cd2b3b85c1d9529a55991e3ad5e25cdcd3de9d505972c4379424",
+    "name": "ts-rs",
+    "notices": [
+      {
+        "sha256": "db7f7f8e7236a2d0b41b855b2501b7b913caebbcda6ce498637a304ad1706ce1",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/Aleph-Alpha/ts-rs",
+    "upstream_revision": "1dce5297090804082e9639d2b7d851ba815aa359",
+    "version": "11.1.0",
+    "witnesses": []
+  },
+  {
+    "archive_repository": "https://github.com/Aleph-Alpha/ts-rs",
+    "archive_vcs": {
+      "git": {
+        "sha1": "1dce5297090804082e9639d2b7d851ba815aa359"
+      },
+      "path_in_vcs": "macros"
+    },
+    "headers": [],
+    "lock_sha256": "ee6ff59666c9cbaec3533964505d39154dc4e0a56151fdea30a09ed0301f62e2",
+    "name": "ts-rs-macros",
+    "notices": [
+      {
+        "sha256": "db7f7f8e7236a2d0b41b855b2501b7b913caebbcda6ce498637a304ad1706ce1",
+        "upstream_path": "LICENSE"
+      }
+    ],
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "upstream_repository": "https://github.com/Aleph-Alpha/ts-rs",
+    "upstream_revision": "1dce5297090804082e9639d2b7d851ba815aa359",
+    "version": "11.1.0",
+    "witnesses": []
+  }
+]

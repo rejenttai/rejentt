@@ -196,6 +196,16 @@ that all obligations are captured by named files, or that a release is legally
 cleared. Source-header and embedded-code obligations and any missing or ambiguous
 notice texts still require release review.
 
+The reviewed `vendor/registry-notices/manifest.json` records exact lock
+identities for observed missing notices, upstream pinned repository revisions,
+original notice SHA-256 values, and published registry archive VCS fields. Where
+VCS metadata is absent or dirty, supplemental license texts require verified
+byte-identical Rust source witnesses (manifest publication differences are
+recorded in the supplemental README). The report verifies these bytes and
+provenance from the committed inventory offline, and distinguishes incomplete
+source-header-only or unresolved cases. This is not a claim that all embedded
+source notices or any unsettled release obligations have been resolved.
+
 ## Distribution checklist
 
 - [x] Root Apache-2.0 license text present and package metadata declared.

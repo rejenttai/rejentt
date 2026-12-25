@@ -133,7 +133,7 @@ class LockedNoticesTest(unittest.TestCase):
         # This test substitutes only Cargo graph stdout, not the lock read,
         # source archive verification, notice collection, or serialization.
         tree = f"rejentt v0.1.0 ({checkout})\nfixture v1.2.3\n"
-        with patch.object(NOTICES, "cargo_tree", return_value=tree):
+        with patch.object(NOTICES, "cargo_tree", return_value=tree), patch.object(NOTICES, "supplement_inventory", return_value={}):
             report = NOTICES.collect(checkout, "compatibility", "aarch64-apple-darwin", self.cache)
             self.assertIn(b"root fixture legal text", report)
             self.assertIn(b"ISC copyright\r\nOriginal text\r\n", report)
@@ -143,6 +143,37 @@ class LockedNoticesTest(unittest.TestCase):
             lock.write_bytes(lock.read_bytes() + b"\n# drift")
             with self.assertRaisesRegex(ValueError, "lock differs from the committed source"):
                 NOTICES.collect(checkout, "compatibility", "aarch64-apple-darwin", self.cache)
+
+    def test_supplement_validates_original_text_source_witness_and_partial_header(self):
+        import json
+        from types import SimpleNamespace
+        revision = "a" * 40
+        vcs = {"git": {"sha1": revision, "dirty": True}}
+        source = b"/* copyright and original notice */\nfn main() {}\n"
+        header = source.split(b"\n", 1)[0] + b"\n"
+        text = b"original license text\r\n"
+        digest = hashlib.sha256(text).hexdigest()
+        record = {"archive_repository": "https://github.com/owner/repo", "archive_vcs": vcs,
+                  "upstream_repository": "https://github.com/owner/repo", "upstream_revision": revision,
+                  "witnesses": [{"archive_path": "src/lib.rs", "upstream_path": "src/lib.rs",
+                                  "sha256": hashlib.sha256(source).hexdigest()}],
+                  "notices": [{"upstream_path": "LICENSE", "sha256": digest}],
+                  "headers": [{"archive_path": "src/lib.rs", "bytes": len(header),
+                               "sha256": hashlib.sha256(header).hexdigest()}]}
+        members = {name: SimpleNamespace(isfile=lambda: True) for name in (".cargo_vcs_info.json", "src/lib.rs")}
+        content = {".cargo_vcs_info.json": json.dumps(vcs).encode(), "src/lib.rs": source}
+        with patch.object(NOTICES, "git_read", return_value=text):
+            notices = NOTICES.apply_supplement(self.root, record, {"repository": record["archive_repository"]}, members, content.__getitem__)
+        self.assertEqual(notices[f"upstream:https://github.com/owner/repo@{revision}/LICENSE"], text)
+        self.assertEqual(notices["archive-header:src/lib.rs"], header)
+        with patch.object(NOTICES, "git_read", return_value=b"changed"):
+            with self.assertRaisesRegex(ValueError, "original notice content mismatch"):
+                NOTICES.apply_supplement(self.root, record, {"repository": record["archive_repository"]}, members, content.__getitem__)
+        with self.assertRaisesRegex(ValueError, "provenance changed"):
+            NOTICES.apply_supplement(self.root, record, {"repository": "https://github.com/other/repo"}, members, content.__getitem__)
+        members["src/other.rs"] = SimpleNamespace(isfile=lambda: True)
+        with self.assertRaisesRegex(ValueError, "source equivalence is incomplete"):
+            NOTICES.apply_supplement(self.root, record, {"repository": record["archive_repository"]}, members, content.__getitem__)
 
     def test_git_notice_source_uses_full_locked_revision_and_original_object(self):
         checkout = self.cache / "git/checkouts/source-1/abc1234"

@@ -128,7 +128,67 @@ def declared_file(metadata):
     return path.as_posix()
 
 
-def registry_notices(cache, identity):
+def supplement_inventory(root):
+    # The reviewed manifest and original upstream texts are tracked source,
+    # not files discovered from the user's workspace or fetched at packaging.
+    records = json.loads(git_read(root, "show", "HEAD:vendor/registry-notices/manifest.json"))
+    if not isinstance(records, list) or len(records) > 100:
+        raise ValueError("invalid supplemental notice inventory")
+    result = {}
+    for record in records:
+        identity = tuple(record[k] for k in ("name", "version", "source", "lock_sha256"))
+        if identity in result or not re.fullmatch(r"[a-f0-9]{64}", identity[3]):
+            raise ValueError("duplicate or invalid supplemental package identity")
+        result[identity] = record
+    return result
+
+
+def apply_supplement(root, record, metadata, members, read):
+    vcs = json.loads(read(".cargo_vcs_info.json")) if ".cargo_vcs_info.json" in members else None
+    if record["archive_repository"] != metadata.get("repository") or record["archive_vcs"] != vcs:
+        raise ValueError("supplemental published source provenance changed")
+    result = {}
+    witnesses = record["witnesses"]
+    for witness in witnesses:
+        if hashlib.sha256(read(witness["archive_path"])).hexdigest() != witness["sha256"]:
+            raise ValueError("supplemental source witness mismatch")
+    if record["notices"]:
+        url, revision = record["upstream_repository"], record["upstream_revision"]
+        if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise ValueError("invalid supplemental pinned upstream identity")
+        git = (vcs or {}).get("git", {})
+        clean = git.get("sha1") == revision and not git.get("dirty", False)
+        if not clean:
+            # Missing/dirty VCS metadata is not silently trusted. These
+            # reviewed entries have byte-identical entire Rust source sets.
+            actual_sources = {p for p, item in members.items() if item.isfile() and p.endswith(".rs")}
+            if not actual_sources or {w["archive_path"] for w in witnesses} != actual_sources:
+                raise ValueError("supplemental source equivalence is incomplete")
+        elif metadata.get("repository") is not None and metadata["repository"].rstrip("/").lower() != url.lower():
+            raise ValueError("supplemental upstream repository differs from published metadata")
+        elif metadata.get("repository") is None and not witnesses:
+            raise ValueError("missing supplemental repository source witness")
+        for notice in record["notices"]:
+            digest, path = notice["sha256"], notice["upstream_path"]
+            parsed = PurePosixPath(path)
+            if not re.fullmatch(r"[a-f0-9]{64}", digest) or parsed.is_absolute() or ".." in parsed.parts:
+                raise ValueError("invalid supplemental notice identity")
+            data = git_read(root, "show", f"HEAD:vendor/registry-notices/{digest}.txt")
+            if not 0 < len(data) <= MAX_NOTICE or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("supplemental original notice content mismatch")
+            result[f"upstream:{url}@{revision}/{path}"] = data
+    for header in record["headers"]:
+        length = header["bytes"]
+        if not isinstance(length, int) or not 0 < length <= 65536:
+            raise ValueError("invalid supplemental source header length")
+        data = read(header["archive_path"])[:length]
+        if len(data) != length or hashlib.sha256(data).hexdigest() != header["sha256"]:
+            raise ValueError("supplemental source header mismatch")
+        result[f"archive-header:{header['archive_path']}"] = data
+    return result
+
+
+def registry_notices(cache, identity, root=None, supplements=None):
     name, version, _, checksum = identity
     basename = f"{name}-{version}"
     candidates = sorted(cache.glob(f"registry/cache/*/{basename}.crate"))
@@ -168,7 +228,11 @@ def registry_notices(cache, identity):
                     if explicit not in members:
                         raise ValueError(f"declared license file missing: {basename}/{explicit}")
                     selected.add(explicit)
-                return metadata.get("license"), {p: read(p) for p in sorted(selected)}
+                notices = {p: read(p) for p in sorted(selected)}
+                record = (supplements or {}).get(identity)
+                if record is not None:
+                    notices.update(apply_supplement(root, record, metadata, members, read))
+                return metadata.get("license"), notices
     raise ValueError(f"no checksum-matching locked registry archive: {basename}")
 
 
@@ -215,7 +279,7 @@ def git_notices(cache, source):
     raise ValueError("pinned git dependency checkout unavailable")
 
 
-def render_report(root, target, layout, packages, cache):
+def render_report(root, target, layout, packages, cache, supplements=None):
     output = bytearray(
         b"Rejentt locked Cargo dependency notices v1\n"
         b"Conservative normal+build graph; not a linker map or complete legal clearance.\n"
@@ -233,7 +297,7 @@ def render_report(root, target, layout, packages, cache):
         name, version, source, checksum = identity
         license_expression = None
         if source.startswith("registry+"):
-            license_expression, notices = registry_notices(cache, identity)
+            license_expression, notices = registry_notices(cache, identity, root, supplements)
         elif source.startswith("git+"):
             notices = git_notices(cache, source)
         elif source.startswith("path:"):
@@ -250,6 +314,9 @@ def render_report(root, target, layout, packages, cache):
         }, sort_keys=True) + "\n").encode())
         if not notices:
             add(b"No standalone recognized notice file collected; review source obligations.\n")
+        record = (supplements or {}).get(identity)
+        if record and record.get("unresolved"):
+            add(b"UNRESOLVED: " + record["unresolved"].encode("utf-8") + b"\n")
         for path, data in sorted(notices.items()):
             add(("FILE " + json.dumps({"path": path, "bytes": len(data),
                  "sha256": hashlib.sha256(data).hexdigest()}, sort_keys=True) + "\n").encode())
@@ -268,7 +335,7 @@ def collect(root, layout, target, cache):
             raise ValueError(f"Cargo graph did not contain its requested package: {graph}")
         for identity in selected:
             packages.setdefault(identity, set()).add(graph)
-    return render_report(root, target, layout, packages, cache)
+    return render_report(root, target, layout, packages, cache, supplement_inventory(root))
 
 
 def main():
