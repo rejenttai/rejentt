@@ -460,9 +460,9 @@ fn active_peers(entry: &File, own: Option<&str>, uid: u32) -> io::Result<bool> {
         if name == "." || name == ".." || own == Some(name) || name == MARKER_NAME {
             continue;
         }
-        if !name
+        if name
             .strip_prefix("lease-")
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
         {
             return Err(io::Error::other("unknown native metadata registry entry"));
         }
