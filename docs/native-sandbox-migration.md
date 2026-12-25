@@ -288,6 +288,16 @@ reply cannot create a managed authority. No-channel, wrong identity, expired,
 cancelled, superseded, and disconnected attempts remain denied. The ordinary
 configuration path continues to refuse managed controller selection.
 
+Ordinary task admission refuses a declared private owner controller even
+when model defaults are bypassed with `--no-config`. This option does not
+override the owner authorization path. In the qualification-only loader, a
+validated disabled controller with no saved network rules selects no managed
+route; it does not authorize production managed execution. If an owner
+controller change causes refusal between retained preflight and the task
+policy recheck, the host settles the earlier background lifetime before
+rolling back the unadmitted turn, retains actual cleanup evidence and holds
+further admission when cleanup is unconfirmed.
+
 Before enabling a production route:
 
 - Obtain exact-head native managed-route/cleanup verification, including the
