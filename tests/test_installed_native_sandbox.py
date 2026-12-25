@@ -212,3 +212,66 @@ class NativeWrapperTimingTest(unittest.TestCase):
                         SMOKE.verify_mode(Path("/fixture"), "read-only", True, None,
                                           timing_details=details)
                     self.assertEqual(details, {})
+
+
+class ActiveNativeMemoryHarnessTest(unittest.TestCase):
+    def test_marker_is_output_not_command_literal(self):
+        self.assertNotIn(SMOKE.ACTIVE_MEMORY_MARKER, SMOKE.ACTIVE_MEMORY_COMMAND)
+
+    def test_real_fixed_waiting_shell_memory_harness_only(self):
+        # This is deliberately a host-side measurement helper test, not native sandbox evidence.
+        with SMOKE.subprocess.Popen(
+            ["/bin/sh", "-c", SMOKE.ACTIVE_MEMORY_COMMAND],
+            stdin=SMOKE.subprocess.PIPE, stdout=SMOKE.subprocess.PIPE,
+            stderr=SMOKE.subprocess.PIPE,
+        ) as child:
+            try:
+                SMOKE.read_active_marker(child)
+                samples = SMOKE.active_memory_samples(child, require_descendant=False)
+            finally:
+                stdout, stderr = child.communicate(input=b"process-session-input\n", timeout=5)
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual(stdout, b"stdin:process-session-input\nprocess-stdout-marker\n")
+            self.assertEqual(stderr, b"process-stderr-marker\n")
+        self.assertEqual([sample["target_seconds"] for sample in samples],
+                         list(SMOKE.ACTIVE_SAMPLE_SECONDS))
+        for sample in samples:
+            self.assertGreater(sample["sum_resident_bytes"], 0)
+            self.assertGreaterEqual(sample["shell_count"], 1)
+            self.assertGreaterEqual(sample["seconds_after_sampling_window_before_snapshot"],
+                                    sample["target_seconds"])
+            self.assertGreaterEqual(sample["seconds_after_sampling_window_after_snapshot"],
+                                    sample["seconds_after_sampling_window_before_snapshot"])
+
+    def test_missing_shell_and_missing_tree_are_not_zero_rss(self):
+        with SMOKE.subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=SMOKE.subprocess.PIPE, stdout=SMOKE.subprocess.PIPE,
+            stderr=SMOKE.subprocess.PIPE,
+        ) as child:
+            try:
+                with patch.object(SMOKE, "ACTIVE_SAMPLE_SECONDS", (0,)):
+                    with self.assertRaisesRegex(RuntimeError, "shell payload not observed"):
+                        SMOKE.active_memory_samples(child, require_descendant=True)
+            finally:
+                child.communicate(timeout=5)
+        with patch.object(SMOKE, "ACTIVE_SAMPLE_SECONDS", (0,)):
+            with self.assertRaisesRegex(RuntimeError, "exited before RSS sampling"):
+                SMOKE.active_memory_samples(child, require_descendant=True)
+
+    def test_callback_is_only_invoked_for_valid_nonmetadata_reply(self):
+        calls = []
+        replies = [("exec_command", {}), ("complete_task", {})]
+        goal = [{"role": "user", "content": SMOKE.GOAL}]
+        with SMOKE.OllamaFixture(replies, literal_goal=SMOKE.GOAL,
+                                 before_reply=calls.append) as model:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                rejected = executor.submit(NativeWrapperTimingTest.request, model, [])
+                model.handle_request()
+                self.assertEqual(rejected.result(timeout=5)[0], 400)
+                self.assertEqual(calls, [])
+                for index in range(2):
+                    accepted = executor.submit(NativeWrapperTimingTest.request, model, goal)
+                    model.handle_request()
+                    self.assertEqual(accepted.result(timeout=5)[0], 200)
+                    self.assertEqual(calls, list(range(index + 1)))

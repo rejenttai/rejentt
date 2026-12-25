@@ -8,13 +8,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import runpy
+import select
 import socket
 import subprocess
 import sys
 import threading
 import tempfile
 from statistics import median
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 import math
 
 from tui_loopback_fixture import OllamaFixture
@@ -32,6 +34,12 @@ PROCESS_SESSION_COMMAND = (
     'printf "process-stdout-marker\\n"; '
     'printf "process-stderr-marker\\n" >&2'
 )
+ACTIVE_MEMORY_MARKER = "NATIVE_RSS_READY_V1"
+# The full marker only exists in the payload output, not the submitted command.
+ACTIVE_MEMORY_COMMAND = (
+    'printf "%s%s\\n" NATIVE_RSS_ READY_V1; ' + PROCESS_SESSION_COMMAND
+)
+ACTIVE_SAMPLE_SECONDS = (0.25, 0.75, 1.25)
 UDP_PROBE_RS = r'''
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -356,10 +364,60 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False, timing_det
             return elapsed, reference_elapsed
 
 
-def verify_process_session(cli, bundle_only, codex):
+def active_memory_samples(child, require_descendant):
+    # Share the existing benchmark's tree membership/RSS accounting.
+    started = perf_counter_ns()
+    memory = runpy.run_path(str(Path(__file__).with_name("benchmark-app-server.py")))
+    samples = []
+    for seconds in ACTIVE_SAMPLE_SECONDS:
+        sleep(max(0, seconds - (perf_counter_ns() - started) / 1e9))
+        before = perf_counter_ns()
+        if child.poll() is not None:
+            raise RuntimeError("native process tree exited before RSS sampling")
+        raw = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,comm="],
+                                      text=True, timeout=0.6)
+        parsed = [(int(pid), int(parent), int(rss) * 1024, command)
+                  for pid, parent, rss, command in
+                  (line.split(maxsplit=3) for line in raw.splitlines())]
+        rows = [(pid, parent, size) for pid, parent, size, _ in parsed]
+        members = memory["tree_members"](rows, child.pid)
+        shells = [pid for pid, _, size, command in parsed
+                  if pid in members and size > 0 and Path(command).name == "sh"
+                  and (not require_descendant or pid != child.pid)]
+        if not shells or child.poll() is not None:
+            raise RuntimeError("live native shell payload not observed in process tree")
+        rss = memory["tree_bytes"](rows, child.pid)
+        rss.update(target_seconds=seconds,
+                   seconds_after_sampling_window_before_snapshot=(before - started) / 1e9,
+                   seconds_after_sampling_window_after_snapshot=(perf_counter_ns() - started) / 1e9,
+                   shell_count=len(shells))
+        samples.append(rss)
+    return samples
+
+
+def read_active_marker(child):
+    expected = (ACTIVE_MEMORY_MARKER + "\n").encode()
+    observed = b""
+    deadline = perf_counter_ns() + 5_000_000_000
+    while len(observed) < len(expected):
+        remaining = max(0, (deadline - perf_counter_ns()) / 1e9)
+        if not select.select([child.stdout], [], [], remaining)[0]:
+            raise RuntimeError("pinned Codex native payload did not emit active marker")
+        part = os.read(child.stdout.fileno(), len(expected) - len(observed))
+        if not part:
+            break
+        observed += part
+    if observed != expected:
+        raise RuntimeError("pinned Codex native payload marker did not match")
+
+
+def verify_process_session(cli, bundle_only, codex, active_memory=False):
     """Compare a real resumed direct-argv session with the pinned native launcher."""
     expected_stdout = "stdin:process-session-input\nprocess-stdout-marker\n"
     expected_stderr = "process-stderr-marker\n"
+    command = ACTIVE_MEMORY_COMMAND if active_memory else PROCESS_SESSION_COMMAND
+    active_samples = {}
+    sampling_errors = []
     with tempfile.TemporaryDirectory(prefix="rejentt-native-process-session-") as directory:
         root = Path(directory).resolve()
         workspace = root / "workspace"
@@ -371,8 +429,9 @@ def verify_process_session(cli, bundle_only, codex):
                 "exec_command",
                 {
                     "executable": "/bin/sh",
-                    "argv": ["-c", PROCESS_SESSION_COMMAND],
-                    "yield_time_ms": 250,
+                    "argv": ["-c", command],
+                    "yield_time_ms": 500 if active_memory else 250,
+                    **({"timeout_ms": 8000} if active_memory else {}),
                 },
             ),
             (
@@ -390,7 +449,7 @@ def verify_process_session(cli, bundle_only, codex):
         ]
         expected_messages = [
             (PROCESS_SESSION_GOAL,),
-            (),
+            (ACTIVE_MEMORY_MARKER,) if active_memory else (),
             (
                 "stdin:process-session-input",
                 "process-stdout-marker",
@@ -398,9 +457,18 @@ def verify_process_session(cli, bundle_only, codex):
                 "stdin_write_queued",
             ),
         ]
+        def before_reply(index):
+            if index == 1:
+                try:
+                    active_samples["rejentt"] = active_memory_samples(child, require_descendant=True)
+                except Exception as error:
+                    # Release stdin and let the existing task finish/clean up even if sampling fails.
+                    sampling_errors.append(error)
+
         with OllamaFixture(
             replies,
             literal_goal=PROCESS_SESSION_GOAL,
+            before_reply=before_reply if active_memory else None,
             expected_messages=expected_messages,
         ) as model:
             profile = config / "provider-profiles.json"
@@ -471,6 +539,10 @@ def verify_process_session(cli, bundle_only, codex):
                     "installed process-session task failed or did not complete\n"
                     f"{stdout}\n{stderr}"
                 )
+            if active_memory:
+                if ("sandboxed command Exited(0); cleanup=true recovery_hold=false" not in stdout
+                        or sampling_errors or len(active_samples.get("rejentt", ())) != len(ACTIVE_SAMPLE_SECONDS)):
+                    raise RuntimeError(f"active Rejentt native sample or cleanup incomplete: {sampling_errors!r}")
 
     if codex is None:
         print(
@@ -486,26 +558,37 @@ def verify_process_session(cli, bundle_only, codex):
         root = Path(directory).resolve()
         workspace = root / "workspace"
         workspace.mkdir()
-        result = subprocess.run(
-            [
-                str(codex),
-                "sandbox",
-                "-P",
-                ":read-only",
-                "--cd",
-                str(workspace),
-                "--",
-                "/bin/sh",
-                "-c",
-                PROCESS_SESSION_COMMAND,
-            ],
-            cwd=workspace,
-            env=reference_environment(root, codex_home, bundle_only),
-            input="process-session-input\n",
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        args = [str(codex), "sandbox", "-P", ":read-only", "--cd", str(workspace),
+                "--", "/bin/sh", "-c", command]
+        if active_memory:
+            with subprocess.Popen(args, cwd=workspace,
+                                  env=reference_environment(root, codex_home, bundle_only),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    read_active_marker(child)
+                    active_samples["codex"] = active_memory_samples(child, require_descendant=False)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    sampling_errors.append(error)
+                finally:
+                    # Always release the waiting shell; the bounded communicate also drains output.
+                    try:
+                        stdout, stderr = child.communicate(input=b"process-session-input\n", timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.communicate()
+                        raise
+                result = subprocess.CompletedProcess(args, child.returncode,
+                                                     stdout.decode(errors="replace"),
+                                                     stderr.decode(errors="replace"))
+            if sampling_errors or len(active_samples.get("codex", ())) != len(ACTIVE_SAMPLE_SECONDS):
+                raise RuntimeError(f"active pinned Codex native sample incomplete: {sampling_errors!r}")
+        else:
+            result = subprocess.run(
+                args, cwd=workspace,
+                env=reference_environment(root, codex_home, bundle_only),
+                input="process-session-input\n", capture_output=True, text=True, timeout=30,
+            )
         if (
             result.returncode != 0
             or expected_stdout not in result.stdout
@@ -519,6 +602,18 @@ def verify_process_session(cli, bundle_only, codex):
         "Pinned Codex and installed Rejentt both delivered stdin and matched direct-command stdout/stderr on this host.",
         flush=True,
     )
+
+    if active_memory:
+        print("NATIVE_ACTIVE_MEMORY " + json.dumps({
+            "platform": platform.platform(), "machine": platform.machine(),
+            "bundled_bwrap": bundle_only,
+            "scope": "same held read-only restricted shell stdin payload; Rejentt installed CLI+local model fixture versus pinned Codex launcher; active waiting session, not CPU load or pure backend memory",
+            "memory_scope": "sum of application and descendant RSS, shared pages may be counted more than once",
+            "boundary": "live shell marker observed before releasing stdin; Rejentt confirmed terminal exit and cleanup; Codex launcher exit is not independent cleanup telemetry",
+            "sample_target_seconds": ACTIVE_SAMPLE_SECONDS,
+            "samples": active_samples,
+        }, sort_keys=True), flush=True)
+        return active_samples
 
 
 def verify_network_policy(
@@ -863,6 +958,7 @@ def main():
             "phase_samples": phase_samples,
             "phase_scope": "Rejentt diagnostic offsets from the existing start boundary; includes fixture instrumentation overhead, not pure native backend timing",
         }, sort_keys=True), flush=True)
+        verify_process_session(cli, args.bundled_bwrap, codex, active_memory=True)
 
 
 if __name__ == "__main__":

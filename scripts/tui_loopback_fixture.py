@@ -20,6 +20,7 @@ class OllamaFixture(HTTPServer):
         literal_goal=None,
         expected_messages=None,
         timing_events=None,
+        before_reply=None,
     ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
         self.terminal_usage = terminal_usage
@@ -31,6 +32,7 @@ class OllamaFixture(HTTPServer):
         self.metadata_request_count = 0
         self.request_rejection = None
         self.timing_events = timing_events
+        self.before_reply = before_reply
         self.cancel_before_reply = None
 
     @property
@@ -168,6 +170,8 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             prompt, output = self.server.terminal_usage
             response.update(done=True, prompt_eval_count=prompt, eval_count=output)
         body = json.dumps(response).encode()
+        if not metadata and self.server.before_reply is not None:
+            self.server.before_reply(self.server.request_count)
         cancel, self.server.cancel_before_reply = self.server.cancel_before_reply, None
         if cancel is not None:
             cancel()

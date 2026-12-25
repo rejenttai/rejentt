@@ -23,8 +23,8 @@ REINITIALIZE = b'{"version":1,"request_id":2,"method":"initialize"}\n'
 ALREADY_INITIALIZED = {"request_id": 2, "status": "error", "code": "already_initialized"}
 
 
-def tree_bytes(rows, root):
-    """Count only the application and its transitive descendants."""
+def tree_members(rows, root):
+    """Find only the application and its transitive descendants."""
     if not any(pid == root for pid, _, _ in rows):
         raise RuntimeError("ready App Server absent from memory snapshot")
     members = {root}
@@ -33,6 +33,11 @@ def tree_bytes(rows, root):
         if children <= members:
             break
         members.update(children)
+    return members
+
+
+def tree_bytes(rows, root):
+    members = tree_members(rows, root)
     return {"process_count": len(members),
             "sum_resident_bytes": sum(size for pid, _, size in rows if pid in members)}
 
