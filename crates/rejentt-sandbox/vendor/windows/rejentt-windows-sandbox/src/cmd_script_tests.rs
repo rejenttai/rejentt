@@ -17,3 +17,22 @@ fn preserves_quotes_in_the_hash_command() {
         )
     );
 }
+
+#[test]
+fn preserves_autorun_disable_and_quoted_redirection() {
+    let argv = [
+        r"C:\Windows\System32\CMD.EXE",
+        "/D",
+        "/C",
+        r#"echo native-temp>"%TEMP%\ambient-allowed.txt""#,
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        cmd_script_command_line(&argv).as_deref(),
+        Some(
+            r#""C:\Windows\System32\CMD.EXE" /d /s /c "echo native-temp>"%TEMP%\ambient-allowed.txt"""#
+        )
+    );
+    let unsupported = ["cmd.exe", "/v:on", "/c", "echo hello"].map(str::to_owned);
+    assert_eq!(cmd_script_command_line(&unsupported), None);
+}
