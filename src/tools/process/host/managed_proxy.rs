@@ -270,8 +270,22 @@ impl ManagedRoute {
         &mut self,
         spec: rejentt_sandbox::LinuxExecCommandSpec,
     ) -> io::Result<Command> {
+        use std::os::fd::AsRawFd;
+        let workspace =
+            std::fs::read_link(format!("/proc/self/fd/{}", spec.workspace_fd.as_raw_fd()))?;
         let (http, socks) = self.endpoints;
         let (command, host) = rejentt_sandbox::build_linux_managed_proxy(spec, http, socks)?;
+        // The exact pinned installed runner must not be writable through a
+        // nested workspace bind alias. Reuse the existing mount authority
+        // comparison before transferring either private listener or spawning.
+        if crate::tools::process::paths_overlap_with_mounts(&workspace, host.runner_path())
+            .map_err(io::Error::other)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "managed runner overlaps the workspace through a mount alias",
+            ));
+        }
         let handle = host.cancellation_handle()?;
         *self
             .control

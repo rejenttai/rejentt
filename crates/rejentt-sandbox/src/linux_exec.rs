@@ -713,6 +713,8 @@ pub fn build_linux_managed_proxy(
     let (http_host, inner) = pair(http)?;
     let (socks_host, socks) = pair(socks)?;
     let pin = crate::runner_pin::SandboxRunnerPin::resolve_managed_sibling(&spec.workspace_fd)?;
+    let runner_path =
+        std::fs::read_link(format!("/proc/self/fd/{}", pin.executable().as_raw_fd()))?;
     let ns = std::fs::metadata("/proc/self/ns/net")?;
     let command = build_linux_exec_command_with_route(
         spec,
@@ -723,12 +725,21 @@ pub fn build_linux_managed_proxy(
             parent_namespace: (ns.dev(), ns.ino()),
         }),
     )?;
-    Ok((command, ManagedProxyHost([http_host, socks_host])))
+    Ok((
+        command,
+        ManagedProxyHost {
+            routes: [http_host, socks_host],
+            runner_path,
+        },
+    ))
 }
 
 #[cfg(feature = "managed-proxy-transport")]
 #[doc(hidden)]
-pub struct ManagedProxyHost([crate::explicit_proxy_route::HostRoute; 2]);
+pub struct ManagedProxyHost {
+    routes: [crate::explicit_proxy_route::HostRoute; 2],
+    runner_path: std::path::PathBuf,
+}
 
 #[cfg(feature = "managed-proxy-transport")]
 #[doc(hidden)]
@@ -752,10 +763,16 @@ impl ManagedProxyCancel {
 
 #[cfg(feature = "managed-proxy-transport")]
 impl ManagedProxyHost {
+    /// Exact opened helper's path, for host workspace mount-alias checks
+    /// before this private transport is handed to the process supervisor.
+    pub fn runner_path(&self) -> &std::path::Path {
+        &self.runner_path
+    }
+
     pub fn cancellation_handle(&self) -> io::Result<ManagedProxyCancel> {
         Ok(ManagedProxyCancel([
-            self.0[0].clone_control()?,
-            self.0[1].clone_control()?,
+            self.routes[0].clone_control()?,
+            self.routes[1].clone_control()?,
         ]))
     }
 
@@ -766,7 +783,7 @@ impl ManagedProxyHost {
         std::collections::BTreeMap<std::net::SocketAddr, std::net::TcpListener>,
         ManagedProxyReady,
     )> {
-        let [http, socks] = self.0;
+        let [http, socks] = self.routes;
         let (http_endpoint, http_listener, http_ready) = http.receive_pending()?;
         let (socks_endpoint, socks_listener, socks_ready) = socks.receive_pending()?;
         Ok((

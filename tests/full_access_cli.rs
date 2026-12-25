@@ -289,12 +289,13 @@ print("MANAGED_INSTALLED_CLI_OK")
     } else {
         "with open('managed-proof.txt','w') as f: f.write('unexpected fallback')".to_owned()
     };
-    let exec = format!("/usr/bin/python3 -c {}", shell_quote(&payload));
+    fs::write(fixture.workspace.join("managed-probe.py"), payload).unwrap();
     let model = FullAccessCliNetworkFixture::with_action(
         &fixture.config_home,
         "exec_command",
         json!({
-            "cmd":exec, "workdir":fixture.workspace,
+            "executable": "/usr/bin/python3", "argv": ["managed-probe.py"],
+            "workdir": fixture.workspace,
         }),
     );
     let owner = fixture.config_home.join("rejentt");
