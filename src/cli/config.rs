@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use crate::owner_config::RoutingMode;
 pub(super) use crate::owner_config::{
-    parse_config, validate_route_settings, ConfigValidationError, ParsedConfig, MAX_CONFIG_BYTES,
+    parse_config, validate_route_settings, ConfigValidationError, MAX_CONFIG_BYTES,
     MAX_FALLBACK_BUDGET_MICRO_USD,
 };
 

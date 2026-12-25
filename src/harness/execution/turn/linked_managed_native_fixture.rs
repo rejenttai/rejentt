@@ -2,6 +2,32 @@
 //! No arbitrary payload or owner configuration can enter this boundary.
 use super::*;
 
+// Keep the strict native payload byte-for-byte unchanged from the original unit fixture.
+const MANAGED_ROUTE_PAYLOAD: &str = r#"
+import os,socket,sys,urllib.parse
+assert sys.stdin.readline().strip()=="continue"
+proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+def request(ip, port):
+    with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
+        conn.sendall(f"GET http://{ip}:{port}/ HTTP/1.1\r\nHost: {ip}:{port}\r\nConnection: close\r\n\r\n".encode())
+        data=b""
+        while True:
+            b=conn.recv(4096)
+            if not b: break
+            data+=b
+        return data
+assert request("127.0.0.1",sys.argv[1]).endswith(b"ok")
+assert request("127.0.0.2",sys.argv[2]).split()[1]==b"403"
+try:
+    direct=socket.create_connection(("127.0.0.2",int(sys.argv[2])),timeout=0.5)
+except OSError: pass
+else:
+    direct.close()
+    raise AssertionError("direct host network escaped")
+assert not any("TOKEN" in k and "PROXY" in k for k in os.environ)
+print("MANAGED_TASKSESSION_OK")
+"#;
+
 pub(super) fn managed_task_fixture(
     workspace: &std::path::Path,
     owner: &std::path::Path,
@@ -108,35 +134,12 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
         stream.flush()?;
         stream.shutdown(std::net::Shutdown::Write)
     });
-    let payload = r#"
-import os,socket,sys,urllib.parse
-assert sys.stdin.readline().strip()=="continue"
-proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
-def request(ip, port):
-with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
-    conn.sendall(f"GET http://{ip}:{port}/ HTTP/1.1\r\nHost: {ip}:{port}\r\nConnection: close\r\n\r\n".encode())
-    data=b""
-    while True:
-        b=conn.recv(4096)
-        if not b: break
-        data+=b
-    return data
-assert request("127.0.0.1",sys.argv[1]).endswith(b"ok")
-assert request("127.0.0.2",sys.argv[2]).split()[1]==b"403"
-try:
-direct=socket.create_connection(("127.0.0.2",int(sys.argv[2])),timeout=0.5)
-except OSError: pass
-else:
-direct.close()
-raise AssertionError("direct host network escaped")
-assert not any("TOKEN" in k and "PROXY" in k for k in os.environ)
-print("MANAGED_TASKSESSION_OK")
-"#;
+
     let request = crate::tools::process::HostProcessRequest::new_direct_argv(
         "/usr/bin/python3".into(),
         vec![
             "-c".into(),
-            format!("exec({payload:?})"),
+            format!("exec({MANAGED_ROUTE_PAYLOAD:?})"),
             allowed_port.to_string(),
             denied_port.to_string(),
         ],
@@ -252,4 +255,30 @@ print("MANAGED_TASKSESSION_OK")
             .outcome,
         crate::ProcessOutcome::Denied
     );
+}
+
+#[cfg(test)]
+#[test]
+fn managed_route_payload_compiles_without_execution() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // Compile only: no native namespace, sockets, or payload statements run.
+    let mut child = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import sys; compile(sys.stdin.read(), '<managed-route-fixture>', 'exec')",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(MANAGED_ROUTE_PAYLOAD.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
 }
