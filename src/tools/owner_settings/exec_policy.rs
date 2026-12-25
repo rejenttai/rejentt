@@ -1,10 +1,10 @@
-//! Loads the user's Codex-compatible command rules for the shared task runtime.
+//! Loads owner-authorized command and managed network rules for the shared task runtime.
 
-use super::ensure_private_permissions_with_source;
+use super::private_files::ensure_private_permissions_with_source;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-use super::open_private_file;
+use super::private_files::open_private_file;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-use crate::cli::config::MAX_CONFIG_BYTES;
+use crate::owner_config::MAX_CONFIG_BYTES;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 use crate::tools::owner_settings::authority::verify_trusted_roots_for_writable_workspace;
 use crate::tools::owner_settings::authority::{
@@ -26,7 +26,7 @@ const RULES_EXTENSION: &str = "rules";
 /// Loads user rules and, only after an explicit user trust decision, project
 /// rules from the task workspace. This mirrors Codex's user/project policy
 /// layers while keeping project files out of the authority path by default.
-pub(in crate::cli) fn load_exec_policy_rules_for_workspace(
+pub(crate) fn load_exec_policy_rules_for_workspace(
     config_path: &Path,
     workspace_path: Option<&Path>,
 ) -> io::Result<Policy> {
@@ -127,7 +127,7 @@ pub(crate) fn load_qualified_network_policy(
             }
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| io::Error::other("invalid network controller config"))?;
-            crate::cli::config::parse_qualified_network_controller(text)
+            crate::owner_config::parse_qualified_network_controller(text)
                 .map_err(|_| io::Error::other("invalid or unsupported network controller config"))?
         }
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => (Default::default(), None),
@@ -271,7 +271,7 @@ fn trusted_project_root(config_path: &Path, workspace_path: &Path) -> io::Result
 }
 
 fn trusted_project_root_from_config(
-    parsed: crate::cli::config::ParsedConfig,
+    parsed: crate::owner_config::ParsedConfig,
     workspace_path: &Path,
 ) -> io::Result<Option<PathBuf>> {
     if !parsed

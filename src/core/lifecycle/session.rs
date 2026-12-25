@@ -456,13 +456,14 @@ impl TaskSession {
         &'static str,
     > {
         policy.validate()?;
-        let (rules, controller) = crate::cli::load_qualified_network_policy(
-            config_path,
-            Some(workspace_path),
-            policy,
-            rejentt_network_proxy::Platform::native(),
-        )
-        .map_err(|_| "qualified network controller unavailable")?;
+        let (rules, controller) =
+            crate::tools::owner_settings::exec_policy::load_qualified_network_policy(
+                config_path,
+                Some(workspace_path),
+                policy,
+                rejentt_network_proxy::Platform::native(),
+            )
+            .map_err(|_| "qualified network controller unavailable")?;
         let snapshot = controller
             .map(|config| {
                 crate::tools::process::ManagedPolicySnapshot::compile(

@@ -2,6 +2,7 @@
 //! A workspace must not supply writable authority to a later confined task.
 
 pub(crate) mod authority;
+pub(crate) mod exec_policy;
 pub(crate) mod private_files;
 
 use std::ffi::OsString;
