@@ -296,6 +296,13 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="rejentt-bundle-") as temporary:
         work = Path(temporary)
+        rust_notices = work / "RUST-THIRD-PARTY.txt"
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/bundle-rust-notices.py"),
+             "--layout", "opentui" if args.opentui_notices else "compatibility", "--output", str(rust_notices)],
+            check=True, timeout=120,
+        )
+        inputs["notices/RUST-THIRD-PARTY.txt"] = rust_notices
         # Match the Linux tarball's standalone CLI version line. Query the
         # trusted input only after checking which checkout is being packaged.
         expected_version = version(args.cli.resolve(strict=True), "rejentt", work)

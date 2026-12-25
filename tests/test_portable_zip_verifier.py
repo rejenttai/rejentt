@@ -26,6 +26,7 @@ class PortableZipVerificationTest(unittest.TestCase):
         members = {
             "LICENSE": b"license",
             "NOTICE": b"source notice",
+            "notices/RUST-THIRD-PARTY.txt": b"Rust notice fixture",
             "SOURCE_COMMIT": b"a" * 40 + b"\n",
             "VERSION": b"rejentt 0.1.0\n",
             "notices/crossterm/LICENSE": b"license",
@@ -104,6 +105,18 @@ class PortableZipVerificationTest(unittest.TestCase):
         self.archive.write_bytes(data.replace(original, b"ordinary stored CRC fixture B"))
         self.assert_refused("windows", "Bad CRC-32")
 
+    def test_rust_notice_member_is_bounded_and_checked(self):
+        entries = self.members("windows")
+        entries["notices/RUST-THIRD-PARTY.txt"] = b"x" * (32 * 1024 * 1024 + 1)
+        self.write_zip(entries)
+        self.assert_refused("windows", "invalid ZIP member: notices/RUST-THIRD-PARTY.txt")
+        entries["notices/RUST-THIRD-PARTY.txt"] = b"original Rust notice A"
+        self.write_zip(entries)
+        original_digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.archive.write_bytes(self.archive.read_bytes().replace(b"original Rust notice A", b"original Rust notice B"))
+        self.assert_refused("windows", "SHA-256 mismatch", digest=original_digest)
+        self.assert_refused("windows", "Bad CRC-32")
+
     def test_require_target_layout_and_exact_members(self):
         entries = self.members("macos")
         self.write_zip(entries)
@@ -119,6 +132,10 @@ class PortableZipVerificationTest(unittest.TestCase):
             with self.subTest(target=target):
                 entries = self.members(target)
                 del entries["NOTICE"]
+                self.write_zip(entries)
+                self.assert_refused(target, "unexpected, duplicate or missing")
+                entries = self.members(target)
+                del entries["notices/RUST-THIRD-PARTY.txt"]
                 self.write_zip(entries)
                 self.assert_refused(target, "unexpected, duplicate or missing")
 

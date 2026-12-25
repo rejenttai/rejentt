@@ -45,6 +45,7 @@ FILES = {
     "bin/rejentt-bwrap": 8 * MIB,
     "LICENSE": MIB,
     "NOTICE": 16 * 1024,
+    "notices/RUST-THIRD-PARTY.txt": 32 * MIB,
     "SOURCE_COMMIT": 41,
     "BWRAP_SHA256": 65,
     "VERSION": 128,

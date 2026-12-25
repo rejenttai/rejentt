@@ -35,6 +35,7 @@ FILES = {
     "bin/rejentt-bwrap": BUBBLEWRAP_BINARY,
     "LICENSE": b"fixture",
     "NOTICE": b"source notice",
+    "notices/RUST-THIRD-PARTY.txt": b"Rust notice fixture",
     "VERSION": b"rejentt 0.1.0\n",
     "SOURCE_COMMIT": b"a" * 40 + b"\n",
     "BWRAP_SHA256": hashlib.sha256(BUBBLEWRAP_BINARY).hexdigest().encode() + b"\n",
@@ -121,6 +122,7 @@ class LocalLinuxBundleTest(unittest.TestCase):
         for mode, options, expected in (
             ("missing", {"missing": "bin/rejentt-tui"}, "required bundle members are missing"),
             ("missing notice", {"missing": "NOTICE"}, "required bundle members are missing"),
+            ("missing Rust notice", {"missing": "notices/RUST-THIRD-PARTY.txt"}, "required bundle members are missing"),
             ("missing helper lock", {"missing": "notices/bubblewrap/Cargo.lock"}, "required bundle members are missing"),
             ("duplicate", {"extra": tarfile.TarInfo("VERSION")}, "duplicate bundle member"),
             ("unknown", {"extra": tarfile.TarInfo("other.txt")}, "unexpected bundle member"),
@@ -130,6 +132,18 @@ class LocalLinuxBundleTest(unittest.TestCase):
                 result = self.invoke()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(expected, result.stderr)
+
+    def test_rust_notice_member_is_bounded_and_checksummed(self):
+        self.write_archive(files={**FILES, "notices/RUST-THIRD-PARTY.txt": b"x" * (32 * 1024 * 1024 + 1)})
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("notices/RUST-THIRD-PARTY.txt", result.stderr)
+        self.write_archive()
+        original_digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.write_archive(files={**FILES, "notices/RUST-THIRD-PARTY.txt": b"tampered Rust notice"})
+        result = self.invoke(original_digest)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SHA-256 mismatch", result.stderr)
 
     def test_rejects_link_in_place_of_known_member(self):
         link = tarfile.TarInfo("bin/rejentt")

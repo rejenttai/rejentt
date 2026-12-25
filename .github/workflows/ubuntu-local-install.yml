@@ -29,6 +29,7 @@ on:
       - examples/opentui-shell/**
       - src/main.rs
       - scripts/smoke-linux-binary-bundle.sh
+      - scripts/bundle-rust-notices.py
       - scripts/prepare-bubblewrap-source.py
       - scripts/smoke-installed-prefix.py
       - scripts/verify-local-linux-bundle.py
