@@ -612,40 +612,133 @@ fn reference_same_port_tcp_child() -> Result {
     Ok(())
 }
 
+/// Poll the owned nonblocking listener for a bounded interval. A TCP
+/// connect can complete before a subsequent accept becomes ready on Darwin.
+/// Never discard a connection while looking for a quiet listener.
+fn observe_reference_connection(
+    accept: &mut impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    wait: Duration,
+) -> io::Result<bool> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match accept() {
+            Ok((_connection, _peer)) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// A connected child reports a completed TCP handshake. Independently inspect
 /// the owned listener queues: a denial must leave no accepted connection, and
 /// a positive must leave exactly one. No service or sensitive data is exposed.
+/// The full quiet interval starts after the required connection, if any.
+fn check_reference_effect(
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    connected: bool,
+    positive_wait: Duration,
+    quiet_wait: Duration,
+) -> Result {
+    if connected && !observe_reference_connection(&mut accept, positive_wait)? {
+        return Err("expected connection missing at reference listener".into());
+    }
+    if observe_reference_connection(&mut accept, quiet_wait)? {
+        return Err("unexpected extra connection at reference listener".into());
+    }
+    Ok(())
+}
+
 fn check_reference_listener(listener: &TcpListener, connected: bool) -> Result {
-    if connected {
-        listener.accept()?;
-    }
-    match listener.accept() {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err("unexpected extra connection at reference listener".into()),
-    }
+    check_reference_effect(|| listener.accept(), connected, WAIT, WAIT)
 }
 
 #[test]
 fn macos_reference_listener_effect_matches_outcome() -> Result {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
-    check_reference_listener(&listener, false)?;
-    assert!(check_reference_listener(&listener, true).is_err());
+    let quick = Duration::from_millis(20);
+    check_reference_effect(|| listener.accept(), false, quick, quick)?;
+    let missing = check_reference_effect(|| listener.accept(), true, quick, quick)
+        .expect_err("missing positive control must fail");
+    assert_eq!(
+        missing.to_string(),
+        "expected connection missing at reference listener"
+    );
+
     let client = connect(listener.local_addr()?)?;
-    check_reference_listener(&listener, true)?;
+    let mut delayed = true;
+    check_reference_effect(
+        || {
+            // Deterministically represent a handshake complete but accept
+            // not yet visible; the later accept is a real TCP connection.
+            if std::mem::take(&mut delayed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            listener.accept()
+        },
+        true,
+        WAIT,
+        quick,
+    )?;
+    assert!(!delayed);
     drop(client);
+
     let client = connect(listener.local_addr()?)?;
-    assert!(check_reference_listener(&listener, false).is_err());
+    let mut delayed = true;
+    let unexpected = check_reference_effect(
+        || {
+            if std::mem::take(&mut delayed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            listener.accept()
+        },
+        false,
+        WAIT,
+        WAIT,
+    )
+    .expect_err("delayed connection after a reported denial must fail");
+    assert!(!delayed);
+    assert_eq!(
+        unexpected.to_string(),
+        "unexpected extra connection at reference listener"
+    );
     drop(client);
-    check_reference_listener(&listener, false)?;
+    check_reference_effect(|| listener.accept(), false, quick, quick)?;
+
     let clients = [
         connect(listener.local_addr()?)?,
         connect(listener.local_addr()?)?,
     ];
-    assert!(check_reference_listener(&listener, true).is_err());
+    let mut first_seen = false;
+    let mut injected = false;
+    let surplus = check_reference_effect(
+        || {
+            if first_seen && !injected {
+                injected = true;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let result = listener.accept();
+            first_seen |= result.is_ok();
+            result
+        },
+        true,
+        WAIT,
+        WAIT,
+    )
+    .expect_err("delayed surplus connection after a reported positive must fail");
+    assert!(first_seen && injected);
+    assert_eq!(
+        surplus.to_string(),
+        "unexpected extra connection at reference listener"
+    );
     drop(clients);
-    check_reference_listener(&listener, false)?;
+    check_reference_effect(|| listener.accept(), false, quick, quick)?;
     Ok(())
 }
 
