@@ -1075,6 +1075,42 @@ fn run_linux_sandboxed_exec_command(
             }
         }
     };
+    let metadata_guard = if filesystem == LinuxExecFilesystemAccess::WorkspaceWrite {
+        match rejentt_sandbox::LinuxMetadataGuard::prepare(&workspace_descriptor, &cancelled) {
+            Ok(guard) => Some(Arc::new(guard)),
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && cancelled.load(Ordering::SeqCst) =>
+            {
+                return empty_sandbox_result(ProcessOutcome::Cancelled);
+            }
+            Err(error) => {
+                let mut result = setup_failed(error.to_string());
+                if rejentt_sandbox::LinuxMetadataGuard::requires_recovery(&error) {
+                    result.cleanup_confirmed = false;
+                    result.recovery_hold = true;
+                }
+                return result;
+            }
+        }
+    } else {
+        None
+    };
+    let finish_metadata = |mut result: ProcessResult, process_cleaned: bool| {
+        if !process_cleaned {
+            return result;
+        }
+        if let Some(error) = metadata_guard
+            .as_ref()
+            .and_then(|guard| guard.confirm_cleanup().err())
+        {
+            result.cleanup_confirmed = false;
+            result.recovery_hold = true;
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.diagnostic = Some(format!("native metadata cleanup unconfirmed: {error}"));
+        }
+        result
+    };
     let (read_only_paths, protects_workspace_metadata) =
         if filesystem == LinuxExecFilesystemAccess::WorkspaceWrite {
             match workspace_read_only_paths(workspace_descriptor.as_raw_fd(), &cancelled) {
@@ -1083,20 +1119,25 @@ fn run_linux_sandboxed_exec_command(
                     if error.kind() == io::ErrorKind::Interrupted
                         && cancelled.load(std::sync::atomic::Ordering::SeqCst) =>
                 {
-                    return empty_sandbox_result(ProcessOutcome::Cancelled);
+                    return finish_metadata(empty_sandbox_result(ProcessOutcome::Cancelled), true);
                 }
-                Err(error) => return setup_failed(error.to_string()),
+                Err(error) => return finish_metadata(setup_failed(error.to_string()), true),
             }
         } else {
             (Vec::new(), false)
         };
+    if let Some(guard) = &metadata_guard {
+        if let Err(error) = guard.validate_pins(&read_only_paths) {
+            return finish_metadata(setup_failed(error.to_string()), true);
+        }
+    }
     let inner_command = match request.command() {
         Ok(command) => command,
-        Err(error) => return setup_failed(error.to_string()),
+        Err(error) => return finish_metadata(setup_failed(error.to_string()), true),
     };
     let (status_reader, status_writer) = match linux_exec_status_pipe() {
         Ok(pipe) => pipe,
-        Err(error) => return setup_failed(error.to_string()),
+        Err(error) => return finish_metadata(setup_failed(error.to_string()), true),
     };
     let arguments = inner_command
         .get_args()
@@ -1133,11 +1174,11 @@ fn run_linux_sandboxed_exec_command(
                     };
                     result.cleanup_confirmed = failure.cleanup_confirmed;
                     result.recovery_hold = !failure.cleanup_confirmed;
-                    return result;
+                    return finish_metadata(result, true);
                 }
             }
         }
-        Some(_) => return empty_sandbox_result(ProcessOutcome::Denied),
+        Some(_) => return finish_metadata(empty_sandbox_result(ProcessOutcome::Denied), true),
         None => None,
     };
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
@@ -1155,7 +1196,7 @@ fn run_linux_sandboxed_exec_command(
                 let mut result = setup_failed(error.to_string());
                 result.cleanup_confirmed = route.control.wait_cleanup();
                 result.recovery_hold = !result.cleanup_confirmed;
-                return result;
+                return finish_metadata(result, true);
             }
             if matches!(
                 error.kind(),
@@ -1163,9 +1204,9 @@ fn run_linux_sandboxed_exec_command(
             ) {
                 let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
                 result.diagnostic = Some(error.to_string());
-                return result;
+                return finish_metadata(result, true);
             }
-            return setup_failed(error.to_string());
+            return finish_metadata(setup_failed(error.to_string()), true);
         }
     };
     let status_monitor = match BubblewrapStatusMonitor::start(status_reader) {
@@ -1182,7 +1223,7 @@ fn run_linux_sandboxed_exec_command(
             } else {
                 result
             };
-            return result;
+            return finish_metadata(result, true);
         }
     };
     let nested_process_group = status_monitor.nested_process_group();
@@ -1212,7 +1253,7 @@ fn run_linux_sandboxed_exec_command(
             } else {
                 result
             };
-            return result;
+            return finish_metadata(result, true);
         }
     };
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
@@ -1270,6 +1311,9 @@ fn run_linux_sandboxed_exec_command(
         }
         None => None,
     };
+    if let Some(guard) = &metadata_guard {
+        guard.arm();
+    }
     let mut result = run_prepared_command(PreparedHostProcess {
         command,
         terminal,
@@ -1284,6 +1328,7 @@ fn run_linux_sandboxed_exec_command(
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         managed_stop: route_control.clone(),
         nested_process_group: Some(nested_process_group),
+        metadata_guard: metadata_guard.clone(),
         session,
     });
     let bubblewrap_status = regular_status_monitor.map(BubblewrapStatusMonitor::finish);
@@ -1297,6 +1342,7 @@ fn run_linux_sandboxed_exec_command(
     if let Some(status) = bubblewrap_status {
         apply_bubblewrap_startup_diagnostic(&mut result, status);
     }
+    let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
     #[cfg(all(test, feature = "explicit-proxy-host-fixture"))]
     if let Some(control) = route_control {
         if result.outcome != ProcessOutcome::Running {
@@ -1309,7 +1355,7 @@ fn run_linux_sandboxed_exec_command(
             }
         }
     }
-    result
+    finish_metadata(result, process_cleaned)
 }
 
 #[cfg(target_os = "linux")]
@@ -2260,6 +2306,8 @@ fn run_with_profile_and_observer(
         run_id,
         profile,
         nested_process_group: None,
+        #[cfg(target_os = "linux")]
+        metadata_guard: None,
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         managed_stop: None,
         session,
@@ -2279,6 +2327,8 @@ struct PreparedHostProcess<'a> {
     run_id: uuid::Uuid,
     profile: crate::ProcessExecutionProfile,
     nested_process_group: Option<NestedProcessGroup>,
+    #[cfg(target_os = "linux")]
+    metadata_guard: Option<Arc<rejentt_sandbox::LinuxMetadataGuard>>,
     #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
     managed_stop: Option<Arc<managed_proxy::RouteControl>>,
     session: Option<ProcessSessionLaunch<'a>>,
@@ -2365,6 +2415,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         nested_process_group,
         #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
         managed_stop,
+        #[cfg(target_os = "linux")]
+        metadata_guard,
         session,
     } = prepared;
 
@@ -2536,6 +2588,13 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                     .is_none_or(NestedProcessGroup::cleaned);
                 let barrier_complete = cleanup_barrier.as_ref().is_none_or(|barrier| barrier());
                 if host_group_cleaned && nested_cleaned && barrier_complete {
+                    #[cfg(target_os = "linux")]
+                    if metadata_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.confirm_cleanup().is_err())
+                    {
+                        return false;
+                    }
                     #[cfg(target_os = "linux")]
                     {
                         // Release the creating Linux thread only after actual
@@ -3380,6 +3439,7 @@ mod tests {
                 run_id: Uuid::new_v4(),
                 profile,
                 nested_process_group: None,
+                metadata_guard: None,
                 #[cfg(feature = "explicit-proxy-host-fixture")]
                 managed_stop: None,
                 session: Some(super::ProcessSessionLaunch {
@@ -5290,96 +5350,111 @@ print("MANAGED_SHARED_HOST_OK")
         );
 
         let temporary = crate::test_support::TempDir::with_prefix("rejentt-linux-session-");
-        let workspace_path = temporary.join("workspace");
-        fs::create_dir_all(&workspace_path).unwrap();
-        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
-        let request = HostProcessRequest::new(
-            "/bin/sh".into(),
-            vec![
-                "-c".into(),
-                "IFS= read -r line; printf 'received:%s\\n' \"$line\"".into(),
-            ],
-            workspace_path.display().to_string(),
-        )
-        .unwrap()
-        .with_yield_time_ms(250);
-        let owner = ProcessSessionOwner {
-            task_id: Uuid::from_u128(501),
-            turn_id: Uuid::from_u128(502),
-            generation: 1,
-        };
-        let registry = ProcessSessionRegistry::default();
-        let launch = super::ProcessSessionLaunch {
-            registry: &registry,
-            owner,
-            yield_time: Duration::from_millis(250),
-            max_output_tokens: None,
-            cleanup_barrier: None,
-            finalizer: None,
-            sandbox_evidence: None,
-            guard: None,
-        };
-        let result = run_sandboxed_exec_command_with_session(
-            &request,
-            &workspace,
-            TaskExecutionPolicy {
-                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
-                sandbox: SandboxMode::ReadOnly,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            },
-            Arc::new(AtomicBool::new(false)),
-            unrestricted_test_gate(),
-            &mut discard_process_output,
-            Some(launch),
-        );
-        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
-        assert_eq!(
-            result
-                .sandbox_evidence
-                .as_ref()
-                .and_then(|evidence| evidence.backend()),
-            Some(rejentt_sandbox::SandboxBackend::Bubblewrap),
-            "{result:?}"
-        );
-        let process_id = result
-            .session_id
-            .expect("running native process has a session ID");
-        let completed = registry
-            .poll(
-                crate::tools::process::ProcessSessionPoll {
-                    process_id,
-                    owner,
-                    input: Some(b"native-resume\n"),
-                    close_stdin: false,
-                    yield_time: Some(Duration::from_secs(2)),
-                    max_output_tokens: None,
-                    initial_exec: false,
-                    empty_poll: false,
-                },
-                &mut discard_process_output,
+        for sandbox in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+            let workspace_path = temporary.join(format!("workspace-{sandbox:?}"));
+            fs::create_dir_all(&workspace_path).unwrap();
+            let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+            let request = HostProcessRequest::new(
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "IFS= read -r line; printf 'received:%s\\n' \"$line\"; if (mkdir -p .codex && printf unexpected > .codex/canary) 2>/dev/null; then exit 20; fi".into(),
+                ],
+                workspace_path.display().to_string(),
             )
-            .expect("resume the native sandbox process");
-        assert_eq!(
-            completed.outcome,
-            ProcessOutcome::Exited(0),
-            "{completed:?}"
-        );
-        assert!(
-            completed.stdout.contains("received:native-resume"),
-            "{completed:?}"
-        );
-        assert!(completed.cleanup_confirmed, "{completed:?}");
-        assert_eq!(
-            completed
-                .sandbox_evidence
-                .as_ref()
-                .and_then(|evidence| evidence.backend()),
-            Some(rejentt_sandbox::SandboxBackend::Bubblewrap),
-            "session continuation must retain native sandbox evidence: {completed:?}"
-        );
+            .unwrap()
+            .with_yield_time_ms(250);
+            let owner = ProcessSessionOwner {
+                task_id: Uuid::from_u128(501),
+                turn_id: Uuid::from_u128(502),
+                generation: 1,
+            };
+            let registry = ProcessSessionRegistry::default();
+            let launch = super::ProcessSessionLaunch {
+                registry: &registry,
+                owner,
+                yield_time: Duration::from_millis(250),
+                max_output_tokens: None,
+                cleanup_barrier: None,
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            };
+            let result = run_sandboxed_exec_command_with_session(
+                &request,
+                &workspace,
+                TaskExecutionPolicy {
+                    approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+                    sandbox,
+                    windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                    windows_mxc_allowed: true,
+                    network: NetworkPolicy::Restricted,
+                    resources: ProcessResourcePolicy::ReferenceDefaults,
+                },
+                Arc::new(AtomicBool::new(false)),
+                unrestricted_test_gate(),
+                &mut discard_process_output,
+                Some(launch),
+            );
+            assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+            assert_eq!(
+                result
+                    .sandbox_evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.backend()),
+                Some(rejentt_sandbox::SandboxBackend::Bubblewrap),
+                "{result:?}"
+            );
+            assert_eq!(
+                workspace_path.join(".codex").exists(),
+                sandbox == SandboxMode::WorkspaceWrite
+            );
+            for name in [".git", ".agents", ".rejentt", ".aws"] {
+                assert!(!workspace_path.join(name).exists());
+            }
+            let process_id = result
+                .session_id
+                .expect("running native process has a session ID");
+            let completed = registry
+                .poll(
+                    crate::tools::process::ProcessSessionPoll {
+                        process_id,
+                        owner,
+                        input: Some(b"native-resume\n"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_secs(2)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut discard_process_output,
+                )
+                .expect("resume the native sandbox process");
+            assert_eq!(
+                completed.outcome,
+                ProcessOutcome::Exited(0),
+                "{completed:?}"
+            );
+            assert!(
+                completed.stdout.contains("received:native-resume"),
+                "{completed:?}"
+            );
+            assert!(completed.cleanup_confirmed, "{completed:?}");
+            assert_eq!(
+                completed
+                    .sandbox_evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.backend()),
+                Some(rejentt_sandbox::SandboxBackend::Bubblewrap),
+                "session continuation must retain native sandbox evidence: {completed:?}"
+            );
+            for name in [".git", ".agents", ".codex", ".rejentt", ".aws"] {
+                assert!(
+                    !workspace_path.join(name).exists(),
+                    "synthetic mask remains: {name}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -5498,6 +5573,54 @@ print("MANAGED_SHARED_HOST_OK")
             "outside remains private"
         );
         assert!(workspace_write.cleanup_confirmed, "{workspace_write:?}");
+
+        // Pinned Codex masks missing top-level .codex, but permits ordinary creation of
+        // other absent project metadata. Preserve that distinction in a fresh workspace.
+        let fresh_path = temporary.join("fresh-workspace");
+        fs::create_dir(&fresh_path).unwrap();
+        let fresh_workspace = capture_workspace_root_at(&fresh_path).unwrap();
+        let fresh_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "set -eu; printf ordinary > ordinary.txt; mkdir .git .agents .rejentt .aws; for name in .git .agents .rejentt .aws; do printf ordinary > \"$name/canary\"; done; if (mkdir -p .codex && printf unexpected > .codex/canary) 2>/dev/null; then exit 19; fi; test ! -e .codex/canary; printf 'metadata-masked\\n'".into(),
+            ],
+            fresh_path.display().to_string(),
+        )
+        .unwrap();
+        let denied = run_sandboxed_exec_command_observed(
+            &fresh_request,
+            &fresh_workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|_, _| Err(rejentt_sandbox::SpawnGateError::Denied)),
+            &mut discard_process_output,
+        );
+        assert_eq!(denied.outcome, ProcessOutcome::Denied, "{denied:?}");
+        assert!(denied.cleanup_confirmed && !denied.recovery_hold, "{denied:?}");
+        assert!(fs::read_dir(&fresh_path).unwrap().next().is_none());
+        let fresh = run_sandboxed_exec_command_observed(
+            &fresh_request,
+            &fresh_workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(fresh.outcome, ProcessOutcome::Exited(0), "{fresh:?}");
+        assert_eq!(fresh.stdout, "metadata-masked\n");
+        assert!(fresh.cleanup_confirmed && !fresh.recovery_hold, "{fresh:?}");
+        assert_eq!(
+            fs::read_to_string(fresh_path.join("ordinary.txt")).unwrap(),
+            "ordinary"
+        );
+        assert!(!fresh_path.join(".codex").exists());
+        for name in [".git", ".agents", ".rejentt", ".aws"] {
+            assert_eq!(
+                fs::read_to_string(fresh_path.join(name).join("canary")).unwrap(),
+                "ordinary"
+            );
+        }
 
         let hardlink_creation_request = HostProcessRequest::new(
             "/bin/sh".into(),
