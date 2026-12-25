@@ -13,7 +13,13 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import tarfile
+
+# tomllib and hashlib.file_digest are both required by the build-time collector.
+if sys.version_info < (3, 11):
+    raise SystemExit("Binary bundle packaging requires Python 3.11 or newer; select a supported build-host Python interpreter on PATH.")
+
 import tomllib
 
 MIB = 1024 * 1024

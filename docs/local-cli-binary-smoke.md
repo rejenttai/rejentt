@@ -5,7 +5,7 @@ TUI, and sandbox helper. The standalone version checks and CLI task run from
 the extracted bundle with a fresh home and an empty directory as PATH. A
 Linux pseudo-terminal (PTY) then exercises the packaged TUI and local CLI
 event delivery using the existing fixture. The build host needs Bash, Git,
-Rust/Cargo, Python 3, and standard Linux tools including gzip, GNU tar,
+Rust/Cargo, Python 3.11 or later, and standard Linux tools including gzip, GNU tar,
 chmod, and sha256sum. The bundle retains the project's Apache-2.0 license, the
 Codex attribution in `NOTICE`, and the
 MIT notices for the embedded models.dev catalog and Crossterm, along with
@@ -13,7 +13,10 @@ recorded provenance for the catalog. The Bubblewrap helper source is distributed
 version and dependency lock pruned from the committed product lock. The smoke
 rebuilds it offline from the extracted source and verifies its version; this
 is not a claim of byte-identical rebuilds. The build host requires libcap
-headers and pkg-config, not the installed user's environment. This is not an
+headers and pkg-config, not the installed user's environment. The lock-based
+Rust notice collector requires Python 3.11 or later on the packaging host
+(CI selects Python 3.12); this does not raise the Python requirement for
+existing archive verifiers or the installed Rejentt executables. This is not an
 installer, a signed artifact, or proof the binaries run on another Linux
 distribution.
 
@@ -30,6 +33,10 @@ already cached.
       exit 1
     fi
   done
+  python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' || {
+    printf '%s\n' 'Select Python 3.11 or newer on PATH for this build.' >&2
+    exit 1
+  }
   checkout="$PWD"
   revision="$(git rev-parse --verify HEAD)"
   work="$(mktemp -d)"

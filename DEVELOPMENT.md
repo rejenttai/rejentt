@@ -61,6 +61,10 @@ tests on Windows. The MSRV workflow runs all-target tests and documentation
 examples on Ubuntu. The user-facing [platform support table](README.md#platform-support)
 and [local bundle guide](docs/local-cli-binary-smoke.md) describe their separate
 runtime and installation limits.
+Binary bundle packaging uses Python 3.11 or later for the standard-library
+locked dependency notice collector; platform CI selects Python 3.12 explicitly.
+This is a build-time requirement, not an installed runtime dependency. Follow
+the local bundle guide for any additional platform-specific build tools.
 
 ## Rust toolchain
 
