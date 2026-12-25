@@ -47,3 +47,11 @@ impl ControlledApprovalProbe {
 pub fn run_controlled_native_managed_route(retain_for_next_turn: bool) {
     crate::harness::execution::run_native_managed_tasksession_route(retain_for_next_turn);
 }
+
+/// Fixed native proxy denial qualification through the exact live host queue.
+/// No arbitrary destination, caller policy, or affirmative authority exposed.
+#[doc(hidden)]
+#[cfg(feature = "linked-managed-runtime-qualification")]
+pub fn run_controlled_native_managed_approval_denials() {
+    crate::harness::execution::run_native_managed_tasksession_approval_denials();
+}

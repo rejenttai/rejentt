@@ -28,6 +28,22 @@ assert not any("TOKEN" in k and "PROXY" in k for k in os.environ)
 print("MANAGED_TASKSESSION_OK")
 "#;
 
+// Additional fixed, inert .invalid CONNECT attempts exercise the actual
+// managed proxy's per-attempt evaluator before any DNS/egress. No authority
+// permits these destinations, including the explicitly wrong/stale replies.
+const MANAGED_UNKNOWN_CONNECT_PAYLOAD: &str = r#"
+for host in ("reject.invalid", "wrong.invalid", "stale.invalid", "no-channel.invalid"):
+    with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
+        conn.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nConnection: close\r\n\r\n".encode())
+        response=b""
+        while not response.endswith(b"\r\n\r\n") and len(response)<8192:
+            b=conn.recv(1)
+            if not b: break
+            response+=b
+        assert response.split()[1]==b"403", (host,response)
+print("MANAGED_OWNER_APPROVAL_DENIALS_OK")
+"#;
+
 pub(super) fn managed_task_fixture(
     workspace: &std::path::Path,
     owner: &std::path::Path,
@@ -75,6 +91,14 @@ network_rule(host = "127.0.0.2", protocol = "http", decision = "deny")"#,
 }
 
 pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
+    run_native_managed_tasksession_route_inner(cross_turn, false);
+}
+
+pub(crate) fn run_native_managed_tasksession_approval_denials() {
+    run_native_managed_tasksession_route_inner(false, true);
+}
+
+fn run_native_managed_tasksession_route_inner(cross_turn: bool, review_unknown: bool) {
     use crate::core::task::{TaskState, TurnOutcome, TurnState};
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
@@ -135,11 +159,16 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
         stream.shutdown(std::net::Shutdown::Write)
     });
 
+    let payload = if review_unknown {
+        format!("{MANAGED_ROUTE_PAYLOAD}{MANAGED_UNKNOWN_CONNECT_PAYLOAD}")
+    } else {
+        MANAGED_ROUTE_PAYLOAD.to_owned()
+    };
     let request = crate::tools::process::HostProcessRequest::new_direct_argv(
         "/usr/bin/python3".into(),
         vec![
             "-c".into(),
-            format!("exec({MANAGED_ROUTE_PAYLOAD:?})"),
+            format!("exec({payload:?})"),
             allowed_port.to_string(),
             denied_port.to_string(),
         ],
@@ -153,11 +182,92 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
     use std::cell::Cell;
     use std::ops::ControlFlow;
 
+    use crate::contracts::network_approval::{
+        NetworkApprovalProtocol, NetworkApprovalResponseError,
+    };
+    use std::cell::RefCell;
+    use tokio::sync::mpsc::error::TryRecvError;
+
     let owner_thread = std::thread::current().id();
     let owner_polls = Cell::new(0);
+    // Exact active turn only; this registration owns the existing bounded
+    // queue and revokes it on drop. Hook must not re-enter the task, dispatch
+    // process actions or mutate/revise the workspace while the process runs.
+    let owner_context = (session.id(), task_id, turn_id);
+    let mut registration = if review_unknown {
+        let (authority, _) = session
+            .task_qualified_network_rules(task_id, turn_id)
+            .unwrap();
+        Some(
+            session
+                .register_qualified_network_approval(&authority)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let expected_run = Cell::new(None);
+    let reviewed = RefCell::new(Vec::new());
     let mut owner_wait = || {
         assert_eq!(std::thread::current().id(), owner_thread);
         owner_polls.set(owner_polls.get() + 1);
+        let Some(active) = registration.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        // One nonblocking receive per poll. The callback only consumes an
+        // independent typed reply; no TaskSession or workspace operation.
+        let pending = match active.try_recv() {
+            Ok(pending) => pending,
+            Err(TryRecvError::Empty) => return ControlFlow::Continue(()),
+            Err(TryRecvError::Disconnected) => return ControlFlow::Break(()),
+        };
+        let view = pending.view();
+        let identity = view.identity;
+        assert_eq!(
+            (
+                identity.session_id,
+                identity.current_task,
+                identity.current_turn
+            ),
+            owner_context
+        );
+        assert_eq!(
+            (identity.origin_task, identity.origin_turn),
+            (owner_context.1, owner_context.2)
+        );
+        assert_eq!(Some(identity.run_id), expected_run.get());
+        assert_eq!(view.protocol, NetworkApprovalProtocol::HttpsConnect);
+        assert_eq!(view.port, 443);
+        assert!(pending.is_live() && view.deadline > Instant::now());
+        let host = view.host.clone();
+        assert!(!reviewed
+            .borrow()
+            .iter()
+            .any(|(_, request_id)| *request_id == identity.request_id));
+        reviewed
+            .borrow_mut()
+            .push((host.clone(), identity.request_id));
+        match host.as_str() {
+            "reject.invalid" => pending.respond(identity, false).unwrap(),
+            "wrong.invalid" => {
+                let mut wrong = identity;
+                wrong.request_id = Uuid::new_v4();
+                assert_eq!(
+                    pending.respond(wrong, true),
+                    Err(NetworkApprovalResponseError::WrongRequest)
+                );
+            }
+            "stale.invalid" => {
+                // Drop the actual reviewer while it holds the exact request.
+                // A stale affirmative answer must not resurrect authority.
+                registration.take();
+                assert_eq!(
+                    pending.respond(identity, true),
+                    Err(NetworkApprovalResponseError::ExpiredOrRevoked)
+                );
+            }
+            _ => panic!("unexpected managed approval attempt for {host}"),
+        }
         ControlFlow::Continue(())
     };
     let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
@@ -194,6 +304,7 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
         owner_polls.get() > 0,
         "silent managed native process must service the exact calling host thread"
     );
+    expected_run.set(Some(started.run_id));
     let process_id = started.session_id.unwrap();
     if cross_turn {
         assert!(session
@@ -244,7 +355,7 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
     let action = WorkspaceAction::WriteStdin {
         session_id: process_id,
         chars: "continue\n".into(),
-        yield_time_ms: 5_000,
+        yield_time_ms: if review_unknown { 10_000 } else { 5_000 },
         max_output_tokens: None,
     };
     let resumed = execute_with_extensions(
@@ -266,6 +377,8 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
         } => result,
         _ => panic!("managed qualification must return a resumed process result"),
     };
+    drop(gate);
+    drop(owner_wait);
     let origin = server.join().unwrap();
     assert_eq!(
         result.outcome,
@@ -285,6 +398,21 @@ pub(crate) fn run_native_managed_tasksession_route(cross_turn: bool) {
         result.stdout.contains("MANAGED_TASKSESSION_OK"),
         "{result:?}"
     );
+    if review_unknown {
+        assert!(
+            result.stdout.contains("MANAGED_OWNER_APPROVAL_DENIALS_OK"),
+            "{result:?}"
+        );
+        assert!(registration.is_none(), "reviewer is explicitly revoked");
+        let hosts: Vec<_> = reviewed
+            .borrow()
+            .iter()
+            .map(|(host, _)| host.clone())
+            .collect();
+        assert_eq!(hosts, ["reject.invalid", "wrong.invalid", "stale.invalid"]);
+        // No request for 127.0.0.2 (explicit deny), or the final no-channel
+        // destination. Every native CONNECT returned a verified 403.
+    }
     denied.set_nonblocking(true).unwrap();
     assert_eq!(
         denied.accept().unwrap_err().kind(),
@@ -319,7 +447,7 @@ fn managed_route_payload_compiles_without_execution() {
         .stdin
         .take()
         .unwrap()
-        .write_all(MANAGED_ROUTE_PAYLOAD.as_bytes())
+        .write_all(format!("{MANAGED_ROUTE_PAYLOAD}{MANAGED_UNKNOWN_CONNECT_PAYLOAD}").as_bytes())
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success(), "{result:?}");

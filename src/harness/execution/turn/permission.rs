@@ -953,7 +953,9 @@ fn workspace_edit_risk(action: &WorkspaceAction) -> AutoWorkspaceEditRisk {
 #[path = "linked_managed_native_fixture.rs"]
 mod linked_managed_native_fixture;
 #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-pub(crate) use linked_managed_native_fixture::run_native_managed_tasksession_route;
+pub(crate) use linked_managed_native_fixture::{
+    run_native_managed_tasksession_approval_denials, run_native_managed_tasksession_route,
+};
 
 #[cfg(test)]
 mod work_mode_tests {

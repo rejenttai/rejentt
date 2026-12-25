@@ -454,6 +454,9 @@ jobs:
           sha256sum "$fixture_dir/linked-native-fixture"
           bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_route_and_cleanup --ignored --exact --nocapture
           bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_route_retains_across_build_turns --ignored --exact --nocapture
+          # Independently exercise the resolver spy: unapproved hostnames do not trigger DNS.
+          bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --lib -- runtime::host_policy_tests::unapproved_hosts_do_not_trigger_dns --exact
+          bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_approval_wrong_stale_and_no_channel_deny --ignored --exact --nocapture
           cargo test --locked --features app-server,explicit-proxy-host-fixture --bin rejentt-app-server
           # Controlled exact per-attempt authorization tests must execute and pass before native proof.
           bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::exact_identity_responds_once_and_wrong_identity_denies --exact --nocapture
