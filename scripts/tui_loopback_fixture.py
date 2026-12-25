@@ -19,6 +19,7 @@ class OllamaFixture(HTTPServer):
         terminal_usage=None,
         literal_goal=None,
         expected_messages=None,
+        timing_events=None,
     ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
         self.terminal_usage = terminal_usage
@@ -29,6 +30,7 @@ class OllamaFixture(HTTPServer):
         self.request_count = 0
         self.metadata_request_count = 0
         self.request_rejection = None
+        self.timing_events = timing_events
         self.cancel_before_reply = None
 
     @property
@@ -57,7 +59,12 @@ class OllamaFixture(HTTPServer):
                 f"metadata={self.metadata_request_count}/{expected_metadata_requests}: {reason}"
             )
 
+    def record_timing(self, event):
+        if self.timing_events is not None:
+            self.timing_events.append((event, time.perf_counter_ns()))
+
     def process_request(self, request, client_address):
+        self.record_timing("accepted_dispatch")
         # An inactivity timeout does not limit the entire exchange. Close the
         # accepted connection at the deadline so the synchronous step returns.
         deadline = threading.Timer(_REQUEST_SECONDS, _disconnect, args=(request,))
@@ -85,6 +92,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        self.server.record_timing("post_entry")
         stage = "body"
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -134,6 +142,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             self.server.request_rejection = stage
             self.send_error(400, "unexpected local fixture request")
             return
+        self.server.record_timing("request_validated")
         if metadata:
             response = {
                 "message": {
@@ -168,6 +177,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            self.server.record_timing("reply_written")
         except (BrokenPipeError, ConnectionResetError):
             if cancel is None:
                 raise

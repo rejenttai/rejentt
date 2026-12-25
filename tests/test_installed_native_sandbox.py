@@ -1,4 +1,6 @@
 """The installed read-only fixture requires actual payload denial evidence."""
+from concurrent.futures import ThreadPoolExecutor
+import http.client
 import importlib.util
 import json
 from pathlib import Path
@@ -105,3 +107,108 @@ class InstalledNativeSandboxEvidenceTest(unittest.TestCase):
                 with patch.object(SMOKE.subprocess, "run", return_value=SMOKE.subprocess.CompletedProcess([], code, "", diagnostic)):
                     with self.assertRaisesRegex(RuntimeError, "not rejected"):
                         SMOKE.verify_bundled_reference_pin(binary)
+
+
+class NativeWrapperTimingTest(unittest.TestCase):
+    @staticmethod
+    def request(model, messages):
+        connection = http.client.HTTPConnection("127.0.0.1", model.server_port, timeout=5)
+        try:
+            connection.request("POST", "/api/chat", json.dumps({
+                "model": "fixture-model", "stream": False, "messages": messages,
+            }), {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def test_actual_fixture_requests_have_ordered_opt_in_timestamps(self):
+        for count in (1, 2):
+            replies = [("exec_command", {"argv": []})] * count
+            goal = [{"role": "user", "content": SMOKE.GOAL}]
+            results = []
+            for events in (None, []):
+                with SMOKE.OllamaFixture(replies, literal_goal=SMOKE.GOAL,
+                                         timing_events=events) as model:
+                    def request_all():
+                        return [self.request(model, goal) for _ in replies]
+
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        future = executor.submit(request_all)
+                        model.step(count)
+                        results.append(future.result(timeout=5))
+                    self.assertEqual(model.request_count, count)
+                    self.assertEqual(model.metadata_request_count, 0)
+                if events is not None:
+                    self.assertEqual([name for name, _ in events],
+                                     ["accepted_dispatch", "post_entry",
+                                      "request_validated", "reply_written"] * count)
+                    stamps = [stamp for _, stamp in events]
+                    self.assertTrue(all(stamp > 0 for stamp in stamps))
+                    self.assertEqual(stamps, sorted(stamps))
+            self.assertEqual(results[0], results[1])
+            self.assertTrue(all(status == 200 for status, _ in results[1]))
+
+    def test_rejected_request_is_not_recorded_as_valid_reply(self):
+        events = []
+        with SMOKE.OllamaFixture([("exec_command", {})], literal_goal=SMOKE.GOAL,
+                                 timing_events=events) as model:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(self.request, model, [])
+                model.handle_request()
+                self.assertEqual(future.result(timeout=5)[0], 400)
+            self.assertEqual(model.request_count, 0)
+            self.assertIsNotNone(model.request_rejection)
+        self.assertEqual([name for name, _ in events],
+                         ["accepted_dispatch", "post_entry"])
+
+    def test_pair_order_warmups_and_raw_summary_remain_intact(self):
+        def measure(cli, mode, bundled, codex, reference_first, timing_details):
+            index = timing_details["pair_index"]
+            self.assertEqual(reference_first, bool(index % 2))
+            elapsed = index * 1_000_000
+            timing_details.update(elapsed_ns=elapsed, events=[])
+            return elapsed, elapsed * 2
+
+        with patch.object(SMOKE, "verify_mode", side_effect=measure) as mocked:
+            results, traces = SMOKE.measure_native_wrapper(None, None, True, 30)
+        self.assertEqual(mocked.call_count, 70)
+        for mode in ("read-only", "workspace-write"):
+            self.assertEqual(results[mode]["rejentt"]["raw_ms"], list(range(5, 35)))
+            self.assertEqual(results[mode]["rejentt"]["median_ms"], 19.5)
+            self.assertEqual(results[mode]["rejentt"]["p95_ms"], 33)
+            self.assertEqual(results[mode]["codex"]["p95_ms"], 66)
+            self.assertEqual([trace["pair_index"] for trace in traces[mode]], list(range(5, 35)))
+            self.assertTrue(traces[mode][0]["reference_first"])
+            self.assertEqual([trace["elapsed_ns"] / 1e6 for trace in traces[mode]],
+                             results[mode]["rejentt"]["raw_ms"])
+
+
+    def test_verify_mode_only_records_after_strict_payload_evidence(self):
+        payload = f"touch: cannot touch '{SMOKE.OUTPUT_NAME}': Read-only file system"
+        output = ("sandboxed command Exited(1); cleanup=true recovery_hold=false\n"
+                  + "output: " + json.dumps(payload))
+        for valid in (True, False):
+            with self.subTest(valid=valid), patch.object(
+                SMOKE.OllamaFixture, "step"
+            ), patch.object(SMOKE.subprocess, "Popen") as popen:
+                child = popen.return_value.__enter__.return_value
+                child.returncode = 1
+                child.poll.return_value = 1
+                child.communicate.return_value = (output if valid else "setup failed", "")
+                details = {}
+                if valid:
+                    elapsed, _ = SMOKE.verify_mode(
+                        Path("/fixture"), "read-only", True, None, timing_details=details)
+                    self.assertEqual(elapsed, details["elapsed_ns"])
+                    self.assertEqual(
+                        [event["phase"] for event in details["events"]],
+                        ["spawn_returned", "fixture_step_returned", "communicate_returned"])
+                    offsets = [event["offset_ns"] for event in details["events"]]
+                    self.assertEqual(offsets, sorted(offsets))
+                    self.assertTrue(all(0 <= offset <= elapsed for offset in offsets))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "boundary failed"):
+                        SMOKE.verify_mode(Path("/fixture"), "read-only", True, None,
+                                          timing_details=details)
+                    self.assertEqual(details, {})

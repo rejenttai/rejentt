@@ -273,7 +273,7 @@ def read_only_effect_verified(returncode, effect_exists, stdout):
     return False
 
 
-def verify_mode(cli, mode, bundle_only, codex, reference_first=False):
+def verify_mode(cli, mode, bundle_only, codex, reference_first=False, timing_details=None):
     writable = mode == "workspace-write"
     replies = [("exec_command", {"executable": "/usr/bin/touch", "argv": [OUTPUT_NAME]})]
     if writable:
@@ -290,7 +290,8 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False):
                 effect.unlink()
         config = root / "rejentt"
         config.mkdir(mode=0o700)
-        with OllamaFixture(replies, literal_goal=GOAL) as model:
+        events = [] if timing_details is not None else None
+        with OllamaFixture(replies, literal_goal=GOAL, timing_events=events) as model:
             profile = config / "provider-profiles.json"
             with os.fdopen(os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
                 json.dump({"version": 1, "profiles": [{
@@ -310,8 +311,14 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as child:
                 try:
+                    if events is not None:
+                        events.append(("spawn_returned", perf_counter_ns()))
                     model.step(len(replies))
+                    if events is not None:
+                        events.append(("fixture_step_returned", perf_counter_ns()))
                     stdout, stderr = child.communicate(timeout=15)
+                    if events is not None:
+                        events.append(("communicate_returned", perf_counter_ns()))
                 except (RuntimeError, subprocess.TimeoutExpired) as error:
                     if child.poll() is None:
                         child.kill()
@@ -335,6 +342,12 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False):
                 passed = read_only_effect_verified(child.returncode, effect.exists(), stdout)
             if not passed:
                 raise RuntimeError(f"installed {mode} boundary failed\n{stdout}\n{stderr}")
+            if timing_details is not None:
+                timing_details.update(
+                    elapsed_ns=elapsed,
+                    events=[{"phase": name, "offset_ns": stamp - started}
+                            for name, stamp in events],
+                )
             print(f"Installed CLI enforced the native {mode} filesystem boundary.", flush=True)
             if codex is not None and not reference_first:
                 if writable:
@@ -734,6 +747,30 @@ def verify_network_policy(
             )
 
 
+def measure_native_wrapper(cli, codex, bundled_bwrap, rounds):
+    measurements = {}
+    phase_samples = {}
+    for mode in ("read-only", "workspace-write"):
+        pairs = []
+        traces = []
+        for index in range(rounds + 5):
+            reference_first = bool(index % 2)
+            details = {"pair_index": index, "reference_first": reference_first}
+            pair = verify_mode(cli, mode, bundled_bwrap, codex,
+                               reference_first=reference_first, timing_details=details)
+            if index >= 5:
+                pairs.append(pair)
+                traces.append(details)
+        results = {}
+        for role, values in zip(("rejentt", "codex"), zip(*pairs)):
+            ms = [value / 1e6 for value in values]
+            results[role] = {"raw_ms": ms, "median_ms": median(ms),
+                             "p95_ms": sorted(ms)[math.ceil(len(ms) * .95) - 1]}
+        measurements[mode] = results
+        phase_samples[mode] = traces
+    return measurements, phase_samples
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
@@ -808,19 +845,8 @@ def main():
         )
 
     if args.measure_rounds:
-        measurements = {}
-        for mode in ("read-only", "workspace-write"):
-            pairs = []
-            for index in range(args.measure_rounds + 5):
-                pair = verify_mode(cli, mode, args.bundled_bwrap, codex, reference_first=bool(index % 2))
-                if index >= 5:
-                    pairs.append(pair)
-            results = {}
-            for role, values in zip(("rejentt", "codex"), zip(*pairs)):
-                ms = [value / 1e6 for value in values]
-                results[role] = {"raw_ms": ms, "median_ms": median(ms),
-                                 "p95_ms": sorted(ms)[math.ceil(len(ms) * .95) - 1]}
-            measurements[mode] = results
+        measurements, phase_samples = measure_native_wrapper(
+            cli, codex, args.bundled_bwrap, args.measure_rounds)
         def binary_digest(binary):
             digest = hashlib.sha256()
             with binary.open("rb") as stream:
@@ -834,6 +860,8 @@ def main():
             "boundary": "process start through exit and output drain; Rejentt additionally requires cleanup=true and recovery_hold=false; Codex launcher exit is not independent cleanup telemetry",
             "scope": "same /usr/bin/touch payload; Rejentt CLI+local model driver vs Codex sandbox launcher, NOT pure native backend overhead",
             "bundled_bwrap": args.bundled_bwrap, "warmups": 5, "samples": measurements,
+            "phase_samples": phase_samples,
+            "phase_scope": "Rejentt diagnostic offsets from the existing start boundary; includes fixture instrumentation overhead, not pure native backend timing",
         }, sort_keys=True), flush=True)
 
 
