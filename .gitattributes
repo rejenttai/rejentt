@@ -10,3 +10,6 @@ tests/fixtures/codex_reference/windows-managed-proxy.patch -text whitespace=-bla
 # The two untouched upstream READMEs contain trailing whitespace.
 vendor/crossterm-0.29.0/**/README.md whitespace=cr-at-eol,-blank-at-eol
 vendor/crossterm-0.29.0/** linguist-vendored=true
+
+# Preserve exact original upstream registry notice bytes.
+vendor/registry-notices/*.txt -text whitespace=-blank-at-eof,cr-at-eol linguist-vendored=true
