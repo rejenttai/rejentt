@@ -1008,6 +1008,99 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "linked-managed-runtime-qualification")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn common_owner_pump_denies_wrong_cancelled_disconnected_and_stale_attempts() {
+        use crate::cli::NetworkApprovalOwnerPump;
+        use std::cell::Cell;
+        use std::ops::ControlFlow;
+
+        for mode in ["allow", "wrong", "disconnect", "cancel", "stale"] {
+            let (session, authority, policy, _workspace, _owner) = fixture();
+            let (_stop, stop_rx) = watch::channel(false);
+            let evaluator = decider(&session, &authority, policy, "owner-pump", stop_rx, None);
+            let caller = std::thread::current().id();
+            let calls = Cell::new(0);
+            let mut handler =
+                |_,
+                 pending: crate::contracts::network_approval::PendingNetworkApproval,
+                 _: &AtomicBool| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    calls.set(calls.get() + 1);
+                    let identity = pending.view().identity;
+                    assert_eq!(
+                        (identity.current_task, identity.current_turn),
+                        (authority.task_id, authority.turn_id)
+                    );
+                    match mode {
+                        "allow" => pending
+                            .respond(identity, true)
+                            .map_err(|_| std::io::Error::other("reply failed")),
+                        "wrong" => {
+                            let mut wrong = identity;
+                            wrong.request_id = Uuid::new_v4();
+                            pending
+                                .respond(wrong, true)
+                                .map_err(|_| std::io::Error::other("wrong reply"))
+                        }
+                        "disconnect" => Err(std::io::Error::other("host disconnected")),
+                        _ => panic!("revoked or cancelled host must not be called"),
+                    }
+                };
+            let pump = NetworkApprovalOwnerPump::new(&mut handler);
+            let mut guard = Some(
+                pump.begin_turn(&session, authority.task_id, authority.turn_id)
+                    .unwrap(),
+            );
+            assert!(pump
+                .begin_turn(&session, authority.task_id, authority.turn_id)
+                .is_err());
+            let future =
+                evaluator.decide(request(&authority, "owner-pump", "example.invalid", 443));
+            tokio::pin!(future);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    future.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            if mode == "cancel" {
+                session
+                    .task_cancellation_flag(authority.task_id)
+                    .unwrap()
+                    .store(true, Ordering::SeqCst);
+                assert_eq!(pump.poll(), ControlFlow::Break(()));
+                guard.take();
+            } else if mode == "stale" {
+                guard.take();
+                assert_eq!(pump.poll(), ControlFlow::Continue(()));
+            } else {
+                assert_eq!(
+                    pump.poll(),
+                    if mode == "allow" {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                );
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), future)
+                .await
+                .unwrap();
+            // Keep approval registration live until the evaluator actually observes the reply.
+            assert_eq!(
+                matches!(result, NetworkDecision::Allow),
+                mode == "allow",
+                "{mode}: {result:?}"
+            );
+            drop(guard);
+            assert_eq!(
+                calls.get(),
+                usize::from(matches!(mode, "allow" | "wrong" | "disconnect"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn qualified_attempt_approval_deduplicates_only_inflight_exact_execution() {
         let (session, authority, policy, _workspace, _owner) = fixture();

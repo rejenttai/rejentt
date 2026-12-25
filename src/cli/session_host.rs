@@ -1622,6 +1622,8 @@ fn run_session_message_turn_with_mode(
             reasoning,
             workspace_reads_only: sandbox_scope == TuiSandboxScope::ReadOnly,
             workspace_build_prompt: has_approval.then_some(&mut relay),
+            #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+            network_owner: None,
         },
     );
     complete_frontend_result(execution, answer.into_inner())

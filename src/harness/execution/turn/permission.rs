@@ -143,12 +143,27 @@ impl<'a> ActionPermissionGate<'a> {
         task_id: Uuid,
         turn_id: Uuid,
     ) -> Result<Self, &'static str> {
+        self.bind_qualified_exec_policy(session, task_id, turn_id)?;
+        Ok(self)
+    }
+
+    #[cfg(all(
+        any(test, feature = "linked-managed-runtime-qualification"),
+        target_os = "linux",
+        feature = "explicit-proxy-host-fixture"
+    ))]
+    pub(crate) fn bind_qualified_exec_policy(
+        &mut self,
+        session: &TaskSession,
+        task_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<(), &'static str> {
         let (authority, policy) = session
             .task_qualified_network_rules(task_id, turn_id)
             .ok_or("managed command policy unavailable")?;
         self.exec_policy = Some(policy);
         self.qualified_authority = Some(authority);
-        Ok(self)
+        Ok(())
     }
 
     /// Apply only the new sandbox/network axes while preserving the legacy approval preset until

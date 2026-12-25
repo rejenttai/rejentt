@@ -531,7 +531,9 @@ User request:
         }
     }
     let reader = BufReader::new(input);
-    let mut permission_prompter = OfflinePermissionPrompter::new(!pinned_frontend);
+    // Both owner prompts are serialized on this task host thread.
+    let permission_prompter =
+        std::cell::RefCell::new(OfflinePermissionPrompter::new(!pinned_frontend));
     let mut frontend_permission_prompt = host.workspace_build_prompt;
     let has_frontend_permission_prompt = frontend_permission_prompt.is_some();
     let mut action_permission_prompt = |task_id, turn_id, action: &WorkspaceAction| {
@@ -539,6 +541,8 @@ User request:
             prompt(task_id, turn_id, action)
         } else {
             permission_prompter
+                .try_borrow_mut()
+                .map_err(|_| ())?
                 .confirm(action, execution_policy)
                 .map_err(|_| ())
         }
@@ -562,6 +566,57 @@ User request:
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
     permission_gate = permission_gate.with_exec_policy(command_exec_policy);
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    let cli_network_owner = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Separate exclusive, idle canonical controlling-terminal description.
+        // No change to user terminal settings. Failure closes/denies the route.
+        let mut terminal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open("/dev/tty")?;
+        permission_prompter
+            .try_borrow_mut()
+            .map_err(|_| io::Error::other("terminal approval already active"))?
+            .confirm_qualified_network_with_terminal(&mut terminal, context, pending, cancelled)
+            .map(|_| ())
+    };
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    let mut frontend_network_owner = host.network_owner;
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    let has_network_owner = !pinned_frontend || frontend_network_owner.is_some();
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    let mut local_owner_handler = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
+        if pinned_frontend {
+            frontend_network_owner
+                .as_deref_mut()
+                .ok_or_else(|| io::Error::other("network owner channel unavailable"))?(
+                context, pending, cancelled,
+            )
+        } else {
+            cli_network_owner(context, pending, cancelled)
+        }
+    };
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    let network_owner =
+        if session.task_qualified_managed_network_active(task_id) && has_network_owner {
+            Some(super::permissions::NetworkApprovalOwnerPump::new(
+                &mut local_owner_handler,
+            ))
+        } else {
+            None
+        };
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    let mut network_owner_wait = || match network_owner.as_ref() {
+        Some(owner) => owner.poll(),
+        None => std::ops::ControlFlow::Continue(()),
+    };
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    if network_owner.is_some() {
+        permission_gate = permission_gate.with_owner_wait(&mut network_owner_wait);
+    }
+
     if host.workspace_reads_only {
         permission_gate = if host.auto_workspace_build {
             permission_gate.with_auto_workspace_build_shared_prompt()
@@ -647,6 +702,8 @@ User request:
                 .as_ref()
                 .map(|resolution| resolution.selection.clone()),
         },
+        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        network_owner.as_ref(),
     );
     if let Some(lifetime) = standalone_lifetime {
         lifetime.settle(session)?;

@@ -23,6 +23,8 @@ use uuid::Uuid;
 mod background;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 mod network_approval;
+#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+pub(crate) use network_approval::ApprovalRegistration;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use network_approval::CoreApprovalProbe;
 mod process_grant_installation;

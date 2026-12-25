@@ -21,6 +21,8 @@ pub use errors::{
     WorkspaceGuidanceReadError, WorkspaceListError, WorkspaceReadError, WorkspaceReplaceError,
     WorkspaceSearchError, WorkspaceSearchLocation, WorkspaceWriteError,
 };
+#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+pub(crate) use session::ApprovalRegistration;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use session::CoreApprovalProbe;
 #[cfg(all(
