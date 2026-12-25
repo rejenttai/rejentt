@@ -3,8 +3,8 @@
 use super::ensure_private_permissions_with_source;
 #[cfg(not(windows))]
 use super::open_private_file;
-use crate::tools::owner_settings::is_link;
 use crate::cli::config::{parse_config, MAX_CONFIG_BYTES};
+use crate::tools::owner_settings::is_link;
 use rejentt_execpolicy::{Policy, PolicyParser};
 use std::fs;
 use std::io::{self, Read};
@@ -221,7 +221,11 @@ fn load_rule_paths(directory: &Path, private: bool) -> io::Result<Option<Vec<Pat
     Ok(Some(paths))
 }
 
-fn parse_rule_paths(parser: &mut PolicyParser, paths: Vec<PathBuf>, private: bool) -> io::Result<()> {
+fn parse_rule_paths(
+    parser: &mut PolicyParser,
+    paths: Vec<PathBuf>,
+    private: bool,
+) -> io::Result<()> {
     for path in paths {
         let contents = read_rule_file(&path, private)?;
         let identifier = path.to_string_lossy();
@@ -308,7 +312,9 @@ fn read_rule_file(path: &Path, private: bool) -> io::Result<String> {
     Ok(contents)
 }
 
-fn read_owner_trust_config(config_path: &Path) -> io::Result<Option<crate::cli::config::ParsedConfig>> {
+fn read_owner_trust_config(
+    config_path: &Path,
+) -> io::Result<Option<crate::cli::config::ParsedConfig>> {
     let file = match open_authority_file(config_path) {
         Ok(file) => file,
         // An unavailable or unsafe trust source cannot authorize project
@@ -356,6 +362,41 @@ fn verify_trusted_roots_for_writable_workspace(
     for (path, trust) in &parsed.project_trust {
         if *trust == Some(true) {
             crate::tools::owner_settings::verify_no_trusted_descendant(workspace, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Admit an exact extra writable root for a native runtime (for example a
+/// workload temporary directory), not a symbolic or inherited temp path.
+/// An ambient root cannot rely on the selected workspace's metadata masks.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn verify_ambient_writable_authority(
+    root: &crate::tools::WorkspaceRoot,
+) -> Result<(), &'static str> {
+    let named = crate::tools::capture_workspace_root_at(root.path())
+        .map_err(|_| "ambient writable directory is unavailable")?;
+    if named
+        .identity()
+        .map_err(|_| "ambient directory identity is unavailable")?
+        != root
+            .identity()
+            .map_err(|_| "ambient directory identity is unavailable")?
+    {
+        return Err("ambient writable directory no longer names its captured root");
+    }
+    let path = root.path();
+    crate::tools::owner_settings::verify_current_owner_settings_disjoint(path)?;
+    if let Some(paths) = super::user_settings_paths() {
+        let parsed = read_owner_trust_config(&paths.model)
+            .map_err(|_| "owner project trust source is unavailable")?;
+        if let Some(parsed) = parsed {
+            for (trusted, trust) in &parsed.project_trust {
+                if *trust == Some(true) {
+                    crate::tools::owner_settings::verify_ambient_trusted_authority(path, trusted)
+                        .map_err(|_| "ambient writable directory overlaps trusted policy authority")?;
+                }
+            }
         }
     }
     Ok(())
@@ -905,6 +946,46 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
         assert!(load_exec_policy_rules_for_workspace(&config, None).is_err());
     }
 
+    #[test]
+    fn ambient_authority_checks_the_exact_writable_directory_and_owner_trust() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+        let _lock = lock_environment();
+        let base = private_tempdir();
+        let ambient = base.path().join("ambient");
+        let safe = base.path().join("safe");
+        let settings_home = ambient.join("settings");
+        fs::create_dir(&ambient).unwrap();
+        fs::create_dir(&safe).unwrap();
+        fs::create_dir_all(settings_home.join("rejentt")).unwrap();
+        let _settings_home = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &settings_home);
+        let ambient_root = crate::tools::capture_workspace_root_at(&ambient).unwrap();
+        let safe_root = crate::tools::capture_workspace_root_at(&safe).unwrap();
+        assert!(super::verify_ambient_writable_authority(&ambient_root).is_err());
+        assert!(super::verify_ambient_writable_authority(&safe_root).is_ok());
+
+        let owner = private_tempdir();
+        let owner_settings = owner.path().join("rejentt");
+        fs::create_dir(&owner_settings).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&owner_settings, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _other_home = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", owner.path());
+        let config = owner_settings.join("config.toml");
+        write_private_config(&config, &project_trust_entry(&ambient, "trusted"));
+        assert!(super::verify_ambient_writable_authority(&ambient_root).is_err());
+        assert!(super::verify_ambient_writable_authority(&safe_root).is_ok());
+
+        // A writable scratch descendant of a trusted project is still safe
+        // when it cannot contain or alias the project's actual rule source.
+        let scratch = ambient.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let scratch_root = crate::tools::capture_workspace_root_at(&scratch).unwrap();
+        assert!(super::verify_ambient_writable_authority(&scratch_root).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn confined_task_mutations_cannot_change_project_rule_authority() {
@@ -925,8 +1006,7 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
         let _config_home = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", owner.path());
         let config = settings.join("config.toml");
         write_private_config(&config, &project_trust_entry(workspace.path(), "trusted"));
-        let policy_text =
-            "prefix_rule(pattern = [\"fixture-rule\"], decision = \"forbidden\")\n";
+        let policy_text = "prefix_rule(pattern = [\"fixture-rule\"], decision = \"forbidden\")\n";
         write_project_rule(workspace.path(), policy_text);
         write_rule(
             &config,
@@ -1188,7 +1268,10 @@ network_rule(host = "8.8.4.4", protocol = "https", decision = "deny")"#,
         let explicitly_trusted =
             load_exec_policy_rules_for_workspace(&config, Some(&nested)).unwrap();
         assert_eq!(explicitly_trusted.rules().len(), 1);
-        assert_eq!(check(&explicitly_trusted), rejentt_execpolicy::Decision::Allow);
+        assert_eq!(
+            check(&explicitly_trusted),
+            rejentt_execpolicy::Decision::Allow
+        );
 
         write_private_config(
             &config,

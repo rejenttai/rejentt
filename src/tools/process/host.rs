@@ -1753,6 +1753,13 @@ fn run_sandboxed_exec_command_with_session_hook(
     {
         return setup_failed("private sandbox temporary directory overlaps the workspace".into());
     }
+    let ambient_root = match crate::tools::capture_workspace_root_at(&temp_directory_path) {
+        Ok(root) => root,
+        Err(_) => return setup_failed("private sandbox temporary directory is unavailable".into()),
+    };
+    if let Err(message) = crate::cli::verify_ambient_writable_authority(&ambient_root) {
+        return setup_failed(message.into());
+    }
     let home_directory = temp_directory_path.join("home");
     if let Err(error) = std::fs::create_dir(&home_directory) {
         return setup_failed(error.to_string());
@@ -5597,7 +5604,10 @@ print("MANAGED_SHARED_HOST_OK")
             &mut discard_process_output,
         );
         assert_eq!(denied.outcome, ProcessOutcome::Denied, "{denied:?}");
-        assert!(denied.cleanup_confirmed && !denied.recovery_hold, "{denied:?}");
+        assert!(
+            denied.cleanup_confirmed && !denied.recovery_hold,
+            "{denied:?}"
+        );
         assert!(fs::read_dir(&fresh_path).unwrap().next().is_none());
         let fresh = run_sandboxed_exec_command_observed(
             &fresh_request,

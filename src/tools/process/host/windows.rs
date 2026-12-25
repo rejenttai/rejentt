@@ -61,8 +61,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
 ) -> ProcessResult {
     use rejentt_sandbox::{
         WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
-        WindowsSandboxNetworkPolicy as NetworkSandboxPolicy,
-        WindowsSandboxPermissionProfile as PermissionProfile, MAX_ELEVATED_CAPTURE_OUTPUT_BYTES,
+        WindowsSandboxNetworkPolicy as NetworkSandboxPolicy, MAX_ELEVATED_CAPTURE_OUTPUT_BYTES,
     };
 
     let started = Instant::now();
@@ -216,20 +215,6 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
         crate::tools::permission_policy::NetworkPolicy::Enabled => NetworkSandboxPolicy::Enabled,
     };
-    let mut permission_profile = match policy.sandbox {
-        crate::tools::permission_policy::SandboxMode::ReadOnly => PermissionProfile::read_only(),
-        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
-            PermissionProfile::workspace_write_with(&workspace_roots, network, false, false)
-        }
-        crate::tools::permission_policy::SandboxMode::DangerFullAccess
-        | crate::tools::permission_policy::SandboxMode::ExternalSandbox => unreachable!(),
-    };
-    if let PermissionProfile::Managed {
-        network: selected, ..
-    } = &mut permission_profile
-    {
-        *selected = network;
-    }
     let command = match request.command() {
         Ok(command) => command,
         Err(error) => {
@@ -276,7 +261,27 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
-    let env_map = restricted_windows_environment();
+    let mut env_map = restricted_windows_environment();
+    let (permission_profile, admitted_temp_roots) = match native_windows_permission_profile(
+        policy.sandbox,
+        network,
+        &workspace_roots,
+        workspace,
+        &rejentt_home,
+        &mut env_map,
+    ) {
+        Ok(profile) => profile,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(error.into()),
+                true,
+            );
+        }
+    };
+    let ambient_authority_home = rejentt_home.clone();
     let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
     let mxc_available = policy.windows_mxc_allowed && rejentt_windows_mxc_sandbox::is_available();
     let elevated_ready = rejentt_sandbox::windows_sandbox_setup_is_complete(&rejentt_home);
@@ -443,6 +448,16 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
+    // The profile contains only explicit admitted temporary roots. Recheck
+    // their captured identities and owner authority at the final spawn gate;
+    // never replace an unsafe/different directory with a new writable grant.
+    let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |command| {
+        for root in &admitted_temp_roots {
+            verify_windows_ambient_root(root, &ambient_authority_home)
+                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+        }
+        spawn(command)
+    });
     let Some(reservation) = session.registry.try_reserve(session.owner) else {
         return windows_sandbox_empty_result(
             if cancelled.load(Ordering::SeqCst) {
@@ -821,6 +836,133 @@ fn resolve_rejentt_sandbox_home() -> Result<std::path::PathBuf, String> {
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
     Ok(config_root.join("rejentt"))
+}
+
+fn verify_windows_ambient_root(
+    root: &crate::tools::WorkspaceRoot,
+    native_settings_home: &Path,
+) -> Result<(), &'static str> {
+    crate::cli::verify_ambient_writable_authority(root)?;
+    // Windows native sandbox setup has its own concrete settings location.
+    // Protect it even when USERPROFILE and HOME select different host paths.
+    crate::tools::owner_settings::verify_owner_settings_disjoint(root.path(), native_settings_home)
+        .map_err(|_| "ambient writable directory overlaps native sandbox settings")
+}
+
+fn admit_windows_temp_roots(
+    environment: &mut std::collections::HashMap<String, String>,
+    workspace: &crate::tools::WorkspaceRoot,
+    native_settings_home: &Path,
+) -> Vec<crate::tools::WorkspaceRoot> {
+    let mut variables = environment
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("TEMP") || key.eq_ignore_ascii_case("TMP"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    variables.sort_by(|(left, _), (right, _)| {
+        (left.to_ascii_uppercase(), left).cmp(&(right.to_ascii_uppercase(), right))
+    });
+    let mut safe_value = None;
+    let mut unsafe_keys = Vec::new();
+    let mut admitted: Vec<crate::tools::WorkspaceRoot> = Vec::new();
+    for (key, value) in variables {
+        let path = Path::new(&value);
+        let root = path
+            .is_absolute()
+            .then(|| crate::tools::capture_workspace_root_at(path).ok())
+            .flatten()
+            .filter(|root| {
+                // An ambient ancestor of the selected workspace could
+                // override the workspace's own protected metadata carveouts.
+                !path_within_windows_root(workspace.path(), root.path())
+                    && verify_windows_ambient_root(root, native_settings_home).is_ok()
+                    && rejentt_sandbox::WindowsSandboxAbsolutePathBuf::from_absolute_path_checked(
+                        root.path(),
+                    )
+                    .is_ok()
+            });
+        if let Some(root) = root {
+            safe_value.get_or_insert(value);
+            if !admitted.iter().any(|existing| {
+                path_within_windows_root(existing.path(), root.path())
+                    && path_within_windows_root(root.path(), existing.path())
+            }) {
+                admitted.push(root);
+            }
+        } else {
+            unsafe_keys.push(key);
+        }
+    }
+    for key in unsafe_keys {
+        if let Some(value) = &safe_value {
+            // Preserve ordinary temp use when the other ambient location was
+            // independently admitted. No symbolic temp rule will be granted.
+            environment.insert(key, value.clone());
+        } else {
+            environment.remove(&key);
+        }
+    }
+    admitted
+}
+
+fn native_windows_permission_profile(
+    sandbox: crate::tools::permission_policy::SandboxMode,
+    network: rejentt_sandbox::WindowsSandboxNetworkPolicy,
+    workspace_roots: &[rejentt_sandbox::WindowsSandboxAbsolutePathBuf],
+    workspace: &crate::tools::WorkspaceRoot,
+    native_settings_home: &Path,
+    environment: &mut std::collections::HashMap<String, String>,
+) -> Result<
+    (
+        rejentt_sandbox::WindowsSandboxPermissionProfile,
+        Vec<crate::tools::WorkspaceRoot>,
+    ),
+    &'static str,
+> {
+    use crate::tools::permission_policy::SandboxMode;
+    use rejentt_sandbox::{
+        WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
+        WindowsSandboxPermissionProfile as PermissionProfile,
+    };
+
+    let mut admitted_temp_roots = Vec::new();
+    let mut permission_profile = match sandbox {
+        SandboxMode::ReadOnly => PermissionProfile::read_only(),
+        SandboxMode::WorkspaceWrite => {
+            admitted_temp_roots =
+                admit_windows_temp_roots(environment, workspace, native_settings_home);
+            let mut writable_roots = workspace_roots.to_vec();
+            for root in &admitted_temp_roots {
+                // A scratch directory inside the workspace already receives
+                // its existing workspace policy; don't add a second write
+                // rule that might override protected metadata.
+                if !path_within_windows_root(root.path(), workspace.path()) {
+                    let path = AbsolutePathBuf::from_absolute_path_checked(root.path())
+                        .map_err(|_| "ambient writable directory is not an admitted native path")?;
+                    writable_roots.push(path);
+                }
+            }
+            // Both native MXC and legacy ACL evaluators resolve :tmpdir from
+            // TEMP/TMP. Exclude it and :slash_tmp; the only additional write
+            // roots are the exact, already verified paths above.
+            PermissionProfile::workspace_write_with(
+                &writable_roots,
+                network,
+                /*exclude_tmpdir_env_var*/ true,
+                /*exclude_slash_tmp*/ true,
+            )
+        }
+        SandboxMode::DangerFullAccess | SandboxMode::ExternalSandbox => {
+            return Err("native Windows profile requires managed sandbox access");
+        }
+    };
+    if let PermissionProfile::Managed {
+        network: selected, ..
+    } = &mut permission_profile
+    {
+        *selected = network;
+    }
+    Ok((permission_profile, admitted_temp_roots))
 }
 
 fn restricted_windows_environment() -> std::collections::HashMap<String, String> {
@@ -1590,6 +1732,99 @@ mod tests {
     }
 
     #[test]
+    fn native_profile_grants_only_admitted_ambient_temporary_roots() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        use crate::tools::{capture_workspace_root_at, permission_policy::SandboxMode};
+        use rejentt_sandbox::{
+            WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
+            WindowsSandboxNetworkPolicy as NetworkPolicy,
+        };
+        use std::{collections::HashMap, path::Path};
+
+        let _environment = lock_environment();
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace_path = temporary.path().join("workspace");
+        let owner_temp = temporary.path().join("owner-temp");
+        let config_home = owner_temp.join("config");
+        let safe_one = temporary.path().join("safe-one");
+        let safe_two = temporary.path().join("safe-two");
+        for path in [&workspace_path, &config_home, &safe_one, &safe_two] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let _config = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &config_home);
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let native_home = config_home.join("rejentt");
+        let roots = [AbsolutePathBuf::from_absolute_path_checked(workspace.path()).unwrap()];
+        let value = |path: &Path| path.display().to_string();
+        let check = |mode, temp: &Path, tmp: &Path| {
+            let mut env = HashMap::from([
+                ("TEMP".to_owned(), value(temp)),
+                ("TMP".to_owned(), value(tmp)),
+            ]);
+            let (profile, admitted) = super::native_windows_permission_profile(
+                mode,
+                NetworkPolicy::Restricted,
+                &roots,
+                &workspace,
+                &native_home,
+                &mut env,
+            )
+            .unwrap();
+            let (filesystem, _) = profile.to_runtime_permissions();
+            let writable = filesystem.get_writable_roots_with_cwd(workspace.path());
+            (env, admitted, writable)
+        };
+
+        let (env, admitted, writable) = check(SandboxMode::WorkspaceWrite, &safe_one, &safe_two);
+        assert_eq!(env["TEMP"], value(&safe_one));
+        assert_eq!(env["TMP"], value(&safe_two));
+        assert_eq!(admitted.len(), 2);
+        for path in [&safe_one, &safe_two] {
+            assert!(writable.iter().any(|entry| {
+                path_within_windows_root(entry.root.as_path(), path)
+                    && path_within_windows_root(path, entry.root.as_path())
+            }));
+        }
+
+        let (env, admitted, writable) = check(SandboxMode::WorkspaceWrite, &owner_temp, &safe_two);
+        assert_eq!(env["TEMP"], value(&safe_two));
+        assert_eq!(env["TMP"], value(&safe_two));
+        assert_eq!(admitted.len(), 1);
+        assert!(!writable
+            .iter()
+            .any(|entry| path_within_windows_root(&owner_temp, entry.root.as_path())));
+
+        let (env, admitted, writable) =
+            check(SandboxMode::WorkspaceWrite, temporary.path(), &owner_temp);
+        assert!(env.is_empty());
+        assert!(admitted.is_empty());
+        assert!(!writable
+            .iter()
+            .any(|entry| path_within_windows_root(&owner_temp, entry.root.as_path())));
+        assert!(writable
+            .iter()
+            .any(|entry| path_within_windows_root(workspace.path(), entry.root.as_path())));
+
+        let (env, admitted, writable) = check(SandboxMode::ReadOnly, &owner_temp, &safe_two);
+        assert_eq!(env["TEMP"], value(&owner_temp));
+        assert_eq!(env["TMP"], value(&safe_two));
+        assert!(admitted.is_empty());
+        assert!(writable.is_empty());
+
+        for mode in [SandboxMode::DangerFullAccess, SandboxMode::ExternalSandbox] {
+            assert!(super::native_windows_permission_profile(
+                mode,
+                NetworkPolicy::Restricted,
+                &roots,
+                &workspace,
+                &native_home,
+                &mut HashMap::new()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn automatic_windows_backend_selection_uses_a_backend_that_enforces_network_policy() {
         use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
 
@@ -1804,6 +2039,71 @@ mod tests {
     fn allow_sandbox_spawn() -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>
     {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    fn exercise_native_ambient_temp_scope(
+        workspace: &crate::tools::WorkspaceRoot,
+        fixture_root: &std::path::Path,
+        unsafe_root: &std::path::Path,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        backend: rejentt_sandbox::SandboxBackend,
+    ) -> Result<(), String> {
+        use crate::test_support::RestoreEnvironmentVariable;
+        let safe_root = fixture_root.join("safe-native-temp");
+        std::fs::create_dir_all(&safe_root).map_err(|error| error.to_string())?;
+        let denied = unsafe_root.join("ambient-denied.txt");
+        let allowed = safe_root.join("ambient-allowed.txt");
+        let run_case = |script: String| -> Result<_, String> {
+            let request = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec!["/d".into(), "/c".into(), script],
+                workspace.path().display().to_string(),
+            )
+            .map_err(str::to_owned)?;
+            let mut observer = |_, _, _, _: &[u8]| std::ops::ControlFlow::Continue(());
+            Ok(run_sandboxed_exec_command_observed(
+                &request,
+                workspace,
+                policy,
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            ))
+        };
+        let require_backend = |result: &crate::contracts::process_execution::ProcessResult| {
+            result.cleanup_confirmed
+                && result
+                    .sandbox_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.backend() == Some(backend))
+        };
+        {
+            let _temp = RestoreEnvironmentVariable::set("TEMP", unsafe_root);
+            let _tmp = RestoreEnvironmentVariable::set("TMP", unsafe_root);
+            let result = run_case(format!("echo denied>\"{}\"", denied.display()))?;
+            if result.outcome != ProcessOutcome::Exited(1)
+                || denied.exists()
+                || !require_backend(&result)
+            {
+                return Err(format!("unsafe ambient temp was not isolated: {result:?}"));
+            }
+        }
+        {
+            let _temp = RestoreEnvironmentVariable::set("TEMP", unsafe_root);
+            let _tmp = RestoreEnvironmentVariable::set("TMP", &safe_root);
+            let result = run_case("echo native-temp>\"%TEMP%\\ambient-allowed.txt\"".into())?;
+            if result.outcome != ProcessOutcome::Exited(0)
+                || std::fs::read(&allowed).ok().as_deref() != Some(b"native-temp\r\n")
+                || denied.exists()
+                || !require_backend(&result)
+            {
+                return Err(format!("admitted ambient temp failed: {result:?}"));
+            }
+        }
+        println!(
+            "Native Windows ambient temp denial, admitted scratch write and cleanup verified."
+        );
+        Ok(())
     }
 
     fn allow_session_spawn() -> rejentt_sandbox::SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>
@@ -2048,6 +2348,14 @@ mod tests {
                     "unelevated backend allowed a write outside the workspace: {denied_result:?}"
                 ));
             }
+
+            exercise_native_ambient_temp_scope(
+                &workspace,
+                temporary.path(),
+                &config_home,
+                workspace_policy,
+                rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
+            )?;
 
             let request = HostProcessRequest::new(
                 "cmd.exe".into(),
@@ -2595,6 +2903,16 @@ mod tests {
 
             verify_existing_native_metadata_deny(
                 &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    ..TaskExecutionPolicy::default()
+                },
+                rejentt_sandbox::SandboxBackend::WindowsMxc,
+            )?;
+            exercise_native_ambient_temp_scope(
+                &workspace,
+                &test_root,
+                &config_home,
                 TaskExecutionPolicy {
                     sandbox: SandboxMode::WorkspaceWrite,
                     ..TaskExecutionPolicy::default()

@@ -73,9 +73,7 @@ fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
 }
 
 fn intersects_workspace(path: &Path, workspace: &Path, allow_exact_root: bool) -> io::Result<()> {
-    if path_has_prefix(path, workspace)
-        && !(allow_exact_root && path_has_prefix(workspace, path))
-    {
+    if path_has_prefix(path, workspace) && !(allow_exact_root && path_has_prefix(workspace, path)) {
         return Err(io::Error::other(
             "owner settings traverses the task workspace",
         ));
@@ -152,7 +150,8 @@ pub(crate) fn verify_owner_settings_disjoint(workspace: &Path, owner: &Path) -> 
     let workspace = fs::canonicalize(workspace)?;
     let owner = resolve_owner_directory(owner, &workspace, &mut 40, false)?;
     if path_has_prefix(&workspace, &owner)
-        || super::process::paths_overlap_with_mounts(&workspace, &owner).map_err(io::Error::other)?
+        || super::process::paths_overlap_with_mounts(&workspace, &owner)
+            .map_err(io::Error::other)?
     {
         return Err(io::Error::other(
             "owner settings overlaps the task workspace",
@@ -166,8 +165,24 @@ pub(crate) fn verify_owner_settings_disjoint(workspace: &Path, owner: &Path) -> 
 /// native policy protects its own metadata root. A trusted enclosing project
 /// remains a valid read-only rule source for the selected nested workspace.
 pub(crate) fn verify_no_trusted_descendant(workspace: &Path, trusted: &Path) -> io::Result<()> {
+    verify_trusted_source_for_writable_root(workspace, trusted, true)
+}
+
+/// Ambient writable roots must never borrow the selected workspace's native
+/// metadata protection. Even an exact trusted root is unsafe as an ambient
+/// root; a disjoint ordinary descendant of a trusted project remains usable.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn verify_ambient_trusted_authority(root: &Path, trusted: &Path) -> io::Result<()> {
+    verify_trusted_source_for_writable_root(root, trusted, false)
+}
+
+fn verify_trusted_source_for_writable_root(
+    workspace: &Path,
+    trusted: &Path,
+    allow_exact_root: bool,
+) -> io::Result<()> {
     let workspace = fs::canonicalize(workspace)?;
-    let trusted = resolve_owner_directory(trusted, &workspace, &mut 40, true)?;
+    let trusted = resolve_owner_directory(trusted, &workspace, &mut 40, allow_exact_root)?;
     if path_has_prefix(&workspace, &trusted) {
         // An enclosing rule source outside the selected workspace is safe
         // only if it is not also exposed through a nested Linux mount.
@@ -233,9 +248,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ambient_writable_roots_cannot_share_exact_or_descendant_trust_authority() {
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("project");
+        let nested = project.join("scratch");
+        let other = base.path().join("other");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&other).unwrap();
+        assert!(verify_ambient_trusted_authority(&project, &project).is_err());
+        assert!(verify_ambient_trusted_authority(&project, &nested).is_err());
+        assert!(verify_ambient_trusted_authority(&project, &project.join("absent")).is_err());
+        assert!(verify_ambient_trusted_authority(&nested, &project).is_ok());
+        assert!(verify_ambient_trusted_authority(&other, &project).is_ok());
+        let metadata = project.join(".codex");
+        fs::create_dir(&metadata).unwrap();
+        assert!(verify_ambient_trusted_authority(&metadata, &project).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let selector = project.join("selector");
+            symlink(&other, &selector).unwrap();
+            let alias = base.path().join("ambient-selector");
+            symlink(&selector, &alias).unwrap();
+            assert!(verify_ambient_trusted_authority(&project, &alias).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn owner_settings_disjointness_rejects_alias_inside_workspace_even_if_final_target_is_outside() {
+    fn owner_settings_disjointness_rejects_alias_inside_workspace_even_if_final_target_is_outside()
+    {
         use std::os::unix::fs::symlink;
         let base = tempfile::tempdir().unwrap();
         let workspace = base.path().join("workspace");
