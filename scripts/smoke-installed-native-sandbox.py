@@ -411,6 +411,54 @@ def read_active_marker(child):
         raise RuntimeError("pinned Codex native payload marker did not match")
 
 
+FIXTURE_DRAIN_TIMEOUT_SECONDS = 2
+
+
+def close_fixture_streams(child):
+    for stream in (child.stdin, child.stdout, child.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except BrokenPipeError:
+                pass
+
+
+def stop_fixture_child(child, timeout=FIXTURE_DRAIN_TIMEOUT_SECONDS):
+    """Bound failure collection even if an inherited pipe outlives its launcher."""
+    if child.poll() is None:
+        child.kill()
+    try:
+        return child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        # A descendant can still own a pipe after the launcher is reaped. Closing
+        # our pipes is not proof that the descendant was terminated.
+        try:
+            child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            close_fixture_streams(child)
+        raise RuntimeError("fixture output drain timed out; process cleanup unknown") from error
+
+
+@contextmanager
+def bounded_fixture_process(*args, **kwargs):
+    # Popen.__exit__ performs an unbounded wait. The fixture must never wait
+    # indefinitely for a malfunctioning launcher, even during exception cleanup.
+    child = subprocess.Popen(*args, **kwargs)
+    try:
+        yield child
+    finally:
+        try:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=FIXTURE_DRAIN_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("fixture launcher wait timed out; process cleanup unknown") from error
+        finally:
+            close_fixture_streams(child)
+
+
 def verify_process_session(cli, bundle_only, codex, active_memory=False):
     """Compare a real resumed direct-argv session with the pinned native launcher."""
     expected_stdout = "stdin:process-session-input\nprocess-stdout-marker\n"
@@ -493,7 +541,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
             env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath}
             if bundle_only:
                 env["REJENTT_FORCE_BUNDLED_BWRAP"] = "1"
-            with subprocess.Popen(
+            with bounded_fixture_process(
                 [
                     str(cli),
                     "task",
@@ -524,16 +572,10 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                     model.step(len(replies))
                     stdout, stderr = child.communicate(timeout=20)
                 except (RuntimeError, subprocess.TimeoutExpired) as error:
-                    if child.poll() is None:
-                        child.kill()
-                    stdout, stderr = child.communicate()
+                    stdout, stderr = stop_fixture_child(child)
                     raise RuntimeError(
                         f"installed process-session fixture did not finish\n{stdout}\n{stderr}"
                     ) from error
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                        child.communicate()
             if child.returncode != 0 or PROCESS_SESSION_COMPLETION not in stdout:
                 raise RuntimeError(
                     "installed process-session task failed or did not complete\n"
@@ -561,7 +603,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
         args = [str(codex), "sandbox", "-P", ":read-only", "--cd", str(workspace),
                 "--", "/bin/sh", "-c", command]
         if active_memory:
-            with subprocess.Popen(args, cwd=workspace,
+            with bounded_fixture_process(args, cwd=workspace,
                                   env=reference_environment(root, codex_home, bundle_only),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as child:
@@ -575,8 +617,7 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False):
                     try:
                         stdout, stderr = child.communicate(input=b"process-session-input\n", timeout=10)
                     except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.communicate()
+                        stop_fixture_child(child)
                         raise
                 result = subprocess.CompletedProcess(args, child.returncode,
                                                      stdout.decode(errors="replace"),

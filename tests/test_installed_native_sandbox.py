@@ -275,3 +275,62 @@ class ActiveNativeMemoryHarnessTest(unittest.TestCase):
                     model.handle_request()
                     self.assertEqual(accepted.result(timeout=5)[0], 200)
                     self.assertEqual(calls, list(range(index + 1)))
+
+
+    def test_bounded_drain_rejects_pipe_inherited_by_live_descendant(self):
+        # The harmless descendant has a fixed lifetime and writes a local
+        # completion marker. No process-group termination or native sandbox claim.
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "descendant-finished"
+            descendant = ("from pathlib import Path; import sys, time; "
+                          "time.sleep(2.0); Path(sys.argv[1]).write_text('done')")
+            launcher = ("import subprocess, sys; "
+                        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
+                        "print('descendant started', flush=True); "
+                        "sys.stdin.read()")
+            with SMOKE.bounded_fixture_process(
+                [sys.executable, "-c", launcher, descendant, str(marker)],
+                stdin=SMOKE.subprocess.PIPE, stdout=SMOKE.subprocess.PIPE,
+                stderr=SMOKE.subprocess.PIPE,
+            ) as child:
+                self.assertTrue(SMOKE.select.select([child.stdout], [], [], 5)[0])
+                self.assertEqual(child.stdout.readline(), b"descendant started\n")
+                started = SMOKE.perf_counter_ns()
+                with self.assertRaisesRegex(RuntimeError, "process cleanup unknown"):
+                    SMOKE.stop_fixture_child(child, timeout=0.1)
+                elapsed = (SMOKE.perf_counter_ns() - started) / 1e9
+                self.assertLess(elapsed, 1.5)
+                print(f"HOST_HELPER_ONLY bounded descendant-pipe drain returned in {elapsed:.6f}s")
+                self.assertIsNotNone(child.poll())
+                self.assertTrue(child.stdout.closed)
+                self.assertTrue(child.stderr.closed)
+                self.assertFalse(marker.exists())
+            deadline = SMOKE.perf_counter_ns() + 4_000_000_000
+            while not marker.exists() and SMOKE.perf_counter_ns() < deadline:
+                SMOKE.sleep(0.02)
+            self.assertEqual(marker.read_text(), "done")
+
+    def test_bounded_drain_collects_owned_launcher_without_descendant(self):
+        with SMOKE.bounded_fixture_process(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=SMOKE.subprocess.PIPE, stdout=SMOKE.subprocess.PIPE,
+            stderr=SMOKE.subprocess.PIPE,
+        ) as child:
+            stdout, stderr = SMOKE.stop_fixture_child(child)
+            self.assertEqual((stdout, stderr), (b"", b""))
+            self.assertIsNotNone(child.poll())
+
+
+    def test_context_wait_timeout_reports_unknown_cleanup(self):
+        with patch.object(SMOKE.subprocess, "Popen") as popen:
+            child = popen.return_value
+            child.poll.return_value = None
+            child.wait.side_effect = SMOKE.subprocess.TimeoutExpired("fixture", 2)
+            with self.assertRaisesRegex(RuntimeError, "launcher wait timed out; process cleanup unknown"):
+                with SMOKE.bounded_fixture_process(["fixture"]):
+                    pass
+            child.wait.assert_called_once_with(timeout=SMOKE.FIXTURE_DRAIN_TIMEOUT_SECONDS)
+            child.kill.assert_called_once()
+            child.stdin.close.assert_called_once()
+            child.stdout.close.assert_called_once()
+            child.stderr.close.assert_called_once()
