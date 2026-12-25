@@ -15,11 +15,12 @@ resolver = "2"
 runtime-host = ["dep:rejentt", "dep:time", "dep:crossterm"]
 # Explicitly linked controlled Linux qualification only. Never selected by
 # the default runtime-host package or a production capability.
-linked-approval-fixture = ["runtime-host", "rejentt/explicit-proxy-host-fixture"]
+linked-approval-fixture = ["runtime-host", "rejentt/linked-managed-runtime-qualification", "dep:uuid"]
 
 [dependencies]
 opentui = { package = "rejentt-opentui-no-video", path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }
 time = { version = "=0.3.55", features = ["local-offset"], optional = true }
+uuid = { version = "=1.29.3", optional = true }
 # Reuse the existing authorized frontend host without the compatibility renderer.
 rejentt = { path = "../..", version = "=0.0.0-dev.1", features = ["interactive-host"], optional = true }
 

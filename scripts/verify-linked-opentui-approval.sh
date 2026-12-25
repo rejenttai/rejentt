@@ -13,9 +13,10 @@ manifest="$root/examples/opentui-shell/Cargo.toml"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 cargo +1.94.1 test --locked --manifest-path "$manifest" --features linked-approval-fixture -- --test-threads=1
 # Full suite success alone does not establish that the opt-in tests ran.
-# Demand both exact linked Core-origin native UI cases without skips.
+# Demand exact linked Core-origin native UI and bounded relay cases without skips.
 for test_name in \
   linked_core_request_uses_complete_native_dialog_and_exact_one_shot \
+  linked_core_owner_relay_full_disconnect_and_cancel_all_deny \
   linked_core_request_is_denied_by_stale_scope_or_terminal_disconnection; do
   bash "$root/scripts/verify-native-test.sh" \
     cargo +1.94.1 test --locked --manifest-path "$manifest" \

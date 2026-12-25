@@ -1267,6 +1267,83 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
+    run_retained_tui_streaming_internal(
+        workspace,
+        chat,
+        route,
+        goal,
+        access,
+        reasoning,
+        cancellation,
+        approval,
+        authorization,
+        deliver,
+        #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+        None,
+    )
+}
+
+#[doc(hidden)]
+#[cfg(all(
+    target_os = "linux",
+    feature = "interactive-host",
+    feature = "linked-managed-runtime-qualification"
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_retained_tui_with_network_owner(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiActionApproval<'_>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    network: &mut dyn FnMut(
+        crate::frontend::network_approval_qualification::PendingNetworkApproval,
+        &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    let mut approval = approval;
+    let has_approval = approval.is_some();
+    let mut action_relay = |task, turn, action: &crate::harness::execution::WorkspaceAction| {
+        approval.as_deref_mut().ok_or(())?(task, turn, action)
+    };
+    let mut network_relay =
+        |_, pending, cancelled: &std::sync::atomic::AtomicBool| network(pending, cancelled);
+    run_retained_tui_streaming_internal(
+        workspace,
+        chat,
+        route,
+        goal,
+        access,
+        reasoning,
+        cancellation,
+        has_approval.then_some(&mut action_relay),
+        authorization,
+        deliver,
+        Some(&mut network_relay),
+    )
+}
+
+#[cfg(feature = "interactive-host")]
+#[allow(clippy::too_many_arguments)]
+fn run_retained_tui_streaming_internal<'approval>(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+    network_owner: Option<&'approval mut super::task::NetworkOwnerHandler<'approval>>,
+) -> io::Result<ChatMessageTurn> {
     // Compare live capabilities, not paths. A newly captured/replaced directory
     // or resumed chat cannot reuse an earlier native Full Access proof.
     let first_task = chat
@@ -1320,7 +1397,7 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
         access.effective_sandbox() == TuiSandboxScope::ReadOnly,
         approval,
         #[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-        None,
+        network_owner,
         true,
         true,
         reasoning,

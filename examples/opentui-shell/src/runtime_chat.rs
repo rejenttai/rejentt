@@ -11,11 +11,12 @@ use crate::{
     Shell,
 };
 use opentui::prelude::*;
+#[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+use rejentt::cli::run_retained_tui_streaming_message_events;
 use rejentt::cli::{
-    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, ChatSession, LocalReadCancellation, LocalReadWorkspace,
-    TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiSandboxScope,
-    TuiWorkModeState,
+    session_model_default, tui_full_access_supported, tui_reasoning_options, ChatSession,
+    LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession, TuiMessageTurn, TuiReasoning,
+    TuiReasoningState, TuiSandboxScope, TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -62,6 +63,8 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
+    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+    QualifiedNetworkSession(uuid::Uuid),
     CheckpointWarning,
     BackgroundSettlements(Vec<BackgroundSettlementPresentation>),
     Approval {
@@ -71,13 +74,33 @@ enum Update {
         expires_at: Instant,
         response: SyncSender<bool>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
     QualifiedNetworkApproval(crate::qualified_network_approval::PendingNetworkApproval),
+}
+
+#[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+fn relay_qualified_network_owner(
+    tx: &SyncSender<Update>,
+    pending: crate::qualified_network_approval::PendingNetworkApproval,
+    cancelled: &std::sync::atomic::AtomicBool,
+    host_cancelled: &LocalReadCancellation,
+) -> io::Result<()> {
+    if cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        || host_cancelled.requested()
+        || !pending.is_live()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "network owner inactive",
+        ));
+    }
+    tx.try_send(Update::QualifiedNetworkApproval(pending))
+        .map_err(|_| io::Error::other("typed owner queue is full or disconnected"))
 }
 
 enum PendingApproval {
     Action(Instant, SyncSender<bool>),
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
     QualifiedNetwork(crate::qualified_network_approval::PendingNetworkApproval),
 }
 
@@ -87,7 +110,7 @@ impl PendingApproval {
             Self::Action(_, response) => {
                 let _ = response.try_send(false);
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
             Self::QualifiedNetwork(pending) => {
                 let identity = pending.view().identity;
                 let _ = pending.respond(identity, false);
@@ -96,7 +119,7 @@ impl PendingApproval {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
 fn qualified_network_current(
     running: &Running,
     pending: &crate::qualified_network_approval::PendingNetworkApproval,
@@ -136,7 +159,7 @@ struct Running {
 struct Projection {
     task: Option<String>,
     turn: Option<String>,
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
     qualified_network_session: Option<uuid::Uuid>,
     terminal: Option<(String, TaskInvocationOutcome)>,
     last_decision: Option<u64>,
@@ -876,13 +899,16 @@ impl Chat {
                             let _ =
                                 response.try_send(allowed && active && Instant::now() < deadline);
                         }
-                        #[cfg(test)]
+                        #[cfg(any(
+                            test,
+                            all(target_os = "linux", feature = "linked-approval-fixture")
+                        ))]
                         other => other.deny(),
                     }
                 }
                 self.close_menu(app);
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
             MenuAction::ApproveQualifiedNetwork(allowed) => {
                 if let Some(approval) = self.approval.take() {
                     match approval {
@@ -1291,6 +1317,38 @@ impl Chat {
                         *retained = Some(workspace.new_chat()?);
                     }
                     let session = retained.as_mut().expect("initialized retained chat");
+                    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+                    tx.try_send(Update::QualifiedNetworkSession(session.thread_id()))
+                        .map_err(|_| io::Error::other("typed host context unavailable"))?;
+                    #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+                    let outcome = {
+                        let mut network_owner =
+                            |pending, cancelled: &std::sync::atomic::AtomicBool| {
+                                relay_qualified_network_owner(
+                                    &tx,
+                                    pending,
+                                    cancelled,
+                                    &worker_control,
+                                )
+                            };
+                        rejentt::cli::run_retained_tui_with_network_owner(
+                            &workspace,
+                            session,
+                            &worker_route,
+                            &worker_goal,
+                            access,
+                            reasoning,
+                            &worker_control,
+                            Some(approve),
+                            authorization,
+                            &mut |event| {
+                                tx.send(Update::Event(event, Instant::now()))
+                                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                            },
+                            &mut network_owner,
+                        )
+                    };
+                    #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
                     let outcome = run_retained_tui_streaming_message_events(
                         &workspace,
                         session,
@@ -1397,7 +1455,7 @@ impl Chat {
             .as_ref()
             .is_some_and(|approval| match approval {
                 PendingApproval::Action(deadline, _) => Instant::now() >= *deadline,
-                #[cfg(test)]
+                #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
                 PendingApproval::QualifiedNetwork(pending) => {
                     Instant::now() >= pending.view().deadline
                         || self
@@ -1542,6 +1600,18 @@ impl Chat {
                         }
                     }
                 }
+                #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+                Ok(Update::QualifiedNetworkSession(session_id)) => {
+                    // Trusted worker binds the retained session before any
+                    // TurnStarted; queued network requests cannot mint context.
+                    if running.projection.qualified_network_session.is_none()
+                        && running.projection.task.is_none()
+                    {
+                        running.projection.qualified_network_session = Some(session_id);
+                    } else if running.projection.qualified_network_session != Some(session_id) {
+                        running.cancellation.request();
+                    }
+                }
                 Ok(Update::Approval {
                     task_id,
                     turn_id,
@@ -1562,7 +1632,7 @@ impl Chat {
                         let _ = response.try_send(false);
                     }
                 }
-                #[cfg(test)]
+                #[cfg(any(test, all(target_os = "linux", feature = "linked-approval-fixture")))]
                 Ok(Update::QualifiedNetworkApproval(pending)) => {
                     let valid = qualified_network_current(running, &pending)
                         && self.approval.is_none()
@@ -2209,9 +2279,42 @@ mod tests {
         running.rx = rx;
         // Independently bound host scope, not copied from an incoming
         // request event. The linked test gets this from the actual Core.
-        running.projection.qualified_network_session = Some(context.0);
-        running.projection.task = Some(context.1.to_string());
-        running.projection.turn = Some(context.2.to_string());
+        #[cfg(not(all(target_os = "linux", feature = "linked-approval-fixture")))]
+        {
+            running.projection.qualified_network_session = Some(context.0);
+            running.projection.task = Some(context.1.to_string());
+            running.projection.turn = Some(context.2.to_string());
+        }
+        #[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
+        {
+            assert!(tx
+                .try_send(Update::QualifiedNetworkSession(context.0))
+                .is_ok());
+            assert!(tx
+                .try_send(Update::Event(
+                    StreamEnvelope {
+                        version: 1,
+                        sequence: 1,
+                        event: StreamEvent::TurnStarted {
+                            task_id: context.1.to_string(),
+                            turn_id: context.2.to_string()
+                        },
+                    },
+                    Instant::now()
+                ))
+                .is_ok());
+            chat.drain(app);
+            let projection = &chat.running.as_ref().unwrap().projection;
+            assert_eq!(projection.qualified_network_session, Some(context.0));
+            assert_eq!(
+                projection.task.as_deref(),
+                Some(context.1.to_string().as_str())
+            );
+            assert_eq!(
+                projection.turn.as_deref(),
+                Some(context.2.to_string().as_str())
+            );
+        }
         (tx, cancellation)
     }
 
@@ -2617,6 +2720,31 @@ mod tests {
         use super::*;
         use crate::qualified_network_approval::ControlledApprovalProbe;
         use uuid::Uuid;
+
+        #[test]
+        fn linked_core_owner_relay_full_disconnect_and_cancel_all_deny() {
+            use std::sync::atomic::AtomicBool;
+            for mode in ["full", "disconnect", "cancel"] {
+                let mut probe = ControlledApprovalProbe::start().unwrap();
+                let pending = probe.take_pending().unwrap();
+                let (tx, rx) = mpsc::sync_channel(1);
+                let mut rx = Some(rx);
+                if mode == "full" {
+                    assert!(tx.try_send(Update::CheckpointWarning).is_ok());
+                }
+                if mode == "disconnect" {
+                    rx.take();
+                }
+                let cancelled = AtomicBool::new(mode == "cancel");
+                let host_cancelled = LocalReadCancellation::default();
+                assert!(
+                    relay_qualified_network_owner(&tx, pending, &cancelled, &host_cancelled)
+                        .is_err(),
+                    "{mode}"
+                );
+                assert!(!probe.finish().unwrap(), "{mode}");
+            }
+        }
 
         #[test]
         fn linked_core_request_uses_complete_native_dialog_and_exact_one_shot() {

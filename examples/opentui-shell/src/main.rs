@@ -35,7 +35,7 @@ mod provider_menu;
 ))]
 #[path = "../../../src/contracts/network_approval.rs"]
 mod qualified_network_approval;
-#[cfg(all(test, target_os = "linux", feature = "linked-approval-fixture"))]
+#[cfg(all(target_os = "linux", feature = "linked-approval-fixture"))]
 use rejentt::frontend::network_approval_qualification as qualified_network_approval;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
