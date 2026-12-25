@@ -64,7 +64,9 @@ const SESSION_CAPACITY_DIAGNOSTIC: &str =
 
 /// Product-owned authorization and workspace revision state transferred to a
 /// yielded process session at its final spawn boundary.
-pub(crate) struct ProcessSessionLaunch<'a> {
+pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
+    /// Optional host callback is borrowed only until this initial poll completes.
+    pub owner_wait: Option<&'hook mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'hook)>,
     pub registry: &'a super::ProcessSessionRegistry,
     pub owner: super::ProcessSessionOwner,
     pub yield_time: Duration,
@@ -75,9 +77,9 @@ pub(crate) struct ProcessSessionLaunch<'a> {
     pub guard: Option<Box<dyn Send>>,
 }
 
-struct ProcessExecutionLaunch<'a> {
+struct ProcessExecutionLaunch<'a, 'hook> {
     profile: crate::ProcessExecutionProfile,
-    session: Option<ProcessSessionLaunch<'a>>,
+    session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
 
 fn command_resource_limits(
@@ -788,7 +790,7 @@ pub(crate) fn run_observed_with_session(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     let (wall_limit, output_limit) =
         match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
@@ -869,7 +871,7 @@ pub(crate) fn run_external_sandbox_exec_command_with_session(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     use crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1;
 
@@ -929,7 +931,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     run_linux_sandboxed_exec_command(
         request,
@@ -956,8 +958,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
 
 /// Host-owned launch context; qualification supplies a capability, never a request field.
 #[cfg(target_os = "linux")]
-struct LinuxSandboxLaunch<'a> {
-    session: Option<ProcessSessionLaunch<'a>>,
+struct LinuxSandboxLaunch<'a, 'hook> {
+    session: Option<ProcessSessionLaunch<'a, 'hook>>,
     #[cfg(all(
         any(test, feature = "linked-managed-runtime-qualification"),
         feature = "explicit-proxy-host-fixture"
@@ -983,7 +985,7 @@ pub(crate) fn run_qualified_managed_exec_command_with_session(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: ProcessSessionLaunch<'_>,
+    session: ProcessSessionLaunch<'_, '_>,
     managed: ManagedPolicySnapshot,
     approval: Option<ManagedApprovalFactory>,
 ) -> ProcessResult {
@@ -1010,7 +1012,7 @@ fn run_linux_sandboxed_exec_command(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    launch: LinuxSandboxLaunch<'_>,
+    launch: LinuxSandboxLaunch<'_, '_>,
 ) -> ProcessResult {
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
@@ -1643,7 +1645,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     run_sandboxed_exec_command_with_session_hook(
         request,
@@ -1666,7 +1668,7 @@ fn run_sandboxed_exec_command_with_session_hook(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
     before_spawn: impl FnOnce(),
 ) -> ProcessResult {
     use rejentt_sandbox::{ExecFilesystemAccess, ExecNetworkAccess};
@@ -2255,7 +2257,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     _cancelled: Arc<AtomicBool>,
     _spawn_gate: SpawnAuthorizationGate,
     _observer: &mut dyn ProcessOutputObserver,
-    _session: Option<ProcessSessionLaunch<'_>>,
+    _session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     ProcessResult::sandbox_exec_unavailable(
         "no native sandbox backend is available for general exec_command on this host",
@@ -2311,7 +2313,7 @@ fn run_with_profile_and_observer(
     wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
-    launch: ProcessExecutionLaunch<'_>,
+    launch: ProcessExecutionLaunch<'_, '_>,
 ) -> ProcessResult {
     let ProcessExecutionLaunch { profile, session } = launch;
     let host_result = |details| host_result_for_profile(details, profile);
@@ -2393,7 +2395,7 @@ fn run_with_profile_and_observer(
 }
 
 #[cfg(unix)]
-struct PreparedHostProcess<'a> {
+struct PreparedHostProcess<'a, 'hook> {
     command: Command,
     terminal: Option<TerminalOutput>,
     cancelled: Arc<AtomicBool>,
@@ -2413,7 +2415,7 @@ struct PreparedHostProcess<'a> {
         feature = "explicit-proxy-host-fixture"
     ))]
     managed_stop: Option<Arc<managed_proxy::RouteControl>>,
-    session: Option<ProcessSessionLaunch<'a>>,
+    session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
 
 #[cfg(unix)]
@@ -2482,7 +2484,7 @@ fn take_native_output(
 }
 
 #[cfg(unix)]
-fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
+fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult {
     let PreparedHostProcess {
         command,
         terminal,
@@ -2747,19 +2749,25 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                 return result;
             }
         };
-        return match session.registry.poll(
-            super::ProcessSessionPoll {
-                process_id,
-                owner: session.owner,
-                input: None,
-                close_stdin: false,
-                yield_time: Some(session.yield_time),
-                max_output_tokens: session.max_output_tokens,
-                initial_exec: true,
-                empty_poll: false,
-            },
-            observer,
-        ) {
+        let request = super::ProcessSessionPoll {
+            process_id,
+            owner: session.owner,
+            input: None,
+            close_stdin: false,
+            yield_time: Some(session.yield_time),
+            max_output_tokens: session.max_output_tokens,
+            initial_exec: true,
+            empty_poll: false,
+        };
+        let result = match session.owner_wait {
+            Some(hook) => {
+                session
+                    .registry
+                    .poll_with_owner_wait(request, observer, None, Some(hook))
+            }
+            None => session.registry.poll(request, observer),
+        };
+        return match result {
             Ok(result) => result,
             Err(outcome) => {
                 session
@@ -3088,7 +3096,7 @@ fn run_with_profile_and_observer(
     wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
-    launch: ProcessExecutionLaunch<'_>,
+    launch: ProcessExecutionLaunch<'_, '_>,
 ) -> ProcessResult {
     let ProcessExecutionLaunch { profile, session } = launch;
     if request.tty {
@@ -3141,7 +3149,7 @@ fn run_with_profile_and_observer(
     _wall_limit: Option<Duration>,
     output_limit: usize,
     _observer: &mut dyn ProcessOutputObserver,
-    launch: ProcessExecutionLaunch<'_>,
+    launch: ProcessExecutionLaunch<'_, '_>,
 ) -> ProcessResult {
     let ProcessExecutionLaunch {
         profile,
@@ -3553,6 +3561,7 @@ mod tests {
                 #[cfg(feature = "explicit-proxy-host-fixture")]
                 managed_stop: None,
                 session: Some(super::ProcessSessionLaunch {
+                    owner_wait: None,
                     registry: &test_registry,
                     owner,
                     yield_time: Duration::from_millis(100),
@@ -3620,6 +3629,7 @@ mod tests {
             generation: 1,
         };
         let launch = || super::ProcessSessionLaunch {
+            owner_wait: None,
             registry: &registry,
             owner,
             yield_time: Duration::from_secs(1),
@@ -3749,6 +3759,7 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            owner_wait: None,
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
@@ -3819,6 +3830,7 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            owner_wait: None,
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
@@ -4385,6 +4397,7 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            owner_wait: None,
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
@@ -5377,6 +5390,7 @@ print("MANAGED_SHARED_HOST_OK")
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            owner_wait: None,
             registry: &registry,
             owner,
             yield_time: Duration::from_millis(250),
@@ -5481,6 +5495,7 @@ print("MANAGED_SHARED_HOST_OK")
             };
             let registry = ProcessSessionRegistry::default();
             let launch = super::ProcessSessionLaunch {
+                owner_wait: None,
                 registry: &registry,
                 owner,
                 yield_time: Duration::from_millis(250),

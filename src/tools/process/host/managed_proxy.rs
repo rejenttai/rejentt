@@ -21,7 +21,7 @@ pub(super) struct ManagedScope {
 }
 impl ManagedScope {
     pub(super) fn from_launch(
-        launch: Option<&ProcessSessionLaunch<'_>>,
+        launch: Option<&ProcessSessionLaunch<'_, '_>>,
         run_id: uuid::Uuid,
     ) -> Self {
         let nonce = run_id;

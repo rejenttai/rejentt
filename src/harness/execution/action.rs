@@ -14,6 +14,7 @@ pub(super) fn execute_action_with_revision(
     turn_id: Uuid,
     action: &WorkspaceAction,
     expected_revision: Option<&str>,
+    owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
 ) -> Result<ActionExecution, GoalTurnError> {
     if session.task_cancellation_requested(task_id) {
         return Ok(ActionExecution::Cancel);
@@ -65,7 +66,13 @@ pub(super) fn execute_action_with_revision(
         }
         WorkspaceAction::ExecCommand { request } => {
             let result = session
-                .run_exec_command(task_id, turn_id, request)
+                .run_exec_command_with_owner_wait(
+                    task_id,
+                    turn_id,
+                    request,
+                    &mut crate::tools::process::discard_process_output,
+                    owner_wait,
+                )
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);
             let succeeded = result.succeeded();
@@ -89,13 +96,14 @@ pub(super) fn execute_action_with_revision(
             max_output_tokens,
         } => {
             let result = session
-                .write_stdin(
+                .write_stdin_with_owner_wait(
                     task_id,
                     turn_id,
                     *session_id,
                     chars,
                     *yield_time_ms,
                     *max_output_tokens,
+                    owner_wait,
                 )
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);

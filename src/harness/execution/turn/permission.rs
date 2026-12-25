@@ -53,6 +53,7 @@ pub(crate) struct ActionPermissionGate<'a> {
     offline_policy: Option<&'a crate::OfflineCargoPolicy>,
     prompt: Option<&'a mut PermissionPrompt<'a>>,
     interrupt_registrar: Option<&'a mut ProcessInterruptRegistrar<'a>>,
+    owner_wait: Option<&'a mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'a)>,
 }
 
 impl<'a> ActionPermissionGate<'a> {
@@ -97,7 +98,25 @@ impl<'a> ActionPermissionGate<'a> {
             offline_policy: None,
             prompt,
             interrupt_registrar: None,
+            owner_wait: None,
         }
+    }
+
+    /// Qualification-only host callback; not a model-supplied action field.
+    /// Remains borrowed by this turn and is never retained with a yielded process.
+    #[cfg(any(test, feature = "linked-managed-runtime-qualification"))]
+    pub(crate) fn with_owner_wait(
+        mut self,
+        hook: &'a mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'a),
+    ) -> Self {
+        self.owner_wait = Some(hook);
+        self
+    }
+
+    pub(super) fn owner_wait(&mut self) -> Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>> {
+        self.owner_wait
+            .as_mut()
+            .map(|hook| &mut **hook as &mut dyn FnMut() -> std::ops::ControlFlow<()>)
     }
 
     pub(crate) fn with_exec_policy(mut self, policy: Policy) -> Self {
@@ -944,6 +963,120 @@ mod work_mode_tests {
     };
     use super::*;
     use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy};
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_dispatch_services_owner_wait_in_initial_exec_and_stdin() {
+        use super::super::execute_with_extensions;
+        use crate::contracts::goal_turn::WorkspaceObservation;
+        use crate::core::task::{TaskState, TurnState};
+        use crate::harness::execution::types::ActionExecution;
+        use crate::tools::permission_policy::TaskExecutionPolicy;
+        use rejentt_execpolicy::Decision;
+        use std::cell::Cell;
+        use std::ops::ControlFlow;
+
+        // The actual host process is a silent sleep, authorized via the existing
+        // exact command rule. This tests shared dispatch/transport only, not
+        // managed native isolation or network permission.
+        let workspace = tempfile::tempdir().unwrap();
+        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let task_id = session.create_task("shared owner wait transport").id();
+        let turn_id = {
+            let task = session.get_task_mut(task_id).unwrap();
+            task.transition(TaskState::Running).unwrap();
+            let turn = task.create_turn().unwrap();
+            task.transition_turn(turn, TurnState::Running).unwrap();
+            turn
+        };
+        let policy = TaskExecutionPolicy::default();
+        session.set_task_execution_policy(task_id, policy).unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+            "/bin/sleep".into(),
+            vec!["30".into()],
+            Some(workspace.path().display().to_string()),
+        )
+        .unwrap()
+        .with_yield_time_ms(250);
+        let mut rules = Policy::empty();
+        for command in request.exec_policy_argvs().unwrap().commands {
+            rules.add_prefix_rule(&command, Decision::Allow).unwrap();
+        }
+        let caller = std::thread::current().id();
+        let calls = Cell::new(0);
+        let cancel = Cell::new(false);
+        let mut hook = || {
+            assert_eq!(std::thread::current().id(), caller);
+            calls.set(calls.get() + 1);
+            if cancel.get() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
+            .with_exec_policy(rules)
+            .with_owner_wait(&mut hook);
+        let action = WorkspaceAction::ExecCommand { request };
+        let started = execute_with_extensions(
+            &session,
+            task_id,
+            turn_id,
+            &action,
+            None,
+            None,
+            Some(&mut gate),
+            None,
+        )
+        .unwrap();
+        let ActionExecution::Observation(WorkspaceObservation::ProcessFinished { result }) =
+            started
+        else {
+            panic!("expected yielding process from shared dispatch")
+        };
+        assert_eq!(result.outcome, crate::ProcessOutcome::Running, "{result:?}");
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        assert!(
+            calls.get() > 0,
+            "initial silent process must service owner hook"
+        );
+        cancel.set(true);
+        let before = calls.get();
+        let action = WorkspaceAction::WriteStdin {
+            session_id: result.session_id.unwrap(),
+            chars: String::new(),
+            yield_time_ms: 5_000,
+            max_output_tokens: None,
+        };
+        let ended = execute_with_extensions(
+            &session,
+            task_id,
+            turn_id,
+            &action,
+            None,
+            None,
+            Some(&mut gate),
+            None,
+        )
+        .unwrap();
+        let ActionExecution::Failed {
+            observation: WorkspaceObservation::ProcessFinished { result },
+            ..
+        } = ended
+        else {
+            panic!("expected cancelled process from shared dispatch")
+        };
+        assert_eq!(
+            result.outcome,
+            crate::ProcessOutcome::Cancelled,
+            "{result:?}"
+        );
+        assert_eq!(calls.get(), before + 1);
+        assert!(
+            result.cleanup_confirmed && !result.recovery_hold,
+            "{result:?}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

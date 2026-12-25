@@ -57,7 +57,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate<rejentt_pty::SpawnedProcess>,
     observer: &mut dyn ProcessOutputObserver,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     use rejentt_sandbox::{
         WindowsSandboxAbsolutePathBuf as AbsolutePathBuf,
@@ -83,6 +83,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     let local_registry = crate::tools::process::ProcessSessionRegistry::default();
     let caller_session = session.is_some();
     let mut session = session.unwrap_or(ProcessSessionLaunch {
+        owner_wait: None,
         registry: &local_registry,
         owner: crate::tools::process::ProcessSessionOwner {
             task_id: run_id,
@@ -558,7 +559,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             return result;
         }
     };
-    let mut result = match session.registry.poll(
+    let mut result = match session.registry.poll_with_owner_wait(
         crate::tools::process::ProcessSessionPoll {
             process_id,
             owner: session.owner,
@@ -570,6 +571,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             empty_poll: false,
         },
         observer,
+        None,
+        session.owner_wait,
     ) {
         Ok(result) => result,
         Err(outcome) => {
@@ -1268,7 +1271,7 @@ pub(super) fn run_with_profile_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
     profile: crate::ProcessExecutionProfile,
-    session: Option<ProcessSessionLaunch<'_>>,
+    session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
     let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
@@ -1469,7 +1472,7 @@ pub(super) fn run_with_profile_and_observer(
                 return result;
             }
         };
-        return match session.registry.poll(
+        return match session.registry.poll_with_owner_wait(
             crate::tools::process::ProcessSessionPoll {
                 process_id,
                 owner: session.owner,
@@ -1481,6 +1484,8 @@ pub(super) fn run_with_profile_and_observer(
                 empty_poll: false,
             },
             observer,
+            None,
+            session.owner_wait,
         ) {
             Ok(result) => result,
             Err(outcome) => {
@@ -3039,6 +3044,7 @@ foreach ($label in @('TEMP','TMP')) {
                 generation: 1,
             };
             let launch = super::super::ProcessSessionLaunch {
+                owner_wait: None,
                 registry: &registry,
                 owner,
                 yield_time: Duration::from_millis(250),
@@ -3535,6 +3541,7 @@ foreach ($label in @('TEMP','TMP')) {
                 generation: 1,
             };
             let session_launch = super::super::ProcessSessionLaunch {
+                owner_wait: None,
                 registry: &process_registry,
                 owner: session_owner,
                 yield_time: Duration::from_millis(250),
@@ -4052,6 +4059,7 @@ foreach ($label in @('TEMP','TMP')) {
                 generation: 1,
             };
             let session_launch = super::super::ProcessSessionLaunch {
+                owner_wait: None,
                 registry: &session_registry,
                 owner: session_owner,
                 yield_time: Duration::from_millis(250),
