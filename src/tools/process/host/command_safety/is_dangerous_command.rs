@@ -2,6 +2,7 @@
 // Apache-2.0; see repository LICENSE and docs/codex-exec-command-safety.md.
 
 use super::bash::{parse_shell_lc_literal_commands, parse_shell_lc_plain_commands};
+#[cfg(any(windows, test))]
 #[path = "windows_dangerous_commands.rs"]
 mod windows_dangerous_commands;
 
@@ -11,15 +12,23 @@ pub enum DangerousCommandPlatform {
     /// POSIX command and path semantics.
     Posix,
     /// Windows command and path semantics.
+    #[cfg(any(windows, test))]
     Windows,
 }
 
 impl DangerousCommandPlatform {
     /// Returns the platform where the classifier is running.
     pub fn host() -> Self {
-        if cfg!(windows) {
-            Self::Windows
-        } else {
+        #[cfg(any(windows, test))]
+        {
+            if cfg!(windows) {
+                Self::Windows
+            } else {
+                Self::Posix
+            }
+        }
+        #[cfg(not(any(windows, test)))]
+        {
             Self::Posix
         }
     }
@@ -31,6 +40,7 @@ pub enum DangerousCommandMatch {
     /// An `rm` invocation includes the force option.
     ForcedRm,
     /// Another dangerous-command rule matched.
+    #[cfg(any(windows, test))]
     Other,
     /// The bounded classifier could not establish a rule match before its limit.
     WrapperLimit,
@@ -54,6 +64,7 @@ pub fn dangerous_command_match_for_platform(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExecPolicyCommandOrigin {
     Generic,
+    #[cfg(any(windows, test))]
     PowerShellLiteral,
 }
 
@@ -83,6 +94,9 @@ pub(crate) fn exec_policy_commands(
             });
         }
     }
+    #[cfg(not(any(windows, test)))]
+    let _ = platform;
+    #[cfg(any(windows, test))]
     if platform == DangerousCommandPlatform::Windows {
         if let Some(commands) = windows_dangerous_commands::shell_invocation_commands(command) {
             if !commands.is_empty() {
@@ -111,6 +125,7 @@ pub(crate) fn command_approval_risk_with_origin(
             dangerous_command_match(command)
         }
         ExecPolicyCommandOrigin::Generic => dangerous_command_match_for_platform(command, platform),
+        #[cfg(any(windows, test))]
         ExecPolicyCommandOrigin::PowerShellLiteral => {
             dangerous_powershell_literal_words_match(command, platform)
         }
@@ -122,6 +137,7 @@ pub(crate) fn command_approval_risk_with_origin(
     }
     let unclassified = match origin {
         ExecPolicyCommandOrigin::Generic => shell_invocation_is_unclassified(command, platform),
+        #[cfg(any(windows, test))]
         ExecPolicyCommandOrigin::PowerShellLiteral => false,
     };
     if unclassified {
@@ -132,6 +148,7 @@ pub(crate) fn command_approval_risk_with_origin(
 }
 
 /// Return the PowerShell-specific rule matched by a strictly lowered literal command.
+#[cfg(any(windows, test))]
 pub(crate) fn dangerous_powershell_literal_words_match(
     command: &[String],
     platform: DangerousCommandPlatform,
@@ -248,6 +265,7 @@ fn command_is_unclassified(
                 return false;
             }
         }
+        #[cfg(any(windows, test))]
         DangerousCommandPlatform::Windows
             if windows_dangerous_commands::is_shell_executable(&executable) =>
         {
@@ -301,6 +319,7 @@ fn shell_command_needs_literal_arguments(
                 | "ruby"
                 | "node"
         ),
+        #[cfg(any(windows, test))]
         DangerousCommandPlatform::Windows => {
             matches!(
                 executable.as_str(),
@@ -335,6 +354,7 @@ fn dangerous_command_match_with_depth(
         return Some(dangerous_match);
     }
 
+    #[cfg(any(windows, test))]
     if platform == DangerousCommandPlatform::Windows
         && windows_dangerous_commands::is_dangerous_command_windows(command)
     {
@@ -365,6 +385,7 @@ fn executable_name_lookup_key(raw: &str, platform: DangerousCommandPlatform) -> 
             .next()
             .filter(|name| !name.is_empty())
             .map(str::to_owned),
+        #[cfg(any(windows, test))]
         DangerousCommandPlatform::Windows => {
             let name = raw
                 .rsplit(['/', '\\'])
@@ -598,6 +619,24 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn posix_host_keeps_powershell_invocation_as_generic_argv() {
+        let command = vec_str(&["pwsh", "-Command", "Get-Location"]);
+        let lowered = exec_policy_commands(&command, DangerousCommandPlatform::host())
+            .expect("non-empty command has policy argv");
+        assert_eq!(lowered.origin, ExecPolicyCommandOrigin::Generic);
+        assert_eq!(lowered.commands, vec![command]);
+        assert_eq!(
+            command_approval_risk_with_origin(
+                &lowered.commands[0],
+                DangerousCommandPlatform::host(),
+                lowered.origin,
+            ),
+            crate::tools::permission_policy::ExecCommandRisk::Ordinary
+        );
     }
 
     #[test]
