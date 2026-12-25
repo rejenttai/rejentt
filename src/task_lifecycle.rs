@@ -1,5 +1,7 @@
 //! Compatibility facade for the relocated Core lifecycle implementation.
 
+#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+pub(crate) use crate::core::lifecycle::ApprovalRegistration;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use crate::core::lifecycle::CoreApprovalProbe;
 #[cfg(all(

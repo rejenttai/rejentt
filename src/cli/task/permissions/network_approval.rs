@@ -20,6 +20,135 @@ pub(crate) struct NetworkApprovalHostTurn {
     pub(crate) turn_id: Uuid,
 }
 
+/// Exact admitted host context and one held Core request only. A handler may
+/// transfer the pending reply to the existing frontend event queue or respond
+/// synchronously, but must return within its cancellation/approval deadline.
+#[cfg(feature = "linked-managed-runtime-qualification")]
+pub(crate) type NetworkOwnerHandler<'a> =
+    dyn FnMut(NetworkApprovalHostTurn, PendingNetworkApproval, &AtomicBool) -> io::Result<()> + 'a;
+
+#[cfg(feature = "linked-managed-runtime-qualification")]
+struct OwnerTurn {
+    guard_id: Uuid,
+    context: NetworkApprovalHostTurn,
+    cancelled: std::sync::Arc<AtomicBool>,
+    registration: crate::task_lifecycle::ApprovalRegistration,
+}
+
+/// One existing Core approval registration per admitted host turn. The
+/// callback polls nonblocking and releases all registration borrows before
+/// calling the host handler; it must not reenter a process/session/turn or
+/// mutate the workspace.
+#[cfg(feature = "linked-managed-runtime-qualification")]
+pub(crate) struct NetworkApprovalOwnerPump<'a> {
+    turn: std::cell::RefCell<Option<OwnerTurn>>,
+    handler: std::cell::RefCell<&'a mut NetworkOwnerHandler<'a>>,
+}
+
+#[cfg(feature = "linked-managed-runtime-qualification")]
+pub(crate) struct NetworkOwnerTurnGuard<'a, 'handler>(&'a NetworkApprovalOwnerPump<'handler>, Uuid);
+
+#[cfg(feature = "linked-managed-runtime-qualification")]
+impl Drop for NetworkOwnerTurnGuard<'_, '_> {
+    fn drop(&mut self) {
+        let mut turn = self.0.turn.borrow_mut();
+        if turn
+            .as_ref()
+            .is_some_and(|active| active.guard_id == self.1)
+        {
+            turn.take();
+        }
+    }
+}
+
+#[cfg(feature = "linked-managed-runtime-qualification")]
+impl<'a> NetworkApprovalOwnerPump<'a> {
+    pub(crate) fn new(handler: &'a mut NetworkOwnerHandler<'a>) -> Self {
+        Self {
+            turn: std::cell::RefCell::new(None),
+            handler: std::cell::RefCell::new(handler),
+        }
+    }
+
+    pub(crate) fn begin_turn(
+        &self,
+        session: &crate::task_lifecycle::TaskSession,
+        task_id: Uuid,
+        turn_id: Uuid,
+    ) -> io::Result<NetworkOwnerTurnGuard<'_, 'a>> {
+        if self.turn.borrow().is_some() {
+            return Err(io::Error::other("another network owner turn is active"));
+        }
+        let (authority, _) = session
+            .task_qualified_network_rules(task_id, turn_id)
+            .ok_or_else(|| io::Error::other("managed network approval has no exact live turn"))?;
+        let cancelled = session
+            .task_cancellation_flag(task_id)
+            .ok_or_else(|| io::Error::other("managed network cancellation unavailable"))?;
+        let registration = session
+            .register_qualified_network_approval(&authority)
+            .map_err(io::Error::other)?;
+        let guard_id = Uuid::new_v4();
+        self.turn.replace(Some(OwnerTurn {
+            guard_id,
+            context: NetworkApprovalHostTurn {
+                session_id: session.id(),
+                task_id,
+                turn_id,
+            },
+            cancelled,
+            registration,
+        }));
+        Ok(NetworkOwnerTurnGuard(self, guard_id))
+    }
+
+    pub(crate) fn close(&self) {
+        self.turn.replace(None);
+    }
+
+    pub(crate) fn poll(&self) -> std::ops::ControlFlow<()> {
+        use std::ops::ControlFlow;
+        use tokio::sync::mpsc::error::TryRecvError;
+        let item = {
+            let mut turn = self.turn.borrow_mut();
+            let Some(active) = turn.as_mut() else {
+                return ControlFlow::Continue(());
+            };
+            if active.cancelled.load(Ordering::SeqCst) {
+                turn.take();
+                return ControlFlow::Break(());
+            }
+            match active.registration.try_recv() {
+                Ok(pending) => Some((
+                    active.context,
+                    std::sync::Arc::clone(&active.cancelled),
+                    pending,
+                )),
+                Err(TryRecvError::Empty) => return ControlFlow::Continue(()),
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        let Some((context, cancelled, pending)) = item else {
+            self.close();
+            return ControlFlow::Break(());
+        };
+        if !context.matches(pending.view().identity) || check_live(&pending, &cancelled).is_err() {
+            // Dropping this stale attempt denies it without invoking a host.
+            return ControlFlow::Continue(());
+        }
+        let result = self
+            .handler
+            .try_borrow_mut()
+            .map_err(|_| io::Error::other("network host callback reentered"))
+            .and_then(|mut handler| handler(context, pending, &cancelled));
+        if result.is_err() {
+            self.close();
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 impl NetworkApprovalHostTurn {
     fn matches(self, identity: NetworkApprovalIdentity) -> bool {
         self.session_id == identity.session_id
