@@ -67,10 +67,19 @@ class V8Tests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(os.environ, {**env, key: ""}, clear=True):
                 with self.assertRaises(ValueError):
                     V8.verify(self.root)
-        for key in ("RUSTY_V8_MIRROR", "V8_FROM_SOURCE", "RUSTY_V8_MIRROR_FALLBACK"):
+        for key in ("RUSTY_V8_MIRROR", "RUSTY_V8_MIRROR_TAG", "V8_FROM_SOURCE",
+                    "RUSTY_V8_MIRROR_FALLBACK", "RUSTY_V8_SRC_BINDING_URL",
+                    "RUSTY_V8_SKIP_DOWNLOAD", "V8_FORCE_DEBUG"):
             with self.subTest(key=key), patch.dict(os.environ, {**env, key: "1"}, clear=True):
                 with self.assertRaises(ValueError):
                     V8.verify(self.root)
+        for key in ("DOCS_RS", "DENO_TRYBUILD"):
+            for value in ("", "1"):
+                with self.subTest(key=key, value=value), patch.dict(
+                    os.environ, {**env, key: value}, clear=True
+                ):
+                    with self.assertRaises(ValueError):
+                        V8.verify(self.root)
 
     def test_prepare_exports_only_verified_exact_paths(self):
         expected = V8.verify_assets(self.directory)

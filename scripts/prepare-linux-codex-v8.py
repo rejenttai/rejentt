@@ -99,9 +99,17 @@ def verify(runner_temp):
     expected = verify_assets(runner_temp / "rusty_v8")
     if any(os.environ.get(key) != value for key, value in expected.items()):
         raise ValueError("reference build did not inherit exact verified V8 inputs")
-    if any(os.environ.get(key) for key in ("RUSTY_V8_MIRROR", "RUSTY_V8_MIRROR_TAG",
-                                          "RUSTY_V8_MIRROR_FALLBACK", "V8_FROM_SOURCE")):
-        raise ValueError("unexpected alternate V8 source configuration")
+    # The pinned fork's build.rs allows explicit download skipping, alternate
+    # binding URLs, mirrors and from-source builds; docs/trybuild early exits
+    # depend on variable presence, including empty values. None is an admitted
+    # full CLI reference build.
+    alternate = ("RUSTY_V8_MIRROR", "RUSTY_V8_MIRROR_TAG", "RUSTY_V8_MIRROR_FALLBACK",
+                 "RUSTY_V8_SRC_BINDING_URL", "RUSTY_V8_SKIP_DOWNLOAD", "V8_FROM_SOURCE",
+                 "V8_FORCE_DEBUG")
+    if any(os.environ.get(key) for key in alternate) or any(
+        key in os.environ for key in ("DOCS_RS", "DENO_TRYBUILD")
+    ):
+        raise ValueError("unexpected alternate V8 source or build configuration")
 
 
 if __name__ == "__main__":
