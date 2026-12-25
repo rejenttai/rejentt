@@ -1667,27 +1667,58 @@ fn native_fixture_uses_current_goal_and_actual_process_observation_not_request_c
 }
 
 #[test]
-fn native_fixture_worker_joins_before_listener_can_be_rebound_on_unwind() {
+fn native_fixture_worker_drops_listener_and_exits_before_unwind_returns() {
+    struct WorkerExitWitness(mpsc::Sender<()>);
+    impl Drop for WorkerExitWitness {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    // The exit witness runs during spawned thread shutdown, not just
+    // immediately after releasing the socket.
+    std::thread_local! {
+        static EXIT: std::cell::RefCell<Option<WorkerExitWitness>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, receiver) = mpsc::channel();
+    let (ready, ready_rx) = mpsc::channel();
+    let (dropped, dropped_rx) = mpsc::channel();
+    let (exited, exited_rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
+        EXIT.with(|witness| *witness.borrow_mut() = Some(WorkerExitWitness(exited)));
+        ready.send(()).unwrap();
         receiver.recv().unwrap();
         drop(listener);
+        dropped.send(()).unwrap();
         (Vec::new(), Vec::new())
     });
-    // The controlled worker is moved into its RAII guard and not reused
-    // after unwind; the listener must have been released by joining it.
+    let guard = NativeProviderWorker {
+        stop,
+        worker: Some(worker),
+    };
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The worker really owns an exclusively bound listener before unwind.
+    assert_eq!(
+        TcpListener::bind(address).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = NativeProviderWorker {
-            stop,
-            worker: Some(worker),
-        };
+        let _guard = guard;
         panic!("controlled native fixture failure before normal join");
     }));
     assert!(failed.is_err());
-    // No process, native privilege or fixed Ollama port is used here.
-    assert!(TcpListener::bind(address).is_ok());
+    // These nonblocking acknowledgements come from the worker's actual
+    // listener release and thread exit. A later bind of an already released
+    // ephemeral port races other tests/processes and proves no ownership.
+    assert_eq!(dropped_rx.try_recv(), Ok(()), "worker still owns listener");
+    assert_eq!(
+        exited_rx.try_recv(),
+        Ok(()),
+        "worker did not exit before unwind"
+    );
 }
 
 fn process_action(workspace: &std::path::Path, terminate: bool) -> Value {
