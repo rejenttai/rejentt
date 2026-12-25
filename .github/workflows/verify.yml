@@ -318,7 +318,24 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_aggregates_both_mode_failures --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- darwin_interface_address_requires_complete_header_and_ipv4_record --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_waits_for_exact_peer --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_rejects_wrong_peer_and_timeout --exact
           bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
+      - name: Investigate literal IPv4 Seatbelt and peer ownership separately
+        # The experiment is independent of, and cannot replace, the strict Product gate above.
+        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_literal_tcp4_managed_experiment --exact --ignored --nocapture
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
