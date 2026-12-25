@@ -43,6 +43,33 @@ class InstalledNativeSandboxEvidenceTest(unittest.TestCase):
         self.assertFalse(SMOKE.read_only_effect_verified(1, False, text))
 
 
+    def test_reference_home_is_private_fresh_and_cleaned_after_exception(self):
+        with patch.dict(SMOKE.os.environ, {"RUNNER_TEMP": str(SCRIPT.parent)}):
+            with self.assertRaisesRegex(RuntimeError, "controlled"):
+                with SMOKE.isolated_reference_home() as home:
+                    self.assertTrue(home.is_dir())
+                    self.assertEqual(home.parent, SCRIPT.parent.resolve())
+                    self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+                    with SMOKE.isolated_reference_home() as other:
+                        self.assertNotEqual(home, other)
+                    self.assertFalse(other.exists())
+                    (home / "config.toml").write_text("fixture")
+                    raise RuntimeError("controlled")
+            self.assertFalse(home.exists())
+
+    def test_reference_home_rejects_system_temp_and_its_alias(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            with tempfile.TemporaryDirectory(dir=SCRIPT.parent) as local:
+                alias = Path(local) / "alias"
+                alias.symlink_to(directory, target_is_directory=True)
+                for parent in (directory, str(alias)):
+                    with self.subTest(parent=parent), patch.dict(
+                        SMOKE.os.environ, {"RUNNER_TEMP": parent}
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "non-system-temp"):
+                            with SMOKE.isolated_reference_home():
+                                self.fail("system-temp reference home accepted")
+
     def test_bundled_reference_uses_private_empty_search_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
