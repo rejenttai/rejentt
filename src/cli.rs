@@ -28,6 +28,8 @@ mod provider_profiles;
 mod providers;
 mod settings;
 pub(crate) use settings::verify_writable_workspace_owner_authority;
+#[cfg(windows)]
+pub(crate) use settings::verify_windows_native_writable_workspace_authority;
 #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
 pub(crate) use settings::load_qualified_network_policy;
 mod setup;
