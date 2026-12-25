@@ -1,12 +1,20 @@
 //! Qualification-only host-owned managed route. The normal task policy
 //! selector cannot reach this capability until native qualification passes.
-use super::*;
+use super::ProcessSessionLaunch;
+use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
+use crate::tools::process::{ManagedApprovalFactory, ManagedPolicySnapshot};
 use rejentt_network_proxy::{
     ManagedProxyRouting, NetworkProxy, NetworkProxyAuditMetadata, NetworkProxyState, Platform,
 };
 use rejentt_sandbox::{ManagedProxyCancel, ManagedProxyHost, ManagedProxyReady};
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
-use std::sync::{mpsc, Mutex};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::Poll;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 const SETUP_WAIT: Duration = Duration::from_secs(10);
@@ -291,11 +299,43 @@ async fn stopping(
         {
             return;
         }
-        tokio::select! {
-            _ = stop.changed() => {},
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+        let poll_interval = Duration::from_millis(10);
+        let wait = deadline.map_or(poll_interval, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(poll_interval)
+        });
+        // Watch changes wake the owner immediately. The bounded timer also
+        // observes the external atomic cancellation and route deadline.
+        // Loss of the owner channel is a stop, not a busy-looping receiver.
+        if tokio::time::timeout(wait, stop.changed())
+            .await
+            .is_ok_and(|result| result.is_err())
+        {
+            return;
         }
     }
+}
+
+/// Poll both the owned work and its stop signal on the current worker. Stop
+/// takes precedence when both are ready; dropping a borrowed JoinHandle
+/// future does not detach the actual receive task.
+async fn while_active<F: Future>(
+    work: F,
+    stop: &mut watch::Receiver<bool>,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Option<F::Output> {
+    let mut work = Box::pin(work);
+    let mut stopped = Box::pin(stopping(stop, cancelled, deadline));
+    std::future::poll_fn(|cx| {
+        if stopped.as_mut().poll(cx).is_ready() {
+            Poll::Ready(None)
+        } else {
+            work.as_mut().poll(cx).map(Some)
+        }
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)] // All channels and cancellation belong to this one owned route worker.
@@ -360,19 +400,20 @@ async fn run_worker(
                 .qualification_http_socks_endpoints()
                 .map_err(io::Error::other)?))
             .map_err(io::Error::other)?;
-        let host = tokio::select! {
-            _ = stopping(&mut stop,&cancelled,deadline) => return Ok(()),
-            host = handoff => host.map_err(io::Error::other)?,
+        let host = match while_active(handoff, &mut stop, &cancelled, deadline).await {
+            Some(host) => host.map_err(io::Error::other)?,
+            None => return Ok(()),
         };
         let mut receiver = tokio::task::spawn_blocking(move || host.receive());
-        let (listeners, ready) = tokio::select! {
-            _ = stopping(&mut stop,&cancelled,deadline) => {
-                control.stop();
-                let _ = receiver.await;
-                return Ok(())
-            },
-            received = &mut receiver => received.map_err(io::Error::other)??,
-        };
+        let (listeners, ready) =
+            match while_active(&mut receiver, &mut stop, &cancelled, deadline).await {
+                Some(received) => received.map_err(io::Error::other)??,
+                None => {
+                    control.stop();
+                    let _ = receiver.await;
+                    return Ok(());
+                }
+            };
         let (_environment, bridge) = plan.activate(listeners).map_err(io::Error::other)?;
         let result = control.acknowledge(ready, &cancelled, deadline);
         if result.is_ok() {
@@ -396,8 +437,102 @@ async fn run_worker(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::*;
+    use super::{while_active, ManagedRoute, ManagedScope, RouteControl};
+    use crate::contracts::process_execution::ProcessOutcome;
+    use crate::tools::process::{ManagedApprovalFactory, ManagedPolicySnapshot};
     use rejentt_network_proxy::{NetworkProxyConfig, NetworkProxyConstraints};
+    use std::future::{pending, ready};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::sync::watch;
+
+    #[test]
+    fn managed_route_wait_prioritizes_stop_and_closed_owner_over_ready_work() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cancelled = AtomicBool::new(false);
+            let (stop, mut receiver) = watch::channel(false);
+            // A non-stop update must not consume a ready handoff or spin.
+            stop.send_replace(false);
+            assert_eq!(
+                while_active(ready(7), &mut receiver, &cancelled, None).await,
+                Some(7)
+            );
+            stop.send_replace(true);
+            assert_eq!(
+                while_active(ready(7), &mut receiver, &cancelled, None).await,
+                None
+            );
+            let (stop, mut receiver) = watch::channel(false);
+            drop(stop);
+            assert_eq!(
+                while_active(ready(7), &mut receiver, &cancelled, None).await,
+                None
+            );
+            let (_stop, mut receiver) = watch::channel(false);
+            let cancelled = AtomicBool::new(true);
+            assert_eq!(
+                while_active(ready(7), &mut receiver, &cancelled, None).await,
+                None
+            );
+            let cancelled = AtomicBool::new(false);
+            assert_eq!(
+                while_active(ready(7), &mut receiver, &cancelled, Some(Instant::now())).await,
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn managed_route_wait_pending_work_wakes_on_watch_stop_or_disconnect() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for disconnect in [false, true] {
+                let cancelled = AtomicBool::new(false);
+                let (stop, mut receiver) = watch::channel(false);
+                let worker = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    if !disconnect {
+                        stop.send_replace(true);
+                    }
+                });
+                assert_eq!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        while_active(pending::<()>(), &mut receiver, &cancelled, None),
+                    )
+                    .await
+                    .expect("watch change must wake the route"),
+                    None
+                );
+                worker.await.unwrap();
+            }
+            let (_stop, mut receiver) = watch::channel(false);
+            assert_eq!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    while_active(
+                        pending::<()>(),
+                        &mut receiver,
+                        &AtomicBool::new(false),
+                        Some(Instant::now() + Duration::from_millis(2)),
+                    ),
+                )
+                .await
+                .expect("deadline must wake the route"),
+                None
+            );
+        });
+    }
+
     pub(crate) fn snapshot() -> ManagedPolicySnapshot {
         let mut parser = rejentt_execpolicy::PolicyParser::new();
         parser
