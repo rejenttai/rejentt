@@ -318,6 +318,21 @@ impl ProcessSessionRegistry {
         observer: &mut dyn ProcessOutputObserver,
         interaction_cancelled: Option<&AtomicBool>,
     ) -> Result<ProcessResult, ProcessOutcome> {
+        self.poll_with_owner_wait(request, observer, interaction_cancelled, None)
+    }
+
+    /// Service an optional host-owned interaction on the calling thread, even
+    /// while the process produces no output. The callback must be bounded by its
+    /// owner's cancellation and response deadline, and must not poll this same
+    /// process recursively. It runs with only the per-session interaction lock,
+    /// never the registry, stdin writer, or process-state lock.
+    pub(crate) fn poll_with_owner_wait(
+        &self,
+        request: ProcessSessionPoll<'_>,
+        observer: &mut dyn ProcessOutputObserver,
+        interaction_cancelled: Option<&AtomicBool>,
+        mut owner_wait: Option<&mut dyn FnMut() -> ControlFlow<()>>,
+    ) -> Result<ProcessResult, ProcessOutcome> {
         let ProcessSessionPoll {
             process_id,
             owner,
@@ -477,6 +492,42 @@ impl ProcessSessionRegistry {
                 return Ok(result);
             }
 
+            let can_service_owner = state.forced_outcome.is_none()
+                && !process.handle.has_exited()
+                && !process.cancellation.load(Ordering::SeqCst)
+                && !interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
+            let state = if can_service_owner && owner_wait.is_some() {
+                drop(state);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Only this exact poll owns the host callback.
+                    owner_wait.as_mut().expect("checked owner wait hook")()
+                }));
+                match result {
+                    Ok(ControlFlow::Continue(())) => {}
+                    Ok(ControlFlow::Break(())) => {
+                        owner_wait = None;
+                        process.request_termination(ProcessOutcome::Cancelled);
+                    }
+                    Err(_) => {
+                        owner_wait = None;
+                        process.request_termination(ProcessOutcome::OutcomeUnknown);
+                        if let Ok(mut state) = process.state.lock() {
+                            state.diagnostic = Some("owner wait callback panicked".into());
+                        }
+                    }
+                }
+                if interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    && !process.handle.has_exited()
+                {
+                    process.request_termination(ProcessOutcome::Cancelled);
+                }
+                process
+                    .state
+                    .lock()
+                    .map_err(|_| ProcessOutcome::OutcomeUnknown)?
+            } else {
+                state
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout = remaining.min(POLL_INTERVAL);
             let waited = process.changed.wait_timeout(state, timeout);
@@ -1435,6 +1486,148 @@ mod tests {
             Some("stdo…2 tokens truncated…err:")
         );
         assert!(result.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_wait_services_silent_child_and_cancellation_without_state_locks() {
+        use std::ops::ControlFlow;
+        use std::os::unix::process::CommandExt;
+        use std::time::Instant;
+
+        for cancel_in_callback in [false, true] {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn silent fixture");
+            let group = -(child.id() as i32);
+            let spawned = spawn_from_std_child_blocking(
+                child,
+                // SAFETY: this signal targets only the fixture's process group.
+                Box::new(move || unsafe {
+                    libc::kill(group, libc::SIGKILL);
+                }),
+                false,
+            )
+            .unwrap();
+            let registry = ProcessSessionRegistry::default();
+            let owner = ProcessSessionOwner {
+                task_id: Uuid::new_v4(),
+                turn_id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let process_id = registry.insert(spawned, ProcessSessionInsert {
+                owner,
+                profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                run_id: Uuid::new_v4(),
+                output_limit: 1024,
+                timeout: Some(Duration::from_secs(10)),
+                cancelled: Arc::clone(&cancelled),
+                // SAFETY: query only the fixture's process group.
+                cleanup_probe: Arc::new(move || unsafe { libc::kill(group, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)),
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: None,
+            }).unwrap();
+            let process = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&process_id)
+                .unwrap()
+                .clone();
+            let request = |owner| ProcessSessionPoll {
+                process_id,
+                owner,
+                input: None,
+                close_stdin: false,
+                yield_time: Some(Duration::from_secs(5)),
+                max_output_tokens: None,
+                initial_exec: true,
+                empty_poll: false,
+            };
+            let mut unexpected_calls = 0;
+            let mut unexpected = || {
+                unexpected_calls += 1;
+                ControlFlow::Break(())
+            };
+            assert_eq!(
+                registry
+                    .poll_with_owner_wait(
+                        request(ProcessSessionOwner {
+                            generation: 2,
+                            ..owner
+                        }),
+                        &mut crate::tools::process::discard_process_output,
+                        None,
+                        Some(&mut unexpected)
+                    )
+                    .unwrap_err(),
+                ProcessOutcome::Denied
+            );
+            assert_eq!(unexpected_calls, 0);
+
+            let caller = std::thread::current().id();
+            let mut calls = 0;
+            let mut hook = || {
+                calls += 1;
+                assert_eq!(std::thread::current().id(), caller);
+                // Bounded attempts detect a lock regression without hanging the
+                // test. The watchdog may briefly hold the state independently.
+                fn assert_unlocked<T>(lock: &Mutex<T>) {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    loop {
+                        if lock.try_lock().is_ok() {
+                            return;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "owner callback held a process-state lock"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                assert_unlocked(&registry.sessions);
+                assert_unlocked(&process.stdin_writer);
+                assert_unlocked(&process.state);
+                if cancel_in_callback {
+                    cancelled.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !process.handle.has_exited() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        process.handle.has_exited(),
+                        "watchdog must terminate while the owner callback waits"
+                    );
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            };
+            let result = registry
+                .poll_with_owner_wait(
+                    request(owner),
+                    &mut crate::tools::process::discard_process_output,
+                    None,
+                    Some(&mut hook),
+                )
+                .expect("collect silent fixture");
+            assert_eq!(calls, 1, "{result:?}");
+            assert_eq!(result.outcome, ProcessOutcome::Cancelled, "{result:?}");
+            assert!(
+                result.stdout.is_empty() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            assert!(result.cleanup_confirmed, "{result:?}");
+            assert!(!registry.contains(process_id, owner));
+        }
     }
 
     #[test]
