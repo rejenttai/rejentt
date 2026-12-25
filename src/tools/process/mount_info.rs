@@ -344,6 +344,31 @@ mod tests {
         assert!(paths_overlap_with_mounts_from("", "/work", "/private").is_err());
     }
 
+    #[test]
+    fn managed_runner_file_detects_nested_bind_alias_of_installation() {
+        let input =
+            format!("{ROOT_MOUNT}21 1 8:1 /installed /workspace/bin rw - ext4 /dev/root rw");
+        assert!(paths_overlap_with_mounts_from(
+            &input,
+            "/workspace",
+            "/installed/rejentt-sandbox-runner"
+        )
+        .unwrap());
+        assert!(!paths_overlap_with_mounts_from(
+            ROOT_MOUNT,
+            "/workspace",
+            "/installed/rejentt-sandbox-runner"
+        )
+        .unwrap());
+        let file_alias = format!("{ROOT_MOUNT}21 1 8:1 /installed/rejentt-sandbox-runner /workspace/payload rw - ext4 /dev/root rw");
+        assert!(paths_overlap_with_mounts_from(
+            &file_alias,
+            "/workspace",
+            "/installed/rejentt-sandbox-runner"
+        )
+        .unwrap());
+    }
+
     fn paths_overlap_with_mounts_from(
         contents: &str,
         left: &str,
