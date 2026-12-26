@@ -51,6 +51,55 @@ function Get-WfpNodeCanonical {
     return "$($Node.LocalName){$($parts.ToArray() -join ';')}"
 }
 
+function Get-WfpDisplayName {
+    param([Parameter(Mandatory)][System.Xml.XmlNode]$Node)
+
+    $nameNode = $Node.SelectSingleNode(".//*[local-name()='displayData']/*[local-name()='name']")
+    if ($null -eq $nameNode) { return '' }
+    return $nameNode.InnerText.Trim()
+}
+
+function Test-WfpMpsSvcName {
+    param([AllowNull()][string]$Name)
+
+    return ($Name -and $Name.Trim() -match '(?i)^MPSSVC$')
+}
+
+function Get-WfpProviderName {
+    param(
+        [Parameter(Mandatory)][System.Xml.XmlNode]$Node,
+        [Parameter(Mandatory)][System.Collections.Generic.Dictionary[string,string]]$ProviderNames
+    )
+
+    $providerNode = $Node.SelectSingleNode(".//*[local-name()='providerKey']")
+    if ($null -eq $providerNode) { return '' }
+    $providerKey = ConvertTo-WfpGuidText $providerNode.InnerText.Trim()
+    if ($providerKey -and $ProviderNames.ContainsKey($providerKey)) {
+        return $ProviderNames[$providerKey]
+    }
+    return ''
+}
+
+function Get-WfpProviderKey {
+    param([Parameter(Mandatory)][System.Xml.XmlNode]$Node)
+
+    $providerNode = $Node.SelectSingleNode(".//*[local-name()='providerKey']")
+    if ($null -eq $providerNode) { return '' }
+    return ConvertTo-WfpGuidText $providerNode.InnerText.Trim()
+}
+
+function Test-WfpMxcProviderKey {
+    param([AllowNull()][string]$Key)
+
+    return (ConvertTo-WfpGuidText $Key) -ceq '2f8c6d14-3b7e-4a59-9c08-1d4e7a6b2f30'
+}
+
+function Test-WfpMxcSublayerKey {
+    param([AllowNull()][string]$Key)
+
+    return (ConvertTo-WfpGuidText $Key) -ceq '7b1e9a2c-9d4f-4c8a-b321-5e6d2f8a1c44'
+}
+
 function Get-WfpPolicyFingerprint {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -89,6 +138,36 @@ function Get-WfpPolicyFingerprint {
     } finally {
         $reader.Dispose()
     }
+    $observedObjectCount = $items.Count
+
+    # Map provider ownership for safe diagnostics and exact cleanup planning.
+    # MPSSVC context labels never suppress their policy contents, filter
+    # references, or associated layer state from this fingerprint.
+    $providerNames = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in $items | Where-Object { $_.Category -ceq 'providers' }) {
+        $providerKeyNode = $entry.Node.SelectSingleNode(".//*[local-name()='providerKey']")
+        $providerName = Get-WfpDisplayName -Node $entry.Node
+        if ($null -eq $providerKeyNode -or !$providerName) { continue }
+        $providerKey = ConvertTo-WfpGuidText $providerKeyNode.InnerText.Trim()
+        if ($providerKey) { $providerNames[$providerKey] = $providerName }
+    }
+    $mpssvcContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in $items | Where-Object { $_.Category -ceq 'providerContexts' }) {
+        $name = Get-WfpDisplayName -Node $entry.Node
+        $providerName = Get-WfpProviderName -Node $entry.Node -ProviderNames $providerNames
+        # A context is attributable to Windows Firewall only when its provider
+        # is MPSSVC, or when it has the exact MPSSVC label and no provider.
+        # A third-party provider cannot opt its WFP policy out by copying the
+        # display name.
+        if (!(Test-WfpMpsSvcName $providerName) -and
+            (!(Test-WfpMpsSvcName $name) -or $providerName)) { continue }
+        $keyNode = $entry.Node.SelectSingleNode(".//*[local-name()='providerContextKey']")
+        if ($null -eq $keyNode) { continue }
+        $key = ConvertTo-WfpGuidText $keyNode.InnerText.Trim()
+        if (!$key) { continue }
+        [void]$mpssvcContextKeys.Add($key)
+    }
+
     $contextMap = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     foreach ($entry in $items | Where-Object { $_.Category -ceq 'providerContexts' }) {
         $keyNode = $entry.Node.SelectSingleNode(".//*[local-name()='providerContextKey']")
@@ -113,20 +192,31 @@ function Get-WfpPolicyFingerprint {
             Get-WfpNodeCanonical -Node $item -ContextMap $contextMap -IgnoreFilterKey
         }
         if (!$canonical -or !$policyCanonical) { continue }
+        $displayName = Get-WfpDisplayName -Node $item
+        $providerName = Get-WfpProviderName -Node $item -ProviderNames $providerNames
+        $contextNode = $item.SelectSingleNode(".//*[local-name()='providerContextKey']")
+        $contextKey = if ($null -eq $contextNode) { '' } else { ConvertTo-WfpGuidText $contextNode.InnerText.Trim() }
+        $sandboxOwnedItem = $displayName -match '(?i)rejentt|codex|mxc|processcontainer|psec|tessera' -or
+            (Test-WfpMxcProviderKey (Get-WfpProviderKey -Node $item))
+        $isMpsSvcContext = !$sandboxOwnedItem -and $category -ceq 'providerContexts' -and
+            $contextKey -and $mpssvcContextKeys.Contains($contextKey)
+        # MPSSVC context identities are marked for cleanup attribution only.
+        # Keep their canonical contents, every filter that references them,
+        # and all layers in the policy fingerprint.
         [void]$categoryRecords[$category].Add("$category|$policyCanonical")
-        $nameNode = $item.SelectSingleNode(".//*[local-name()='displayData']/*[local-name()='name']")
-        $displayName = if ($null -eq $nameNode) { '' } else { $nameNode.InnerText }
         # Display names are useful for tracing a changed registration to its
         # owner. Keep only a short, path-free form for public CI diagnostics.
         $safeDisplayName = ($displayName -replace '[^A-Za-z0-9 ._()\-]', '?').Trim()
         if ($safeDisplayName.Length -gt 80) { $safeDisplayName = $safeDisplayName.Substring(0, 80) }
+        # Names are diagnostic labels only. Cleanup ownership is established
+        # below from pinned MXC GUIDs and exact WFP object references.
         $owner = if ($displayName -match '(?i)rejentt') {
             'rejentt'
         } elseif ($displayName -match '(?i)codex') {
             'codex'
         } elseif ($displayName -match '(?i)mxc|processcontainer|psec|tessera') {
             'mxc'
-        } elseif ($displayName -match '(?i)microsoft|windows') {
+        } elseif ($displayName -match '(?i)microsoft|windows|mpssvc') {
             'windows'
         } else {
             'other'
@@ -166,6 +256,7 @@ function Get-WfpPolicyFingerprint {
             ProviderKey = if ($null -eq $providerKeyNode) { '' } else { $providerKeyNode.InnerText.Trim() }
             SubLayerKey = if ($null -eq $subLayerKeyNode) { '' } else { $subLayerKeyNode.InnerText.Trim() }
             ProviderContextKey = if ($null -eq $providerContextKeyNode) { '' } else { $providerContextKeyNode.InnerText.Trim() }
+            IsMpsSvcContext = [bool]$isMpsSvcContext
         })
     }
     $records = [System.Collections.Generic.List[string]]::new()
@@ -196,6 +287,7 @@ function Get-WfpPolicyFingerprint {
         return [PSCustomObject]@{
             Hash = [Convert]::ToHexString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)))
             ObjectCount = $records.Count
+            ObservedObjectCount = $observedObjectCount
             Categories = $categoryFingerprints.ToArray()
             Identities = $identities.ToArray()
         }
@@ -248,6 +340,133 @@ function Test-WfpSemanticFingerprint {
     }
     if ($first.Hash -ceq $changed.Hash) {
         throw 'WFP semantic fingerprint failed to detect a changed filter action.'
+    }
+}
+
+function Test-WfpMpsSvcFingerprintIntegrity {
+    $contextOne = '{11111111-1111-4111-8111-111111111111}'
+    $contextTwo = '{22222222-2222-4222-8222-222222222222}'
+    $filterOne = '{33333333-3333-4333-8333-333333333333}'
+    $filterTwo = '{44444444-4444-4444-8444-444444444444}'
+    $layerOne = '{55555555-5555-4555-8555-555555555555}'
+    $policyProvider = '{77777777-7777-4777-8777-777777777777}'
+    $mpssvcProvider = '{88888888-8888-4888-8888-888888888888}'
+    $policySubLayer = '{99999999-9999-4999-8999-999999999999}'
+    $policyFilter = '{aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa}'
+    $fixture = @'
+<state>
+  <providers>
+    <item><providerKey>{POLICY_PROVIDER}</providerKey><displayData><name>fixture policy</name></displayData></item>
+    <item><providerKey>{MPSSVC_PROVIDER}</providerKey><displayData><name>MPSSVC</name></displayData></item>
+  </providers>
+  <sublayers><item><subLayerKey>{POLICY_SUBLAYER}</subLayerKey><providerKey>{POLICY_PROVIDER}</providerKey><displayData><name>fixture policy</name></displayData></item></sublayers>
+  <layers>
+    <item><layerKey>fixture-policy-layer</layerKey><displayData><name>fixture policy</name></displayData></item>
+    <item><layerKey>{MPSSVC_LAYER}</layerKey><providerKey>{MPSSVC_PROVIDER}</providerKey><displayData><name>MPSSVC runtime layer</name></displayData></item>
+  </layers>
+  <providerContexts><item><providerContextKey>{MPSSVC_CONTEXT}</providerContextKey><displayData><name>MPSSVC</name></displayData><contextData><value>{MPSSVC_CONTEXT_DATA}</value></contextData></item></providerContexts>
+  <filters>
+    <item><filterKey>{POLICY_FILTER}</filterKey><providerKey>{POLICY_PROVIDER}</providerKey><subLayerKey>{POLICY_SUBLAYER}</subLayerKey><layerKey>fixture-policy-layer</layerKey><action><type>FWP_ACTION_BLOCK</type></action></item>
+    <item><filterKey>{MPSSVC_FILTER}</filterKey><providerKey>{MPSSVC_PROVIDER}</providerKey><providerContextKey>{MPSSVC_CONTEXT}</providerContextKey><layerKey>{MPSSVC_LAYER}</layerKey><displayData><name>MPSSVC runtime filter</name></displayData><action><type>{MPSSVC_ACTION}</type></action></item>
+  </filters>
+</state>
+'@
+    $beforeValues = @{
+        '{POLICY_PROVIDER}' = $policyProvider
+        '{MPSSVC_PROVIDER}' = $mpssvcProvider
+        '{POLICY_SUBLAYER}' = $policySubLayer
+        '{POLICY_FILTER}' = $policyFilter
+        '{MPSSVC_CONTEXT}' = $contextOne
+        '{MPSSVC_FILTER}' = $filterOne
+        '{MPSSVC_LAYER}' = $layerOne
+        '{MPSSVC_CONTEXT_DATA}' = 'stable context contents'
+        '{MPSSVC_ACTION}' = 'FWP_ACTION_BLOCK'
+    }
+    $afterValues = @{
+        '{POLICY_PROVIDER}' = $policyProvider
+        '{MPSSVC_PROVIDER}' = $mpssvcProvider
+        '{POLICY_SUBLAYER}' = $policySubLayer
+        '{POLICY_FILTER}' = $policyFilter
+        '{MPSSVC_CONTEXT}' = $contextTwo
+        '{MPSSVC_FILTER}' = $filterTwo
+        '{MPSSVC_LAYER}' = $layerOne
+        '{MPSSVC_CONTEXT_DATA}' = 'stable context contents'
+        '{MPSSVC_ACTION}' = 'FWP_ACTION_BLOCK'
+    }
+    $beforeXml = $fixture
+    $afterXml = $fixture
+    foreach ($token in $beforeValues.Keys) {
+        $beforeXml = $beforeXml.Replace($token, [string]$beforeValues[$token])
+        $afterXml = $afterXml.Replace($token, [string]$afterValues[$token])
+    }
+    $beforePath = Join-Path $stateDir 'wfp-mpssvc-before.xml'
+    $afterPath = Join-Path $stateDir 'wfp-mpssvc-after.xml'
+    Set-Content -LiteralPath $beforePath -Value $beforeXml -Encoding utf8
+    Set-Content -LiteralPath $afterPath -Value $afterXml -Encoding utf8
+    $before = Get-WfpPolicyFingerprint -Path $beforePath
+    $after = Get-WfpPolicyFingerprint -Path $afterPath
+    if ($before.Hash -cne $after.Hash) {
+        throw 'WFP policy fingerprint changed when MPSSVC and filter GUID handles changed without a policy change.'
+    }
+    if (@($before.Identities | Where-Object { $_.IsMpsSvcContext }).Count -ne 1 -or
+        @($after.Identities | Where-Object { $_.IsMpsSvcContext }).Count -ne 1) {
+        throw 'WFP policy fingerprint failed to attribute only the exact MPSSVC provider context.'
+    }
+    if ($before.ObservedObjectCount -ne $before.ObjectCount -or $after.ObservedObjectCount -ne $after.ObjectCount) {
+        throw 'WFP policy fingerprint omitted observed provider contexts, filters, or layers.'
+    }
+
+    $changedContextXml = $beforeXml.Replace('stable context contents', 'changed context contents')
+    $changedContextPath = Join-Path $stateDir 'wfp-mpssvc-changed-context.xml'
+    Set-Content -LiteralPath $changedContextPath -Value $changedContextXml -Encoding utf8
+    $changedContext = Get-WfpPolicyFingerprint -Path $changedContextPath
+    if ($before.Hash -ceq $changedContext.Hash) {
+        throw 'WFP policy fingerprint ignored changed MPSSVC provider-context contents.'
+    }
+
+    $changedFilterXml = $beforeXml.Replace('FWP_ACTION_BLOCK', 'FWP_ACTION_PERMIT')
+    $changedFilterPath = Join-Path $stateDir 'wfp-mpssvc-changed-filter.xml'
+    Set-Content -LiteralPath $changedFilterPath -Value $changedFilterXml -Encoding utf8
+    $changedFilter = Get-WfpPolicyFingerprint -Path $changedFilterPath
+    if ($before.Hash -ceq $changedFilter.Hash) {
+        throw 'WFP policy fingerprint ignored a changed filter action associated with an MPSSVC context.'
+    }
+
+    $unownedFilterXml = $beforeXml.Replace("<providerKey>$mpssvcProvider</providerKey><providerContextKey>", "<providerKey>$policyProvider</providerKey><providerContextKey>").Replace('MPSSVC runtime filter', 'Third-party filter')
+    $unownedFilterChangedXml = $unownedFilterXml.Replace('<name>Third-party filter</name></displayData><action><type>FWP_ACTION_BLOCK</type>', '<name>Third-party filter</name></displayData><action><type>FWP_ACTION_PERMIT</type>')
+    $unownedFilterPath = Join-Path $stateDir 'wfp-mpssvc-unowned-filter.xml'
+    $unownedFilterChangedPath = Join-Path $stateDir 'wfp-mpssvc-unowned-filter-changed.xml'
+    Set-Content -LiteralPath $unownedFilterPath -Value $unownedFilterXml -Encoding utf8
+    Set-Content -LiteralPath $unownedFilterChangedPath -Value $unownedFilterChangedXml -Encoding utf8
+    $unownedFilter = Get-WfpPolicyFingerprint -Path $unownedFilterPath
+    $unownedFilterChanged = Get-WfpPolicyFingerprint -Path $unownedFilterChangedPath
+    if (@($unownedFilter.Identities | Where-Object {
+        $_.Category -ceq 'filters' -and $_.ProviderKey -ceq $policyProvider -and $_.DisplayName -ceq 'Third-party filter'
+    }).Count -ne 1) {
+        throw 'WFP fingerprint fixture did not create the intended unowned filter referencing an MPSSVC context.'
+    }
+    if ($unownedFilter.Hash -ceq $unownedFilterChanged.Hash) {
+        throw 'WFP policy fingerprint ignored an unowned filter change merely because it references an MPSSVC context.'
+    }
+
+    $spoofedContextXml = $beforeXml.Replace("<providerContextKey>$contextOne</providerContextKey><displayData>", "<providerContextKey>$contextOne</providerContextKey><providerKey>$policyProvider</providerKey><displayData>")
+    $spoofedContextXml = $spoofedContextXml.Replace('stable context contents', 'spoofed context contents')
+    $spoofedContextPath = Join-Path $stateDir 'wfp-mpssvc-spoofed-context.xml'
+    Set-Content -LiteralPath $spoofedContextPath -Value $spoofedContextXml -Encoding utf8
+    $spoofedContext = Get-WfpPolicyFingerprint -Path $spoofedContextPath
+    if (@($spoofedContext.Identities | Where-Object { $_.Category -ceq 'providerContexts' -and $_.IsMpsSvcContext }).Count) {
+        throw 'WFP policy fingerprint misattributed a third-party provider context using an MPSSVC display name.'
+    }
+    if ($before.Hash -ceq $spoofedContext.Hash) {
+        throw 'WFP policy fingerprint ignored changed third-party provider-context contents.'
+    }
+
+    $borrowedXml = $beforeXml.Replace("<providerKey>$mpssvcProvider</providerKey><providerContextKey>", "<providerKey>$policyProvider</providerKey><providerContextKey>").Replace('MPSSVC runtime filter', 'MXC Sandbox Filter')
+    $borrowedPath = Join-Path $stateDir 'wfp-mpssvc-borrowed-by-mxc.xml'
+    Set-Content -LiteralPath $borrowedPath -Value $borrowedXml -Encoding utf8
+    $borrowed = Get-WfpPolicyFingerprint -Path $borrowedPath
+    if ($before.Hash -ceq $borrowed.Hash) {
+        throw 'WFP policy fingerprint hid an MXC-owned filter or context merely because it used the MPSSVC label.'
     }
 }
 
@@ -475,62 +694,125 @@ function Get-WfpMxcCleanupPlan {
     }
     $filterKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $mxcProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $mxcSublayerKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $mxcReferencedContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $mpssvcContextKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+    # These stable WFP identities are documented by the pinned MXC source.
+    # Display names are never accepted as cleanup authority.
+    [void]$mxcProviderKeys.Add('2f8c6d14-3b7e-4a59-9c08-1d4e7a6b2f30')
+    [void]$mxcSublayerKeys.Add('7b1e9a2c-9d4f-4c8a-b321-5e6d2f8a1c44')
+
+    foreach ($identity in $ObservedIdentities | Where-Object {
+        $_.Category -ceq 'providerContexts' -and $_.IsMpsSvcContext
+    }) {
+        $key = ConvertTo-WfpGuidText $identity.Key
+        if ($key) { [void]$mpssvcContextKeys.Add($key) }
+    }
 
     foreach ($identity in $BaselineIdentities) {
         $key = ConvertTo-WfpGuidText $identity.Key
         if ($key) { [void]$baselineKeys.Add("$($identity.Category)|$key") }
     }
     $removedRegistrations = @($RemovedIdentities | Where-Object {
-        $_.Category -in @('providers', 'sublayers', 'providerContexts')
+        $_.Category -in @('providers', 'sublayers', 'providerContexts') -and !$_.IsMpsSvcContext
     })
     if ($removedRegistrations.Count) {
         $unsafe.Add("$($removedRegistrations.Count) pre-test WFP registrations disappeared during the test")
     }
 
-    foreach ($identity in $AddedIdentities | Where-Object {
-        $_.Category -ceq 'providers' -and $_.Owner -ceq 'mxc'
-    }) {
+    foreach ($identity in $AddedIdentities | Where-Object { $_.Category -ceq 'providers' }) {
         $key = ConvertTo-WfpGuidText $identity.Key
-        if ($key) { [void]$mxcProviderKeys.Add($key) }
+        if (!(Test-WfpMxcProviderKey $key)) {
+            if ($identity.Owner -ceq 'mxc') {
+                $unsafe.Add('new MXC-labeled provider does not use the pinned MXC provider GUID')
+            }
+            continue
+        }
+        if ($baselineKeys.Contains("providers|$key")) {
+            $unsafe.Add('changed MXC provider reused a GUID present in the pre-test baseline')
+            continue
+        }
+        [void]$registrationKeys.providers.Add($key)
     }
 
-    foreach ($identity in $AddedIdentities | Where-Object {
-        $_.Category -in @('providers', 'sublayers', 'providerContexts')
-    }) {
-        $category = [string]$identity.Category
+    foreach ($identity in $AddedIdentities | Where-Object { $_.Category -ceq 'sublayers' }) {
         $key = ConvertTo-WfpGuidText $identity.Key
         $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
-        $ownedByMxc = $identity.Owner -ceq 'mxc' -or
-            ($category -in @('sublayers', 'providerContexts') -and
-                $providerKey -and $mxcProviderKeys.Contains($providerKey))
-        if ($key -and $baselineKeys.Contains("$category|$key")) {
-            $unsafe.Add("changed $category registration reused a GUID present in the pre-test baseline")
+        $ownedByMxc = $mxcProviderKeys.Contains($providerKey)
+        if (!$ownedByMxc) {
+            if ($identity.Owner -ceq 'mxc' -or (Test-WfpMxcSublayerKey $key)) {
+                $unsafe.Add('new MXC-labeled sublayer has no exact MXC provider linkage')
+            }
             continue
         }
-        if (!$ownedByMxc -or !$key) {
-            $unsafe.Add("new $category registration is not identified as an exact MXC-owned GUID")
+        if (!$key) {
+            $unsafe.Add('new MXC sublayer has no valid GUID')
             continue
         }
-        [void]$registrationKeys[$category].Add($key)
+        if ($baselineKeys.Contains("sublayers|$key")) {
+            $unsafe.Add('changed MXC sublayer reused a GUID present in the pre-test baseline')
+            continue
+        }
+        [void]$registrationKeys.sublayers.Add($key)
+        [void]$mxcSublayerKeys.Add($key)
+    }
+
+    # Track context references only to refuse ambiguous cleanup. A filter
+    # reference proves use, not registration ownership.
+    foreach ($identity in $AddedIdentities | Where-Object { $_.Category -ceq 'filters' }) {
+        $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
+        if (Test-WfpMxcProviderKey $providerKey) {
+            $contextKey = ConvertTo-WfpGuidText $identity.ProviderContextKey
+            if ($contextKey) { [void]$mxcReferencedContextKeys.Add($contextKey) }
+        }
+    }
+
+    foreach ($identity in $AddedIdentities | Where-Object { $_.Category -ceq 'providerContexts' }) {
+        # MPSSVC contexts are never cleanup targets and are not sandbox-owned.
+        if ($identity.IsMpsSvcContext) { continue }
+        $key = ConvertTo-WfpGuidText $identity.Key
+        $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
+        $ownedByMxc = Test-WfpMxcProviderKey $providerKey
+        if (!$ownedByMxc) {
+            if ($identity.Owner -ceq 'mxc' -or $mxcReferencedContextKeys.Contains($key)) {
+                $unsafe.Add('new MXC-referenced provider context has no exact MXC provider linkage')
+            }
+            continue
+        }
+        if (!$key) {
+            $unsafe.Add('new MXC provider context has no valid GUID')
+            continue
+        }
+        if ($baselineKeys.Contains("providerContexts|$key")) {
+            $unsafe.Add('changed MXC provider context reused a GUID present in the pre-test baseline')
+            continue
+        }
+        [void]$registrationKeys.providerContexts.Add($key)
     }
 
     foreach ($identity in $AddedIdentities | Where-Object { $_.Category -ceq 'filters' }) {
         $providerKey = ConvertTo-WfpGuidText $identity.ProviderKey
         $subLayerKey = ConvertTo-WfpGuidText $identity.SubLayerKey
         $contextKey = ConvertTo-WfpGuidText $identity.ProviderContextKey
-        $referencesNewRegistration = ($providerKey -and $mxcProviderKeys.Contains($providerKey)) -or
-            ($providerKey -and $registrationKeys.providers.Contains($providerKey)) -or
-            ($subLayerKey -and $registrationKeys.sublayers.Contains($subLayerKey)) -or
+        $isExactMxcFilter = Test-WfpMxcProviderKey $providerKey
+        $referencesMxcRegistration = $isExactMxcFilter -or
+            ($subLayerKey -and $mxcSublayerKeys.Contains($subLayerKey)) -or
             ($contextKey -and $registrationKeys.providerContexts.Contains($contextKey))
-        if (!$referencesNewRegistration) { continue }
+        if (!$referencesMxcRegistration) { continue }
+
+        if ($contextKey -and $mpssvcContextKeys.Contains($contextKey)) {
+            $unsafe.Add('a newly added MXC filter references a Windows Firewall runtime provider context')
+            continue
+        }
 
         $key = ConvertTo-WfpGuidText $identity.Key
         if ($key -and $baselineKeys.Contains("filters|$key")) {
             $unsafe.Add('changed MXC-referencing filter reused a GUID present in the pre-test baseline')
             continue
         }
-        if ($identity.Owner -cne 'mxc' -or !$key) {
-            $unsafe.Add('a newly added MXC registration is referenced by a filter without an exact MXC-owned GUID')
+        if (!$isExactMxcFilter -or !$key) {
+            $unsafe.Add('an added filter references MXC state without an exact MXC provider GUID')
             continue
         }
         [void]$filterKeys.Add($key)
@@ -570,8 +852,8 @@ function Get-WfpMxcCleanupPlan {
 }
 
 function Test-WfpMxcCleanupPlanner {
-    $providerKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84931}'
-    $subLayerKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84932}'
+    $providerKey = '{2f8c6d14-3b7e-4a59-9c08-1d4e7a6b2f30}'
+    $subLayerKey = '{7b1e9a2c-9d4f-4c8a-b321-5e6d2f8a1c44}'
     $contextKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84936}'
     $filterKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84933}'
     $unrelatedFilterKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84934}'
@@ -612,6 +894,28 @@ function Test-WfpMxcCleanupPlanner {
         throw 'WFP cleanup planner accepted a non-MXC filter that references an MXC registration.'
     }
 
+    $foreignProviderKey = '{8d6a28d7-e0d2-48ea-9389-026e79c84937}'
+    $foreignProvider = [PSCustomObject]@{
+        Category = 'providers'; Owner = 'mxc'; DisplayName = 'Tessera Sandbox Provider';
+        Key = $foreignProviderKey; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $foreignChildSublayer = [PSCustomObject]@{
+        Category = 'sublayers'; Owner = 'mxc'; DisplayName = 'Tessera Sandbox SubLayer';
+        Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84938}'; ProviderKey = $foreignProviderKey; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $foreignChildPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($foreignChildSublayer) -ObservedIdentities @($foreignChildSublayer) -BaselineIdentities @($foreignProvider) -RemovedIdentities @()
+    if (!$foreignChildPlan.Unsafe.Count -or @($foreignChildPlan.SubLayerKeys).Count) {
+        throw 'WFP cleanup planner trusted an MXC-like name inherited from a pre-existing foreign provider.'
+    }
+    $foreignKnownSublayer = [PSCustomObject]@{
+        Category = 'sublayers'; Owner = 'other'; DisplayName = '';
+        Key = $subLayerKey; ProviderKey = $foreignProviderKey; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $foreignKnownSublayerPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($foreignKnownSublayer) -ObservedIdentities @($foreignKnownSublayer) -BaselineIdentities @($foreignProvider) -RemovedIdentities @()
+    if (!$foreignKnownSublayerPlan.Unsafe.Count -or @($foreignKnownSublayerPlan.SubLayerKeys).Count) {
+        throw 'WFP cleanup planner accepted a known MXC sublayer GUID linked to a different provider.'
+    }
+
     $changedProvider = [PSCustomObject]@{
         Category = 'providers'; Owner = 'mxc'; DisplayName = 'Tessera Sandbox Provider changed';
         Key = $providerKey; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
@@ -640,6 +944,45 @@ function Test-WfpMxcCleanupPlanner {
         @($removedProviderPlan.FilterKeys).Count
     ) {
         throw 'WFP cleanup planner accepted a removed baseline provider without replacement.'
+    }
+
+    $mpssvcBefore = [PSCustomObject]@{
+        Category = 'providerContexts'; Owner = 'windows'; DisplayName = 'MPSSVC'; IsMpsSvcContext = $true
+        Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84941}'; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $mpssvcAfter = [PSCustomObject]@{
+        Category = 'providerContexts'; Owner = 'windows'; DisplayName = 'MPSSVC'; IsMpsSvcContext = $true
+        Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84942}'; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
+    }
+    $mpssvcChurnPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter, $mpssvcAfter) -ObservedIdentities @($provider, $subLayer, $context, $filter, $unrelatedFilter, $mpssvcAfter) -BaselineIdentities @($mpssvcBefore) -RemovedIdentities @($mpssvcBefore)
+    if ($mpssvcChurnPlan.Unsafe.Count -or
+        @($mpssvcChurnPlan.ProviderKeys).Count -ne 1 -or
+        @($mpssvcChurnPlan.SubLayerKeys).Count -ne 1 -or
+        @($mpssvcChurnPlan.ProviderContextKeys).Count -ne 1 -or
+        @($mpssvcChurnPlan.FilterKeys).Count -ne 1) {
+        throw 'WFP cleanup planner failed to isolate exact MXC cleanup targets alongside MPSSVC context churn.'
+    }
+    $mpssvcReferencedFilter = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'mxc'; DisplayName = 'MXC Sandbox Filter'; IsMpsSvcContext = $false
+        Key = $filterKey; ProviderKey = $providerKey; SubLayerKey = $subLayerKey; ProviderContextKey = $mpssvcAfter.Key
+    }
+    $mpssvcReferencePlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $mpssvcAfter, $mpssvcReferencedFilter) -ObservedIdentities @($provider, $subLayer, $mpssvcAfter, $mpssvcReferencedFilter) -BaselineIdentities @() -RemovedIdentities @()
+    if (!$mpssvcReferencePlan.Unsafe.Count -or @($mpssvcReferencePlan.ProviderContextKeys).Count) {
+        throw 'WFP cleanup planner accepted a native MXC filter that borrows a Windows Firewall runtime context.'
+    }
+
+    $ambiguousContext = [PSCustomObject]@{
+        Category = 'providerContexts'; Owner = 'other'; DisplayName = '';
+        Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84943}'; ProviderKey = ''; SubLayerKey = ''; ProviderContextKey = ''
+        IsMpsSvcContext = $false
+    }
+    $ambiguousContextFilter = [PSCustomObject]@{
+        Category = 'filters'; Owner = 'mxc'; DisplayName = 'MXC Sandbox Filter';
+        Key = '{8d6a28d7-e0d2-48ea-9389-026e79c84944}'; ProviderKey = $providerKey; SubLayerKey = $subLayerKey; ProviderContextKey = $ambiguousContext.Key
+    }
+    $ambiguousContextPlan = Get-WfpMxcCleanupPlan -AddedIdentities @($provider, $subLayer, $ambiguousContext, $ambiguousContextFilter) -ObservedIdentities @($provider, $subLayer, $ambiguousContext, $ambiguousContextFilter) -BaselineIdentities @() -RemovedIdentities @()
+    if (!$ambiguousContextPlan.Unsafe.Count -or @($ambiguousContextPlan.ProviderContextKeys).Count) {
+        throw 'WFP cleanup planner deleted an MXC-referenced context without exact MXC provider ownership.'
     }
 
     $changedFilter = [PSCustomObject]@{
@@ -845,7 +1188,7 @@ function Get-WfpDiagnosticMessage {
     $owners = @('rejentt', 'codex', 'mxc', 'windows', 'other')
     if ($Phase -cnotin @('IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated') -or
         $BeforeHash -cnotmatch '^[0-9A-F]{64}$' -or $ObservedHash -cnotmatch '^[0-9A-F]{64}$' -or
-        $ObjectCount -ne $Observed.Count) {
+        $ObjectCount -lt 0 -or $ObjectCount -ne $Observed.Count) {
         throw 'Invalid WFP diagnostic comparison metadata.'
     }
     $beforeCounts = @{}
@@ -976,6 +1319,9 @@ if ($Action -eq 'Capture') {
     New-Item -ItemType Directory -Path $stateDir | Out-Null
     try {
         Test-WfpDiagnosticMessage
+        Test-WfpSemanticFingerprint -Root $stateDir
+        Test-WfpMpsSvcFingerprintIntegrity
+        Test-WfpMxcCleanupPlanner
         Test-WfpPreflightStability
         $candidate = Get-WfpPreflightCandidate
         Save-WindowsHostState -Suffix before
