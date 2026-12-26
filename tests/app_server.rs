@@ -837,6 +837,13 @@ fn verify_native_sandbox(background: bool, managed: bool) {
     let temporary_root = tempfile::tempdir().unwrap();
     #[cfg(not(windows))]
     let root = temporary_root.path().to_path_buf();
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    if managed {
+        use std::os::unix::fs::PermissionsExt;
+        // The managed runner validates the install path's ancestry.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("protect managed fixture root");
+    }
     let workspace = root.join(if background {
         "app-server-background-workspace"
     } else {

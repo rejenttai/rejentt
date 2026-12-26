@@ -214,6 +214,7 @@ struct FullAccessCliWorkspaceFixture {
 impl FullAccessCliWorkspaceFixture {
     fn new(outside_file_contents: &[u8]) -> Self {
         let root = TempDir::new().expect("create fixture root");
+        set_private_directory(root.path());
         let workspace = root.path().join("workspace");
         fs::create_dir(&workspace).expect("create workspace");
         let outside_file = root.path().join("outside-workspace-canary.txt");
