@@ -455,7 +455,8 @@ jobs:
             'wrapper::tests::wrapper_builder_rejects_unowned_managed_routes_before_setup',
             'wrapper::tests::raw_wrapper_flags_parse_but_cannot_authorize_automatic_launch',
             'wrapper::tests::large_deny_list_uses_environment_without_changing_the_request',
-            'wrapper::tests::windows_wrapper_args_round_trip'
+            'wrapper::tests::windows_wrapper_args_round_trip',
+            'wfp::verify::tests::bfe_sublayer_weight_must_meet_requested_minimum'
           )) {
             $output = cargo test --locked -p rejentt-windows-sandbox --lib $fixture -- --exact --show-output
             $testExit = $LASTEXITCODE
