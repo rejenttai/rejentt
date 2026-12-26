@@ -1,6 +1,8 @@
 mod app_server_support;
 #[path = "../examples/app_server_probe/client.rs"]
 mod client;
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+mod managed_fixture_support;
 
 use client::{HandshakeError, Initialize, Rejection};
 
@@ -1033,6 +1035,8 @@ fn verify_native_sandbox(background: bool, managed: bool) {
 
     let app_server = std::path::PathBuf::from(env!("CARGO_BIN_EXE_rejentt-app-server"));
     #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let helper_mode = managed.then(managed_fixture_support::HelperMode::from_env);
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     let app_server = if managed {
         use std::os::unix::fs::PermissionsExt;
         let install = root.join("installed");
@@ -1046,10 +1050,9 @@ fn verify_native_sandbox(background: bool, managed: bool) {
         let runner = install.join("rejentt-sandbox-runner");
         std::fs::copy(source, &runner).unwrap();
         std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bundled = source.with_file_name("rejentt-bwrap");
-        if bundled.is_file() {
-            std::fs::copy(&bundled, install.join("rejentt-bwrap")).unwrap();
-        }
+        helper_mode
+            .expect("managed helper selected")
+            .stage(source, &install);
         installed_server
     } else {
         app_server
@@ -1072,6 +1075,10 @@ fn verify_native_sandbox(background: bool, managed: bool) {
         .env_clear()
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home);
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    if let Some(mode) = helper_mode {
+        mode.configure(&mut command);
+    }
     // Keep an isolated config while supplying the minimum native Windows
     // process environment. SystemRoot and the standard per-user/temp paths
     // are part of the platform execution contract, not model credentials.

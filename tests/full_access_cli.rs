@@ -3,6 +3,9 @@
 #[path = "../src/http_tls.rs"]
 mod http_tls;
 
+#[cfg(feature = "managed-network-runtime")]
+mod managed_fixture_support;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -235,6 +238,7 @@ impl FullAccessCliWorkspaceFixture {
 fn managed_installed_cli_fixture(native: bool) {
     use std::os::unix::fs::PermissionsExt;
 
+    let helper_mode = managed_fixture_support::HelperMode::from_env();
     let fixture = FullAccessCliWorkspaceFixture::new(b"outside-canary");
     let install = fixture.root.path().join("installed");
     fs::create_dir(&install).unwrap();
@@ -247,10 +251,7 @@ fn managed_installed_cli_fixture(native: bool) {
         let runner = install.join("rejentt-sandbox-runner");
         fs::copy(source, &runner).unwrap();
         fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
-        let bundled = source.with_file_name("rejentt-bwrap");
-        if bundled.is_file() {
-            fs::copy(&bundled, install.join("rejentt-bwrap")).unwrap();
-        }
+        helper_mode.stage(source, &install);
     }
 
     let (allowed, allowed_address) = bind_loopback_listener();
@@ -334,7 +335,8 @@ network_rule(host = "127.0.0.2", protocol = "http", decision = "deny")"#,
             stream.flush()
         })
     });
-    let output = Command::new(&cli)
+    let mut command = Command::new(&cli);
+    command
         .args([
             "task",
             "--goal",
@@ -364,9 +366,9 @@ network_rule(host = "127.0.0.2", protocol = "http", decision = "deny")"#,
         .env(
             "REJENTT_CONFIG",
             fixture.root.path().join("ignored-model-defaults.toml"),
-        )
-        .output()
-        .unwrap();
+        );
+    helper_mode.configure(&mut command);
+    let output = command.output().unwrap();
     model.provider.control.send(ProviderCommand::Stop).unwrap();
     let requests = model.provider.server.join().unwrap();
     assert!(!requests.is_empty(), "{:?}", output);

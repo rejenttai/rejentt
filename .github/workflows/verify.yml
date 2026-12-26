@@ -923,6 +923,18 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+      - name: Qualify release-profile managed candidate through installed CLI and App Server
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 45
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.94.1 --profile minimal
+          CARGO_TARGET_DIR="$RUNNER_TEMP/managed-release-target" \
+            bash scripts/verify-installed-managed-runtime.sh target/release/rejentt-bwrap
       # Managed qualification remains a required gate, but its failure must
       # not suppress independent ordinary macOS package, frontend, reference
       # and performance evidence. Run the managed checks even after a prior
