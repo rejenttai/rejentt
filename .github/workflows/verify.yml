@@ -588,10 +588,11 @@ jobs:
         id: host-state
         timeout-minutes: 10
         shell: pwsh
+        # Capture performs the stable WFP preflight and records the complete
+        # host baseline. The native fixture is the next step; a second full
+        # enumeration here creates a long race window with Windows policy churn.
         run: |
           pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action VerifyPreEffect
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify native MXC through the integrated x64 exec path
         id: native-mxc

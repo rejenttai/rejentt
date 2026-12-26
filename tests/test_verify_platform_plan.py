@@ -175,6 +175,7 @@ class AggregateGateTests(unittest.TestCase):
         )
         self.assertIn("test result: ok\\. 1 passed; 0 failed; 0 ignored;", native_job)
         self.assertIn("name: Capture Windows host security state before native sandbox tests", native_job)
+        self.assertNotIn("-Action VerifyPreEffect", native_job)
         self.assertIn("name: Clean exact temporary native Windows sandbox state", native_job)
         self.assertIn("name: Verify native MXC cleanup and unchanged host state", native_job)
         self.assertNotIn(

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Capture', 'Verify', 'Checkpoint', 'VerifyPreEffect')]
+    [ValidateSet('Capture', 'Verify', 'Checkpoint')]
     [string]$Action,
     [ValidateSet('IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated')]
     [string]$Phase
@@ -1340,60 +1340,6 @@ if ($Action -eq 'Capture') {
         "REJENTT_WINDOWS_SANDBOX_STATE_DIR=$stateDir" >> $env:GITHUB_ENV
         'Native x64 Windows MXC run is isolated; account, ACL, firewall, and WFP policy state were captured.' >> $env:GITHUB_STEP_SUMMARY
     } catch {
-        Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
-        throw
-    }
-    exit 0
-}
-
-if ($Action -eq 'VerifyPreEffect') {
-    # Run in the initial capture step after App Server compilation, but before
-    # any native fixture. No post-effect invocation may rebaseline or invoke
-    # this admission check against a fixture that has already been created.
-    if ($env:GITHUB_ACTIONS -cne 'true' -or !(Test-Path -LiteralPath $stateDir -PathType Container)) {
-        throw 'Pre-effect validation requires the captured disposable CI state directory.'
-    }
-    if (Test-Path -LiteralPath $testRoot) {
-        throw 'Refusing pre-effect validation after a native fixture directory was created.'
-    }
-    try {
-        # Capture a second complete inventory under the existing stable
-        # observation rules. The original before records are immutable;
-        # observed is only a comparison, overwritten by the final Verify.
-        Save-WindowsHostState -Suffix observed
-        foreach ($name in @('accounts', 'temp-acl', 'firewall-profiles', 'firewall-rules')) {
-            $before = Get-Content -LiteralPath (Join-Path $stateDir "$name-before.json") -Raw
-            $observed = Get-Content -LiteralPath (Join-Path $stateDir "$name-observed.json") -Raw
-            if ($before -cne $observed) {
-                throw "Windows $name state changed before native effects; native qualification was not started."
-            }
-        }
-        $before = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw).Trim()
-        $observed = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.sha256') -Raw).Trim()
-        if ($before -cne $observed) {
-            # Diagnose precisely the two immutable inventories that failed
-            # admission. Never capture another WFP sample on this branch.
-            try {
-                $beforeIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
-                $observedIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.identities.json') -Raw | ConvertFrom-Json)
-                $observedCount = [int](Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-observed.count') -Raw).Trim()
-                $message = Get-WfpDiagnosticMessage -Phase BeforeNativeEffects -Evidence SavedPreEffect -BeforeHash $before -ObservedHash $observed -ObjectCount $observedCount -Baseline $beforeIdentities -Observed $observedIdentities
-                Write-Output $message
-                if ($env:GITHUB_STEP_SUMMARY) { $message >> $env:GITHUB_STEP_SUMMARY }
-            } catch {
-                # Never print exceptions or raw inventory content; diagnostic
-                # unavailability cannot replace the original strict failure.
-                $message = 'WFP diagnostic BeforeNativeEffects INCONCLUSIVE: saved comparison unavailable.'
-                Write-Output $message
-                try { if ($env:GITHUB_STEP_SUMMARY) { $message >> $env:GITHUB_STEP_SUMMARY } } catch {}
-            }
-            throw 'WFP inventory changed before native effects; native qualification was not started.'
-        }
-        Write-WfpDiagnosticCheckpoint -Phase BeforeNativeEffects -RequireBaseline
-        'Complete host state and the final WFP checkpoint still match the original preflight baseline; native qualification may start.' >> $env:GITHUB_STEP_SUMMARY
-    } catch {
-        # Only private evidence files exist: the native test/cleanup steps
-        # depend on this capture step succeeding, which it has not done.
         Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
         throw
     }
