@@ -116,7 +116,6 @@ class AggregateGateTests(unittest.TestCase):
         plan="success",
         platform="success",
         event="workflow_dispatch",
-        windows11="success",
         draft="false",
     ):
         shell = workflow_run("Require all selected platform checks to pass")
@@ -129,7 +128,6 @@ class AggregateGateTests(unittest.TestCase):
                 "DRAFT_INCREMENTAL": draft,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
-                "WINDOWS11_NATIVE_SANDBOX_RESULT": windows11,
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
@@ -159,31 +157,35 @@ class AggregateGateTests(unittest.TestCase):
             with self.subTest(scope=scope):
                 self.assertNotEqual(self.gate(scope)[0], 0)
 
-    def test_native_windows_mxc_is_required_on_pull_requests_and_manual_full_runs(self):
-        self.assertNotEqual(
-            self.gate("full", event="workflow_dispatch", windows11="skipped")[0],
-            0,
-        )
-        self.assertNotEqual(
-            self.gate("macos-paused", event="pull_request", windows11="unavailable")[0],
-            0,
-        )
-        self.assertEqual(
-            self.gate("macos-paused", event="push", windows11="skipped")[0],
-            0,
-        )
-
-    def test_manual_aggregate_is_not_the_pr_check(self):
+    def test_native_windows_mxc_runs_in_the_required_windows_platform_job(self):
         source = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (startsWith(needs.plan-platforms.outputs.scope, 'draft-') && 'verify-draft' || 'verify') }}", source)
+        self.assertIn('"os":"windows-latest"', source)
+        self.assertIn("name: Verify native MXC through the integrated x64 exec path", source)
+        self.assertIn(
+            "tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup",
+            source,
+        )
+        self.assertIn("test result: ok\\. 1 passed; 0 failed; 0 ignored;", source)
+        self.assertIn("name: Clean exact temporary native Windows sandbox state", source)
+        self.assertIn("name: Verify native MXC cleanup and unchanged host state", source)
+        self.assertLess(
+            source.index("name: Verify native MXC through the integrated x64 exec path"),
+            source.index("name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration"),
+        )
+        self.assertNotIn("verify-windows11-native-sandbox", source)
+
+    def test_required_verify_name_is_stable_for_pr_and_manual_runs(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(source.splitlines()[0], "name: Verify")
+        self.assertIn("workflow_dispatch:", source)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
 
     def test_focused_draft_gate_is_advisory_and_requires_actual_selected_results(self):
         cases = (("draft-docs", "skipped", "skipped"),
                  ("draft-linux", "success", "skipped"),
                  ("draft-windows", "success", "success"))
-        for scope, platform, windows11 in cases:
-            args = dict(scope=scope, platform=platform, windows11=windows11, event="pull_request")
+        for scope, platform, _unselected in cases:
+            args = dict(scope=scope, platform=platform, event="pull_request")
             with self.subTest(scope=scope):
                 code, summary = self.gate(**args, draft="true")
                 self.assertEqual(code, 0)
@@ -191,7 +193,6 @@ class AggregateGateTests(unittest.TestCase):
                 self.assertNotEqual(self.gate(**args)[0], 0)
                 self.assertNotEqual(self.gate(**{**args, "event": "workflow_dispatch"}, draft="true")[0], 0)
                 self.assertNotEqual(self.gate(**{**args, "platform": "failure"}, draft="true")[0], 0)
-                self.assertNotEqual(self.gate(**{**args, "windows11": "cancelled"}, draft="true")[0], 0)
                 self.assertNotEqual(self.gate(**args, draft="true", plan="failure")[0], 0)
 
 

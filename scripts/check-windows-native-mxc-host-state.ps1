@@ -1338,7 +1338,7 @@ if ($Action -eq 'Capture') {
         'WFP preflight observed an unchanged 60-second inventory, confirmed against the complete pre-test host snapshot before native qualification.' >> $env:GITHUB_STEP_SUMMARY
         "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
         "REJENTT_WINDOWS_SANDBOX_STATE_DIR=$stateDir" >> $env:GITHUB_ENV
-        'Windows 11 x64-emulation native MXC run is isolated; account, ACL, firewall, and WFP policy state were captured.' >> $env:GITHUB_STEP_SUMMARY
+        'Native x64 Windows MXC run is isolated; account, ACL, firewall, and WFP policy state were captured.' >> $env:GITHUB_STEP_SUMMARY
     } catch {
         Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
         throw

@@ -142,20 +142,20 @@ jobs:
       - name: Build Rust targets
         if: runner.os != 'Windows'
         run: cargo build --all-targets --locked
-      - name: Test Rust targets
-        if: runner.os != 'Windows'
-        run: cargo test --all-targets --locked
-      - name: Build and pin the bundled Bubblewrap helper
+      - name: Prepare Linux Bubblewrap test helpers
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcap-dev
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
           cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
           bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
           printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+      - name: Test Rust targets
+        if: runner.os != 'Windows'
+        run: cargo test --all-targets --locked
       - name: Check the non-Linux Bubblewrap package target
         if: runner.os != 'Linux'
         run: cargo check --locked -p rejentt-bwrap --bin rejentt-bwrap
@@ -481,68 +481,7 @@ jobs:
           bundle="$RUNNER_TEMP/opentui-release-bundle"
           cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
-      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
-        if: runner.os == 'Windows'
-        timeout-minutes: 50
-        run: |
-          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
-          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
-          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
-        if: runner.os == 'Windows'
-        timeout-minutes: 50
-        env:
-          REJENTT_MEASURE_PACKAGE: '1'
-        run: |
-          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
-          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
-        if: runner.os == 'macOS'
-        env:
-          REJENTT_MEASURE_PACKAGE: '1'
-        run: |
-          bundle="$RUNNER_TEMP/opentui-release-bundle"
-          python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
-      - name: Verify installed native macOS Seatbelt effects
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
-        run: >-
-          python3 -B scripts/smoke-installed-native-sandbox.py
-          "${{ runner.temp }}/opentui-release-bundle/rejentt"
-          --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
-      - name: Test Rust documentation examples
-        if: runner.os != 'Windows'
-        run: cargo test --doc --locked
-      - name: Verify pinned model catalog input
-        if: matrix.run_catalog
-        run: |
-          gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
-          cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
-      - name: Check offline model catalog
-        if: matrix.run_catalog
-        run: cargo run --locked --example generate_model_catalog -- --check
-      - name: Test offline model-routing evaluation helpers
-        if: matrix.run_catalog
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
-      - name: Test CI completion signals without network access
-        if: runner.os == 'Linux'
-        run: python3 -B tests/test_ci_completion_signal.py
-      - name: Check patch whitespace
-        shell: bash
-        run: |
-          # Preserve the pinned upstream license text verbatim, including its original spacing.
-          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
-            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
-          git show --check --format=oneline HEAD -- . \
-            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+# Run native MXC qualification before optional OpenTUI/package smoke can fail the matrix job.
       - name: Record native qualification start time
         shell: pwsh
         run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
@@ -551,7 +490,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Install x64 Rust target for native Windows 11 emulation
+      - name: Install x64 Rust target for native Windows MXC qualification
         run: rustup target add x86_64-pc-windows-msvc
       - name: Build the CLI MXC wrapper and integrated x64 native fixture
         timeout-minutes: 100
@@ -627,6 +566,68 @@ jobs:
         if: always() && steps.host-state.outcome == 'success'
         timeout-minutes: 20
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
+      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
+        if: runner.os == 'Windows'
+        timeout-minutes: 50
+        run: |
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
+        if: runner.os == 'Windows'
+        timeout-minutes: 50
+        env:
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
+        if: runner.os == 'macOS'
+        env:
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
+      - name: Verify installed native macOS Seatbelt effects
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
+        run: >-
+          python3 -B scripts/smoke-installed-native-sandbox.py
+          "${{ runner.temp }}/opentui-release-bundle/rejentt"
+          --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
+      - name: Test Rust documentation examples
+        if: runner.os != 'Windows'
+        run: cargo test --doc --locked
+      - name: Verify pinned model catalog input
+        if: matrix.run_catalog
+        run: |
+          gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
+          cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
+      - name: Check offline model catalog
+        if: matrix.run_catalog
+        run: cargo run --locked --example generate_model_catalog -- --check
+      - name: Test offline model-routing evaluation helpers
+        if: matrix.run_catalog
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Test CI completion signals without network access
+        if: runner.os == 'Linux'
+        run: python3 -B tests/test_ci_completion_signal.py
+      - name: Check patch whitespace
+        shell: bash
+        run: |
+          # Preserve the pinned upstream license text verbatim, including its original spacing.
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
@@ -634,7 +635,6 @@ jobs:
           DRAFT_INCREMENTAL: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft && 'true' || 'false' }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
-          WINDOWS11_NATIVE_SANDBOX_RESULT: ${{ needs.verify-windows11-native-sandbox.result }}
         run: |
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
           case "$PLATFORM_SCOPE" in
@@ -644,22 +644,18 @@ jobs:
                 echo "::error::Invalid focused draft admission"
                 exit 1
               fi
-              case "$PLATFORM_SCOPE:$PLATFORM_RESULT:$WINDOWS11_NATIVE_SANDBOX_RESULT" in
-                draft-docs:skipped:skipped|draft-linux:success:skipped|draft-windows:success:success) exit 0 ;;
+              case "$PLATFORM_SCOPE:$PLATFORM_RESULT" in
+                draft-docs:skipped|draft-linux:success|draft-windows:success) exit 0 ;;
                 *) echo "::error::Selected draft checks did not succeed"; exit 1 ;;
               esac ;;
           esac
           if [ "$PLATFORM_SCOPE" = "full" ] || [ "$RUN_EVENT" = "pull_request" ]; then
-            printf '### Windows 11 native MXC verification: %s\n' "$WINDOWS11_NATIVE_SANDBOX_RESULT" >> "$GITHUB_STEP_SUMMARY"
+            echo 'Windows native MXC verification runs in the selected native Windows platform job.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
             echo 'macOS: NOT_RUN. This gate certifies only Linux and Windows, not full platform readiness.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
             echo "::error::Selected platform checks did not all succeed ($PLATFORM_RESULT). Inspect individual jobs for test failures, cancellations, or runner provisioning problems. Rerun affected jobs only when appropriate."
-            exit 1
-          fi
-          if { [ "$PLATFORM_SCOPE" = "full" ] || [ "$RUN_EVENT" = "pull_request" ]; } && [ "$WINDOWS11_NATIVE_SANDBOX_RESULT" != "success" ]; then
-            echo "::error::Windows 11 native MXC qualification did not pass ($WINDOWS11_NATIVE_SANDBOX_RESULT)."
             exit 1
           fi

@@ -542,11 +542,10 @@ def exercise_compact_resize(c):
 
 
 def exercise_session_chat(c):
-    if c.output.screen is not None:
-        c.output.expect(b"Manual model required")
-    else:
-        c.output.expect(b"No manual model selected", allow_cursor_advance=True)
-    exit_with_escape(c)
+    c.output.expect(b"interactive workspace operations are unavailable on this platform")
+    exit_code = c.wait(5000)
+    if exit_code in (None, 0):
+        raise AssertionError("Windows OpenTUI accepted unsupported interactive workspace chat")
 
 
 def exit_with_escape(c):
@@ -817,7 +816,7 @@ def main():
         os.environ["LOCALAPPDATA"] = app_data
         with TemporaryDirectory(prefix="rejentt-tui-chat-workspace-") as workspace:
             run(binary, exercise_session_chat, child_args=("--chat", workspace), **native)
-    print("Windows ConPTY: shared-runtime session chat starts and exits with terminal restoration")
+    print("Windows ConPTY: unsupported interactive workspace chat is rejected without opening a session")
 
 
 if __name__ == "__main__":
