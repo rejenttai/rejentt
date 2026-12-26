@@ -1186,7 +1186,7 @@ function Get-WfpDiagnosticMessage {
     # even the persisted identity records before forming printable buckets.
     $categories = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
     $owners = @('rejentt', 'codex', 'mxc', 'windows', 'other')
-    if ($Phase -cnotin @('IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated') -or
+    if ($Phase -cnotin @('PreEffectCollection', 'IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated', 'AfterCleanup') -or
         $BeforeHash -cnotmatch '^[0-9A-F]{64}$' -or $ObservedHash -cnotmatch '^[0-9A-F]{64}$' -or
         $ObjectCount -lt 0 -or $ObjectCount -ne $Observed.Count) {
         throw 'Invalid WFP diagnostic comparison metadata.'
@@ -1248,6 +1248,15 @@ function Test-WfpDiagnosticMessage {
     $expected = 'WFP diagnostic BeforeNativeEffects (saved pre-effect comparison, not qualification or cleanup evidence): objects=3, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=added/filters/windows=2, removed/filters/mxc=1'
     if ($message -cne $expected -or $message.Contains($privateCanary) -or $message.Contains($before) -or $message.Contains($observed)) {
         throw 'WFP diagnostic semantic multiplicity or redaction regression.'
+    }
+    # The final saved snapshots can have equal totals while registrations have
+    # changed. Keep duplicate identities and never print their raw metadata.
+    $final = Get-WfpDiagnosticMessage -Phase AfterCleanup -Evidence PointInTime -BeforeHash $before -ObservedHash $observed -ObjectCount 3 -Baseline @($first, $first, $second) -Observed @($second, $second, $second)
+    $finalExpected = 'WFP diagnostic AfterCleanup (point-in-time, not stability or cleanup evidence): objects=3, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=added/filters/windows=2, removed/filters/mxc=2'
+    if ($final -cne $finalExpected) { throw 'Final WFP diagnostic multiplicity or redaction regression.' }
+    $preflight = Get-WfpDiagnosticMessage -Phase PreEffectCollection -Evidence PointInTime -BeforeHash $before -ObservedHash $observed -ObjectCount 0 -Baseline @($first) -Observed @()
+    if ($preflight -cne 'WFP diagnostic PreEffectCollection (point-in-time, not stability or cleanup evidence): objects=0, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=removed/filters/mxc=1') {
+        throw 'Pre-effect WFP diagnostic phase or empty-inventory regression.'
     }
     $unchanged = Get-WfpDiagnosticMessage -Phase IdleControl -Evidence PointInTime -BeforeHash $before -ObservedHash $before -ObjectCount 2 -Baseline @($first, $second) -Observed @($second, $first)
     if ($unchanged -cne 'WFP diagnostic IdleControl (point-in-time, not stability or cleanup evidence): objects=2, fingerprint=AAAAAAAAAAAA, baseline=AAAAAAAAAAAA, deltas=') {
@@ -1482,6 +1491,18 @@ try {
     if ($beforeWfpPolicy.Trim() -ne $afterWfpPolicy.Trim()) {
         $afterCount = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.count') -Raw).Trim()
         $failures.Add("WFP inventory still differs after temporary cleanup (object count $beforeCount/$afterCount, fingerprints $($beforeWfpPolicy.Trim().Substring(0,12))/$($afterWfpPolicy.Trim().Substring(0,12)))")
+        # Supplement the existing failure with *final* identity deltas. The
+        # earlier observed snapshot precedes cleanup and cannot identify what
+        # remains. Reporting (or failing to report) never affects the gate.
+        try {
+            $finalBaseline = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+            $finalObserved = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-after.identities.json') -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+            if ($finalBaseline.Count -ne [int]$beforeCount) { throw 'Invalid saved WFP baseline count.' }
+            $finalMessage = Get-WfpDiagnosticMessage -Phase AfterCleanup -Evidence PointInTime -BeforeHash $beforeWfpPolicy.Trim() -ObservedHash $afterWfpPolicy.Trim() -ObjectCount ([int]$afterCount) -Baseline $finalBaseline -Observed $finalObserved
+            $failures.Add($finalMessage)
+        } catch {
+            $failures.Add('WFP diagnostic AfterCleanup INCONCLUSIVE: saved inventory comparison unavailable.')
+        }
     }
 } catch {
     $failures.Add("Could not verify Windows host security state: $($_.Exception.Message)")
