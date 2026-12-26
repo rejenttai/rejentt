@@ -11,4 +11,21 @@ The normal archive collector preserves original package notices. The actual Linu
 - `fxhash` remains unresolved for complete authentic license text: both Rust source files and its original manifest exactly match [the official commit before publication](https://github.com/cbreeden/fxhash/tree/537570af68de22d2f4bbdd5bee5d6e07268e6f42). The complete Git tree has no standalone license. Its published source copyright and license-reference header and the referenced Rust Project Apache-2.0/MIT license texts at immutable Rust 1.19.0 commit [`0ade3394`](https://github.com/rust-lang/rust/tree/0ade339411587887bf01bcfa2e9ae4414c8900d4) are retained separately as related upstream terms, not original fxhash-specific license files. The Rust compiler's unrelated third-party COPYRIGHT inventory is not incorporated; the fxhash archive's actual 2015 copyright header remains verbatim. This is not full clearance.
 - `debugserver-types` remains unresolved for its own MIT license: the [exact published source tree](https://github.com/Marwes/debugserver-types/tree/d444f163123af5b4fbce7375d1afead7e9b8a224) has no standalone license. Its embedded schema (archive SHA-256 `732f72c4b2fea24a0cbf1129f6a572a143384fa51b7eb315f6152095170ee833`) matches [Microsoft DAP schema](https://github.com/microsoft/debug-adapter-protocol/blob/4102c794ea44a36ec7153dfa3cc1609f1a0e792d/debugAdapterProtocol.json) and [Node debug protocol schema](https://github.com/microsoft/vscode-debugadapter-node/blob/4672359e8d27a78f88a4ff944ffa19a2d3ad10c1/debugProtocol.json) modulo CRLF/LF only (upstream SHA-256 `60b8cb58487d1198e70c2bda40f191ae4eebb812925c0f4270d1df01c2818ab9`). [DAP License.txt](https://github.com/microsoft/debug-adapter-protocol/blob/4102c794ea44a36ec7153dfa3cc1609f1a0e792d/License.txt) declares documentation CC Attribution 3.0 US and code MIT; [Node License.txt](https://github.com/microsoft/vscode-debugadapter-node/blob/4672359e8d27a78f88a4ff944ffa19a2d3ad10c1/License.txt) declares MIT. Both immutable Microsoft notice texts are now retained under explicitly related-upstream report keys, guarded by the original embedded schema's archive hash, not a substitute for the missing original crate notice. The published package manifest identifies Markus Westerlind as author and declares MIT; this is author metadata, not proof of copyright ownership. Review the embedded schema's descriptive documentation obligations before release.
 
+A 2026-12-26 recheck of all five published registry archives for each of
+`fxhash` and `debugserver-types` (including yanked versions), with archive
+SHA-256 verified against registry identity, found no standalone original
+license/copyright file or additional source copyright notice. The open
+[fxhash license request](https://github.com/cbreeden/fxhash/issues/9) and
+[debugserver-types license request](https://github.com/Marwes/debugserver-types/issues/5)
+contained no authenticated rights-holder clarification at that time.
+The policy parser depends on `starlark` 0.14.2. Its public debug adapter uses
+`debugserver-types` unconditionally, with no upstream feature to exclude it;
+Rejentt does not invoke the adapter. `starlark_map` 0.14.2 actively uses
+`FxHasher64`; the upstream maintainer [distinguishes fixed-width hashers](https://github.com/cbreeden/fxhash/issues/10#issuecomment-536387102).
+Neither a drop-in replacement nor omission is demonstrated equivalent to the
+pinned policy dependency. Existing related notices are retained without
+inventing a holder identity or changing the license metadata. Distribution
+clearance remains pending authenticated clarification or separately reviewed,
+behavior-preserving dependency changes.
+
 The inventory is limited to observed missing notice identities. It is not a complete legal assessment, a substitute for existing audit checks, or evidence for every linked symbol or source-header obligation. New or changed package identities require separate review; review release rights and notices before any distribution.
