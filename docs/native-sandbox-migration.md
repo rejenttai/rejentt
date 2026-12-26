@@ -54,7 +54,16 @@ completion. Its `--sandbox-mode`, `--network-policy`, and optional
 `--approval-policy` values are selected by the trusted host process; requests
 cannot supply a workspace path or change any of those policies. App Server
 Full Access remains unavailable because the separate one-use host
-authorization flow is not exposed by this transport.
+authorization flow is not exposed by this transport. The pinned Codex
+[thread](https://github.com/openai/codex/blob/68d847b07bcc38a7ca8cbf623f74bb0abefcf962/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
+and [turn](https://github.com/openai/codex/blob/68d847b07bcc38a7ca8cbf623f74bb0abefcf962/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)
+contracts accept client policy overrides within their resolved host requirements.
+Rejentt deliberately retains its narrower launch-host boundary. Enabling Full
+Access in this transport would require an explicitly approved launch-owner
+consent contract bound to the workspace and session, fresh per-turn proof and
+revocation on disconnect or scope change; an ordinary approval reply or client
+request field cannot substitute for it. This is a portability/authority
+limitation, not verified Full Access parity.
 
 The shared process session supports direct argv or shell commands, PTY,
 stdin, yield/resume, cancellation, timeout, bounded output, process cleanup,
