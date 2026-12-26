@@ -177,7 +177,8 @@ jobs:
     # Ordinary runs need no reference. A failed manual build is an explicit
     # Linux qualification failure, not a skip of the other platform tests.
     if: always() && !cancelled() && needs.plan-platforms.result == 'success'
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && (inputs.measure_performance && 240 || matrix.os != 'windows-latest' && 120) || 45 }}
+    # Full macOS now collects both independent ordinary and strict managed evidence.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os != 'windows-latest' && 120) || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -285,57 +286,6 @@ jobs:
           bash scripts/verify-native-test.sh cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           -- --ignored --exact --show-output
-      - name: Compare pinned Codex macOS managed same-port TCP behavior
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: 45
-        shell: bash
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          REJENTT_REAL_SANDBOX: '1'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          bash scripts/verify-macos-managed-reference.sh
-      - name: Qualify explicit macOS Seatbelt managed transport
-        # A failed observational reference must not suppress strict Product checks.
-        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
-        timeout-minutes: 20
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
-          # Controlled host-relay lifecycle only; this does not establish Seatbelt or peer denial.
-          bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --features macos-host-fixture --lib -- proxy::explicit_bridge::tests::macos_qualification_allocates_scoped_host_relays_and_drains --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_aggregates_both_mode_failures --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- darwin_interface_address_requires_complete_header_and_ipv4_record --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_waits_for_exact_peer --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_rejects_wrong_peer_and_timeout --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
-      - name: Investigate literal IPv4 Seatbelt and peer ownership separately
-        # The experiment is independent of, and cannot replace, the strict Product gate above.
-        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
-        timeout-minutes: 20
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_literal_tcp4_managed_experiment --exact --ignored --nocapture
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
@@ -973,6 +923,61 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+      # Managed qualification remains a required gate, but its failure must
+      # not suppress independent ordinary macOS package, frontend, reference
+      # and performance evidence. Run the managed checks even after a prior
+      # non-cancellation failure; never continue-on-error.
+      - name: Compare pinned Codex macOS managed same-port TCP behavior
+        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
+        timeout-minutes: 45
+        shell: bash
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          REJENTT_REAL_SANDBOX: '1'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          bash scripts/verify-macos-managed-reference.sh
+      - name: Qualify explicit macOS Seatbelt managed transport
+        # A failed observational reference must not suppress strict Product checks.
+        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
+          # Controlled host-relay lifecycle only; this does not establish Seatbelt or peer denial.
+          bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --features macos-host-fixture --lib -- proxy::explicit_bridge::tests::macos_qualification_allocates_scoped_host_relays_and_drains --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_aggregates_both_mode_failures --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- darwin_interface_address_requires_complete_header_and_ipv4_record --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_waits_for_exact_peer --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_rejects_wrong_peer_and_timeout --exact
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
+      - name: Investigate literal IPv4 Seatbelt and peer ownership separately
+        # The experiment is independent of, and cannot replace, the strict Product gate above.
+        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
+          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_literal_tcp4_managed_experiment --exact --ignored --nocapture
   verify-windows11-native-sandbox:
     # The standard x64 Windows image is Server 2025 and does not expose the
     # PSEC API set required by Codex's pinned ProcessContainer backend. Run the
