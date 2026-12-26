@@ -42,7 +42,7 @@ def workflow_run(step_name):
 class WorkflowPauseTests(unittest.TestCase):
     # Exercise the actual planner shell step, rather than a second policy
     # implementation. No checkout, network, or GitHub credentials needed.
-    def select(self, event, full="false", paused="true", measure="false"):
+    def select(self, event, full="false", paused="true", measure="false", draft="false"):
         shell = workflow_run("Select platform verification scope")
         with tempfile.TemporaryDirectory() as tmp:
             out, summary = Path(tmp) / "out", Path(tmp) / "summary"
@@ -52,6 +52,7 @@ class WorkflowPauseTests(unittest.TestCase):
                 "MACOS_CI_PAUSED": paused,
                 "FULL_PLATFORMS": full,
                 "MEASURE_PERFORMANCE": measure,
+                "DRAFT_PR": draft,
                 "GITHUB_OUTPUT": str(out),
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
@@ -82,6 +83,16 @@ class WorkflowPauseTests(unittest.TestCase):
         self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
         _, values, _ = self.select("pull_request", full="true")
         self.assertEqual(values["scope"], "macos-paused")
+
+    def test_draft_pr_is_advisory_but_manual_and_main_keep_full_policy(self):
+        for event in ("pull_request", "workflow_dispatch", "push"):
+            code, values, summary = self.select(event, draft="true")
+            self.assertEqual(code, 0)
+            self.assertEqual(values["scope"], "draft-fast" if event == "pull_request" else "macos-paused")
+            self.assertIn("NOT_RUN", summary)
+        code, values, _ = self.select("workflow_dispatch", full="true", draft="true")
+        self.assertEqual(code, 0)
+        self.assertEqual(values["scope"], "full")
 
     def test_performance_measurement_requires_full_platforms(self):
         code, values, summary = self.select("workflow_dispatch", measure="true")
@@ -126,7 +137,7 @@ class AggregateGateTests(unittest.TestCase):
                 **os.environ,
                 "PLAN_RESULT": plan,
                 "RUN_EVENT": event,
-                "DRAFT_INCREMENTAL": draft,
+                "DRAFT_PR": draft,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
                 "NATIVE_WINDOWS_RESULT": native_windows,
@@ -192,30 +203,35 @@ class AggregateGateTests(unittest.TestCase):
         self.assertIn("  verify:\n", source)
         self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual'", source)
 
-    def test_focused_draft_gate_is_advisory_and_requires_actual_selected_results(self):
-        cases = (("draft-docs", "skipped", "skipped"),
-                 ("draft-linux", "success", "skipped"),
-                 ("draft-windows", "success", "success"))
-        for scope, platform, native_windows in cases:
-            args = dict(
-                scope=scope,
-                platform=platform,
-                native_windows=native_windows,
-                event="pull_request",
-            )
-            with self.subTest(scope=scope):
-                code, summary = self.gate(**args, draft="true")
-                self.assertEqual(code, 0)
-                self.assertIn("NOT_RUN", summary)
-                self.assertNotEqual(self.gate(**args)[0], 0)
-                self.assertNotEqual(self.gate(**{**args, "event": "workflow_dispatch"}, draft="true")[0], 0)
-                self.assertNotEqual(self.gate(**{**args, "platform": "failure"}, draft="true")[0], 0)
-                if scope == "draft-windows":
-                    self.assertNotEqual(
-                        self.gate(**{**args, "native_windows": "failure"}, draft="true")[0],
-                        0,
-                    )
-                self.assertNotEqual(self.gate(**args, draft="true", plan="failure")[0], 0)
+    def test_draft_gate_never_publishes_full_qualification(self):
+        args = dict(scope="draft-fast", platform="skipped", native_windows="skipped",
+                    event="pull_request", draft="true")
+        code, summary = self.gate(**args)
+        self.assertEqual(code, 0)
+        self.assertIn("NOT_RUN", summary)
+        for field, invalid in (
+            ("draft", "false"), ("event", "workflow_dispatch"), ("plan", "failure"),
+            ("platform", "success"), ("native_windows", "success"), ("scope", "full"),
+        ):
+            with self.subTest(field=field):
+                self.assertNotEqual(self.gate(**{**args, field: invalid})[0], 0)
+
+    def test_deferred_jobs_use_distinct_check_names_and_ready_trigger(self):
+        directory = WORKFLOW.parent
+        for filename, draft_name, required in (
+            ("msrv.yml", "msrv-draft", "msrv"),
+            ("coverage.yml", "coverage-draft", "coverage"),
+            ("codeql.yml", "codeql-draft", "Analyze (rust)"),
+            ("ubuntu-local-install.yml", "rehearse-local-install-draft", "rehearse-local-install"),
+        ):
+            with self.subTest(filename=filename):
+                source = (directory / filename).read_text(encoding="utf-8")
+                self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
+                self.assertIn(f"'{draft_name}' || '{required}'", source)
+                self.assertIn("if: github.event_name != 'pull_request' || !github.event.pull_request.draft", source)
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("github.event.pull_request.draft && 'verify-draft' || 'verify'", source)
+        self.assertIn("outputs.scope != 'draft-fast'", source)
 
 
 if __name__ == "__main__":

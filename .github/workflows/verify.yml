@@ -32,9 +32,9 @@ jobs:
       scope: ${{ steps.plan.outputs.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - name: Select platform verification scope
         id: plan
@@ -44,11 +44,7 @@ jobs:
           MACOS_CI_PAUSED: 'true'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
-          DRAFT_INCREMENTAL: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft && 'true' || 'false' }}
-          DRAFT_BEFORE: ${{ github.event.before }}
-          DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
-          DRAFT_AFTER: ${{ github.event.after }}
-          DRAFT_BASE: ${{ github.event.pull_request.base.sha }}
+          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -68,25 +64,13 @@ jobs:
             echo '### Platform selection: full (explicit manual qualification)' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Draft-only advisory verification. Never publish the required verify
-          # check for an incremental selection. Ready-for-review runs the ordinary matrix.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "${DRAFT_INCREMENTAL:-false}" == true &&
-                "${DRAFT_HEAD:-}" == "${DRAFT_AFTER:-}" ]]; then
-            focus=$(python3 scripts/plan-draft-ci.py "$DRAFT_BEFORE" "$DRAFT_HEAD" "$DRAFT_BASE")
-            case "$focus" in
-              draft-docs|draft-linux|draft-windows)
-                case "$focus" in
-                  draft-docs|draft-linux)
-                    echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true}]}' >> "$GITHUB_OUTPUT" ;;
-                  draft-windows)
-                    echo 'matrix={"include":[{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT" ;;
-                esac
-                echo "scope=$focus" >> "$GITHUB_OUTPUT"
-                printf '### Draft advisory scope: %s\nUnselected verification: NOT_RUN. This is not merge or release evidence.\n' "$focus" >> "$GITHUB_STEP_SUMMARY"
-                exit 0 ;;
-              full) ;;
-              *) echo "::error::Invalid draft impact selection"; exit 1 ;;
-            esac
+          # Draft PRs receive fast advisory checks only; exact-head native
+          # qualification is deferred until ready for review or manual dispatch.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "${DRAFT_PR:-false}" == true ]]; then
+            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true}]}' >> "$GITHUB_OUTPUT"
+            echo 'scope=draft-fast' >> "$GITHUB_OUTPUT"
+            echo '### Draft advisory only: full verification NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
           if [[ "$MACOS_CI_PAUSED" == true ]]; then
             echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
@@ -101,9 +85,25 @@ jobs:
           echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
           echo 'scope=full' >> "$GITHUB_OUTPUT"
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Fast draft formatting and patch checks
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+          python3 -B tests/test_verify_platform_plan.py
   verify-platforms:
     needs: plan-platforms
-    if: always() && !cancelled() && needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-docs'
+    if: always() && !cancelled() && needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
     # Full macOS runs the native Seatbelt fixtures on the exact PR head.
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
@@ -549,7 +549,7 @@ jobs:
     # supported Windows 11 ARM64 runner with x64 emulation; never count a
     # preflight-unavailable result as a pass.
     needs: plan-platforms
-    if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-docs' && needs.plan-platforms.outputs.scope != 'draft-linux'
+    if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
     runs-on: windows-11-arm
     timeout-minutes: 180
     steps:
@@ -637,7 +637,7 @@ jobs:
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
   verify:
     # Manual and focused draft runs do not publish the PR's required check.
-    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (startsWith(needs.plan-platforms.outputs.scope, 'draft-') && 'verify-draft' || 'verify') }}
+    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (github.event_name == 'pull_request' && github.event.pull_request.draft && 'verify-draft' || 'verify') }}
     if: always()
     needs: [plan-platforms, verify-platforms, verify-windows-native-mxc]
     runs-on: ubuntu-latest
@@ -647,7 +647,7 @@ jobs:
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
           RUN_EVENT: ${{ github.event_name }}
-          DRAFT_INCREMENTAL: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft && 'true' || 'false' }}
+          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
           NATIVE_WINDOWS_RESULT: ${{ needs.verify-windows-native-mxc.result }}
@@ -657,18 +657,16 @@ jobs:
           if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
             echo 'macOS: NOT_RUN. This check is not full three-platform qualification.' >> "$GITHUB_STEP_SUMMARY"
           fi
-          case "$PLATFORM_SCOPE" in
-            draft-docs|draft-linux|draft-windows)
-              echo 'Draft advisory checks only; unselected native checks: NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
-              if [ "$PLAN_RESULT" != success ] || [ "$RUN_EVENT" != pull_request ] || [ "${DRAFT_INCREMENTAL:-false}" != true ]; then
-                echo "::error::Invalid focused draft admission"
-                exit 1
-              fi
-              case "$PLATFORM_SCOPE:$PLATFORM_RESULT:$NATIVE_WINDOWS_RESULT" in
-                draft-docs:skipped:skipped|draft-linux:success:skipped|draft-windows:success:success) exit 0 ;;
-                *) echo "::error::Selected draft checks did not succeed"; exit 1 ;;
-              esac ;;
-          esac
+          if [ "${DRAFT_PR:-false}" = true ] || [ "$PLATFORM_SCOPE" = draft-fast ]; then
+            echo 'Draft advisory only; native verification NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
+            if [ "$RUN_EVENT" = pull_request ] && [ "${DRAFT_PR:-false}" = true ] &&
+               [ "$PLAN_RESULT" = success ] && [ "$PLATFORM_SCOPE" = draft-fast ] &&
+               [ "$PLATFORM_RESULT" = skipped ] && [ "$NATIVE_WINDOWS_RESULT" = skipped ]; then
+              exit 0
+            fi
+            echo "::error::Invalid or unsuccessful draft advisory verification"
+            exit 1
+          fi
           if [ "$PLAN_RESULT" != success ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
             echo "::error::Selected platform checks did not all succeed (platform=$PLATFORM_RESULT, plan=$PLAN_RESULT)."
             exit 1

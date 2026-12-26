@@ -17,6 +17,7 @@ on:
       - vendor/**
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - Cargo.toml
       - Cargo.lock

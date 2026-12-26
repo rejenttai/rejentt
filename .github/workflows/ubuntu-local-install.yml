@@ -9,6 +9,7 @@ on:
         default: false
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/ubuntu-local-install.yml
       - Cargo.toml
@@ -44,6 +45,8 @@ concurrency:
 
 jobs:
   rehearse-local-install:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'rehearse-local-install-draft' || 'rehearse-local-install' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
