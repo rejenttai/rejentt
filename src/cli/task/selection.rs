@@ -130,6 +130,12 @@ where
         None => ApprovalPolicy::OnRequest,
     };
     let mut execution_policy = TaskExecutionPolicy::for_approval(approval_policy);
+    if arguments.requested_permission_mode
+        == Some(crate::tools::permission_policy::PermissionMode::FullAccess)
+    {
+        execution_policy.sandbox = crate::tools::permission_policy::SandboxMode::DangerFullAccess;
+        execution_policy.network = crate::tools::permission_policy::NetworkPolicy::Enabled;
+    }
     #[cfg(windows)]
     if use_config && !arguments.no_config {
         if let Some(paths) = user_settings_paths() {

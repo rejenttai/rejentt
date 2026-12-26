@@ -8,7 +8,6 @@ use crate::tools::permission_policy::{
 };
 #[cfg(test)]
 use crate::tools::permission_policy::{decide, PermissionMode};
-use rejentt_execpolicy::{Decision as ExecPolicyDecision, MatchOptions, Policy, RuleMatch};
 use std::any::Any;
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -33,9 +32,6 @@ pub(crate) type ProcessInterruptRegistrar<'a> =
 /// authority for each process request.
 pub(crate) struct ActionPermissionGate<'a> {
     policy: TaskExecutionPolicy,
-    /// Host-user command rules evaluated after the command reaches this shared gate. These rules
-    /// can change approval only; TaskSession still applies the selected sandbox and resource policy.
-    exec_policy: Option<Policy>,
     #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     qualified_authority: Option<crate::task_lifecycle::QualifiedExecAuthority>,
     /// Compatibility coverage for the superseded Rejentt approval presets.
@@ -77,7 +73,6 @@ impl<'a> ActionPermissionGate<'a> {
     ) -> Self {
         Self {
             policy,
-            exec_policy: None,
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             qualified_authority: None,
             #[cfg(test)]
@@ -109,45 +104,6 @@ impl<'a> ActionPermissionGate<'a> {
         self.owner_wait
             .as_mut()
             .map(|hook| &mut **hook as &mut dyn FnMut() -> std::ops::ControlFlow<()>)
-    }
-
-    pub(crate) fn with_exec_policy(mut self, policy: Policy) -> Self {
-        self.exec_policy = Some(policy);
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        {
-            self.qualified_authority = None;
-        }
-        self
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        feature = "explicit-proxy-host-fixture",
-        any(test, feature = "linked-managed-runtime-qualification")
-    ))]
-    fn with_qualified_exec_policy(
-        mut self,
-        session: &TaskSession,
-        task_id: Uuid,
-        turn_id: Uuid,
-    ) -> Result<Self, &'static str> {
-        self.bind_qualified_exec_policy(session, task_id, turn_id)?;
-        Ok(self)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(crate) fn bind_qualified_exec_policy(
-        &mut self,
-        session: &TaskSession,
-        task_id: Uuid,
-        turn_id: Uuid,
-    ) -> Result<(), &'static str> {
-        let (authority, policy) = session
-            .task_qualified_network_rules(task_id, turn_id)
-            .ok_or("managed command policy unavailable")?;
-        self.exec_policy = Some(policy);
-        self.qualified_authority = Some(authority);
-        Ok(())
     }
 
     /// Apply only the new sandbox/network axes while preserving the legacy approval preset until
@@ -303,8 +259,7 @@ impl<'a> ActionPermissionGate<'a> {
         }
         #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         if session.task_qualified_managed_network_active(task_id)
-            && (matches!(action, WorkspaceAction::Extension { .. })
-                || matches!(action, WorkspaceAction::OfflineReadOnlyExec { request } if request.network() == rejentt_sandbox::NetworkRequirement::RestrictedEgress))
+            && matches!(action, WorkspaceAction::Extension { .. })
         {
             return Err(GoalTurnError::PermissionUnavailable {
                 action: workspace_action_name(action),
@@ -334,8 +289,7 @@ impl<'a> ActionPermissionGate<'a> {
                     .map(|()| None);
             }
             let operation = workspace_action_name(action);
-            let (_, sandbox_bypass) =
-                self.authorize_decision_with_exec_policy(task_id, turn_id, action)?;
+            self.authorize_decision(task_id, turn_id, action)?;
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if let Some(authority) = self.qualified_authority.as_ref() {
                 session
@@ -354,7 +308,6 @@ impl<'a> ActionPermissionGate<'a> {
                     task_id,
                     turn_id,
                     request.clone(),
-                    sandbox_bypass,
                     OFFLINE_PROCESS_APPROVAL_LIFETIME,
                 )
                 .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
@@ -572,22 +525,12 @@ impl<'a> ActionPermissionGate<'a> {
         turn_id: Uuid,
         action: &WorkspaceAction,
     ) -> Result<bool, GoalTurnError> {
-        self.authorize_decision_with_exec_policy(task_id, turn_id, action)
-            .map(|(host_approved, _)| host_approved)
-    }
-
-    fn authorize_decision_with_exec_policy(
-        &mut self,
-        task_id: Uuid,
-        turn_id: Uuid,
-        action: &WorkspaceAction,
-    ) -> Result<(bool, bool), GoalTurnError> {
         use WorkspaceAction;
 
         // Unsupported actions are inert error reports handled by the dispatcher. Let them reach
         // that path so malformed input and provider failures retain their normal turn outcome.
         if matches!(action, WorkspaceAction::Unsupported { .. }) {
-            return Ok((false, false));
+            return Ok(false);
         }
 
         let action_name = workspace_action_name(action);
@@ -624,7 +567,7 @@ impl<'a> ActionPermissionGate<'a> {
                         });
                     }
                     PermissionDecision::Allow if auto_risk == Some(AutoWorkspaceEditRisk::Low) => {
-                        return Ok((false, false));
+                        return Ok(false);
                     }
                     PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
@@ -635,7 +578,7 @@ impl<'a> ActionPermissionGate<'a> {
                 });
                 if let Some(prompt) = prompt {
                     return match prompt(task_id, turn_id, action) {
-                        Ok(true) => Ok((true, false)),
+                        Ok(true) => Ok(true),
                         Ok(false) => Err(GoalTurnError::PermissionDenied {
                             action: action_name,
                         }),
@@ -680,14 +623,12 @@ impl<'a> ActionPermissionGate<'a> {
             });
         }
 
-        let (decision, sandbox_bypass) = match action {
-            WorkspaceAction::ExecCommand { request } => {
-                self.decide_exec_command_with_bypass(request)
-            }
-            _ => (self.decide_action(action, effect), false),
+        let decision = match action {
+            WorkspaceAction::ExecCommand { request } => self.decide_exec_command(request),
+            _ => self.decide_action(action, effect),
         };
         match decision {
-            PermissionDecision::Allow => Ok((false, sandbox_bypass)),
+            PermissionDecision::Allow => Ok(false),
             PermissionDecision::Deny => Err(GoalTurnError::PermissionDenied {
                 action: action_name,
             }),
@@ -698,7 +639,7 @@ impl<'a> ActionPermissionGate<'a> {
                     },
                 )?;
                 match prompt(task_id, turn_id, action) {
-                    Ok(true) => Ok((true, false)),
+                    Ok(true) => Ok(true),
                     Ok(false) => Err(GoalTurnError::PermissionDenied {
                         action: action_name,
                     }),
@@ -754,85 +695,7 @@ impl<'a> ActionPermissionGate<'a> {
         &self,
         request: &crate::tools::process::HostProcessRequest,
     ) -> PermissionDecision {
-        self.decide_exec_command_with_bypass(request).0
-    }
-
-    fn decide_exec_command_with_bypass(
-        &self,
-        request: &crate::tools::process::HostProcessRequest,
-    ) -> (PermissionDecision, bool) {
-        let Some(exec_policy) = self.exec_policy.as_ref() else {
-            return (
-                decide_exec_command_with_execution_policy(
-                    self.policy,
-                    request.command_approval_risk(),
-                ),
-                false,
-            );
-        };
-        let Some(commands) = request.exec_policy_argvs() else {
-            return (
-                decide_exec_command_with_execution_policy(
-                    self.policy,
-                    ExecCommandRisk::Unclassified,
-                ),
-                false,
-            );
-        };
-        let fallback = |command: &[String]| {
-            let risk = crate::tools::process::HostProcessRequest::exec_policy_command_approval_risk(
-                command,
-                commands.origin,
-            );
-            match decide_exec_command_with_execution_policy(self.policy, risk) {
-                PermissionDecision::Allow => ExecPolicyDecision::Allow,
-                PermissionDecision::Ask => ExecPolicyDecision::Prompt,
-                PermissionDecision::Deny => ExecPolicyDecision::Forbidden,
-            }
-        };
-        let evaluation = exec_policy.check_multiple_with_options(
-            commands.commands.iter(),
-            &fallback,
-            &MatchOptions {
-                resolve_host_executables: true,
-            },
-        );
-        let sandbox_bypass = evaluation.decision == ExecPolicyDecision::Allow
-            && commands.commands.iter().all(|command| {
-                exec_policy
-                    .matches_for_command_with_options(
-                        command,
-                        None,
-                        &MatchOptions {
-                            resolve_host_executables: true,
-                        },
-                    )
-                    .iter()
-                    .any(|rule_match| {
-                        matches!(rule_match, RuleMatch::PrefixRuleMatch { decision, .. } if *decision == ExecPolicyDecision::Allow)
-                    })
-            });
-        let decision = match evaluation.decision {
-            ExecPolicyDecision::Allow => PermissionDecision::Allow,
-            ExecPolicyDecision::Forbidden => PermissionDecision::Deny,
-            ExecPolicyDecision::Prompt | ExecPolicyDecision::PromptUser => {
-                let prompt_is_rule = evaluation.matched_rules.iter().any(|rule_match| {
-                    matches!(rule_match, RuleMatch::PrefixRuleMatch { decision, .. } if *decision == evaluation.decision)
-                });
-                if prompt_is_rule {
-                    // Both prompt kinds obey the configured approval policy.
-                    // The callback is the trusted human interaction path.
-                    decide_with_execution_policy(self.policy, EffectClass::RulePrompt)
-                } else if evaluation.decision == ExecPolicyDecision::Prompt {
-                    // The typed fallback already applied the current policy to each segment.
-                    PermissionDecision::Ask
-                } else {
-                    // The current heuristic never emits PromptUser.
-                    PermissionDecision::Deny
-                }
-            }
-        };
-        (decision, sandbox_bypass)
+        decide_exec_command_with_execution_policy(self.policy, request.command_approval_risk())
     }
 }
 
@@ -918,24 +781,8 @@ fn workspace_edit_risk(action: &WorkspaceAction) -> AutoWorkspaceEditRisk {
     }
 }
 
-#[cfg(all(
-    any(test, feature = "linked-managed-runtime-qualification"),
-    target_os = "linux",
-    feature = "explicit-proxy-host-fixture"
-))]
-#[path = "linked_managed_native_fixture.rs"]
-mod linked_managed_native_fixture;
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-pub(crate) use linked_managed_native_fixture::{
-    run_native_managed_tasksession_approval_denials, run_native_managed_tasksession_route,
-};
-
 #[cfg(test)]
 mod work_mode_tests {
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    use super::linked_managed_native_fixture::{
-        managed_task_fixture, run_native_managed_tasksession_route,
-    };
     use super::*;
     use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy};
 
@@ -947,7 +794,6 @@ mod work_mode_tests {
         use crate::core::task::{TaskState, TurnState};
         use crate::harness::execution::types::ActionExecution;
         use crate::tools::permission_policy::TaskExecutionPolicy;
-        use rejentt_execpolicy::Decision;
         use std::cell::Cell;
         use std::ops::ControlFlow;
 
@@ -964,7 +810,12 @@ mod work_mode_tests {
             task.transition_turn(turn, TurnState::Running).unwrap();
             turn
         };
-        let policy = TaskExecutionPolicy::default();
+        // The supervisor hook is independent of native namespace availability; this
+        // fixture explicitly selects the host process profile instead of relying on
+        // a command-rule sandbox bypass.
+        let policy = TaskExecutionPolicy::danger_full_access(
+            crate::tools::permission_policy::ApprovalPolicy::Never,
+        );
         session.set_task_execution_policy(task_id, policy).unwrap();
         let request = crate::tools::process::HostProcessRequest::new_direct_argv(
             "/bin/sleep".into(),
@@ -973,10 +824,6 @@ mod work_mode_tests {
         )
         .unwrap()
         .with_yield_time_ms(250);
-        let mut rules = Policy::empty();
-        for command in request.exec_policy_argvs().unwrap().commands {
-            rules.add_prefix_rule(&command, Decision::Allow).unwrap();
-        }
         let caller = std::thread::current().id();
         let calls = Cell::new(0);
         let cancel = Cell::new(false);
@@ -990,7 +837,6 @@ mod work_mode_tests {
             }
         };
         let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_exec_policy(rules)
             .with_owner_wait(&mut hook);
         let action = WorkspaceAction::ExecCommand { request };
         let started = execute_with_extensions(
@@ -1090,7 +936,6 @@ mod work_mode_tests {
                 task_id,
                 turn_id,
                 request.clone(),
-                true,
                 OFFLINE_PROCESS_APPROVAL_LIFETIME,
             )
             .expect("grant exact process request");
@@ -1134,147 +979,6 @@ mod work_mode_tests {
         );
         assert_eq!(resumed.stdout, "authorized:authorized-session-input\n");
         assert!(resumed.cleanup_confirmed, "{resumed:?}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn prefix_allow_skips_prompt_and_creates_a_scoped_exec_grant() {
-        use crate::core::task::{TaskState, TurnState};
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode,
-        };
-
-        let workspace = tempfile::tempdir().expect("workspace fixture");
-        let mut session =
-            TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
-        let task_id = session.create_task("sandboxed command authorization").id();
-        let turn_id = {
-            let task = session.get_task_mut(task_id).expect("task");
-            task.transition(TaskState::Running).expect("running task");
-            let turn_id = task.create_turn().expect("turn");
-            task.transition_turn(turn_id, TurnState::Running)
-                .expect("running turn");
-            turn_id
-        };
-        let policy = TaskExecutionPolicy {
-            approval: ApprovalPolicy::OnRequest,
-            sandbox: SandboxMode::WorkspaceWrite,
-            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-            windows_mxc_allowed: true,
-            network: NetworkPolicy::Restricted,
-            resources: ProcessResourcePolicy::ReferenceDefaults,
-        };
-        session
-            .set_task_execution_policy(task_id, policy)
-            .expect("on-request policy");
-        let action = WorkspaceAction::ExecCommand {
-            request: crate::tools::process::HostProcessRequest::new_shell(
-                "true".into(),
-                None,
-                None,
-                Some(false),
-            )
-            .expect("shell request"),
-        };
-        let prompt_calls = std::cell::Cell::new(0);
-        let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
-            prompt_calls.set(prompt_calls.get() + 1);
-            Ok(true)
-        };
-        let mut exec_policy = Policy::empty();
-        exec_policy
-            .add_prefix_rule(&["true".into()], ExecPolicyDecision::Allow)
-            .expect("valid prefix rule");
-        let mut gate =
-            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt))
-                .with_exec_policy(exec_policy);
-
-        let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
-
-        assert!(matches!(result, Ok(None)));
-        assert_eq!(prompt_calls.get(), 0);
-        assert!(session.exec_command_grant_cancellation(task_id).is_some());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn codex_approval_modes_control_sandboxed_exec_before_one_shot_grant() {
-        use crate::core::task::{TaskState, TurnState};
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
-            SandboxMode,
-        };
-
-        let cases = [
-            (ApprovalPolicy::UnlessTrusted, true, true),
-            (ApprovalPolicy::OnRequest, true, false),
-            (
-                ApprovalPolicy::Granular(GranularApprovalPolicy {
-                    sandbox_approval: true,
-                    ..GranularApprovalPolicy::default()
-                }),
-                true,
-                false,
-            ),
-            (
-                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
-                true,
-                false,
-            ),
-            (ApprovalPolicy::Never, true, false),
-        ];
-
-        for (approval, expected_allow, expect_prompt) in cases {
-            let workspace = tempfile::tempdir().expect("workspace fixture");
-            let mut session =
-                TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
-            let task_id = session.create_task("approval policy command").id();
-            let turn_id = {
-                let task = session.get_task_mut(task_id).expect("task");
-                task.transition(TaskState::Running).expect("running task");
-                let turn_id = task.create_turn().expect("turn");
-                task.transition_turn(turn_id, TurnState::Running)
-                    .expect("running turn");
-                turn_id
-            };
-            let policy = TaskExecutionPolicy {
-                approval,
-                sandbox: SandboxMode::WorkspaceWrite,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            };
-            session
-                .set_task_execution_policy(task_id, policy)
-                .expect("install approval policy");
-            let action = WorkspaceAction::ExecCommand {
-                request: crate::tools::process::HostProcessRequest::new_shell(
-                    "true".into(),
-                    None,
-                    None,
-                    Some(false),
-                )
-                .expect("shell request"),
-            };
-            let prompt_calls = std::cell::Cell::new(0);
-            let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
-                prompt_calls.set(prompt_calls.get() + 1);
-                Ok(true)
-            };
-            let mut gate =
-                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
-
-            let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
-
-            assert_eq!(matches!(result, Ok(None)), expected_allow, "{approval:?}");
-            assert_eq!(prompt_calls.get() == 1, expect_prompt, "{approval:?}");
-            assert_eq!(
-                session.exec_command_grant_cancellation(task_id).is_some(),
-                expected_allow,
-                "only an allowed decision receives an exact sandbox grant: {approval:?}"
-            );
-        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1513,89 +1217,12 @@ mod work_mode_tests {
         };
         let mut gate =
             ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
-        assert_eq!(
-            gate.decide_exec_command_with_bypass(&request),
-            (PermissionDecision::Deny, false)
-        );
+        assert_eq!(gate.decide_exec_command(&request), PermissionDecision::Deny);
         assert!(matches!(
             gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None),
             Err(GoalTurnError::PermissionDenied { .. })
         ));
         assert_eq!(calls.get(), 0);
-    }
-
-    #[test]
-    fn explicit_rule_prompts_obey_current_approval_policy() {
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
-            SandboxMode,
-        };
-        for rule in [
-            ExecPolicyDecision::Prompt,
-            ExecPolicyDecision::PromptUser,
-            ExecPolicyDecision::Forbidden,
-        ] {
-            for (approval, enabled) in [
-                (ApprovalPolicy::Never, false),
-                (
-                    ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
-                    false,
-                ),
-                (
-                    ApprovalPolicy::Granular(GranularApprovalPolicy {
-                        rules: true,
-                        ..GranularApprovalPolicy::default()
-                    }),
-                    true,
-                ),
-            ] {
-                let policy = TaskExecutionPolicy {
-                    approval,
-                    sandbox: SandboxMode::WorkspaceWrite,
-                    windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                    windows_mxc_allowed: true,
-                    network: NetworkPolicy::Restricted,
-                    resources: ProcessResourcePolicy::ReferenceDefaults,
-                };
-                let request = crate::tools::process::HostProcessRequest::new(
-                    "printf".into(),
-                    vec!["ok".into()],
-                    std::env::temp_dir().to_string_lossy().into_owned(),
-                )
-                .unwrap();
-                let action = WorkspaceAction::ExecCommand {
-                    request: request.clone(),
-                };
-                let mut rules = Policy::empty();
-                rules.add_prefix_rule(&["printf".into()], rule).unwrap();
-                let calls = std::cell::Cell::new(0);
-                let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
-                    calls.set(calls.get() + 1);
-                    Ok(true)
-                };
-                let mut gate =
-                    ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt))
-                        .with_exec_policy(rules);
-                let expected = enabled && rule != ExecPolicyDecision::Forbidden;
-                assert_eq!(
-                    gate.decide_exec_command_with_bypass(&request),
-                    (
-                        if expected {
-                            PermissionDecision::Ask
-                        } else {
-                            PermissionDecision::Deny
-                        },
-                        false
-                    )
-                );
-                assert_eq!(
-                    gate.authorize(Uuid::new_v4(), Uuid::new_v4(), &action, None)
-                        .is_ok(),
-                    expected
-                );
-                assert_eq!(calls.get(), usize::from(expected));
-            }
-        }
     }
 
     #[test]
@@ -1615,707 +1242,6 @@ mod work_mode_tests {
             Err(GoalTurnError::PermissionDenied { .. })
         ));
         assert!(!gate.allows_automatic_project_guidance());
-    }
-
-    #[test]
-    fn codex_prefix_rules_control_approval_without_changing_sandbox_or_resources() {
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode,
-        };
-        use rejentt_execpolicy::{Decision, Policy};
-
-        let task_policy = TaskExecutionPolicy {
-            approval: ApprovalPolicy::OnRequest,
-            sandbox: SandboxMode::WorkspaceWrite,
-            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-            windows_mxc_allowed: true,
-            network: NetworkPolicy::Restricted,
-            resources: ProcessResourcePolicy::ReferenceDefaults,
-        };
-        let action = WorkspaceAction::ExecCommand {
-            request: crate::tools::process::HostProcessRequest::new(
-                "printf".into(),
-                vec!["ok".into()],
-                std::env::temp_dir().to_string_lossy().into_owned(),
-            )
-            .expect("command request"),
-        };
-        let decisions = [
-            (Decision::Allow, PermissionDecision::Allow, true),
-            (Decision::Prompt, PermissionDecision::Ask, false),
-            (Decision::Forbidden, PermissionDecision::Deny, false),
-        ];
-        for (rule_decision, expected, expected_sandbox_bypass) in decisions {
-            let mut policy = Policy::empty();
-            policy
-                .add_prefix_rule(&["printf".into()], rule_decision)
-                .expect("valid rule");
-            let gate = ActionPermissionGate::with_execution_policy(task_policy, false, None)
-                .with_exec_policy(policy);
-            let (decision, sandbox_bypass) = gate.decide_exec_command_with_bypass(match &action {
-                WorkspaceAction::ExecCommand { request } => request,
-                _ => unreachable!("exec action"),
-            });
-            assert_eq!(decision, expected);
-            assert_eq!(sandbox_bypass, expected_sandbox_bypass);
-            assert_eq!(gate.policy.sandbox, SandboxMode::WorkspaceWrite);
-            assert_eq!(gate.policy.network, NetworkPolicy::Restricted);
-            assert_eq!(
-                gate.policy.resources,
-                ProcessResourcePolicy::ReferenceDefaults
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn every_lowered_command_segment_needs_an_explicit_allow_to_bypass() {
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode,
-        };
-        use rejentt_execpolicy::{Decision, Policy};
-
-        let policy = TaskExecutionPolicy {
-            approval: ApprovalPolicy::OnRequest,
-            sandbox: SandboxMode::WorkspaceWrite,
-            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-            windows_mxc_allowed: true,
-            network: NetworkPolicy::Restricted,
-            resources: ProcessResourcePolicy::ReferenceDefaults,
-        };
-        let request = crate::tools::process::HostProcessRequest::new_shell(
-            "printf ok && touch target".into(),
-            None,
-            Some("bash".into()),
-            Some(false),
-        )
-        .expect("shell request");
-        let commands = request.exec_policy_argvs().expect("policy argv");
-        assert_eq!(commands.commands.len(), 2);
-
-        let mut exec_policy = Policy::empty();
-        exec_policy
-            .add_prefix_rule(&commands.commands[0], Decision::Allow)
-            .expect("first explicit allow");
-        let gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_exec_policy(exec_policy);
-        let (decision, sandbox_bypass) = gate.decide_exec_command_with_bypass(&request);
-        assert_eq!(decision, PermissionDecision::Allow);
-        assert!(
-            !sandbox_bypass,
-            "a heuristic allow for one segment is insufficient"
-        );
-
-        let mut exec_policy = Policy::empty();
-        for command in commands.commands {
-            exec_policy
-                .add_prefix_rule(&command, Decision::Allow)
-                .expect("explicit allow for every segment");
-        }
-        let gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_exec_policy(exec_policy);
-        let (decision, sandbox_bypass) = gate.decide_exec_command_with_bypass(&request);
-        assert_eq!(decision, PermissionDecision::Allow);
-        assert!(sandbox_bypass);
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn explicit_execpolicy_allow_runs_one_exact_request_outside_the_managed_sandbox() {
-        use crate::core::task::{TaskState, TurnState};
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode,
-        };
-        use rejentt_execpolicy::{Decision, Policy};
-
-        let root = tempfile::tempdir().expect("temporary root");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).expect("workspace directory");
-        let outside_marker = root.path().join("outside-managed-sandbox");
-        #[cfg(unix)]
-        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
-            "touch".into(),
-            vec![outside_marker.to_string_lossy().into_owned()],
-            Some(workspace.to_string_lossy().into_owned()),
-        )
-        .expect("direct process request");
-        #[cfg(windows)]
-        let request = {
-            let path = outside_marker.to_string_lossy().replace('\'', "''");
-            let script = format!("New-Item -ItemType File -Force -LiteralPath '{path}' | Out-Null");
-            crate::tools::process::HostProcessRequest::new_direct_argv(
-                "powershell.exe".into(),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    script,
-                ],
-                Some(workspace.to_string_lossy().into_owned()),
-            )
-            .expect("direct process request")
-        };
-
-        let mut session = TaskSession::new_in_workspace(&workspace).expect("workspace session");
-        let task_id = session.create_task("explicit command rule bypass").id();
-        let turn_id = {
-            let task = session.get_task_mut(task_id).expect("task");
-            task.transition(TaskState::Running).expect("running task");
-            let turn_id = task.create_turn().expect("turn");
-            task.transition_turn(turn_id, TurnState::Running)
-                .expect("running turn");
-            turn_id
-        };
-        let task_policy = TaskExecutionPolicy {
-            approval: ApprovalPolicy::OnRequest,
-            sandbox: SandboxMode::WorkspaceWrite,
-            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-            windows_mxc_allowed: true,
-            network: NetworkPolicy::Restricted,
-            resources: ProcessResourcePolicy::ReferenceDefaults,
-        };
-        session
-            .set_task_execution_policy(task_id, task_policy)
-            .expect("install task policy");
-        let commands = request.exec_policy_argvs().expect("policy argv");
-        let mut exec_policy = Policy::empty();
-        for command in commands.commands {
-            exec_policy
-                .add_prefix_rule(&command, Decision::Allow)
-                .expect("trusted explicit allow");
-        }
-        let action = WorkspaceAction::ExecCommand {
-            request: request.clone(),
-        };
-        let mut gate = ActionPermissionGate::with_execution_policy(task_policy, false, None)
-            .with_exec_policy(exec_policy);
-
-        gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None)
-            .expect("the explicit host rule authorizes this exact request");
-        let result = session
-            .run_exec_command(task_id, turn_id, &request)
-            .expect("run authorized process");
-
-        assert_eq!(
-            result.outcome,
-            crate::ProcessOutcome::Exited(0),
-            "{result:?}"
-        );
-        assert_eq!(
-            result.profile,
-            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
-        );
-        assert!(outside_marker.is_file());
-        assert_eq!(session.task_execution_policy(task_id), Some(task_policy));
-        let replay = session
-            .run_exec_command(task_id, turn_id, &request)
-            .expect("replay is a typed denied result");
-        assert_eq!(replay.outcome, crate::ProcessOutcome::Denied);
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    fn managed_task_approval_never_grants_bypass_and_policy_change_revokes_exact_grant() {
-        use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
-        let workspace = crate::test_support::TempDir::with_prefix("managed-task-workspace-");
-        let owner = crate::test_support::TempDir::with_prefix("managed-task-owner-");
-        let (session, task_id, turn_id, policy, config) =
-            managed_task_fixture(workspace.path(), owner.path());
-        let _rules = session
-            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
-            .unwrap();
-        assert!(session.task_qualified_managed_network_active(task_id));
-        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
-            "/usr/bin/python3".into(),
-            vec!["-c".into(), "print(42)".into()],
-            Some(workspace.path().display().to_string()),
-        )
-        .unwrap();
-        // Explicit caller bypass is rejected centrally, even if a command rule would allow it.
-        assert!(session
-            .authorize_exec_command_once(
-                task_id,
-                turn_id,
-                request.clone(),
-                true,
-                std::time::Duration::from_secs(30)
-            )
-            .is_err());
-        let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_qualified_exec_policy(&session, task_id, turn_id)
-            .unwrap();
-        assert!(gate.decide_exec_command_with_bypass(&request).1);
-        let extension = WorkspaceAction::Extension {
-            name: "unenforced".into(),
-            arguments: serde_json::json!({}),
-        };
-        assert!(gate
-            .authorize_for_dispatch(&session, task_id, turn_id, &extension, None)
-            .is_err());
-        let fixed_connect = rejentt_sandbox::OfflineReadOnlyExecRequest::new_managed_connect(
-            rejentt_sandbox::SandboxExecutable::Cargo,
-            vec!["test".into(), "--offline".into(), "--locked".into()],
-            ".",
-            "example.com",
-            443,
-        )
-        .unwrap();
-        let fixed_action = WorkspaceAction::OfflineReadOnlyExec {
-            request: fixed_connect.clone(),
-        };
-        assert!(gate
-            .authorize_for_dispatch(&session, task_id, turn_id, &fixed_action, None)
-            .is_err());
-        let fixed_result = session
-            .run_offline_read_only_exec(task_id, turn_id, &fixed_connect)
-            .unwrap();
-        assert_eq!(fixed_result.outcome, crate::ProcessOutcome::Denied);
-
-        let action = WorkspaceAction::ExecCommand {
-            request: request.clone(),
-        };
-        gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None)
-            .unwrap();
-        let old = session.exec_command_grant_cancellation(task_id).unwrap();
-        // Reinstalling an identical policy preserves the existing exact grant.
-        session
-            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
-            .unwrap();
-        assert!(!old.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.exec_command_grant_cancellation(task_id).is_some());
-        for sandbox in [SandboxMode::DangerFullAccess, SandboxMode::ExternalSandbox] {
-            assert!(session
-                .set_task_execution_policy(
-                    task_id,
-                    crate::tools::permission_policy::TaskExecutionPolicy { sandbox, ..policy }
-                )
-                .is_err());
-        }
-        assert!(session
-            .set_task_execution_policy(
-                task_id,
-                crate::tools::permission_policy::TaskExecutionPolicy {
-                    network: NetworkPolicy::Enabled,
-                    ..policy
-                }
-            )
-            .is_err());
-        // Same ordinary execution profile, different managed traffic rule snapshot.
-        std::fs::write(
-            owner.path().join("rules/owner.rules"),
-            r#"prefix_rule(pattern = ["/usr/bin/python3"], decision = "allow")
-network_rule(host = "127.0.0.1", protocol = "http", decision = "deny")"#,
-        )
-        .unwrap();
-        session
-            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
-            .unwrap();
-        assert!(old.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.exec_command_grant_cancellation(task_id).is_none());
-        assert!(gate
-            .authorize_for_dispatch(&session, task_id, turn_id, &action, None)
-            .is_err());
-        let result = session
-            .run_exec_command(task_id, turn_id, &request)
-            .unwrap();
-        assert_eq!(result.outcome, crate::ProcessOutcome::Denied);
-        let mut new_gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_qualified_exec_policy(&session, task_id, turn_id)
-            .unwrap();
-        new_gate
-            .authorize_for_dispatch(&session, task_id, turn_id, &action, None)
-            .unwrap();
-        let current = session.exec_command_grant_cancellation(task_id).unwrap();
-        std::fs::write(
-            &config,
-            "[features.network_proxy]\nenabled = true\nunknown = true\n",
-        )
-        .unwrap();
-        assert!(session
-            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
-            .is_err());
-        assert!(current.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.task_qualified_managed_network_active(task_id));
-        assert!(session.exec_command_grant_cancellation(task_id).is_none());
-        assert!(new_gate
-            .authorize_for_dispatch(&session, task_id, turn_id, &action, None)
-            .is_err());
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    fn qualified_gate_and_grant_are_bound_to_task_turn_and_exact_rule_snapshot() {
-        use crate::core::task::{TaskState, TurnState};
-        use crate::tools::permission_policy::{
-            ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy,
-        };
-        use std::os::unix::fs::PermissionsExt;
-        let workspace = crate::test_support::TempDir::with_prefix("managed-cross-task-workspace-");
-        let owner = crate::test_support::TempDir::with_prefix("managed-cross-task-owner-");
-        let (mut session, first, first_turn, policy, config) =
-            managed_task_fixture(workspace.path(), owner.path());
-        session
-            .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
-            .unwrap();
-        let authority = session
-            .task_qualified_network_rules(first, first_turn)
-            .unwrap()
-            .0;
-        let mut first_gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_qualified_exec_policy(&session, first, first_turn)
-            .unwrap();
-        let second = session.create_task("second managed policy").id();
-        let task = session.get_task_mut(second).unwrap();
-        task.transition(TaskState::Running).unwrap();
-        let second_turn = task.create_turn().unwrap();
-        task.transition_turn(second_turn, TurnState::Running)
-            .unwrap();
-        let second_owner = crate::test_support::TempDir::with_prefix("managed-cross-task-owner-b-");
-        std::fs::set_permissions(second_owner.path(), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-        let second_config = second_owner.path().join("config.toml");
-        std::fs::write(&second_config, "[features.network_proxy]\nenabled = true\n").unwrap();
-        std::fs::set_permissions(&second_config, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let rules = second_owner.path().join("rules");
-        std::fs::create_dir(&rules).unwrap();
-        std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let rules = rules.join("owner.rules");
-        std::fs::write(
-            &rules,
-            r#"prefix_rule(pattern = ["/usr/bin/python3"], decision = "forbidden")
-network_rule(host = "127.0.0.1", protocol = "http", decision = "deny")"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o600)).unwrap();
-        session
-            .set_task_qualified_network_policy_from_owner_settings(second, policy, &second_config)
-            .unwrap();
-        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
-            "/usr/bin/python3".into(),
-            vec!["-c".into(), "print(42)".into()],
-            None,
-        )
-        .unwrap();
-        let action = WorkspaceAction::ExecCommand {
-            request: request.clone(),
-        };
-        assert!(first_gate
-            .authorize_for_dispatch(&session, second, second_turn, &action, None)
-            .is_err());
-        assert!(session
-            .authorize_qualified_exec_command_once(
-                second,
-                second_turn,
-                request.clone(),
-                Duration::from_secs(30),
-                &authority
-            )
-            .is_err());
-        let mut second_gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-            .with_qualified_exec_policy(&session, second, second_turn)
-            .unwrap();
-        assert!(second_gate
-            .authorize_for_dispatch(&session, second, second_turn, &action, None)
-            .is_err());
-        assert!(session.exec_command_grant_cancellation(second).is_none());
-        first_gate
-            .authorize_for_dispatch(&session, first, first_turn, &action, None)
-            .unwrap();
-        let prior = session.exec_command_grant_cancellation(first).unwrap();
-        let invalid = TaskExecutionPolicy {
-            resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
-                timeout_ms: Some(0),
-                ..Default::default()
-            }),
-            ..policy
-        };
-        assert!(session
-            .set_task_qualified_network_policy_from_owner_settings(first, invalid, &config)
-            .is_err());
-        assert!(prior.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.exec_command_grant_cancellation(first).is_none());
-        assert!(first_gate
-            .authorize_for_dispatch(&session, first, first_turn, &action, None)
-            .is_err());
-        assert_eq!(
-            session
-                .run_exec_command(first, first_turn, &request)
-                .unwrap()
-                .outcome,
-            crate::ProcessOutcome::Denied
-        );
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    fn qualified_managed_background_retains_identity_and_requires_fresh_exact_current_approval() {
-        use crate::core::task::{TaskState, TurnOutcome, TurnState};
-        use crate::tools::permission_policy::ApprovalPolicy;
-        use std::sync::atomic::AtomicBool;
-        let workspace = crate::test_support::TempDir::with_prefix("managed-bg-workspace-");
-        let owner = crate::test_support::TempDir::with_prefix("managed-bg-owner-");
-        let (mut session, first, first_turn, mut policy, config) =
-            managed_task_fixture(workspace.path(), owner.path());
-        policy.approval = ApprovalPolicy::UnlessTrusted;
-        session.close_processes_on_retained_turn_end();
-        let controller = session
-            .load_qualified_background_controller(policy, &config)
-            .unwrap();
-        assert!(session
-            .prepare_qualified_retained_background_access(policy, true, controller)
-            .unwrap()
-            .is_empty());
-        session
-            .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
-            .unwrap();
-        let id = session.insert_controlled_managed_background_process(
-            first,
-            first_turn,
-            Arc::new(AtomicBool::new(true)),
-        );
-        assert!(session
-            .retain_completed_turn_processes(first, first_turn)
-            .unwrap());
-        session
-            .complete_turn(
-                first,
-                first_turn,
-                TurnOutcome::Success {
-                    result: "retained".into(),
-                },
-            )
-            .unwrap();
-        session
-            .get_task_mut(first)
-            .unwrap()
-            .transition(TaskState::Succeeded)
-            .unwrap();
-        // Rebuild from the same private config; fingerprint equality preserves original Arc/route.
-        let controller = session
-            .load_qualified_background_controller(policy, &config)
-            .unwrap();
-        assert!(session
-            .prepare_qualified_retained_background_access(policy, true, controller)
-            .unwrap()
-            .is_empty());
-        let next = session.create_task("collect managed background").id();
-        let task = session.get_task_mut(next).unwrap();
-        task.transition(TaskState::Running).unwrap();
-        let next_turn = task.create_turn().unwrap();
-        task.transition_turn(next_turn, TurnState::Running).unwrap();
-        assert!(session.set_task_execution_policy(next, policy).is_err());
-        session
-            .set_task_qualified_network_policy_from_owner_settings(next, policy, &config)
-            .unwrap();
-        assert!(session.background_interaction_available(next, next_turn, id));
-        assert!(!session.process_session_is_authorized(next, next_turn, id));
-        assert_eq!(
-            session
-                .write_stdin(next, next_turn, id, "unapproved\n", 1000, None)
-                .unwrap()
-                .outcome,
-            crate::ProcessOutcome::Denied
-        );
-        assert!(session
-            .authorize_background_interaction_once(next, next_turn, id, "unapproved\n", 1000, None)
-            .is_err());
-        let collect = WorkspaceAction::WriteStdin {
-            session_id: id,
-            chars: String::new(),
-            yield_time_ms: 100,
-            max_output_tokens: None,
-        };
-        let calls = std::cell::Cell::new(0);
-        let mut approve = |task, turn, action: &WorkspaceAction| {
-            assert_eq!((task, turn), (next, next_turn));
-            assert!(matches!(action,WorkspaceAction::WriteStdin{chars,..} if chars=="approved\n"));
-            calls.set(calls.get() + 1);
-            Ok(true)
-        };
-        let mut gate =
-            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approve))
-                .with_qualified_exec_policy(&session, next, next_turn)
-                .unwrap();
-        gate.authorize_for_dispatch(&session, next, next_turn, &collect, None)
-            .unwrap();
-        assert_eq!(
-            calls.get(),
-            0,
-            "collecting already-authorized output must not prompt"
-        );
-        assert_eq!(
-            session
-                .write_stdin(next, next_turn, id, "", 100, None)
-                .unwrap()
-                .outcome,
-            crate::ProcessOutcome::Running
-        );
-        let action = WorkspaceAction::WriteStdin {
-            session_id: id,
-            chars: "approved\n".into(),
-            yield_time_ms: 1000,
-            max_output_tokens: None,
-        };
-        gate.authorize_for_dispatch(&session, next, next_turn, &action, None)
-            .unwrap();
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            session
-                .write_stdin(next, next_turn, id, "changed\n", 1000, None)
-                .unwrap()
-                .outcome,
-            crate::ProcessOutcome::Denied
-        );
-        assert_eq!(
-            session
-                .write_stdin(next, next_turn, id, "approved\n", 1000, None)
-                .unwrap()
-                .outcome,
-            crate::ProcessOutcome::Denied
-        );
-        gate.authorize_for_dispatch(&session, next, next_turn, &action, None)
-            .unwrap();
-        assert_eq!(calls.get(), 2);
-        let terminal = session
-            .write_stdin(next, next_turn, id, "approved\n", 1000, None)
-            .unwrap();
-        assert_eq!(
-            terminal.outcome,
-            crate::ProcessOutcome::Exited(0),
-            "{terminal:?}"
-        );
-        assert!(terminal.stdout.contains("accepted:approved"));
-        assert!(terminal.cleanup_confirmed && !terminal.recovery_hold);
-        assert!(session.retained_background_entries().unwrap().is_empty());
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    fn qualified_managed_background_reload_between_preflight_and_task_install_revokes_origin() {
-        use crate::core::task::{TaskState, TurnOutcome, TurnState};
-        use std::sync::atomic::AtomicBool;
-        let workspace = crate::test_support::TempDir::with_prefix("managed-bg-race-workspace-");
-        let owner = crate::test_support::TempDir::with_prefix("managed-bg-race-owner-");
-        let (mut session, first, first_turn, policy, config) =
-            managed_task_fixture(workspace.path(), owner.path());
-        session.close_processes_on_retained_turn_end();
-        let controller = session
-            .load_qualified_background_controller(policy, &config)
-            .unwrap();
-        session
-            .prepare_qualified_retained_background_access(policy, true, controller)
-            .unwrap();
-        session
-            .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
-            .unwrap();
-        let origin = session.task_cancellation_flag(first).unwrap();
-        let id = session.insert_controlled_managed_background_process(
-            first,
-            first_turn,
-            Arc::new(AtomicBool::new(true)),
-        );
-        assert!(session
-            .retain_completed_turn_processes(first, first_turn)
-            .unwrap());
-        session
-            .complete_turn(
-                first,
-                first_turn,
-                TurnOutcome::Success {
-                    result: "retained".into(),
-                },
-            )
-            .unwrap();
-        session
-            .get_task_mut(first)
-            .unwrap()
-            .transition(TaskState::Succeeded)
-            .unwrap();
-        let controller = session
-            .load_qualified_background_controller(policy, &config)
-            .unwrap();
-        assert!(session
-            .prepare_qualified_retained_background_access(policy, true, controller)
-            .unwrap()
-            .is_empty());
-        let next = session.create_task("new current task").id();
-        let task = session.get_task_mut(next).unwrap();
-        task.transition(TaskState::Running).unwrap();
-        let next_turn = task.create_turn().unwrap();
-        task.transition_turn(next_turn, TurnState::Running).unwrap();
-        // Owner source changed after preflight but before current model authority.
-        std::fs::write(
-            &config,
-            "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'deny' }\n",
-        )
-        .unwrap();
-        assert!(session
-            .set_task_qualified_network_policy_from_owner_settings(next, policy, &config)
-            .is_err());
-        assert!(origin.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!session.background_interaction_available(next, next_turn, id));
-        let closed = session.close_retained_background(None).unwrap();
-        assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].outcome, crate::ProcessOutcome::Cancelled);
-        assert!(closed[0].cleanup_confirmed && !closed[0].recovery_hold);
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    #[ignore = "strict actual native Linux qualification through TaskSession; unavailable hosts must fail"]
-    fn real_linux_managed_tasksession_loads_owner_policy_and_enforces_route() {
-        run_native_managed_tasksession_route(false);
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    #[ignore = "strict actual native Linux managed route retained across turns; unavailable hosts must fail"]
-    fn real_linux_managed_tasksession_retains_route_across_build_turns() {
-        run_native_managed_tasksession_route(true);
-    }
-
-    #[test]
-    fn granular_prefix_rule_prompts_follow_the_rules_category() {
-        use crate::tools::permission_policy::{
-            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
-            SandboxMode,
-        };
-        use rejentt_execpolicy::{Decision, Policy};
-
-        let action = WorkspaceAction::ExecCommand {
-            request: crate::tools::process::HostProcessRequest::new(
-                "printf".into(),
-                vec!["ok".into()],
-                std::env::temp_dir().to_string_lossy().into_owned(),
-            )
-            .expect("command request"),
-        };
-        for (rules_enabled, expected) in [
-            (true, PermissionDecision::Ask),
-            (false, PermissionDecision::Deny),
-        ] {
-            let policy = TaskExecutionPolicy {
-                approval: ApprovalPolicy::Granular(GranularApprovalPolicy {
-                    rules: rules_enabled,
-                    ..GranularApprovalPolicy::default()
-                }),
-                sandbox: SandboxMode::WorkspaceWrite,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            };
-            let mut exec_policy = Policy::empty();
-            exec_policy
-                .add_prefix_rule(&["printf".into()], Decision::Prompt)
-                .expect("valid prefix rule");
-            let gate = ActionPermissionGate::with_execution_policy(policy, false, None)
-                .with_exec_policy(exec_policy);
-            assert_eq!(
-                gate.decide_action(&action, EffectClass::ProcessExecution),
-                expected
-            );
-        }
     }
 
     #[test]

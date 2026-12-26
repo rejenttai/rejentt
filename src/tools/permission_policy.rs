@@ -10,6 +10,8 @@ pub(crate) enum PermissionMode {
     Ask,
     /// Automatically allow bounded workspace effects and the fixed offline process profile.
     RiskBased,
+    /// Direct host process execution after a deliberate Full Access selection.
+    FullAccess,
 }
 
 // The architecture guard does not inspect the enum's `#[default]` variant attribute.
@@ -33,15 +35,18 @@ impl PermissionMode {
                 request_permissions: true,
                 mcp_elicitations: true,
             }),
+            Self::FullAccess => ApprovalPolicy::OnRequest,
         }
     }
 
-    /// Parse the remaining legacy approval presets. Sandbox selection is configured separately.
+    /// Parse Rejentt's existing permission presets. The Full Access preset
+    /// selects host execution; native sandbox selection remains independent.
     pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "ask" => Ok(Self::Ask),
             "risk-based" => Ok(Self::RiskBased),
-            _ => Err("permission mode must be ask or risk-based; select danger-full-access with --sandbox-mode"),
+            "full-access" => Ok(Self::FullAccess),
+            _ => Err("permission mode must be ask, risk-based, or full-access"),
         }
     }
 }
@@ -122,6 +127,13 @@ impl ApprovalPolicy {
     pub(crate) const fn legacy_permission_mode(self) -> Option<&'static str> {
         match self {
             Self::OnRequest => Some("ask"),
+            Self::Granular(GranularApprovalPolicy {
+                sandbox_approval: true,
+                rules: true,
+                skill_approval: true,
+                request_permissions: true,
+                mcp_elicitations: true,
+            }) => Some("risk-based"),
             _ => None,
         }
     }
@@ -347,7 +359,11 @@ impl TaskExecutionPolicy {
     #[cfg(test)]
     pub(crate) fn from_legacy_mode(mode: PermissionMode) -> Self {
         let approval = mode.approval_policy();
-        let sandbox = SandboxMode::WorkspaceWrite;
+        let sandbox = if mode == PermissionMode::FullAccess {
+            SandboxMode::DangerFullAccess
+        } else {
+            SandboxMode::WorkspaceWrite
+        };
         Self {
             approval,
             sandbox,
@@ -533,8 +549,7 @@ pub(crate) fn classify_registered_operation(name: &str) -> EffectClass {
         Some(RegisteredEffect::FixedSandboxedOfflineCargoTest) => EffectClass::FixedOfflineProcess,
         Some(
             RegisteredEffect::SandboxedOfflineReadOnlyExec
-            | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec
-            | RegisteredEffect::SandboxedManagedConnectReadOnlyExec,
+            | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec,
         ) => EffectClass::SandboxedOfflineProcess,
         Some(RegisteredEffect::ExecCommand) => EffectClass::ProcessExecution,
         None => EffectClass::ExternalOrUnclassified,
@@ -634,9 +649,10 @@ mod tests {
             ApprovalPolicy::parse("full-access").is_err(),
             "Full Access is selected on the sandbox axis, not as a fifth approval mode"
         );
-        assert!(
-            PermissionMode::parse("full-access").is_err(),
-            "the legacy permission-mode alias must not restore the removed Full Access preset"
+        assert_eq!(
+            PermissionMode::parse("full-access"),
+            Ok(PermissionMode::FullAccess),
+            "Rejentt's existing Full Access mode remains available"
         );
         assert_eq!(
             [
@@ -1106,11 +1122,7 @@ mod tests {
 
     #[test]
     fn registered_offline_process_tools_require_sandbox_approval_only() {
-        for name in [
-            "offline_read_only_exec",
-            "isolated_loopback_read_only_exec",
-            "managed_connect_read_only_exec",
-        ] {
+        for name in ["offline_read_only_exec", "isolated_loopback_read_only_exec"] {
             let effect = classify_registered_operation(name);
             assert_eq!(effect, EffectClass::SandboxedOfflineProcess, "{name}");
 
@@ -1218,10 +1230,10 @@ mod tests {
     }
 
     #[test]
-    fn full_access_is_not_a_permission_mode_alias() {
+    fn full_access_remains_a_permission_mode_alias() {
         assert_eq!(
             PermissionMode::parse("full-access"),
-            Err("permission mode must be ask or risk-based; select danger-full-access with --sandbox-mode")
+            Ok(PermissionMode::FullAccess)
         );
         assert_eq!(PermissionMode::parse("ask"), Ok(PermissionMode::Ask));
         assert_eq!(
@@ -1236,7 +1248,10 @@ mod tests {
             ApprovalPolicy::OnRequest.legacy_permission_mode(),
             Some("ask")
         );
-        assert_eq!(ApprovalPolicy::ALL[2].legacy_permission_mode(), None);
+        assert_eq!(
+            ApprovalPolicy::ALL[2].legacy_permission_mode(),
+            Some("risk-based")
+        );
         assert_eq!(ApprovalPolicy::UnlessTrusted.legacy_permission_mode(), None);
         assert_eq!(ApprovalPolicy::Never.legacy_permission_mode(), None);
         assert_eq!(

@@ -29,24 +29,11 @@ allow = [
     "Unlicense",
 ]
 
-# Starlark command-policy and tree-sitter build dependencies also require
-# the previously approved exact foldhash package, after renderer removal.
+# The root crate's pinned tree-sitter build dependency requires this exact
+# foldhash package; this exception does not cover other versions.
 [[licenses.exceptions]]
 name = "foldhash"
 version = "=0.2.0"
-allow = ["Zlib"]
-
-# Required by the pinned managed proxy Rama HTTP dependency graph. These
-# source archives and their original Zlib notices were independently reviewed;
-# only the exact approved packages/versions are covered.
-[[licenses.exceptions]]
-name = "const_format"
-version = "=0.2.35"
-allow = ["Zlib"]
-
-[[licenses.exceptions]]
-name = "const_format_proc_macros"
-version = "=0.2.34"
 allow = ["Zlib"]
 
 # Codex-derived Linux Bubblewrap helper; the full upstream source and license are retained.
@@ -65,23 +52,6 @@ allow = ["BSD-2-Clause"]
 name = "option-ext"
 version = "=0.2.0"
 allow = ["MPL-2.0"]
-
-# Codex-compatible command rule parser dependencies; licenses are allowlisted
-# only for the exact packages and versions locked by this change.
-[[licenses.exceptions]]
-name = "Inflector"
-version = "=0.11.4"
-allow = ["BSD-2-Clause"]
-
-[[licenses.exceptions]]
-name = "clipboard-win"
-version = "=5.5.0"
-allow = ["BSL-1.0"]
-
-[[licenses.exceptions]]
-name = "error-code"
-version = "=3.4.0"
-allow = ["BSL-1.0"]
 
 [sources]
 unknown-registry = "deny"

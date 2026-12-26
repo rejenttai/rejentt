@@ -394,7 +394,7 @@ pub(crate) fn verify_trusted_roots_for_writable_workspace(
 /// Admit an exact extra writable root for a native runtime (for example a
 /// workload temporary directory), not a symbolic or inherited temp path.
 /// An ambient root cannot rely on the selected workspace's metadata masks.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn verify_ambient_writable_authority(
     root: &crate::tools::WorkspaceRoot,
 ) -> Result<(), &'static str> {

@@ -310,7 +310,7 @@ fn compare_initialize_surfaces() {
             env!("CARGO_BIN_EXE_rejentt-app-server"),
             &[],
             &bytes,
-            true,
+            false,
         );
         assert_eq!(output.iter().filter(|&&byte| byte == b'\n').count(), 1);
         assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), probe);

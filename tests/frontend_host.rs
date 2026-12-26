@@ -197,20 +197,17 @@ mod local_read_host {
         std::fs::write(root.join("only-in-replacement.txt"), "different root").unwrap();
 
         let mut output = Vec::new();
-        let code = run_tui_local_read(&capture, "only-in-replacement.txt", &mut output).unwrap();
-        assert_ne!(code, 0);
+        let result = run_tui_local_read(&capture, "only-in-replacement.txt", &mut output);
+        assert!(
+            result.is_err(),
+            "a replaced captured workspace must be rejected before launch"
+        );
         let events = String::from_utf8(output).unwrap();
+        assert!(
+            events.is_empty(),
+            "preflight rejection must not emit a task transcript"
+        );
         assert!(!events.contains("different root"));
-        assert!(events
-            .lines()
-            .map(|line| serde_json::from_str::<StreamEnvelope>(line).unwrap())
-            .any(|envelope| matches!(
-                envelope.event,
-                StreamEvent::TaskOutcome {
-                    outcome: TaskInvocationOutcome::Failed,
-                    ..
-                }
-            )));
     }
 
     #[test]

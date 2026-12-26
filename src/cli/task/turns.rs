@@ -769,7 +769,19 @@ pub(super) fn run_task_turns(
         // of provisional assistant streaming or raw tool output. Deliver only
         // after the authoritative result exists, before its terminal outcome.
         if report_process_settlement && !usage_stream_damaged {
-            for result in result.settled_process_results() {
+            let settlement_start = result
+                .observations()
+                .len()
+                .saturating_sub(result.settled_process_observations);
+            for result in result
+                .observations()
+                .iter()
+                .skip(settlement_start)
+                .filter_map(|observation| match observation {
+                    WorkspaceObservation::ProcessFinished { result } => Some(result),
+                    _ => None,
+                })
+            {
                 let event = StreamEvent::TaskProcessSettled {
                     task_id: task_id.to_string(),
                     turn_id: turn_id.to_string(),
@@ -1343,9 +1355,19 @@ mod text_stream_tests {
                 None,
             )
             .unwrap();
-            let settled = run.turn_results[0]
-                .settled_process_results()
-                .next()
+            let turn_result = &run.turn_results[0];
+            let settlement_start = turn_result
+                .observations()
+                .len()
+                .saturating_sub(turn_result.settled_process_observations);
+            let settled = turn_result
+                .observations()
+                .iter()
+                .skip(settlement_start)
+                .find_map(|observation| match observation {
+                    WorkspaceObservation::ProcessFinished { result } => Some(result),
+                    _ => None,
+                })
                 .unwrap();
             assert_eq!(settled.outcome, crate::ProcessOutcome::Exited(0));
             assert!(settled.cleanup_confirmed);

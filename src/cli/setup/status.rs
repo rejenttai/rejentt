@@ -74,10 +74,10 @@ fn show_status_with_readiness(
         Some(paths) => paths,
         None => {
             writeln!(output, "No per-user configuration directory is available.")?;
-            writeln!(output, "Approval policy: on-request (default)")?;
+            writeln!(output, "Permission mode: ask (default)")?;
             writeln!(
                 output,
-                "danger-full-access: supported on Linux, macOS, and Windows; requires explicit host selection"
+                "Full Access: Linux only; each task requires terminal confirmation"
             )?;
             return Ok(0);
         }
@@ -191,7 +191,6 @@ fn show_status_with_readiness(
                 }
                 item
             }).collect::<Vec<_>>(),
-            "approval_policy": approval_policy.setting_value(),
             "permission_mode": approval_policy.legacy_permission_mode(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
@@ -200,8 +199,8 @@ fn show_status_with_readiness(
                 "roots_must_be_disjoint_from_private_settings_directory": true,
                 "settings_file_must_be_outside_task_workspace": true,
             },
-            "full_access_available": cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")),
-            "full_access_explicit_host_selection_required": true,
+            "full_access_available": cfg!(target_os = "linux"),
+            "full_access_task_confirmation_required": true,
             "config_override": has_config_override(),
         });
         if isolated_unavailable {

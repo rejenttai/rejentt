@@ -671,13 +671,30 @@ mod usage_tests {
             vec!["--windows-allow-mxc", "sometimes"],
             vec!["--sandbox-mode", "full-access"],
             vec!["--windows-sandbox-mode", "unsupported"],
-            vec!["--permission-mode", "full-access"],
         ] {
             assert!(
                 parse_task_arguments(&args.iter().map(OsString::from).collect::<Vec<_>>()).is_err(),
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn task_parser_preserves_the_existing_full_access_permission_mode() {
+        let args = [
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--permission-mode",
+            "full-access",
+        ]
+        .map(OsString::from);
+        let parsed = parse_task_arguments(&args).expect("Full Access remains a Rejentt mode");
+        assert_eq!(
+            parsed.requested_permission_mode,
+            Some(PermissionMode::FullAccess)
+        );
     }
 
     #[test]

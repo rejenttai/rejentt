@@ -3,9 +3,6 @@
 #[path = "../src/http_tls.rs"]
 mod http_tls;
 
-#[cfg(feature = "managed-network-runtime")]
-mod managed_fixture_support;
-
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -130,35 +127,33 @@ fn write_fixture_provider_profile(config_home: &Path, provider_address: SocketAd
     set_private_file(&profiles_path);
 }
 
-fn shell_quote(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "'\\''"))
-}
-
-fn full_access_exec_command_arguments(fixture: &str, workspace: &Path) -> Value {
+fn full_access_action_arguments(workspace: &Path) -> Value {
     let helper_executable = std::env::current_exe().expect("locate process fixture executable");
-    let command = [
-        helper_executable.to_string_lossy().into_owned(),
-        "--ignored".into(),
-        "--exact".into(),
-        fixture.into(),
-        "--nocapture".into(),
-    ]
-    .iter()
-    .map(|argument| shell_quote(argument))
-    .collect::<Vec<_>>()
-    .join(" ");
     json!({
-        "cmd": command,
+        "executable": helper_executable,
+        "argv": [
+            "--ignored",
+            "--exact",
+            "full_access_process_group_child_fixture",
+            "--nocapture"
+        ],
         "workdir": workspace
     })
 }
 
-fn full_access_action_arguments(workspace: &Path) -> Value {
-    full_access_exec_command_arguments("full_access_process_group_child_fixture", workspace)
-}
-
 fn full_access_public_egress_action_arguments(workspace: &Path) -> Value {
-    full_access_exec_command_arguments("full_access_public_https_probe_fixture", workspace)
+    let helper_executable =
+        std::env::current_exe().expect("locate public-egress fixture executable");
+    json!({
+        "executable": helper_executable,
+        "argv": [
+            "--ignored",
+            "--exact",
+            "full_access_public_https_probe_fixture",
+            "--nocapture"
+        ],
+        "workdir": workspace
+    })
 }
 
 struct FullAccessCliNetworkFixture {
@@ -214,7 +209,6 @@ struct FullAccessCliWorkspaceFixture {
 impl FullAccessCliWorkspaceFixture {
     fn new(outside_file_contents: &[u8]) -> Self {
         let root = TempDir::new().expect("create fixture root");
-        set_private_directory(root.path());
         let workspace = root.path().join("workspace");
         fs::create_dir(&workspace).expect("create workspace");
         let outside_file = root.path().join("outside-workspace-canary.txt");
@@ -232,199 +226,12 @@ impl FullAccessCliWorkspaceFixture {
     }
 }
 
-// Reuse the existing local model provider and workspace fixtures, but execute
-// an ordinary installed CLI under the candidate managed owner policy. No
-// qualification feature, fixture-only host grant, or ambient proxy override.
-#[cfg(feature = "managed-network-runtime")]
-fn managed_installed_cli_fixture(native: bool) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let helper_mode = managed_fixture_support::HelperMode::from_env();
-    let fixture = FullAccessCliWorkspaceFixture::new(b"outside-canary");
-    let install = fixture.root.path().join("installed");
-    fs::create_dir(&install).unwrap();
-    set_private_directory(&install);
-    let cli = install.join("rejentt");
-    fs::copy(env!("CARGO_BIN_EXE_rejentt"), &cli).unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
-    if native {
-        let source = Path::new(env!("CARGO_BIN_EXE_rejentt-sandbox-runner"));
-        let runner = install.join("rejentt-sandbox-runner");
-        fs::copy(source, &runner).unwrap();
-        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
-        helper_mode.stage(source, &install);
-    }
-
-    let (allowed, allowed_address) = bind_loopback_listener();
-    let denied = TcpListener::bind(("127.0.0.2", 0)).unwrap();
-    denied.set_nonblocking(true).unwrap();
-    let denied_address = denied.local_addr().unwrap();
-    let payload = if native {
-        format!(
-            r#"
-import os,socket,urllib.parse
-proxy=urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
-def request(ip,port):
-    with socket.create_connection((proxy.hostname,proxy.port),timeout=3) as conn:
-        conn.sendall(f"GET http://{{ip}}:{{port}}/ HTTP/1.1\r\nHost: {{ip}}:{{port}}\r\nConnection: close\r\n\r\n".encode())
-        data=b""
-        while True:
-            buf=conn.recv(4096)
-            if not buf: break
-            data+=buf
-        return data
-assert request("127.0.0.1",{}).endswith(b"ok")
-assert request("127.0.0.2",{}).split()[1]==b"403"
-try:
-    direct=socket.create_connection(("127.0.0.2",{}),timeout=0.5)
-except OSError: pass
-else:
-    direct.close()
-    raise AssertionError("direct network escaped")
-with open("managed-proof.txt","w") as f: f.write("qualified")
-print("MANAGED_INSTALLED_CLI_OK")
-"#,
-            allowed_address.port(),
-            denied_address.port(),
-            denied_address.port()
-        )
-    } else {
-        "with open('managed-proof.txt','w') as f: f.write('unexpected fallback')".to_owned()
-    };
-    fs::write(fixture.workspace.join("managed-probe.py"), payload).unwrap();
-    let model = FullAccessCliNetworkFixture::with_action(
-        &fixture.config_home,
-        "exec_command",
-        json!({
-            "executable": "/usr/bin/python3", "argv": ["managed-probe.py"],
-            "workdir": fixture.workspace,
-        }),
-    );
-    let owner = fixture.config_home.join("rejentt");
-    let config = owner.join("config.toml");
-    fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
-    set_private_file(&config);
-    let rules = owner.join("rules");
-    fs::create_dir(&rules).unwrap();
-    set_private_directory(&rules);
-    let rule = rules.join("owner.rules");
-    fs::write(
-        &rule,
-        r#"prefix_rule(pattern = ["/usr/bin/python3"], decision = "allow")
-network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")
-network_rule(host = "127.0.0.2", protocol = "http", decision = "deny")"#,
-    )
-    .unwrap();
-    set_private_file(&rule);
-    let responder = native.then(|| {
-        thread::spawn(move || -> io::Result<()> {
-            let mut stream = accept_before(&allowed, Duration::from_secs(15))
-                .ok_or_else(|| io::Error::other("managed HTTP did not reach allowed listener"))?;
-            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
-                let mut byte = [0u8; 1];
-                stream.read_exact(&mut byte)?;
-                request.push(byte[0]);
-            }
-            if !request.starts_with(b"GET /") || !request.ends_with(b"\r\n\r\n") {
-                return Err(io::Error::other("unexpected managed HTTP request"));
-            }
-            stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            )?;
-            stream.flush()
-        })
-    });
-    let mut command = Command::new(&cli);
-    command
-        .args([
-            "task",
-            "--goal",
-            "Verify owner-selected managed network",
-            "--max-actions",
-            "2",
-            "--workspace",
-        ])
-        .arg(&fixture.workspace)
-        .args([
-            "--provider",
-            "fixture",
-            "--model",
-            "fixture-model",
-            "--approval-policy",
-            "never",
-            "--sandbox-mode",
-            "workspace-write",
-            "--network-policy",
-            "restricted",
-            "--no-config",
-        ])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", fixture.root.path().join("home"))
-        .env("XDG_CONFIG_HOME", &fixture.config_home)
-        .env(
-            "REJENTT_CONFIG",
-            fixture.root.path().join("ignored-model-defaults.toml"),
-        );
-    helper_mode.configure(&mut command);
-    let output = command.output().unwrap();
-    model.provider.control.send(ProviderCommand::Stop).unwrap();
-    let requests = model.provider.server.join().unwrap();
-    assert!(!requests.is_empty(), "{:?}", output);
-    let transcript = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if native {
-        responder
-            .unwrap()
-            .join()
-            .unwrap()
-            .unwrap_or_else(|error| panic!("{error}; {transcript}"));
-        assert_eq!(
-            fs::read_to_string(fixture.workspace.join("managed-proof.txt")).unwrap(),
-            "qualified",
-            "{transcript}"
-        );
-        assert!(
-            transcript.contains("MANAGED_INSTALLED_CLI_OK"),
-            "{transcript}"
-        );
-    } else {
-        assert!(
-            !fixture.workspace.join("managed-proof.txt").exists(),
-            "{transcript}"
-        );
-        assert!(transcript.contains("SandboxSetupFailed"), "{transcript}");
-    }
-    assert!(accept_before(&denied, Duration::from_millis(100)).is_none());
-}
-
-#[cfg(feature = "managed-network-runtime")]
-#[test]
-fn ordinary_managed_cli_missing_installed_runner_never_falls_back() {
-    managed_installed_cli_fixture(false);
-}
-
-#[cfg(feature = "managed-network-runtime")]
-#[test]
-#[ignore = "requires a suitable native Linux host and installed runner"]
-fn ordinary_managed_cli_installed_runner_enforces_owner_policy() {
-    managed_installed_cli_fixture(true);
-}
-
 fn spawn_full_access_cli(
     fixture: &FullAccessCliFixture<'_>,
     goal: &str,
     slave: &fs::File,
 ) -> Child {
-    spawn_full_access_command(configured_full_access_cli(fixture, goal), slave)
-}
-
-fn spawn_full_access_command(mut command: Command, slave: &fs::File) -> Child {
+    let mut command = configured_full_access_cli(fixture, goal);
     command
         .stdin(Stdio::from(
             slave.try_clone().expect("clone PTY slave for stdin"),
@@ -435,7 +242,7 @@ fn spawn_full_access_command(mut command: Command, slave: &fs::File) -> Child {
         .stderr(Stdio::from(
             slave.try_clone().expect("clone PTY slave for stderr"),
         ));
-    // The CLI needs a controlling terminal for approvals and terminal signals.
+    // The CLI needs a controlling terminal for confirmation and terminal signals.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -487,6 +294,8 @@ fn configured_full_access_cli(fixture: &FullAccessCliFixture<'_>, goal: &str) ->
             "fixture-model",
             "--provider",
             "fixture",
+            "--approval-policy",
+            "untrusted",
             "--sandbox-mode",
             "danger-full-access",
             "--no-config",
@@ -519,68 +328,8 @@ fn configured_full_access_cli(fixture: &FullAccessCliFixture<'_>, goal: &str) ->
 }
 
 #[test]
-fn explicit_full_access_mode_starts_without_a_second_terminal_prompt() {
-    let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-explicit-mode");
-    let network_fixture = FullAccessCliNetworkFixture::with_action(
-        &task_fixture.config_home,
-        "complete_task",
-        json!({"result":"explicit Full Access mode accepted"}),
-    );
-    let leader_pid_path = task_fixture.workspace.join("leader.pid");
-    let descendant_pid_path = task_fixture.workspace.join("descendant.pid");
-    let cli_fixture = FullAccessCliFixture {
-        root: &task_fixture.root,
-        workspace: &task_fixture.workspace,
-        config_home: &task_fixture.config_home,
-        leader_pid_path: &leader_pid_path,
-        descendant_pid_path: &descendant_pid_path,
-        outside_file: &task_fixture.outside_file,
-        host_access_address: network_fixture.host_access_address,
-    };
-    let child = spawn_full_access_cli_without_controlling_terminal(
-        &cli_fixture,
-        "The explicit sandbox flag is the trusted Full Access selection",
-    );
-    let mut child = CliChildGuard::new(child, leader_pid_path.clone());
-    let output_receiver = start_child_output_reader(&mut child.child);
-    let mut output = Vec::new();
-    let status = wait_for_exit(
-        &mut child.child,
-        &output_receiver,
-        &mut output,
-        PTY_READ_TIMEOUT,
-    );
-    receive_output_until_closed(&output_receiver, &mut output, PTY_READ_TIMEOUT);
-    network_fixture
-        .provider
-        .control
-        .send(ProviderCommand::Stop)
-        .expect("stop provider request monitor");
-    let requests = network_fixture
-        .provider
-        .server
-        .join()
-        .expect("join local provider fixture");
-    let output = String::from_utf8_lossy(&output);
-
-    assert!(
-        status.success(),
-        "explicit Full Access selection should start without another prompt: {output}"
-    );
-    assert_eq!(
-        requests.len(),
-        1,
-        "the explicitly selected task should reach the provider"
-    );
-    assert!(
-        !output.contains("controlling-terminal confirmation"),
-        "{output}"
-    );
-}
-
-#[test]
-fn full_access_untrusted_still_requires_process_approval() {
-    let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-untrusted-canary");
+fn declining_full_access_action_does_not_start_host_process() {
+    let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-decline-canary");
     let root = &task_fixture.root;
     let workspace = &task_fixture.workspace;
     let outside_file = &task_fixture.outside_file;
@@ -601,44 +350,31 @@ fn full_access_untrusted_still_requires_process_approval() {
         outside_file,
         host_access_address,
     };
-    let mut command = configured_full_access_cli(
+    let child = spawn_full_access_cli(
         &cli_fixture,
-        "Check that untrusted approval still gates each Full Access command",
+        "Decline Full Access and ensure no task starts",
+        &slave,
     );
-    command.args(["--approval-policy", "untrusted"]);
-    let child = spawn_full_access_command(command, &slave);
     drop(slave);
     let mut child = CliChildGuard::new(child, leader_pid_path.clone());
     let output_receiver = start_terminal_reader(&master);
 
     let mut terminal_output = Vec::new();
-    let mut terminal = master.try_clone().expect("clone PTY master for input");
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Type yes to approve this action only:",
+        "Approve one danger-full-access host command?",
         PTY_READ_TIMEOUT,
     );
-    let pending = String::from_utf8_lossy(&terminal_output);
     assert!(
-        pending.contains("Type yes to approve this action only:"),
-        "untrusted policy must ask again for this exact host command: {pending}"
+        String::from_utf8_lossy(&terminal_output)
+            .contains("because the host selected danger-full-access"),
+        "the trusted terminal should describe Full Access risk before confirmation"
     );
-    assert!(
-        pending.contains("full_access_process_group_child_fixture"),
-        "the process approval must show the exact command: {pending}"
-    );
-    assert_no_host_process_side_effects(
-        &network_fixture.host_access_listener,
-        &leader_pid_path,
-        &descendant_pid_path,
-        Duration::from_millis(150),
-    );
+    let mut terminal = master.try_clone().expect("clone PTY master for input");
+    terminal.write_all(b"no\n").expect("decline Full Access");
+    terminal.flush().expect("flush Full Access decline");
 
-    terminal
-        .write_all(b"no\n")
-        .expect("decline this Full Access process action");
-    terminal.flush().expect("flush process-action denial");
     let status = wait_for_exit(
         &mut child.child,
         &output_receiver,
@@ -657,24 +393,111 @@ fn full_access_untrusted_still_requires_process_approval() {
         .provider
         .server
         .join()
-        .expect("join local provider request monitor");
-    assert!(!status.success(), "a denied command must fail its task");
-    assert_eq!(requests.len(), 1, "only the command proposal is needed");
+        .expect("join local provider fixture");
+    let output = String::from_utf8_lossy(&terminal_output);
     assert!(
-        String::from_utf8_lossy(&requests[0]).contains("exec_command"),
-        "the denied action must be the proposed process command"
+        !status.success(),
+        "declining Full Access must fail the task"
     );
+    assert!(
+        output.contains("permission denied for action 'exec_command'"),
+        "declining the host action should explain that it was not approved: {output}"
+    );
+    assert_eq!(
+        requests.len(),
+        1,
+        "the provider returns one requested action"
+    );
+    assert!(String::from_utf8_lossy(&requests[0]).contains("exec_command"));
+    assert!(
+        !leader_pid_path.exists() && !descendant_pid_path.exists(),
+        "declining must not start the host process fixture"
+    );
+    assert!(
+        accept_before(
+            &network_fixture.host_access_listener,
+            Duration::from_millis(150)
+        )
+        .is_none(),
+        "declining must not connect to the controlled host listener"
+    );
+}
+
+#[test]
+fn full_access_without_controlling_terminal_does_not_start_host_process() {
+    let task_fixture =
+        FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-no-terminal-canary");
+    let root = &task_fixture.root;
+    let workspace = &task_fixture.workspace;
+    let outside_file = &task_fixture.outside_file;
+    let config_home = &task_fixture.config_home;
+
+    let network_fixture = FullAccessCliNetworkFixture::new(config_home, workspace);
+    let host_access_address = network_fixture.host_access_address;
+
+    let leader_pid_path = workspace.join("leader.pid");
+    let descendant_pid_path = workspace.join("descendant.pid");
+    let cli_fixture = FullAccessCliFixture {
+        root,
+        workspace,
+        config_home,
+        leader_pid_path: &leader_pid_path,
+        descendant_pid_path: &descendant_pid_path,
+        outside_file,
+        host_access_address,
+    };
+    let child = spawn_full_access_cli_without_controlling_terminal(
+        &cli_fixture,
+        "Reject Full Access when no controlling terminal is available",
+    );
+    let mut child = CliChildGuard::new(child, leader_pid_path.clone());
+    let output_receiver = start_child_output_reader(&mut child.child);
+
+    let mut output = Vec::new();
+    let status = wait_for_exit(
+        &mut child.child,
+        &output_receiver,
+        &mut output,
+        PTY_READ_TIMEOUT,
+    );
+    receive_output_until_closed(&output_receiver, &mut output, PTY_READ_TIMEOUT);
+
+    network_fixture
+        .provider
+        .control
+        .send(ProviderCommand::Stop)
+        .expect("stop provider request monitor");
+    let requests = network_fixture
+        .provider
+        .server
+        .join()
+        .expect("join local provider fixture");
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        !status.success(),
+        "Full Access without a controlling terminal must fail the task"
+    );
+    assert!(
+        output.contains("confirmation failed for action 'exec_command'"),
+        "missing terminal should report that host action approval was unavailable: {output}"
+    );
+    assert_eq!(
+        requests.len(),
+        1,
+        "the provider returns one requested action"
+    );
+    assert!(String::from_utf8_lossy(&requests[0]).contains("exec_command"));
     assert_no_host_process_side_effects(
         &network_fixture.host_access_listener,
         &leader_pid_path,
         &descendant_pid_path,
-        Duration::from_millis(150),
+        Duration::from_millis(300),
     );
 }
 
 #[test]
 #[ignore = "requires direct public DNS and HTTPS egress on a Linux host"]
-fn exec_command_danger_full_access_reaches_public_https_when_explicitly_selected() {
+fn full_access_host_process_reaches_public_https_only_after_confirmation() {
     let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-egress-canary");
     let root = &task_fixture.root;
     let workspace = &task_fixture.workspace;
@@ -704,7 +527,7 @@ fn exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
     };
     let child = spawn_full_access_cli(
         &cli_fixture,
-        "Verify public HTTPS under the explicitly selected Full Access mode",
+        "Verify public HTTPS is available only after Full Access confirmation",
         &slave,
     );
     drop(slave);
@@ -712,6 +535,32 @@ fn exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
     let output_receiver = start_terminal_reader(&master);
 
     let mut terminal_output = Vec::new();
+    receive_until(
+        &output_receiver,
+        &mut terminal_output,
+        "Approve one danger-full-access host command?",
+        PTY_READ_TIMEOUT,
+    );
+    assert!(
+        String::from_utf8_lossy(&terminal_output)
+            .contains("because the host selected danger-full-access"),
+        "the trusted terminal should describe Full Access risk before confirmation"
+    );
+    assert_no_host_process_side_effects(
+        &network_fixture.host_access_listener,
+        &leader_pid_path,
+        &descendant_pid_path,
+        Duration::from_millis(150),
+    );
+    assert!(
+        !probe_started_path.exists() && !probe_status_path.exists(),
+        "the public DNS/HTTPS probe must not start while confirmation is pending"
+    );
+
+    let mut terminal = master.try_clone().expect("clone PTY master for input");
+    terminal.write_all(b"yes\n").expect("confirm Full Access");
+    terminal.flush().expect("flush Full Access confirmation");
+
     wait_for_file(
         &probe_started_path,
         &mut child.child,
@@ -752,7 +601,7 @@ fn exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
     assert_eq!(
         fs::read_to_string(&probe_status_path).expect("read public-egress HTTP status"),
         "204",
-        "the explicitly selected Full Access process should complete the fixed direct HTTPS request to {FULL_ACCESS_PUBLIC_EGRESS_URL}"
+        "the confirmed process should complete the fixed direct HTTPS request to {FULL_ACCESS_PUBLIC_EGRESS_URL}"
     );
     assert_eq!(
         requests.len(),
@@ -761,7 +610,7 @@ fn exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
     );
     assert!(
         String::from_utf8_lossy(&requests[0]).contains("exec_command"),
-        "the local model should request exec_command under the selected Full Access sandbox"
+        "the local model should request the Full Access process action"
     );
     assert!(
         String::from_utf8_lossy(&requests[1]).contains("complete_task"),
@@ -866,7 +715,7 @@ fn full_access_does_not_authorize_fixed_offline_cargo_execution() {
 }
 
 #[test]
-fn terminal_sigint_cancels_danger_full_access_exec_command_before_another_model_request() {
+fn terminal_sigint_cancels_full_access_host_process_group_before_another_model_request() {
     let synthetic_content = b"rejentt-full-access-host-canary-7b13f0";
     let task_fixture = FullAccessCliWorkspaceFixture::new(synthetic_content);
     let root = &task_fixture.root;
@@ -900,6 +749,48 @@ fn terminal_sigint_cancels_danger_full_access_exec_command_before_another_model_
     let output_receiver = start_terminal_reader(&master);
 
     let mut terminal_output = Vec::new();
+    receive_until(
+        &output_receiver,
+        &mut terminal_output,
+        "Approve one danger-full-access host command?",
+        PTY_READ_TIMEOUT,
+    );
+    assert!(
+        String::from_utf8_lossy(&terminal_output)
+            .contains("because the host selected danger-full-access"),
+        "the trusted terminal should describe Full Access risk before confirmation"
+    );
+    let (drained_sender, drained_receiver) = mpsc::channel();
+    network_fixture
+        .provider
+        .control
+        .send(ProviderCommand::DrainBeforeActionApproval(drained_sender))
+        .expect("synchronize with the active provider monitor");
+    drained_receiver
+        .recv_timeout(PTY_READ_TIMEOUT)
+        .expect("drain any provider request queued before confirmation");
+    assert!(
+        !leader_pid_path.exists() && !descendant_pid_path.exists(),
+        "the host process fixture must not create PID markers before confirmation"
+    );
+    assert!(
+        accept_before(
+            &network_fixture.host_access_listener,
+            Duration::from_millis(150)
+        )
+        .is_none(),
+        "the host process fixture must not connect to the controlled loopback listener before confirmation"
+    );
+    assert!(
+        !leader_pid_path.exists() && !descendant_pid_path.exists(),
+        "the host process fixture must remain unstarted while confirmation is pending"
+    );
+    let mut terminal = master.try_clone().expect("clone PTY master for input");
+    terminal.write_all(b"yes\n").expect("confirm Full Access");
+    terminal.flush().expect("flush Full Access confirmation");
+    // The provider request is drained before the host's action approval. This keeps
+    // the test focused on the point where process side effects become authorized.
+
     wait_for_file(
         &leader_pid_path,
         &mut child.child,
@@ -914,13 +805,12 @@ fn terminal_sigint_cancels_danger_full_access_exec_command_before_another_model_
     );
     let observed_host_payload =
         receive_loopback_payload(&network_fixture.host_access_listener, PTY_READ_TIMEOUT)
-            .expect("host process fixture should send the outside-file bytes under the explicitly selected mode");
+            .expect("host process fixture should send the outside-file bytes after confirmation");
     assert!(
         observed_host_payload == synthetic_content,
         "the controlled listener should receive exactly the outside-file bytes"
     );
 
-    let mut terminal = master.try_clone().expect("clone PTY master for input");
     terminal.write_all(&[0x03]).expect("send terminal Ctrl-C");
     terminal.flush().expect("flush terminal Ctrl-C");
     let status = wait_for_exit(
@@ -1108,9 +998,12 @@ fn receive_until(
             !remaining.is_zero(),
             "timed out waiting for PTY output: {expected}"
         );
-        let bytes = receiver
-            .recv_timeout(remaining)
-            .unwrap_or_else(|error| panic!("PTY output ended before {expected}: {error}"));
+        let bytes = receiver.recv_timeout(remaining).unwrap_or_else(|error| {
+            panic!(
+                "PTY output ended before {expected}: {error}; output: {}",
+                String::from_utf8_lossy(output)
+            )
+        });
         output.extend(bytes);
     }
 }
@@ -1223,6 +1116,7 @@ fn assert_no_host_process_side_effects(
 }
 
 enum ProviderCommand {
+    DrainBeforeActionApproval(mpsc::Sender<()>),
     Stop,
 }
 
@@ -1247,6 +1141,19 @@ fn start_provider_server(
         let mut stop_deadline = None;
         loop {
             match control_receiver.try_recv() {
+                Ok(ProviderCommand::DrainBeforeActionApproval(drained)) => {
+                    while let Some(stream) = accept_before(&listener, Duration::ZERO) {
+                        handle_provider_request(
+                            stream,
+                            action_name,
+                            &action_arguments,
+                            &mut requests,
+                        );
+                    }
+                    drained
+                        .send(())
+                        .expect("acknowledge provider request drain");
+                }
                 Ok(ProviderCommand::Stop) => {
                     stop_deadline
                         .get_or_insert_with(|| Instant::now() + Duration::from_millis(200));

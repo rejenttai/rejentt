@@ -8,8 +8,6 @@ publish = false
 
 [features]
 bounded-workspace-host-fixture = []
-managed-proxy-transport = []
-explicit-proxy-host-fixture = ["managed-proxy-transport"]
 
 [dependencies]
 httparse = "1.10"

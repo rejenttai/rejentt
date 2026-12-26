@@ -1,7 +1,4 @@
 use super::initialization::{InitializeRequest, Rejection};
-use rejentt::frontend::{
-    FrontendProtocol, BACKGROUND_TERMINALS_CAPABILITY, TASK_EXECUTION_CAPABILITY,
-};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -16,7 +13,7 @@ pub(super) struct Reply {
 enum ReplyBody {
     Ok {
         version: u16,
-        capabilities: Vec<&'static str>,
+        capabilities: [&'static str; 0],
     },
     Error {
         code: ErrorCode,
@@ -26,6 +23,8 @@ enum ReplyBody {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ErrorCode {
+    FrameTooLarge,
+    TruncatedFrame,
     InvalidRequest,
     MethodNotSupported,
     UnsupportedVersion,
@@ -41,62 +40,31 @@ impl Reply {
     }
 }
 
-pub(super) struct Initialization {
-    pub(super) reply: Reply,
-    pub(super) protocol: Option<FrontendProtocol>,
-}
-
-pub(super) fn initialize(bytes: &[u8]) -> Initialization {
+pub(super) fn initialize(bytes: &[u8]) -> Reply {
     let Ok(request) = serde_json::from_slice::<InitializeRequest>(bytes) else {
-        return Initialization {
-            reply: Reply::error(None, ErrorCode::InvalidRequest),
-            protocol: None,
-        };
+        return Reply::error(None, ErrorCode::InvalidRequest);
     };
     let id = Some(request.request_id);
     if request.method != "initialize" {
-        return Initialization {
-            reply: Reply::error(id, ErrorCode::MethodNotSupported),
-            protocol: None,
-        };
+        return Reply::error(id, ErrorCode::MethodNotSupported);
     }
-    // These stateful wire capabilities select a
-    // method surface; every permission and native sandbox choice stays host-owned.
+    // Preserve the one-shot probe's version-first error order. Its fixed
+    // wire allowlist stays empty even when in-process projections exist.
     const VERSION_FIRST: bool = true;
-    let negotiated = match request
-        .select::<VERSION_FIRST>(&[TASK_EXECUTION_CAPABILITY, BACKGROUND_TERMINALS_CAPABILITY])
-    {
+    let negotiated = match request.select::<VERSION_FIRST>(&[]) {
         Ok(negotiated) => negotiated,
         Err(Rejection::UnsupportedVersion) => {
-            return Initialization {
-                reply: Reply::error(id, ErrorCode::UnsupportedVersion),
-                protocol: None,
-            };
+            return Reply::error(id, ErrorCode::UnsupportedVersion);
         }
         Err(Rejection::UnsupportedRequiredCapability) => {
-            return Initialization {
-                reply: Reply::error(id, ErrorCode::UnsupportedRequiredCapability),
-                protocol: None,
-            };
+            return Reply::error(id, ErrorCode::UnsupportedRequiredCapability);
         }
     };
-    Initialization {
-        reply: Reply {
-            request_id: id,
-            body: ReplyBody::Ok {
-                version: negotiated.version(),
-                capabilities: negotiated
-                    .supports_task_execution()
-                    .then_some(TASK_EXECUTION_CAPABILITY)
-                    .into_iter()
-                    .chain(
-                        negotiated
-                            .supports_background_terminals()
-                            .then_some(BACKGROUND_TERMINALS_CAPABILITY),
-                    )
-                    .collect(),
-            },
+    Reply {
+        request_id: id,
+        body: ReplyBody::Ok {
+            version: negotiated.version(),
+            capabilities: [],
         },
-        protocol: Some(negotiated),
     }
 }

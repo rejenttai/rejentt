@@ -7,8 +7,6 @@ use super::super::fallback_runtime::{
 };
 use super::super::help::{contains_help_before_terminator, usage_error, write_task_help};
 use super::super::model_selection::ProviderSelection;
-#[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
-use super::super::settings::load_exec_policy_rules_for_workspace;
 use super::super::settings::user_settings_paths;
 use super::super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
@@ -29,7 +27,6 @@ use crate::brain::{ModelDecisionSource, ModelProvider};
 use crate::harness::execution::{ActionPermissionGate, ProcessInterruptRegistrar};
 use crate::task_lifecycle::TaskState;
 use crate::tools::permission_policy::SandboxMode;
-use rejentt_execpolicy::Policy;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -373,36 +370,6 @@ User request:
         owned_session = session;
         (&mut owned_session, task_id, turn_id, goal, history_start)
     };
-    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
-    let command_exec_policy = match user_settings_paths() {
-        Some(paths) => {
-            let workspace_path = session
-                .task_workspace_root(task_id)
-                .ok()
-                .map(|workspace_root| workspace_root.path());
-            match load_exec_policy_rules_for_workspace(&paths.model, workspace_path) {
-                Ok(policy) => policy,
-                Err(cause)
-                    if !standalone
-                        && crate::tools::owner_settings::authority::is_unqualified_network_controller(
-                            &cause,
-                        ) =>
-                {
-                    // Preserve the typed refusal for retained host cleanup,
-                    // including a controller change after preflight.
-                    return Err(cause);
-                }
-                Err(cause) => {
-                    return usage_error(
-                        error,
-                        Some("task"),
-                        &format!("cannot load execution policy rules: {cause}"),
-                    )
-                }
-            }
-        }
-        None => Policy::empty(),
-    };
     #[cfg(target_os = "linux")]
     if let (Some(configuration), Some(settings_path)) = (
         offline_process_configuration.as_ref(),
@@ -418,20 +385,6 @@ User request:
             return usage_error(error, Some("task"), message);
         }
     }
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let command_exec_policy = match user_settings_paths() {
-        Some(paths) => match session.set_task_owner_execution_policy_for_host(task_id, execution_policy, &paths.model) {
-            Ok(policy) => policy,
-            Err(cause) if !standalone && crate::tools::owner_settings::authority::is_unqualified_network_controller(&cause) => return Err(cause),
-            Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => return Err(cause),
-            Err(cause) => return usage_error(error, Some("task"), &format!("cannot load execution policy rules: {cause}")),
-        },
-        None => {
-            session.set_task_execution_policy_for_host(task_id, execution_policy)?;
-            Policy::empty()
-        }
-    };
-    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
     session.set_task_execution_policy_for_host(task_id, execution_policy)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
@@ -592,7 +545,6 @@ User request:
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
-    permission_gate = permission_gate.with_exec_policy(command_exec_policy);
     #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     let cli_network_owner = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
         use std::os::unix::fs::OpenOptionsExt;
@@ -654,21 +606,37 @@ User request:
         };
     }
     let mut writers = TaskOutput::new(output, error, json);
-    writeln!(
-        writers.human(),
-        "Approval policy: {}",
-        execution_policy.approval.setting_value()
-    )?;
-    writeln!(
-        writers.human(),
-        "Sandbox mode: {}",
-        execution_policy.sandbox.as_str()
-    )?;
-    writeln!(
-        writers.human(),
-        "Network policy: {}",
-        execution_policy.network.as_str()
-    )?;
+    if pinned_frontend {
+        writeln!(
+            writers.human(),
+            "Approval policy: {}",
+            execution_policy.approval.setting_value()
+        )?;
+        writeln!(
+            writers.human(),
+            "Sandbox mode: {}",
+            execution_policy.sandbox.as_str()
+        )?;
+        writeln!(
+            writers.human(),
+            "Network policy: {}",
+            execution_policy.network.as_str()
+        )?;
+    } else {
+        let mode = execution_policy
+            .approval
+            .legacy_permission_mode()
+            .unwrap_or("ask");
+        writeln!(
+            writers.human(),
+            "Permission mode: {}",
+            match mode {
+                "risk-based" => "Risk-based approval",
+                "full-access" => "Full Access",
+                _ => "Ask",
+            }
+        )?;
+    }
     if full_access_selected {
         writeln!(
             writers.human(),

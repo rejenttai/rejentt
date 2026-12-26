@@ -137,7 +137,7 @@ pub(super) fn landlock_runner_command_args(
         || crate::runner_contract::is_read_only_exec_profile_id(requirements.profile_id())
     {
         args.extend(["--profile".into(), requirements.profile_id().into()]);
-        if requirements.uses_isolated_loopback() || requirements.uses_managed_connect() {
+        if requirements.uses_isolated_loopback() {
             use std::os::unix::fs::MetadataExt;
             let namespace = std::fs::metadata("/proc/self/ns/net")?;
             args.extend([
@@ -322,11 +322,8 @@ mod internal_outcome_tests {
 
 #[cfg(test)]
 mod isolation_evidence_tests {
-    use super::{confirm_setup, landlock_runner_command_args};
-    use crate::{
-        OfflineReadOnlyExecRequest, SandboxBackend, SandboxControl, SandboxEvidenceStatus,
-        SandboxExecutable, SandboxIsolationEvidence,
-    };
+    use super::confirm_setup;
+    use crate::{SandboxBackend, SandboxControl, SandboxEvidenceStatus, SandboxIsolationEvidence};
     use std::cell::Cell;
     use std::io;
 
@@ -386,86 +383,6 @@ mod isolation_evidence_tests {
             .controls()
             .iter()
             .all(|record| record.status == SandboxEvidenceStatus::Applied));
-    }
-
-    #[test]
-    fn managed_connect_broker_failure_replaces_applied_setup_evidence() {
-        let mut evidence = SandboxIsolationEvidence::new(Some(SandboxBackend::Bubblewrap));
-        evidence.request(SandboxControl::ManagedConnectProxy);
-        evidence.request(SandboxControl::ManagedBrokerSeccompFilter);
-        evidence.request(SandboxControl::ManagedBrokerNoFilesystemAccess);
-        evidence.managed_connect_applied();
-        evidence.managed_connect_failed();
-        evidence.mark_unknown();
-
-        assert_eq!(
-            evidence.controls(),
-            &[
-                crate::SandboxControlEvidence {
-                    control: SandboxControl::ManagedConnectProxy,
-                    status: SandboxEvidenceStatus::Failed,
-                },
-                crate::SandboxControlEvidence {
-                    control: SandboxControl::ManagedBrokerSeccompFilter,
-                    status: SandboxEvidenceStatus::Applied,
-                },
-                crate::SandboxControlEvidence {
-                    control: SandboxControl::ManagedBrokerNoFilesystemAccess,
-                    status: SandboxEvidenceStatus::Applied,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn managed_connect_runner_failure_keeps_broker_controls_unknown() {
-        let mut evidence = SandboxIsolationEvidence::new(Some(SandboxBackend::Bubblewrap));
-        evidence.request(SandboxControl::ManagedConnectProxy);
-        evidence.request(SandboxControl::ManagedBrokerSeccompFilter);
-        evidence.request(SandboxControl::ManagedBrokerNoFilesystemAccess);
-        evidence.runner_failed();
-        evidence.mark_unknown();
-
-        assert!(evidence
-            .controls()
-            .iter()
-            .all(|record| { record.status == SandboxEvidenceStatus::Unknown }));
-    }
-
-    #[test]
-    fn managed_runner_command_includes_parent_network_namespace_before_cwd() {
-        use std::os::unix::fs::MetadataExt;
-
-        let request = OfflineReadOnlyExecRequest::new_managed_connect(
-            SandboxExecutable::Cargo,
-            vec!["check".into(), "--offline".into(), "--locked".into()],
-            ".",
-            "api.example.com",
-            443,
-        )
-        .unwrap();
-        let args = landlock_runner_command_args(
-            crate::LandlockRequirement::Required,
-            &request.requirements(),
-            None,
-        )
-        .unwrap();
-        let args = args
-            .iter()
-            .map(|argument| argument.to_string_lossy())
-            .collect::<Vec<_>>();
-        let namespace = std::fs::metadata("/proc/self/ns/net").unwrap();
-        let expected_namespace = format!("{}:{}", namespace.dev(), namespace.ino());
-        let parent_netns = args
-            .iter()
-            .position(|argument| argument == "--parent-netns-v1");
-        let cwd = args.iter().position(|argument| argument == "--cwd");
-
-        assert!(parent_netns.is_some());
-        let parent_netns = parent_netns.unwrap();
-        assert_eq!(args[parent_netns + 1], expected_namespace);
-        assert_eq!(args[parent_netns + 2], "--cwd");
-        assert_eq!(cwd, Some(parent_netns + 2));
     }
 
     #[test]

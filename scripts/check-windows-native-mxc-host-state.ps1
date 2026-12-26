@@ -545,7 +545,7 @@ function Get-WfpPreflightCandidate {
             $elapsed = $clock.Elapsed.TotalSeconds
             $window = Update-WfpPreflightWindow -Hash $fingerprint.Hash -ElapsedSeconds $elapsed -Previous $window
             if (Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds $elapsed) {
-                return $fingerprint.Hash
+                return $fingerprint
             }
         } finally {
             if (Test-Path -LiteralPath $samplePath) {
@@ -1326,7 +1326,12 @@ if ($Action -eq 'Capture') {
         $candidate = Get-WfpPreflightCandidate
         Save-WindowsHostState -Suffix before
         $baseline = (Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.sha256') -Raw).Trim()
-        if ($baseline -cne $candidate) {
+        if ($baseline -cne $candidate.Hash) {
+            $baselineIdentities = @(Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.identities.json') -Raw | ConvertFrom-Json)
+            $baselineCount = [int](Get-Content -LiteralPath (Join-Path $stateDir 'wfp-policy-before.count') -Raw)
+            $message = Get-WfpDiagnosticMessage -Phase PreEffectCollection -Evidence PointInTime -BeforeHash $candidate.Hash -ObservedHash $baseline -ObjectCount $baselineCount -Baseline $candidate.Identities -Observed $baselineIdentities
+            Write-Output $message
+            $message >> $env:GITHUB_STEP_SUMMARY
             throw 'WFP policy changed during the full pre-test host snapshot; native qualification was not started.'
         }
         Write-WfpDiagnosticCheckpoint -Phase IdleControl -RequireBaseline

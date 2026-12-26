@@ -104,7 +104,7 @@ jobs:
   verify-platforms:
     needs: plan-platforms
     if: always() && !cancelled() && needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-docs'
-    # Full macOS now collects both independent ordinary and strict managed evidence.
+    # Full macOS runs the native Seatbelt fixtures on the exact PR head.
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
       fail-fast: false
@@ -139,10 +139,6 @@ jobs:
       - name: Lint Linux sandbox crate with Clippy
         if: runner.os == 'Linux'
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
-      - name: Check and lint adapted managed network transport
-        run: cargo clippy -p rejentt-network-proxy --all-targets --locked -- -D warnings
-      - name: Test adapted managed network transport
-        run: cargo test -p rejentt-network-proxy --all-targets --locked -- --test-threads=1
       - name: Build Rust targets
         if: runner.os != 'Windows'
         run: cargo build --all-targets --locked
@@ -251,111 +247,6 @@ jobs:
           bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence
           --ignored --exact --show-output
-      - name: Qualify explicit proxy handoff through the pinned native runner
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: 20
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_FORCE_BUNDLED_BWRAP: '1'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          # Keep the feature-only qualification runner separate from packaged
-          # executables; this cannot activate saved rules in the Product runtime.
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/explicit-route-target"
-          # Managed-only build contains the same authenticated inner transport, not the echo fixture.
-          bash scripts/verify-native-test.sh cargo test --locked --features managed-proxy-transport --test managed_proxy_transport_boundary -- managed_only_runner_rejects_untrusted_native_and_omits_echo_entry --exact
-          cargo build --locked --features explicit-proxy-host-fixture --bin rejentt-sandbox-runner
-          cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture direct_runner_cannot_activate_without_the_trusted_native_context -- --exact
-          cargo test --locked --features explicit-proxy-host-fixture --test native_explicit_proxy_fixture --no-run --message-format=json > "$RUNNER_TEMP/explicit-route.jsonl"
-          fixture_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="native_explicit_proxy_fixture" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/explicit-route.jsonl")
-          fixture_dir=$(mktemp -d "$RUNNER_TEMP/explicit-route.XXXXXXXX")
-          cp "$fixture_binary" "$fixture_dir/fixture"
-          cp "$CARGO_TARGET_DIR/debug/rejentt-sandbox-runner" "$fixture_dir/rejentt-sandbox-runner"
-          cp target/debug/rejentt-bwrap "$fixture_dir/rejentt-bwrap"
-          sha256sum "$fixture_dir/fixture" "$fixture_dir/rejentt-sandbox-runner" "$fixture_dir/rejentt-bwrap"
-          test "$(sha256sum "$fixture_dir/rejentt-bwrap" | cut -d' ' -f1)" = "${REJENTT_BWRAP_SHA256:?missing bundled helper pin}"
-          bash scripts/verify-native-test.sh "$fixture_dir/fixture" native_explicit_proxy_inner_routes_only_to_host_owned_endpoint --ignored --exact --nocapture
-          cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture
-          cargo test --locked --features explicit-proxy-host-fixture --test native_managed_proxy_fixture --no-run --message-format=json > "$RUNNER_TEMP/managed-route.jsonl"
-          managed_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="native_managed_proxy_fixture" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/managed-route.jsonl")
-          cp "$managed_binary" "$fixture_dir/managed-fixture"
-          sha256sum "$fixture_dir/managed-fixture"
-          bash scripts/verify-native-test.sh "$fixture_dir/managed-fixture" native_managed_http_socks_routes_enforce_policy_and_attribution --ignored --exact --nocapture
-          # Exercise the same feature-only transport through the existing
-          # shared host supervisor and its real authorization/cleanup paths.
-          cargo test --locked --features explicit-proxy-host-fixture --lib --no-run --message-format=json > "$RUNNER_TEMP/shared-managed-route.jsonl"
-          shared_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths={r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="rejentt" and "lib" in r.get("target",{}).get("kind",[]) and r.get("profile",{}).get("test") and r.get("executable")}; assert len(paths)==1, paths; print(paths.pop())' "$RUNNER_TEMP/shared-managed-route.jsonl")
-          cp "$shared_binary" "$fixture_dir/shared-fixture"
-          sha256sum "$fixture_dir/shared-fixture"
-          # Controlled linked Core ownership and the existing App Server map.
-          # These use a real held Core request, not a native frontend route.
-          cargo test --locked --features explicit-proxy-host-fixture --test linked_network_approval
-          # Link the native host route without cfg(test) Core. The fixed
-          # qualification-only boundary grants no ordinary frontend selector.
-          cargo test --locked --features linked-managed-runtime-qualification --test linked_network_approval
-          bash scripts/verify-native-test.sh cargo test --locked --features linked-managed-runtime-qualification --lib -- core::lifecycle::session::network_approval::tests::common_owner_pump_denies_wrong_cancelled_disconnected_and_stale_attempts --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features linked-managed-runtime-qualification --lib -- core::lifecycle::session::network_approval::tests::common_owner_pump_uses_actual_cli_pty_and_exact_typed_reply --exact
-          cargo test --locked --features linked-managed-runtime-qualification --test linked_native_managed_runtime --no-run --message-format=json > "$RUNNER_TEMP/linked-native-managed-route.jsonl"
-          linked_native_binary=$(python3 -c 'import json,sys; records=(json.loads(line) for line in open(sys.argv[1])); paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="linked_native_managed_runtime" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(paths)==1, paths; print(paths[0])' "$RUNNER_TEMP/linked-native-managed-route.jsonl")
-          cp "$linked_native_binary" "$fixture_dir/linked-native-fixture"
-          sha256sum "$fixture_dir/linked-native-fixture"
-          bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_route_and_cleanup --ignored --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_route_retains_across_build_turns --ignored --exact --nocapture
-          # Independently exercise the resolver spy: unapproved hostnames do not trigger DNS.
-          bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --lib -- runtime::host_policy_tests::unapproved_hosts_do_not_trigger_dns --exact
-          bash scripts/verify-native-test.sh "$fixture_dir/linked-native-fixture" linked_native_managed_owner_approval_wrong_stale_and_no_channel_deny --ignored --exact --nocapture
-          cargo test --locked --features app-server,explicit-proxy-host-fixture --bin rejentt-app-server
-          bash scripts/verify-native-test.sh cargo test --locked --features app-server,linked-managed-runtime-qualification --bin rejentt-app-server -- runtime::network_approval_qualification::tests::actual_core_request_relay_waits_for_existing_server_event_ack_and_denies_stale_cancelled --exact
-          # Controlled exact per-attempt authorization tests must execute and pass before native proof.
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::exact_identity_responds_once_and_wrong_identity_denies --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::expiry_cancellation_disconnect_and_drop_are_fail_closed --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" contracts::network_approval::tests::bounded_sink_never_waits_or_grants_when_full_or_disconnected --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::typed_response_cannot_replay_a_prior_attempt_for_same_destination --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::typed_host_queue_saturation_denies_and_does_not_block_proxy_worker --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_uses_the_cli_terminal_owner_and_exact_one_shot_reply --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_deduplicates_only_inflight_exact_execution --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_revokes_on_turn_close_and_route_stop --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_withdrawal_and_policy_generation_fail_closed --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_abandoned_owner_denies_all_pending_duplicates --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::qualified_attempt_approval_retained_origin_requires_exact_current_host_turn --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::managed_proxy::tests::managed_owner_attempt_decider_keeps_strict_bridge_identity --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::managed_proxy::tests::managed_owner_fixed_allowlist_never_installs_attempt_decider --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_host_route_uses_authorized_spawn_and_cleanup --ignored --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_rejecting_spawn_gate_revokes_route --ignored --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" tools::process::host::tests::real_linux_managed_shared_session_retains_route_through_yield_and_drains --ignored --exact --nocapture
-          # Exercise the saved owner rules through the existing TaskSession.
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::linked_managed_native_fixture::managed_route_payload_compiles_without_execution --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_loads_owner_policy_and_enforces_route --ignored --exact --nocapture
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" harness::execution::turn::permission::work_mode_tests::real_linux_managed_tasksession_retains_route_across_build_turns --ignored --exact --nocapture
-          # This strict native fixture proves denials/attribution, not successful dynamic forwarding.
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::real_linux_managed_tasksession_routes_attempt_approval_to_exact_owner --ignored --exact --nocapture
-          # Separately require actual one-shot approved forwarding to the pinned
-          # public source. No direct-Internet capability or fallback in ordinary CI.
-          bash scripts/verify-native-test.sh "$fixture_dir/shared-fixture" core::lifecycle::session::network_approval::tests::real_linux_managed_tasksession_approved_pinned_public_source_is_one_shot --ignored --exact --nocapture
-      - name: Qualify ordinary managed-network candidate through installed CLI and App Server
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: 20
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          # Candidate only, without the qualification-only echo/host entry.
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/explicit-route-target"
-          test "$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)" = "${REJENTT_BWRAP_SHA256:?missing bundled helper pin}"
-          install -m 0755 target/debug/rejentt-bwrap "$CARGO_TARGET_DIR/debug/rejentt-bwrap"
-          cargo build --locked --features managed-network-runtime,app-server --bin rejentt --bin rejentt-app-server --bin rejentt-sandbox-runner
-          sha256sum "$CARGO_TARGET_DIR/debug/rejentt" "$CARGO_TARGET_DIR/debug/rejentt-app-server" "$CARGO_TARGET_DIR/debug/rejentt-sandbox-runner" "$CARGO_TARGET_DIR/debug/rejentt-bwrap"
-          bash scripts/verify-native-test.sh cargo test --locked --features managed-network-runtime,app-server --test full_access_cli -- ordinary_managed_cli_missing_installed_runner_never_falls_back --exact --nocapture
-          bash scripts/verify-native-test.sh cargo test --locked --features managed-network-runtime,app-server --test full_access_cli -- ordinary_managed_cli_installed_runner_enforces_owner_policy --ignored --exact --nocapture
-          bash scripts/verify-native-test.sh cargo test --locked --features managed-network-runtime,app-server --test app_server -- ordinary_managed_app_server_retains_native_owner_denial_across_turns --ignored --exact --nocapture
       - name: Exercise trusted system Bubblewrap selection without a bundled fallback
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 5
@@ -465,36 +356,6 @@ jobs:
           if ($testExit -ne 0) { exit $testExit }
           if (!($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
             throw 'Windows startup uncertainty regression test did not run'
-          }
-      - name: Verify Windows public managed-route admission boundaries
-        if: runner.os == 'Windows'
-        timeout-minutes: 15
-        shell: pwsh
-        run: |
-          foreach ($fixture in @(
-            'unified_exec::tests::public_elevated_launches_reject_unowned_managed_routes_before_setup',
-            'unified_exec::backends::elevated::tests::automatic_admission_preserves_the_ordinary_path_but_rejects_managed_flags',
-            'wrapper::tests::wrapper_builder_rejects_unowned_managed_routes_before_setup',
-            'wrapper::tests::raw_wrapper_flags_parse_but_cannot_authorize_automatic_launch',
-            'wrapper::tests::large_deny_list_uses_environment_without_changing_the_request',
-            'wrapper::tests::windows_wrapper_args_round_trip',
-            'wfp::verify::tests::bfe_sublayer_weight_must_meet_requested_minimum'
-          )) {
-            $output = cargo test --locked -p rejentt-windows-sandbox --lib $fixture -- --exact --show-output
-            $testExit = $LASTEXITCODE
-            $output
-            if ($testExit -ne 0) { exit $testExit }
-            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-              throw "Windows managed-route boundary fixture did not run exactly once and pass: $fixture"
-            }
-          }
-          $fixture = 'unified_exec::backends::elevated::tests::fixture_admission_retains_native_negative_attribution_cases'
-          $output = cargo test --locked -p rejentt-windows-sandbox --features managed-proxy-host-fixture --lib $fixture -- --exact --show-output
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw "Windows managed-route fixture admission did not run exactly once and pass: $fixture"
           }
       - name: Verify explicit Full Access selection without a second console prompt
         if: runner.os == 'Windows'
@@ -657,32 +518,6 @@ jobs:
           python3 -B scripts/smoke-installed-native-sandbox.py
           "${{ runner.temp }}/opentui-release-bundle/rejentt"
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
-      - name: Measure the standalone release App Server on Unix
-        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance
-        timeout-minutes: 30
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          rustc -Vv
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            test -n "${REJENTT_BWRAP_SHA256:?missing release helper digest}"
-          fi
-          cargo build --release --locked --no-default-features --features app-server --bin rejentt-app-server
-          python3 -B scripts/benchmark-app-server.py target/release/rejentt-app-server --commit "$GITHUB_SHA" --samples 50
-      - name: Measure the standalone release App Server on Windows
-        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance
-        timeout-minutes: 30
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'App Server checkout does not match workflow head.' }
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          rustc +1.94.1-x86_64-pc-windows-msvc -Vv
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.94.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --no-default-features --features app-server --bin rejentt-app-server
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/benchmark-app-server.py "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/rejentt-app-server.exe" --commit $env:GITHUB_SHA --samples 50
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked
@@ -708,69 +543,6 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
-      - name: Qualify release-profile managed candidate through installed CLI and App Server
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: 45
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          CARGO_INCREMENTAL: '0'
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.94.1 --profile minimal
-          CARGO_TARGET_DIR="$RUNNER_TEMP/managed-release-target" \
-            bash scripts/verify-installed-managed-runtime.sh target/release/rejentt-bwrap
-      # Managed qualification remains a required gate, but its failure must
-      # not suppress independent ordinary macOS package, frontend
-      # and performance evidence. Run the managed checks even after a prior
-      # non-cancellation failure; never continue-on-error.
-      - name: Qualify explicit macOS Seatbelt managed transport
-        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
-        timeout-minutes: 20
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
-          # Controlled host-relay lifecycle only; this does not establish Seatbelt or peer denial.
-          bash scripts/verify-native-test.sh cargo test --locked -p rejentt-network-proxy --features macos-host-fixture --lib -- proxy::explicit_bridge::tests::macos_qualification_allocates_scoped_host_relays_and_drains --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_compiles_saved_rules_without_overriding_controller_denial --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- macos_fixture_aggregates_both_mode_failures --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- darwin_interface_address_requires_complete_header_and_ipv4_record --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_waits_for_exact_peer --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- positive_control_accept_rejects_wrong_peer_and_timeout --exact
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_managed_http_socks_policy_and_isolation --exact --ignored --nocapture
-      - name: Investigate literal IPv4 Seatbelt and peer ownership separately
-        # The experiment is independent of, and cannot replace, the strict Product gate above.
-        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
-        timeout-minutes: 20
-        shell: bash
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/macos-managed-route-target"
-          bash scripts/verify-native-test.sh cargo test --locked --features explicit-proxy-host-fixture --test native_macos_managed_proxy_fixture -- native_macos_literal_tcp4_managed_experiment --exact --ignored --nocapture
-  verify-windows11-native-sandbox:
-    # The standard x64 Windows image is Server 2025 and does not expose the
-    # PSEC API set required by Codex's pinned ProcessContainer backend. Run the
-    # integrated x64 test binary under Windows 11 x64 emulation on an isolated
-    # Windows 11 ARM64 GitHub-hosted VM for pull requests and full qualification.
-    needs: plan-platforms
-    if: needs.plan-platforms.result == 'success' && ((github.event_name == 'pull_request' && needs.plan-platforms.outputs.scope != 'draft-docs' && needs.plan-platforms.outputs.scope != 'draft-linux') || (github.event_name == 'workflow_dispatch' && inputs.full_platforms))
-    runs-on: windows-11-arm
-    # Keep the job-level timeout from interrupting the strict per-phase cleanup.
-    timeout-minutes: 360
-    steps:
       - name: Record native qualification start time
         shell: pwsh
         run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
@@ -803,36 +575,6 @@ jobs:
           if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $harnessWrapper).Hash) {
             throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
           }
-      - name: Verify exact preprovisioned Windows managed proxy admission
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $output = cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-windows-sandbox --lib identity::integration_tests::managed_proxy_admission_requires_exact_preprovisioned_identity -- --exact
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Managed proxy identity admission fixture did not run exactly once and pass.'
-          }
-      - name: Verify preprovisioned managed runner refuses credential repair
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $output = cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-windows-sandbox --lib unified_exec::backends::elevated::tests::preprovisioned_managed_retry_refuses_account_repair_and_route_drift -- --exact --nocapture
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Preprovisioned managed runner retry fixture did not run exactly once and pass.'
-          }
-      - name: Prebuild the exact native Windows App Server tests
-        timeout-minutes: 20
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-        shell: pwsh
-        run: |
-          cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server --no-run
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state
         timeout-minutes: 10
@@ -844,29 +586,6 @@ jobs:
           # state still matches. Failed admission cannot schedule native cleanup.
           pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action VerifyPreEffect
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Exercise persistent App Server through native MXC on Windows
-        id: app-server
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-        shell: pwsh
-        run: |
-          foreach ($fixture in @('task_execution_uses_the_host_selected_native_sandbox', 'background_terminals_use_the_same_native_sandbox_across_turns')) {
-            $output = cargo test --locked --features app-server --target x86_64-pc-windows-msvc --test app_server $fixture -- --ignored --exact --show-output
-            $testExit = $LASTEXITCODE
-            $output
-            if ($testExit -ne 0) { exit $testExit }
-            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-              throw "Native Windows App Server fixture $fixture did not run exactly once and pass."
-            }
-          }
-      - name: Observe WFP state after App Server execution
-        if: always() && steps.host-state.outcome == 'success'
-        # Diagnostic only; the original host-state Verify remains mandatory.
-        continue-on-error: true
-        timeout-minutes: 3
-        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterAppServer
       - name: Verify native MXC through the integrated x64 exec path
         id: native-mxc
         timeout-minutes: 100
@@ -908,129 +627,6 @@ jobs:
         if: always() && steps.host-state.outcome == 'success'
         timeout-minutes: 20
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
-      - name: Require App Server native execution evidence
-        if: always()
-        shell: pwsh
-        env:
-          APP_SERVER_OUTCOME: ${{ steps.app-server.outcome }}
-        run: |
-          if ($env:APP_SERVER_OUTCOME -ne 'success') {
-            throw "Native Windows App Server fixture did not pass (outcome: $env:APP_SERVER_OUTCOME)."
-          }
-      # The offline managed-transport probe has its own fresh captured baseline.
-      # Never provision or clean its account while the MXC fixture's state is
-      # unsettled. Reuse this isolated native runner, not a second host.
-      - name: Build the offline managed proxy qualification fixture
-        id: managed-proxy-build
-        if: always() && steps.host-state-verify.outcome == 'success' && steps.native-cleanup.outcome == 'success'
-        timeout-minutes: 45
-        shell: pwsh
-        run: |
-          # Cargo's executable location can differ from target/debug/deps.
-          # Stage only Cargo-reported exact binaries into a fresh private CI
-          # directory so the native helper resolver finds the adjacent files.
-          $helperJson = @(cargo build --locked --target x86_64-pc-windows-msvc -p rejentt-windows-sandbox --bin rejentt-windows-sandbox-setup --bin rejentt-command-runner --message-format=json)
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testJson = @(cargo test --locked --target x86_64-pc-windows-msvc -p rejentt-network-proxy --features windows-host-fixture --test windows_stable_ingress --no-run --message-format=json)
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
-          $manifest = Stage-NativeCargoFixture $helperJson $testJson 'rejentt-windows-sandbox-setup' 'rejentt-command-runner' 'windows_stable_ingress'
-          "REJENTT_MANAGED_PROXY_TEST_MANIFEST=$($manifest.Path)" >> $env:GITHUB_ENV
-          "REJENTT_MANAGED_PROXY_TEST_MANIFEST_SHA256=$($manifest.Sha256)" >> $env:GITHUB_ENV
-      - name: Capture fresh Windows host state for the managed proxy fixture
-        id: managed-proxy-capture
-        if: always() && steps.managed-proxy-build.outcome == 'success'
-        timeout-minutes: 8
-        shell: pwsh
-        run: |
-          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:REJENTT_NATIVE_JOB_START
-          # Leave 75 minutes for Capture, test, cleanup, Verify and overhead.
-          # Refuse a new provisioning attempt instead of risking host cleanup.
-          if ($elapsed -lt 0 -or $elapsed -gt (285 * 60)) { throw 'Not enough native runner time remains for managed proxy qualification and cleanup.' }
-          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Qualify native Windows offline managed proxy effects
-        id: managed-proxy-test
-        if: always() && steps.managed-proxy-capture.outcome == 'success'
-        timeout-minutes: 20
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_WINDOWS_MANAGED_PROXY_FIXTURE: '1'
-        shell: pwsh
-        run: |
-          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
-          $probe = Get-VerifiedNativeCargoFixture $env:REJENTT_MANAGED_PROXY_TEST_MANIFEST $env:REJENTT_MANAGED_PROXY_TEST_MANIFEST_SHA256 'rejentt-windows-sandbox-setup' 'rejentt-command-runner' 'windows_stable_ingress'
-          $output = & $probe offline_managed_proxy::offline_account_client_only_native_capability --ignored --exact --nocapture
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Native offline managed proxy fixture did not execute exactly once and pass.'
-          }
-      - name: Clean only the owned offline managed proxy fixture state
-        id: managed-proxy-cleanup
-        if: always() && steps.managed-proxy-capture.outcome == 'success'
-        timeout-minutes: 20
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_WINDOWS_MANAGED_PROXY_FIXTURE: '1'
-        shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
-            throw 'Refusing managed proxy fixture cleanup outside the disposable CI runner.'
-          }
-          $root = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
-          if ($env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT -cne $root) {
-            throw 'Managed proxy fixture root does not match the captured authorization.'
-          }
-          $marker = Join-Path (Join-Path $root 'managed-proxy-native') '.owned-provisioning-attempt'
-          if (Test-Path -LiteralPath $root) {
-            $items = @((Get-Item -LiteralPath $root -Force)) + @(Get-ChildItem -LiteralPath $root -Recurse -Force)
-            if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
-              throw 'Refusing managed proxy fixture cleanup through a reparse point.'
-            }
-          }
-          if (Test-Path -LiteralPath $marker) {
-            $expected = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("rejentt-managed-proxy-fixture-v1`n"))
-            $actual = [Convert]::ToBase64String([IO.File]::ReadAllBytes($marker))
-            if ($actual -cne $expected) { throw 'Invalid managed proxy provisioning ownership marker.' }
-            $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::clean_up_native_windows_sandbox_test_state -- --ignored --exact --show-output
-            $cleanupExit = $LASTEXITCODE
-            $output
-            if ($cleanupExit -ne 0) { exit $cleanupExit }
-            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-              throw 'Managed proxy native cleanup did not execute exactly once and pass.'
-            }
-          } elseif (Test-Path -LiteralPath $root) {
-            # Capture established this root did not exist. A refused preflight
-            # owns only its disposable files, not any host account/WFP state.
-            Remove-Item -LiteralPath $root -Recurse -Force
-          }
-          if (Test-Path -LiteralPath $root) { throw 'Managed proxy fixture root remains after cleanup.' }
-      - name: Verify unchanged Windows host state after the managed proxy fixture
-        id: managed-proxy-host-verify
-        if: always() && steps.managed-proxy-capture.outcome == 'success'
-        timeout-minutes: 20
-        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
-      - name: Require actual offline managed proxy native and cleanup evidence
-        if: always()
-        shell: pwsh
-        env:
-          TEST_OUTCOME: ${{ steps.managed-proxy-test.outcome }}
-          CLEANUP_OUTCOME: ${{ steps.managed-proxy-cleanup.outcome }}
-          HOST_OUTCOME: ${{ steps.managed-proxy-host-verify.outcome }}
-        run: |
-          if ($env:TEST_OUTCOME -ne 'success' -or $env:CLEANUP_OUTCOME -ne 'success' -or $env:HOST_OUTCOME -ne 'success') {
-            throw "Native offline managed proxy qualification incomplete (test=$env:TEST_OUTCOME, cleanup=$env:CLEANUP_OUTCOME, host=$env:HOST_OUTCOME)."
-          }
-  verify:
-    # Manual and focused draft runs must not publish the PR's required check name.
-    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (startsWith(needs.plan-platforms.outputs.scope, 'draft-') && 'verify-draft' || 'verify') }}
-    if: always()
-    needs: [plan-platforms, verify-platforms, verify-windows11-native-sandbox]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}

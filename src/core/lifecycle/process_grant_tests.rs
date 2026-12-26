@@ -1256,18 +1256,12 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
     )
     .unwrap();
     session
-        .authorize_exec_command_once(
-            task_id,
-            turn_id,
-            request.clone(),
-            false,
-            Duration::from_secs(60),
-        )
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
         .unwrap();
     let task = session.get_task(task_id).unwrap();
     let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
     let (_revision_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
-    let (generation, cancellation, sandbox_bypass) = session
+    let (generation, cancellation) = session
         .consume_exec_command_once(
             task_id,
             turn_id,
@@ -1276,8 +1270,6 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
             workspace_revision,
         )
         .unwrap();
-    assert!(!sandbox_bypass);
-
     let cancellation_for_mismatch = Arc::clone(&cancellation);
     let gate = exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
         permission_modes: Arc::clone(&session.permission_modes),
@@ -1288,7 +1280,6 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
         #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
         managed_network: None,
         request: request.clone(),
-        sandbox_bypass,
         workspace_identity,
         workspace_revision,
         cancellation,
@@ -1319,8 +1310,12 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
             expected_policy: session.task_execution_policy(task_id).unwrap(),
             #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
             managed_network: None,
-            request,
-            sandbox_bypass: true,
+            request: crate::tools::process::HostProcessRequest::new_direct_argv(
+                "different-native-session-probe".into(),
+                Vec::new(),
+                None,
+            )
+            .unwrap(),
             workspace_identity,
             workspace_revision,
             cancellation: cancellation_for_mismatch,
@@ -1401,8 +1396,8 @@ fn consumed_exec_authority_and_final_gate_reject_stale_external_route_after_mana
         .unwrap();
     assert_eq!(consumed.policy, native);
     assert_ne!(consumed.policy, stale);
-    assert!(consumed.managed_network.is_some() && !consumed.sandbox_bypass);
-    let make_gate = |expected_policy, managed_network, sandbox_bypass| {
+    assert!(consumed.managed_network.is_some());
+    let make_gate = |expected_policy, managed_network| {
         exec_command_spawn_gate::<u8>(ExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&session.permission_modes),
             task_id,
@@ -1411,28 +1406,22 @@ fn consumed_exec_authority_and_final_gate_reject_stale_external_route_after_mana
             expected_policy,
             managed_network,
             request: request.clone(),
-            sandbox_bypass,
             workspace_identity,
             workspace_revision,
             cancellation: Arc::clone(&consumed.cancellation),
         })
     };
-    let refused = make_gate(stale, consumed.managed_network.clone(), false)(
+    let refused = make_gate(stale, consumed.managed_network.clone())(
         std::process::Command::new("native-probe"),
         Box::new(|_| panic!("stale external route spawned")),
     );
     assert!(matches!(refused, Err(SpawnGateError::Denied)));
-    let refused = make_gate(native, None, false)(
+    let refused = make_gate(native, None)(
         std::process::Command::new("native-probe"),
         Box::new(|_| panic!("missing managed route spawned")),
     );
     assert!(matches!(refused, Err(SpawnGateError::Denied)));
-    let refused = make_gate(native, consumed.managed_network.clone(), true)(
-        std::process::Command::new("native-probe"),
-        Box::new(|_| panic!("managed bypass spawned")),
-    );
-    assert!(matches!(refused, Err(SpawnGateError::Denied)));
-    let accepted = make_gate(native, consumed.managed_network, false)(
+    let accepted = make_gate(native, consumed.managed_network)(
         std::process::Command::new("native-probe"),
         Box::new(|_| Ok(7)),
     );
@@ -1459,13 +1448,7 @@ fn exec_command_grant_is_exact_one_shot_and_revision_bound() {
     )
     .unwrap();
     session
-        .authorize_exec_command_once(
-            task_id,
-            turn_id,
-            request.clone(),
-            false,
-            Duration::from_secs(60),
-        )
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
         .unwrap();
     let task = session.get_task(task_id).unwrap();
     let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
@@ -1488,7 +1471,7 @@ fn exec_command_grant_is_exact_one_shot_and_revision_bound() {
         )
         .is_err());
 
-    let (generation, cancellation, sandbox_bypass) = session
+    let (generation, cancellation) = session
         .consume_exec_command_once(
             task_id,
             turn_id,
@@ -1497,7 +1480,6 @@ fn exec_command_grant_is_exact_one_shot_and_revision_bound() {
             workspace_revision,
         )
         .unwrap();
-    assert!(!sandbox_bypass);
     assert_eq!(
         generation,
         session.permission_modes.lock().unwrap()[&task_id].generation
@@ -1619,13 +1601,7 @@ fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
     );
 
     session
-        .authorize_exec_command_once(
-            task_id,
-            turn_id,
-            request.clone(),
-            false,
-            Duration::from_secs(5),
-        )
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(5))
         .unwrap();
     let result = session
         .run_exec_command(task_id, turn_id, &request)

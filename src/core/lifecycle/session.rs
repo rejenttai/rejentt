@@ -21,12 +21,6 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod background;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-mod network_approval;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-pub(crate) use network_approval::ApprovalRegistration;
-#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-pub(crate) use network_approval::CoreApprovalProbe;
 mod process_grant_installation;
 mod snapshot;
 mod workspace;
@@ -120,7 +114,6 @@ pub(super) struct TaskPermissionSnapshot {
 struct ExecCommandGrant {
     turn_id: Uuid,
     request: crate::tools::process::HostProcessRequest,
-    sandbox_bypass: bool,
     workspace_identity: crate::tools::FileIdentity,
     workspace_revision: u64,
     generation: u64,
@@ -167,7 +160,6 @@ struct ConsumedExecAuthorization {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
     cancellation: Arc<AtomicBool>,
-    sandbox_bypass: bool,
     #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
     managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 }
@@ -869,21 +861,17 @@ impl TaskSession {
     }
 
     /// Bind one shell request to the current task, turn, workspace identity and revision.
-    /// Ordinary approval keeps the selected sandbox; a trusted explicit execpolicy allow may
-    /// authorize a one-shot managed-sandbox bypass for this exact request.
     pub(crate) fn authorize_exec_command_once(
         &self,
         task_id: Uuid,
         turn_id: Uuid,
         request: crate::tools::process::HostProcessRequest,
-        sandbox_bypass: bool,
         lifetime: Duration,
     ) -> Result<(), &'static str> {
         self.authorize_exec_command_once_inner(
             task_id,
             turn_id,
             request,
-            sandbox_bypass,
             lifetime,
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             None,
@@ -899,14 +887,7 @@ impl TaskSession {
         lifetime: Duration,
         authority: &QualifiedExecAuthority,
     ) -> Result<(), &'static str> {
-        self.authorize_exec_command_once_inner(
-            task_id,
-            turn_id,
-            request,
-            false,
-            lifetime,
-            Some(authority),
-        )
+        self.authorize_exec_command_once_inner(task_id, turn_id, request, lifetime, Some(authority))
     }
 
     fn authorize_exec_command_once_inner(
@@ -914,7 +895,6 @@ impl TaskSession {
         task_id: Uuid,
         turn_id: Uuid,
         request: crate::tools::process::HostProcessRequest,
-        sandbox_bypass: bool,
         lifetime: Duration,
         #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         qualified_authority: Option<&QualifiedExecAuthority>,
@@ -959,8 +939,7 @@ impl TaskSession {
         #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
         match (&snapshot.managed_network, qualified_authority) {
             (Some(managed), Some(authority))
-                if !sandbox_bypass
-                    && authority.session_id == self.id
+                if authority.session_id == self.id
                     && authority.task_id == task_id
                     && authority.turn_id == turn_id
                     && authority.generation == snapshot.generation
@@ -973,7 +952,6 @@ impl TaskSession {
         snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
             request,
-            sandbox_bypass,
             workspace_identity,
             workspace_revision,
             generation: snapshot.generation,
@@ -993,7 +971,7 @@ impl TaskSession {
         request: &crate::tools::process::HostProcessRequest,
         workspace_identity: crate::tools::FileIdentity,
         workspace_revision: u64,
-    ) -> Result<(u64, Arc<AtomicBool>, bool), &'static str> {
+    ) -> Result<(u64, Arc<AtomicBool>), &'static str> {
         self.consume_exec_command_authorization(
             task_id,
             turn_id,
@@ -1001,7 +979,7 @@ impl TaskSession {
             workspace_identity,
             workspace_revision,
         )
-        .map(|grant| (grant.generation, grant.cancellation, grant.sandbox_bypass))
+        .map(|grant| (grant.generation, grant.cancellation))
     }
 
     fn consume_exec_command_authorization(
@@ -1059,21 +1037,14 @@ impl TaskSession {
         {
             return Err("exec command authorization is stale, mismatched, or expired");
         }
-        let sandbox_bypass = grant.sandbox_bypass;
-        if !sandbox_bypass
-            && matches!(
-                snapshot.policy.sandbox,
-                crate::tools::permission_policy::SandboxMode::WorkspaceWrite
-                    | crate::tools::permission_policy::SandboxMode::ExternalSandbox
-            )
-        {
+        if matches!(
+            snapshot.policy.sandbox,
+            crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                | crate::tools::permission_policy::SandboxMode::ExternalSandbox
+        ) {
             crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
                 root,
             )?;
-        }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if snapshot.managed_network.is_some() && sandbox_bypass {
-            return Err("managed network policy cannot authorize a sandbox bypass");
         }
         grant.consumed = true;
         let cancellation = Arc::clone(&snapshot.task_cancellation);
@@ -1082,7 +1053,6 @@ impl TaskSession {
             policy: snapshot.policy,
             generation,
             cancellation,
-            sandbox_bypass,
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             managed_network: snapshot.managed_network.clone(),
         })
@@ -1919,9 +1889,8 @@ impl TaskSession {
     }
 
     /// Run `exec_command` through the shared task policy. Danger Full Access uses its
-    /// separately confirmed host backend; an explicit execpolicy allow may authorize one exact
-    /// host-process request; external-sandbox keeps its caller-owned boundary; other managed
-    /// requests require an exact one-shot native-sandbox grant.
+    /// separately confirmed host backend; external-sandbox keeps its caller-owned boundary;
+    /// managed sandbox requests require an exact one-shot grant.
     pub(crate) fn run_exec_command(
         &self,
         task_id: Uuid,
@@ -1996,7 +1965,6 @@ impl TaskSession {
             policy,
             generation,
             cancellation,
-            sandbox_bypass,
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             managed_network,
         } = match self.consume_exec_command_authorization(
@@ -2018,7 +1986,6 @@ impl TaskSession {
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             managed_network: managed_network.clone(),
             request: request.clone(),
-            sandbox_bypass,
             workspace_identity,
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
@@ -2060,16 +2027,6 @@ impl TaskSession {
             if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
                 let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
                 crate::tools::process::run_external_sandbox_exec_command_with_session(
-                    &resolved_request,
-                    policy.resources,
-                    Arc::clone(&cancellation),
-                    spawn_gate,
-                    observer,
-                    Some(process_session),
-                )
-            } else if sandbox_bypass {
-                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-                crate::tools::process::run_host_process_with_session(
                     &resolved_request,
                     policy.resources,
                     Arc::clone(&cancellation),
@@ -2607,7 +2564,6 @@ struct ExecCommandSpawnGateContext {
     managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 
     request: crate::tools::process::HostProcessRequest,
-    sandbox_bypass: bool,
     workspace_identity: crate::tools::FileIdentity,
     workspace_revision: u64,
     cancellation: Arc<AtomicBool>,
@@ -2626,7 +2582,6 @@ fn exec_command_spawn_gate<T: 'static>(
         managed_network,
 
         request,
-        sandbox_bypass,
         workspace_identity,
         workspace_revision,
         cancellation,
@@ -2639,9 +2594,8 @@ fn exec_command_spawn_gate<T: 'static>(
             #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
             if snapshot.managed_network != managed_network
                 || (snapshot.managed_network.is_some()
-                    && (sandbox_bypass
-                        || expected_policy.network
-                            != crate::tools::permission_policy::NetworkPolicy::Restricted
+                    && (expected_policy.network
+                        != crate::tools::permission_policy::NetworkPolicy::Restricted
                         || !matches!(
                             expected_policy.sandbox,
                             crate::tools::permission_policy::SandboxMode::ReadOnly
@@ -2663,7 +2617,6 @@ fn exec_command_spawn_gate<T: 'static>(
                 && snapshot.exec_command_grant.as_ref().is_some_and(|grant| {
                     grant.turn_id == turn_id
                         && grant.request == request
-                        && grant.sandbox_bypass == sandbox_bypass
                         && grant.workspace_identity == workspace_identity
                         && grant.workspace_revision == workspace_revision
                         && grant.generation == generation

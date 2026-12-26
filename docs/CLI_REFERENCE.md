@@ -128,17 +128,12 @@ pre-provisioned elevated backend, and explicit MXC selection fails closed.
 The legacy `full-access` permission preset is not an approval policy; select
 `--sandbox-mode danger-full-access` to explicitly authorize unsandboxed host
 execution for this invocation. `--approval-policy never` does not select or
-escalate the sandbox mode. A trusted user execpolicy `allow` rule may authorize
-one exact `exec_command` request to run without Rejentt-managed filesystem or
-network confinement only when every lowered command segment matches an
-explicit rule. Its explicit resource policy and task/turn scope still apply;
-the rule does not change policy for later requests, and sandbox failure never
-selects this path. The CLI flag is the trusted host selection for
+escalate the sandbox mode. The CLI flag is the trusted host selection for
 task-wide Danger Full Access; the TUI requires selecting the disclosed scope
-in its Sandbox menu.
+in its Permissions menu.
 `external-sandbox` is a distinct caller-owned mode: the outer boundary must already
-be in place, and Rejentt does not create or verify it. The TUI describes this
-responsibility in its Sandbox menu. It is never selected automatically.
+be in place, and Rejentt does not create or verify it. The TUI does not select
+this mode. It is never selected automatically.
 `granular` enables all five Codex approval categories;
 `granular:none` disables their prompts, and
 `granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`
@@ -165,20 +160,14 @@ separate from command approval.
 category approval flow only when its switch is enabled and rejects it when
 disabled. `sandbox_approval` controls sandbox escalation; unrestricted
 `danger-full-access` does not request that escalation. A direct command
-approval and a heuristic allow keep the selected sandbox. A trusted user
-execpolicy `allow` rule can authorize the matching command request to run
-without Rejentt-managed filesystem and network confinement when every lowered
-segment matches; its explicit resource policy and task/turn scope still apply,
-and other actions and later requests keep the selected policy. The five category names
+approval and a heuristic allow keep the selected sandbox. The five category names
 are `sandbox_approval`, `rules`,
 `skill_approval`, `request_permissions`, and `mcp_elicitations`. `never` removes
 approval prompts but does not change sandbox policy.
 Every approved process action receives an exact one-shot task/turn grant.
 Noninteractive execution fails closed when an approval channel is unavailable.
 The explicit task-wide `danger-full-access` mode still requires trusted-host
-startup confirmation. A matching user execpolicy allow rule is a request-scoped
-preauthorization for `exec_command`; the result reports the host process
-profile, and sandbox failure never triggers this route. Offline process tools stay unavailable unless the
+startup confirmation. Offline process tools stay unavailable unless the
 task opts in with `--sandbox-profile offline`. Configure private user-level
 toolchain and offline registry roots with `rejentt setup --offline-process
 --toolchain-root PATH --registry-root PATH`; setup validates existing roots but
@@ -219,10 +208,7 @@ Before provider startup, the CLI displays the risk and requires the user to type
 `yes` in the controlling terminal for that task. Selecting
 `--sandbox-mode danger-full-access` alone is not authorization. If
 the terminal is unavailable or the user declines, task-wide Full Access stops
-before the provider starts. A separately matched user execpolicy allow rule
-can authorize one exact `exec_command` request through the host path without
-Rejentt-managed filesystem or network confinement; its explicit resource policy
-still applies. These
+before the provider starts. These
 host actions run as the current OS user with inherited
 environment, filesystem and network access; Rejentt provides no process
 sandbox, workspace boundary, or egress restriction for it. Outer OS/container
@@ -248,11 +234,7 @@ Bubblewrap, macOS uses Seatbelt, and Windows selects an available configured
 native backend for sandboxed `read-only` and `workspace-write`; an unavailable
 or failed selected backend returns a typed error and never falls back to the
 host. `danger-full-access` runs through the host process path after trusted
-host selection. A matching user execpolicy allow rule can authorize one exact
-`exec_command` request through that path when every lowered command segment
-matches; this exact request runs without Rejentt-managed filesystem and network
-confinement while its explicit resource policy remains active. Other task
-actions keep the selected policy, and a caller-owned outer `external-sandbox`
+host selection. Other task actions keep the selected policy, and a caller-owned outer `external-sandbox`
 boundary remains in force.
 
 ### Verified planning and correction

@@ -6,7 +6,6 @@ enum WorkspaceOperation {
     OfflineCargoTest,
     OfflineReadOnlyExec,
     IsolatedLoopbackReadOnlyExec,
-    ManagedConnectReadOnlyExec,
     ExecCommand,
     WriteStdin,
     ReadFile,
@@ -26,7 +25,6 @@ impl WorkspaceOperation {
             Self::OfflineCargoTest => "offline_cargo_test",
             Self::OfflineReadOnlyExec => "offline_read_only_exec",
             Self::IsolatedLoopbackReadOnlyExec => "isolated_loopback_read_only_exec",
-            Self::ManagedConnectReadOnlyExec => "managed_connect_read_only_exec",
             Self::ExecCommand => "exec_command",
             Self::WriteStdin => "write_stdin",
             Self::ReadFile => "read_file",
@@ -49,7 +47,6 @@ pub(crate) enum EffectClass {
     FixedSandboxedOfflineCargoTest,
     SandboxedOfflineReadOnlyExec,
     SandboxedIsolatedLoopbackReadOnlyExec,
-    SandboxedManagedConnectReadOnlyExec,
     ExecCommand,
 }
 
@@ -64,9 +61,6 @@ impl EffectClass {
             }
             Self::SandboxedIsolatedLoopbackReadOnlyExec => {
                 "bounded sandboxed direct-argv execution with isolated IPv4 and IPv6 loopback only and no external network"
-            }
-            Self::SandboxedManagedConnectReadOnlyExec => {
-                "bounded sandboxed direct-argv execution with one exact hostname and TCP port through a host-managed CONNECT route; direct egress and other destinations are denied"
             }
             Self::ExecCommand => {
                 "shell command or literal direct argv routed through the task's selected sandbox, network, approval, resource, and cancellation policies"
@@ -334,7 +328,7 @@ const fn optional_boolean(name: &'static str) -> ArgumentDefinition {
     }
 }
 
-const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
+const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
     OperationDefinition {
         operation: WorkspaceOperation::ReadFile,
         description: "Read one safe UTF-8 workspace file.",
@@ -453,26 +447,8 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
         ],
     },
     OperationDefinition {
-        operation: WorkspaceOperation::ManagedConnectReadOnlyExec,
-        description: "Run bounded direct argv through the host-pinned Cargo or Rustc executable with one exact DNS hostname and TCP port routed through a host-managed HTTP CONNECT bridge; direct egress, other hosts and other ports are denied.",
-        effect_class: EffectClass::SandboxedManagedConnectReadOnlyExec,
-        authorization_prerequisite: AuthorizationPrerequisite::Confined,
-        arguments: &[
-            string_enum("executable", &["cargo", "rustc"]),
-            bounded_string_array(
-                "argv",
-                1,
-                rejentt_sandbox::runner_contract::MAX_READ_ONLY_EXEC_ARGUMENTS,
-                rejentt_sandbox::runner_contract::MAX_READ_ONLY_EXEC_ARGUMENT_BYTES,
-            ),
-            bounded_string("working_directory", 4_096),
-            bounded_string("hostname", 253),
-            bounded_positive_integer("port", u16::MAX as usize),
-        ],
-    },
-    OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
-        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. yield_time_ms controls how long this call waits before returning a resumable process session; use write_stdin with its session_id to send input or collect more output. max_output_tokens bounds the combined model-facing output, defaulting to 10000. Set tty to request a terminal. Runtime applies the task's host-selected sandbox and network policy. A trusted user execpolicy allow rule may authorize one request to run without Rejentt-managed filesystem or network confinement only when it explicitly matches every lowered command segment; explicit resource policy and task/turn scope still apply, and later requests keep their selected policy. Without that rule, read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
+        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. yield_time_ms controls how long this call waits before returning a resumable process session; use write_stdin with its session_id to send input or collect more output. max_output_tokens bounds the combined model-facing output, defaulting to 10000. Set tty to request a terminal. Runtime applies the task's host-selected sandbox and network policy. Without that rule, read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
         effect_class: EffectClass::ExecCommand,
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
@@ -594,11 +570,6 @@ mod tests {
                     AuthorizationPrerequisite::Confined,
                 ),
                 (
-                    "managed_connect_read_only_exec",
-                    EffectClass::SandboxedManagedConnectReadOnlyExec,
-                    AuthorizationPrerequisite::Confined,
-                ),
-                (
                     "exec_command",
                     EffectClass::ExecCommand,
                     AuthorizationPrerequisite::TaskScoped,
@@ -660,41 +631,6 @@ mod tests {
         assert!(operation.parameters()["properties"]["executable"]
             .get("maxLength")
             .is_none());
-    }
-
-    #[test]
-    fn managed_connect_schema_requires_one_exact_hostname_and_tcp_port() {
-        let operation = workspace_operations()
-            .iter()
-            .find(|operation| operation.name() == "managed_connect_read_only_exec")
-            .expect("managed CONNECT operation is registered");
-        let schema = operation.parameters();
-        assert_eq!(
-            schema["properties"]["hostname"],
-            serde_json::json!({"type":"string", "minLength":1, "maxLength":253})
-        );
-        assert_eq!(
-            schema["properties"]["port"],
-            serde_json::json!({"type":"integer", "minimum":1, "maximum":65535})
-        );
-        assert_eq!(
-            schema["required"],
-            serde_json::json!([
-                "argv",
-                "executable",
-                "hostname",
-                "port",
-                "working_directory"
-            ])
-        );
-        assert_eq!(
-            schema["additionalProperties"],
-            serde_json::Value::Bool(false)
-        );
-        assert_eq!(
-            effect_class_for("managed_connect_read_only_exec"),
-            Some(EffectClass::SandboxedManagedConnectReadOnlyExec)
-        );
     }
 
     #[test]

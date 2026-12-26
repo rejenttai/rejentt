@@ -379,6 +379,27 @@ impl TuiWorkMode {
     }
 }
 
+/// Combined permission labels retained for the existing OpenTUI menu. Runtime
+/// authorization still stores sandbox and approval as independent selections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiWorkspacePermission {
+    ReadOnly,
+    Ask,
+    Auto,
+    FullAccess,
+}
+
+impl TuiWorkspacePermission {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-only",
+            Self::Ask => "Ask",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full Access",
+        }
+    }
+}
+
 /// Codex-compatible approval policy choice. It never grants sandbox capabilities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TuiApprovalMode {
@@ -573,6 +594,24 @@ impl TuiTurnAccess {
             selected => selected,
         }
     }
+
+    /// Compatibility label for the existing renderer's combined permission
+    /// display; the returned value does not replace the separate policies.
+    pub const fn effective_permission(self) -> TuiWorkspacePermission {
+        match self.effective_sandbox() {
+            TuiSandboxScope::ReadOnly => TuiWorkspacePermission::ReadOnly,
+            TuiSandboxScope::DangerFullAccess => TuiWorkspacePermission::FullAccess,
+            TuiSandboxScope::Workspace | TuiSandboxScope::ExternalSandbox => {
+                match self.effective_approval() {
+                    TuiApprovalMode::Untrusted => TuiWorkspacePermission::Ask,
+                    TuiApprovalMode::OnRequest
+                    | TuiApprovalMode::Granular
+                    | TuiApprovalMode::GranularCategories(_)
+                    | TuiApprovalMode::Never => TuiWorkspacePermission::Auto,
+                }
+            }
+        }
+    }
 }
 
 /// Runtime-owned session selection. It does not change saved preferences or
@@ -603,6 +642,50 @@ impl TuiWorkModeState {
 
     pub fn build_approval(&self) -> TuiApprovalMode {
         self.0.build_approval
+    }
+
+    /// Combined label used by the existing renderer menu. Selecting it only
+    /// updates the corresponding fields in the same Runtime-owned state.
+    pub fn build_permission(&self) -> TuiWorkspacePermission {
+        match self.0.build_scope {
+            TuiSandboxScope::ReadOnly => TuiWorkspacePermission::ReadOnly,
+            TuiSandboxScope::DangerFullAccess => TuiWorkspacePermission::FullAccess,
+            TuiSandboxScope::Workspace | TuiSandboxScope::ExternalSandbox => {
+                match self.0.build_approval {
+                    TuiApprovalMode::Untrusted => TuiWorkspacePermission::Ask,
+                    TuiApprovalMode::OnRequest
+                    | TuiApprovalMode::Granular
+                    | TuiApprovalMode::GranularCategories(_)
+                    | TuiApprovalMode::Never => TuiWorkspacePermission::Auto,
+                }
+            }
+        }
+    }
+
+    /// Apply one of the renderer's existing combined choices to the separate
+    /// sandbox and approval policy axes.
+    pub fn select_build_permission(
+        &mut self,
+        permission: TuiWorkspacePermission,
+        supports_build_approvals: bool,
+    ) -> io::Result<TuiWorkspacePermission> {
+        match permission {
+            TuiWorkspacePermission::ReadOnly => {
+                self.select_build_sandbox(TuiSandboxScope::ReadOnly)?;
+            }
+            TuiWorkspacePermission::Ask => {
+                self.select_build_sandbox(TuiSandboxScope::Workspace)?;
+                self.select_build_approval(TuiApprovalMode::Untrusted, supports_build_approvals)?;
+            }
+            TuiWorkspacePermission::Auto => {
+                self.select_build_sandbox(TuiSandboxScope::Workspace)?;
+                self.select_build_approval(TuiApprovalMode::OnRequest, supports_build_approvals)?;
+            }
+            TuiWorkspacePermission::FullAccess => {
+                self.select_build_sandbox(TuiSandboxScope::DangerFullAccess)?;
+            }
+        }
+        Ok(permission)
     }
 
     pub fn select_build_sandbox(&mut self, scope: TuiSandboxScope) -> io::Result<TuiSandboxScope> {
@@ -2464,6 +2547,49 @@ mod tests {
             state.snapshot().effective_approval(),
             TuiApprovalMode::Untrusted
         );
+    }
+
+    #[test]
+    fn existing_renderer_permissions_map_to_separate_sandbox_and_approval_axes() {
+        let mut state = TuiWorkModeState::default();
+        state.select(TuiWorkMode::Build, true).unwrap();
+
+        state
+            .select_build_permission(TuiWorkspacePermission::Ask, true)
+            .unwrap();
+        let ask = state.snapshot();
+        assert_eq!(ask.effective_permission(), TuiWorkspacePermission::Ask);
+        assert_eq!(ask.effective_sandbox(), TuiSandboxScope::Workspace);
+        assert_eq!(ask.effective_approval(), TuiApprovalMode::Untrusted);
+
+        state
+            .select_build_permission(TuiWorkspacePermission::Auto, true)
+            .unwrap();
+        let auto = state.snapshot();
+        assert_eq!(auto.effective_permission(), TuiWorkspacePermission::Auto);
+        assert_eq!(auto.effective_sandbox(), TuiSandboxScope::Workspace);
+        assert_eq!(auto.effective_approval(), TuiApprovalMode::OnRequest);
+
+        state
+            .select_build_permission(TuiWorkspacePermission::FullAccess, true)
+            .unwrap();
+        let full = state.snapshot();
+        assert_eq!(
+            full.effective_permission(),
+            TuiWorkspacePermission::FullAccess
+        );
+        assert_eq!(full.effective_sandbox(), TuiSandboxScope::DangerFullAccess);
+        assert_eq!(full.effective_network(), TuiNetworkScope::Enabled);
+
+        state
+            .select_build_permission(TuiWorkspacePermission::ReadOnly, true)
+            .unwrap();
+        let read_only = state.snapshot();
+        assert_eq!(
+            read_only.effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        assert_eq!(read_only.effective_sandbox(), TuiSandboxScope::ReadOnly);
     }
 
     #[test]

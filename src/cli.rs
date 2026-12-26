@@ -68,7 +68,7 @@ pub use self::session_host::{
     SessionTurn, TuiActionApproval, TuiApprovalMode, TuiBuildApproval, TuiChatMessageTurn,
     TuiFinalMessage, TuiFullAccessAuthorization, TuiFullAccessSession, TuiGranularApprovals,
     TuiMessageTurn, TuiNetworkScope, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode,
-    TuiWorkModeState,
+    TuiWorkModeState, TuiWorkspacePermission,
 };
 #[cfg(feature = "interactive-host")]
 pub use self::session_host::{run_retained_tui_streaming_message_events, run_session_input_events};

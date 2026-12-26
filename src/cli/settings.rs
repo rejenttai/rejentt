@@ -5,8 +5,6 @@ mod offline_process;
 mod permission_mode;
 mod private_files;
 
-#[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
-pub(super) use crate::tools::owner_settings::exec_policy::load_exec_policy_rules_for_workspace;
 pub(super) use credential_transaction::CredentialRecoveryOutcome;
 
 use self::credential_transaction::{

@@ -18,7 +18,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const SECCOMP_FD: RawFd = 203;
-const NETWORK_HANDOFF_FD: RawFd = crate::runner_protocol::NETWORK_HANDOFF_FD;
 use crate::runner_contract::FIRST_PINNED_FD;
 const MAX_BPF_INSTRUCTIONS: usize = 4096;
 const BPF_INSTRUCTION_BYTES: usize = 8;
@@ -32,7 +31,6 @@ pub(super) struct SandboxLaunch<'a> {
     pub(super) filter: &'a [u8],
     pub(super) runner: Option<&'a SandboxRunnerPin>,
     pub(super) handshake: Option<&'a RunnerHandshakePipes>,
-    pub(super) network_handoff: Option<&'a std::os::unix::net::UnixStream>,
 }
 
 // Reap on every error path too. A stuck kernel wait is never allowed to block the caller.
@@ -50,32 +48,19 @@ pub(super) fn sandbox(
         filter,
         runner,
         handshake,
-        network_handoff,
     } = launch;
     let bounded_copy = requirements.workspace() == WorkspaceRequirement::BoundedCopyV1;
     // The setup probe shares this builder and intentionally has no runner handshake.
-    if bounded_copy && (runner.is_none() || network_handoff.is_some()) {
+    if bounded_copy && runner.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "bounded workspace requires the pinned offline runner and no network handoff",
+            "bounded workspace requires the pinned offline runner",
         ));
     }
     if handshake.is_some() && runner.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "runner handshake requires the fixed sibling executable",
-        ));
-    }
-    if handshake.is_some() && requirements.uses_managed_connect() != network_handoff.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "managed CONNECT runner requires exactly one broker handoff channel",
-        ));
-    }
-    if network_handoff.is_some() && !requirements.uses_managed_connect() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "network handoff channel is outside the managed CONNECT profile",
         ));
     }
     let filter_file = sealed_filter_fd(filter)?;
@@ -135,9 +120,6 @@ pub(super) fn sandbox(
             duplicate_fd_at_or_above(pipes.acknowledgement_reader()?.as_raw_fd(), FIRST_PINNED_FD)
         })
         .transpose()?;
-    let pinned_network_handoff = network_handoff
-        .map(|stream| duplicate_fd_at_or_above(stream.as_raw_fd(), FIRST_PINNED_FD))
-        .transpose()?;
     let attach = OpenOptions::new()
         .write(true)
         .open(group.join("cgroup.procs"))?;
@@ -165,11 +147,6 @@ pub(super) fn sandbox(
     );
     if isolated_loopback {
         evidence.request(SandboxControl::IsolatedLoopbackNetwork);
-    }
-    if requirements.uses_managed_connect() {
-        evidence.request(SandboxControl::ManagedConnectProxy);
-        evidence.request(SandboxControl::ManagedBrokerSeccompFilter);
-        evidence.request(SandboxControl::ManagedBrokerNoFilesystemAccess);
     }
     push_control_args(
         &mut command,
@@ -456,11 +433,6 @@ pub(super) fn sandbox(
                     return Err(io::Error::last_os_error());
                 }
             }
-            if let Some(network_handoff) = &pinned_network_handoff {
-                if libc::dup2(network_handoff.as_raw_fd(), NETWORK_HANDOFF_FD) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
             for (resource, value) in [
                 (libc::RLIMIT_NOFILE, 256),
                 (libc::RLIMIT_FSIZE, 64 * 1024 * 1024),
@@ -712,7 +684,6 @@ mod tests {
                 filter: &filter,
                 runner: None,
                 handshake: None,
-                network_handoff: None,
             },
             &mut evidence,
         )
@@ -729,7 +700,7 @@ mod tests {
         assert_eq!(args.get(seccomp + 1).map(String::as_str), Some("203"));
         assert_eq!(SECCOMP_FD, 203);
         assert_eq!(RUNNER_MOUNT_FD, 206);
-        assert_eq!(FIRST_PINNED_FD, 212);
+        assert_eq!(FIRST_PINNED_FD, 208);
         assert!(evidence.controls().iter().any(|record| {
             record.control == SandboxControl::SandboxRuntime
                 && record.status == SandboxEvidenceStatus::Requested
@@ -798,7 +769,6 @@ mod tests {
             filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],
             runner,
             handshake,
-            network_handoff: None,
         };
         let mut evidence = SandboxIsolationEvidence::new(Some(SandboxBackend::Bubblewrap));
         assert!(sandbox(
@@ -919,7 +889,6 @@ mod tests {
                 filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],
                 runner: Some(&runner),
                 handshake: None,
-                network_handoff: None,
             },
             &mut evidence,
         )

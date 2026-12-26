@@ -11,13 +11,6 @@ pub(crate) struct OfflinePermissionPrompter {
     enabled: bool,
 }
 
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-mod network_approval;
-#[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
-pub(crate) use network_approval::NetworkApprovalHostTurn;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-pub(crate) use network_approval::{NetworkApprovalOwnerPump, NetworkOwnerHandler};
-
 impl OfflinePermissionPrompter {
     pub(crate) fn new(enabled: bool) -> Self {
         Self { enabled }
@@ -128,18 +121,7 @@ fn confirm_task_action_with_terminal(
                 SandboxExecutable::Cargo => "cargo",
                 SandboxExecutable::Rustc => "rustc",
             };
-            if let Some(destination) = request.managed_connect() {
-                writeln!(
-                    terminal,
-                    "Approve one sandboxed process action with this exact managed TCP destination?"
-                )?;
-                writeln!(
-                    terminal,
-                    "Only HTTP CONNECT to {}:{} is routed; direct egress and every other destination are denied.",
-                    destination.hostname(),
-                    destination.port()
-                )?;
-            } else if request.network() == rejentt_sandbox::NetworkRequirement::IsolatedLoopback {
+            if request.network() == rejentt_sandbox::NetworkRequirement::IsolatedLoopback {
                 writeln!(
                     terminal,
                     "Approve one sandboxed process action with isolated IPv4/IPv6 loopback only?"
@@ -193,7 +175,7 @@ fn confirm_task_action_with_terminal(
         WorkspaceAction::ExecCommand { request } => {
             if policy.sandbox == SandboxMode::DangerFullAccess {
                 writeln!(terminal, "Approve one danger-full-access host command?")?;
-                writeln!(terminal, "This command is not confined by Rejentt's native sandbox; the separate task-level confirmation has already been completed.")?;
+                writeln!(terminal, "This command runs without Rejentt's native sandbox because the host selected danger-full-access.")?;
             } else {
                 writeln!(
                     terminal,

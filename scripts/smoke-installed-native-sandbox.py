@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import runpy
 import select
 import socket
 import subprocess
@@ -104,6 +103,27 @@ def require_busy_cpu_progress(samples):
     if delta <= 0:
         raise RuntimeError("busy native shell CPU did not increase in the sampling window")
     return delta
+
+
+def tree_members(rows, root):
+    """Find only the application and its transitive descendants."""
+    if not any(pid == root for pid, _, _ in rows):
+        raise RuntimeError("native process absent from memory snapshot")
+    members = {root}
+    while True:
+        children = {pid for pid, parent, _ in rows if parent in members}
+        if children <= members:
+            break
+        members.update(children)
+    return members
+
+
+def tree_bytes(rows, root):
+    members = tree_members(rows, root)
+    return {
+        "process_count": len(members),
+        "sum_resident_bytes": sum(size for pid, _, size in rows if pid in members),
+    }
 
 UDP_PROBE_RS = r'''
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -430,9 +450,7 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False, timing_det
 
 
 def active_memory_samples(child, require_descendant, busy=False):
-    # Share the existing benchmark's tree membership/RSS accounting.
     started = perf_counter_ns()
-    memory = runpy.run_path(str(Path(__file__).with_name("benchmark-app-server.py")))
     samples = []
     for seconds in (BUSY_SAMPLE_SECONDS if busy else ACTIVE_SAMPLE_SECONDS):
         sleep(max(0, seconds - (perf_counter_ns() - started) / 1e9))
@@ -455,13 +473,13 @@ def active_memory_samples(child, require_descendant, busy=False):
                       for pid, parent, rss, command in
                       (line.split(maxsplit=3) for line in raw.splitlines())]
         rows = [(pid, parent, size) for pid, parent, size, _ in parsed]
-        members = memory["tree_members"](rows, child.pid)
+        members = tree_members(rows, child.pid)
         shells = [pid for pid, _, size, command in parsed
                   if pid in members and size > 0 and Path(command).name == "sh"
                   and (not require_descendant or pid != child.pid)]
         if not shells or child.poll() is not None:
             raise RuntimeError("live native shell payload not observed in process tree")
-        rss = memory["tree_bytes"](rows, child.pid)
+        rss = tree_bytes(rows, child.pid)
         rss.update(target_seconds=seconds,
                    seconds_after_sampling_window_before_snapshot=(before - started) / 1e9,
                    seconds_after_sampling_window_after_snapshot=(perf_counter_ns() - started) / 1e9,

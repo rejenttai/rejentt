@@ -7,62 +7,13 @@ Rejentt's own source is offered under Apache-2.0; see the root [LICENSE](../LICE
 - `snapshots/models-dev/api.json` is a vendored snapshot of [models.dev](https://models.dev), used as offline model metadata. The upstream MIT copyright and permission notice is preserved verbatim at [`snapshots/models-dev/LICENSE`](../snapshots/models-dev/LICENSE); [`metadata.json`](../snapshots/models-dev/metadata.json) records provenance and checksum. Keep these files together when distributing the snapshot.
 - The MIT terms apply to the upstream snapshot, not automatically to Rejentt's original Rust code. Apache-2.0 and MIT can coexist with their respective notices retained.
 
-## Linux Bubblewrap helper
+## Native sandbox source
 
-`crates/rejentt-bwrap` adapts OpenAI Codex's `codex-rs/bwrap` package at commit
-`68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0) and builds the vendored Bubblewrap
-0.11.2 C sources from `codex-rs/vendor/bubblewrap` at Git tree
-`709a9d2d381455d74fd04838a8e708e59dd7f10c`. Those C files remain under LGPL-2.0-or-later with
-their original notices and complete `COPYING` text retained. The Linux package must include the
-helper, its SHA-256 manifest, the source files, and their license/provenance notices. The build
-uses libcap development files through pkg-config and links libcap; confirm the target runtime's
-libcap availability when preparing a distribution. Cargo's license audit allows this LGPL term
-only for the exact `rejentt-bwrap` workspace package version.
+The Linux helper `crates/rejentt-bwrap` adapts OpenAI Codex's `codex-rs/bwrap` package from commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). It builds the vendored Bubblewrap 0.11.2 C sources from Git tree `709a9d2d381455d74fd04838a8e708e59dd7f10c`; those files remain under LGPL-2.0-or-later with the complete original `COPYING` text and file-level notices retained. Distributions containing the helper must retain the matching source and license/provenance notices. The build uses libcap development files and links libcap.
 
-## Codex execution policy source
+The Windows source under `crates/rejentt-sandbox/vendor/windows` adapts the pinned Codex `windows-sandbox-rs`, `mxc-sandbox`, and required path, PTY, and permission utility crates. Upstream Codex source is Apache-2.0. The separately pinned Microsoft MXC SDK is MIT-licensed; its license is kept with the adapter. Component provenance and local adaptations are recorded in [`vendor/windows/UPSTREAM.md`](../crates/rejentt-sandbox/vendor/windows/UPSTREAM.md). Seatbelt policy source and other adapted Codex sandbox files retain the same pinned source attribution in [`NOTICE`](../NOTICE).
 
-`crates/rejentt-sandbox/vendor/windows/rejentt-absolute-path`,
-`crates/rejentt-execpolicy-rules`, and
-`crates/rejentt-execpolicy` adapt the corresponding Apache-2.0 Rust source from
-[OpenAI Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
-The original policy engine and Starlark parser are retained with local crate
-names and integrated into Rejentt's host-owned authorization path. The exact saved-network
-selector compiler and static decision are adapted from Codex `network-proxy/src/domain_matcher.rs`,
-`policy.rs` and `runtime.rs`. The embedded transport source in
-`crates/rejentt-network-proxy` adapts the corresponding pinned proxy library,
-network-policy types and TLS-provider utility, reusing existing Rejentt path
-helpers. The source-derived saved-policy adapter maps
-`core/src/config/network_proxy_spec.rs::with_exec_policy_network_rules` to
-`src/saved_rules.rs`, retaining controller denials and failing closed on
-invalid batches. The adapted library is an optional dependency of `managed-proxy-transport`;
-the explicit `explicit-proxy-host-fixture` qualification feature exercises
-controlled native routes, while the opt-in Linux `managed-network-runtime`
-candidate uses the existing shared host-owned controller path. Default
-distribution builds do not select managed transport. Linking the feature
-alone does not grant network access or qualify an unsupported platform.
-See its
-[provenance, license and verification record](../crates/rejentt-network-proxy/UPSTREAM.md).
-The Linux explicit proxy bootstrap and corresponding staged seccomp mode in
-`crates/rejentt-sandbox/src/explicit_proxy_route.rs` and `seccomp.rs` adapt
-the pinned Codex `linux-sandbox/src/proxy_routing.rs` and `seccomp.rs`,
-retaining private descriptor ownership and Rejentt's existing syscall guards.
-This stage does not activate managed-network access until the trusted runner
-and native isolation are qualified.
-The source is modified; Rejentt does not link to or require Codex at runtime. The root
-[`NOTICE`](../NOTICE) preserves the upstream project attribution. Keep Apache-2.0
-terms and the source attribution with redistributed source or binaries.
-
-## Localized Rama dependency security backports
-
-The internal network proxy uses version-specific local copies of
-`rama-dns`, `rama-http`, and `rama-http-headers` 0.3.0-alpha.4 with
-upstream dependency compatibility migrations. Original registry archives,
-MIT OR Apache-2.0 notices, exact package identities, source changes, and
-the official patched Hickory/Jiff dependency graph are documented in
-[`vendor/rama-alpha4/UPSTREAM.md`](../vendor/rama-alpha4/UPSTREAM.md).
-The actual graph's license and advisory checks remain active; a separate
-source and original registry-identity verification guards the local patches.
-The backports do not relabel a vulnerable dependency or suppress an advisory.
+Codex is a source reference for this migration. Rejentt builds, installs, and runs its own sandbox without a Codex CLI, Core library, API, or synchronization step. The Rama vendor tree, managed-proxy package, Starlark crate, and execution-policy crates are removed from the active workspace and dependency graph. Inactive source fragments guarded by legacy cfg values remain to be deleted before this migration is accepted.
 
 ## Rust dependencies
 

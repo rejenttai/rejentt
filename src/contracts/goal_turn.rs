@@ -216,11 +216,6 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         {
             "isolated_loopback_read_only_exec"
         }
-        WorkspaceAction::OfflineReadOnlyExec { request }
-            if request.network() == rejentt_sandbox::NetworkRequirement::RestrictedEgress =>
-        {
-            "managed_connect_read_only_exec"
-        }
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
         WorkspaceAction::ExecCommand { .. } => "exec_command",
@@ -496,19 +491,6 @@ impl GoalTurnResult {
         &self.observations
     }
 
-    /// Process results verified or held for recovery at the retained terminal
-    /// boundary, not model-selected actions. No raw output is projected into
-    /// metadata consumers automatically.
-    pub(crate) fn settled_process_results(&self) -> impl Iterator<Item = &crate::ProcessResult> {
-        self.observations
-            .iter()
-            .skip(self.observations.len() - self.settled_process_observations)
-            .filter_map(|observation| match observation {
-                WorkspaceObservation::ProcessFinished { result } => Some(result),
-                _ => None,
-            })
-    }
-
     /// Returns the number of decisions made, including explicit completion.
     pub fn actions_taken(&self) -> usize {
         self.actions_taken
@@ -670,9 +652,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
             if result.profile
                 == crate::contracts::process_execution::ProcessExecutionProfile::OfflineReadOnlyExecV1
                 || result.profile
-                    == crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
-                || result.profile
-                    == crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 =>
+                    == crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1 =>
         {
             TurnActivitySummary::OfflineReadOnlyExecFinished {
                 succeeded: result.succeeded(),

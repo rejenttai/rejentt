@@ -351,7 +351,7 @@ fn retained_policy_replacement_preserves_live_owner_output_and_cleanup_lease() {
     )
     .unwrap();
     assert!(session
-        .authorize_exec_command_once(task_id, turn_id, request, false, Duration::from_secs(1))
+        .authorize_exec_command_once(task_id, turn_id, request, Duration::from_secs(1))
         .is_err());
     let next_task = session.create_task("fresh retained admission").id();
     assert!(

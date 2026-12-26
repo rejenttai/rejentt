@@ -7,10 +7,6 @@
 mod command_safety;
 #[cfg(target_os = "linux")]
 mod linux_spawn_parent;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-mod managed_proxy;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-use super::{ManagedApprovalFactory, ManagedPolicySnapshot};
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -365,37 +361,14 @@ impl HostProcessRequest {
             .collect()
     }
 
-    /// Command segments used by Codex's prefix-rule evaluator. The host request remains the
-    /// source of truth; lowering does not alter what the process backend will execute.
-    pub(crate) fn exec_policy_argvs(
-        &self,
-    ) -> Option<command_safety::is_dangerous_command::ExecPolicyCommands> {
-        let argv = self.command_safety_argv()?;
-        command_safety::is_dangerous_command::exec_policy_commands(
-            &argv,
-            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
-        )
-    }
-
-    pub(crate) fn exec_policy_command_approval_risk(
-        command: &[String],
-        origin: command_safety::is_dangerous_command::ExecPolicyCommandOrigin,
-    ) -> crate::tools::permission_policy::ExecCommandRisk {
-        command_safety::is_dangerous_command::command_approval_risk_with_origin(
-            command,
-            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
-            origin,
-        )
-    }
-
     pub(crate) fn command_approval_risk(&self) -> crate::tools::permission_policy::ExecCommandRisk {
         use crate::tools::permission_policy::ExecCommandRisk;
         let Some(argv) = self.command_safety_argv() else {
             return ExecCommandRisk::Unclassified;
         };
-        Self::exec_policy_command_approval_risk(
+        command_safety::is_dangerous_command::command_approval_risk(
             &argv,
-            command_safety::is_dangerous_command::ExecPolicyCommandOrigin::Generic,
+            command_safety::is_dangerous_command::DangerousCommandPlatform::host(),
         )
     }
 

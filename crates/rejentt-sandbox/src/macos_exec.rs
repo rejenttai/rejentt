@@ -8,8 +8,6 @@ use crate::{ExecFilesystemAccess, ExecNetworkAccess};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU16;
 use std::path::Path;
 
 pub const MACOS_SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
@@ -17,64 +15,8 @@ const SEATBELT_BASE_POLICY: &str = include_str!("macos/seatbelt_base_policy.sbpl
 const SEATBELT_NETWORK_POLICY: &str = include_str!("macos/seatbelt_network_policy.sbpl");
 const SEATBELT_PLATFORM_DEFAULTS: &str =
     include_str!("macos/seatbelt_read_only_platform_defaults.sbpl");
-// Pinned Codex seatbelt.rs grants this narrow local TLS service only when
-// managed proxy ports are available (not for a completely networkless profile).
-const SEATBELT_MANAGED_TLS_TRUST_POLICY: &str =
-    "(allow mach-lookup (global-name \"com.apple.TrustEvaluationAgent\"))";
 const PROTECTED_METADATA_NAMES: [&str; 5] = [".git", ".agents", ".codex", ".rejentt", ".aws"];
 const MAX_SEATBELT_PATH_BYTES: usize = 4096;
-
-/// A staged, private Seatbelt route derived from host-owned listener addresses.
-///
-/// Adapted from pinned Codex `network-proxy/src/proxy.rs` (the
-/// `ManagedNetworkSandboxContext::loopback_ports` projection) and
-/// `sandboxing/src/seatbelt.rs::build_seatbelt_network_policy`. This is a
-/// policy-building input, not an authorization grant. No request/environment
-/// values can populate it through the runtime, and no production caller can
-/// activate it before native qualification.
-#[allow(dead_code)]
-pub(crate) struct MacosManagedProxyRoute {
-    ports: Vec<NonZeroU16>,
-}
-
-#[allow(dead_code)]
-impl MacosManagedProxyRoute {
-    pub(crate) fn from_host_listener_addresses(
-        addresses: impl IntoIterator<Item = SocketAddr>,
-    ) -> io::Result<Self> {
-        let mut ports = BTreeSet::new();
-        for address in addresses {
-            if address.ip() != Ipv4Addr::LOCALHOST {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "managed Seatbelt proxy listener must be canonical IPv4 loopback",
-                ));
-            }
-            let port = NonZeroU16::new(address.port()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "managed Seatbelt proxy listener must have a bound nonzero port",
-                )
-            })?;
-            ports.insert(port);
-        }
-        if ports.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "managed Seatbelt proxy route requires at least one listener",
-            ));
-        }
-        Ok(Self {
-            ports: ports.into_iter().collect(),
-        })
-    }
-}
-
-enum SeatbeltNetwork<'a> {
-    Direct(ExecNetworkAccess),
-    #[allow(dead_code)]
-    Managed(&'a MacosManagedProxyRoute),
-}
 
 /// Build arguments for the pinned Codex-style `/usr/bin/sandbox-exec -p` backend.
 ///
@@ -118,70 +60,7 @@ pub fn build_macos_exec_arguments_with_protected_paths(
         workspace,
         temp_directory,
         filesystem,
-        SeatbeltNetwork::Direct(network),
-        status_fd,
-        protected_paths,
-    )
-}
-
-/// Build the staged managed proxy profile without activating the route.
-/// A native host must independently establish the listener and authorization;
-/// never select this builder from child-supplied proxy environment variables.
-///
-/// Kept crate-private and unused in production until native enforcement of
-/// the exact listener-port rules is qualified.
-#[allow(dead_code)]
-pub(crate) fn build_macos_exec_arguments_for_managed_proxy(
-    payload: impl IntoIterator<Item = OsString>,
-    workspace: &Path,
-    temp_directory: &Path,
-    filesystem: ExecFilesystemAccess,
-    route: &MacosManagedProxyRoute,
-    status_fd: i32,
-    protected_paths: &[std::path::PathBuf],
-) -> io::Result<Vec<OsString>> {
-    build_macos_exec_arguments_for_network(
-        payload,
-        workspace,
-        temp_directory,
-        filesystem,
-        SeatbeltNetwork::Managed(route),
-        status_fd,
-        protected_paths,
-    )
-}
-
-/// Qualification-only typed entrypoint; production Runtime has no selector.
-/// The caller supplies the actual host-owned relay listener addresses, not
-/// user or child environment values.
-#[cfg(feature = "explicit-proxy-host-fixture")]
-#[doc(hidden)]
-pub fn build_macos_managed_proxy_fixture(
-    payload: impl IntoIterator<Item = OsString>,
-    workspace: &Path,
-    temp_directory: &Path,
-    filesystem: ExecFilesystemAccess,
-    addresses: [SocketAddr; 2],
-    status_fd: i32,
-    protected_paths: &[std::path::PathBuf],
-) -> io::Result<Vec<OsString>> {
-    if addresses[0] == addresses[1]
-        || addresses
-            .iter()
-            .any(|address| address.ip() != Ipv4Addr::LOCALHOST)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "macOS qualification requires two distinct IPv4 loopback relay listeners",
-        ));
-    }
-    let route = MacosManagedProxyRoute::from_host_listener_addresses(addresses)?;
-    build_macos_exec_arguments_for_managed_proxy(
-        payload,
-        workspace,
-        temp_directory,
-        filesystem,
-        &route,
+        network,
         status_fd,
         protected_paths,
     )
@@ -192,7 +71,7 @@ fn build_macos_exec_arguments_for_network(
     workspace: &Path,
     temp_directory: &Path,
     filesystem: ExecFilesystemAccess,
-    network: SeatbeltNetwork<'_>,
+    network: ExecNetworkAccess,
     status_fd: i32,
     protected_paths: &[std::path::PathBuf],
 ) -> io::Result<Vec<OsString>> {
@@ -314,7 +193,7 @@ fn checked_path_parameter(name: &str, path: &Path) -> io::Result<String> {
 
 fn seatbelt_profile(
     filesystem: ExecFilesystemAccess,
-    network: SeatbeltNetwork<'_>,
+    network: ExecNetworkAccess,
     status_fd: i32,
     protected_path_count: usize,
     protected_ancestor_count: usize,
@@ -368,26 +247,10 @@ fn seatbelt_profile(
     sections.push("(deny system-fcntl (fcntl-command 80 110))".to_owned());
 
     match network {
-        SeatbeltNetwork::Direct(ExecNetworkAccess::Enabled) => {
+        ExecNetworkAccess::Enabled => {
             sections.push("(allow network-outbound)\n(allow network-inbound)".to_owned());
         }
-        SeatbeltNetwork::Direct(ExecNetworkAccess::Restricted) => {}
-        SeatbeltNetwork::Managed(route) => {
-            // Pinned Codex uses `remote ip`, which native qualification showed
-            // permits IPv6 TCP and UDP at the same port. The narrower `tcp4`
-            // filter is used in Harn's macOS policy generator and real socket
-            // fixture (58bbc227361b65bc02ecbd77a12a4ddf8254eb1e,
-            // crates/harn-vm/src/stdlib/sandbox/macos.rs). It is only staged
-            // for qualification here: Seatbelt's `localhost` can match other
-            // local IPv4 addresses, not a literal 127.0.0.1 or an owned peer.
-            // No general local binding, inbound or Unix socket grant is added.
-            for port in &route.ports {
-                sections.push(format!(
-                    "(allow network-outbound (remote tcp4 \"localhost:{port}\"))"
-                ));
-            }
-            sections.push(SEATBELT_MANAGED_TLS_TRUST_POLICY.to_owned());
-        }
+        ExecNetworkAccess::Restricted => {}
     }
     sections.push("(deny mach-lookup (xpc-service-name-prefix \"\"))".to_owned());
     for index in 0..protected_ancestor_count {
