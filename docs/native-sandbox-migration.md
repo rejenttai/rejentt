@@ -14,6 +14,42 @@ Missing required enforcement or setup failure stops the payload before spawn.
 Full Access requires trusted explicit selection and is never a fallback.
 This work does not change Host Security Policy.
 
+## Scope and qualification
+
+This migration covers native Linux Bubblewrap, macOS Seatbelt and Windows
+sandbox backends, plus the integration needed to authorize, launch, supervise
+and clean up a sandboxed process. Rejentt owns Runtime behavior, execution
+policy, App Server, agent behavior and managed proxy design independently.
+Existing supported profiles and host-owned controls remain part of regression
+verification.
+
+Normal Verify and manual full-platform qualification run against Rejentt's own
+fixtures and installed binaries. They require no Codex checkout. The temporary
+`migration_reference` option collects remaining same-host macOS and Windows
+native comparison evidence. Linux matched comparison is recorded in
+[Verify run 51909512690](https://github.com/rejenttai/rejentt/actions/runs/51909512690/job/160496435347).
+The opt-in performance measurements also run with Rejentt alone.
+
+## Dependency review
+
+The native sandbox crate's normal dependency graph across all target platforms
+contains none of Starlark, Rama, AWS credentials, SigV4, OpenTelemetry, JWT or
+Rustls. The product graph still has two separate adoption paths:
+
+- Starlark is reached through the default `rejentt-execpolicy` dependency.
+  The drafted host rule loader and authorization logic consume its decisions.
+  Removing the parser requires restoring or preserving existing host admission
+  behavior and verifying that unsupported rules cannot grant authority.
+- Rama, AWS credentials and SigV4, OpenTelemetry, JWT, MITM, credential
+  brokerage and the AWS-LC TLS provider come from the opt-in managed proxy
+  crate. The stock product uses Ring for its TLS provider. The opt-in proxy
+  and its fixture graph still participate in workspace verification and audit.
+  This graph is distinct from the existing managed CONNECT profile in the
+  sandbox crate. Dependency cleanup must preserve that profile and its denial
+  behavior.
+
+These findings describe the current graph. Dependency removal is pending.
+
 ## Pinned source and adaptation map
 
 The reference is [OpenAI Codex](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962)

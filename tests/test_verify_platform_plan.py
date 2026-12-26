@@ -117,8 +117,6 @@ class AggregateGateTests(unittest.TestCase):
         platform="success",
         event="workflow_dispatch",
         windows11="success",
-        full="false",
-        reference="skipped",
     ):
         shell = workflow_run("Require all selected platform checks to pass")
         with tempfile.TemporaryDirectory() as tmp:
@@ -126,8 +124,6 @@ class AggregateGateTests(unittest.TestCase):
             env = {
                 **os.environ,
                 "PLAN_RESULT": plan,
-                "FULL_PLATFORMS": full,
-                "REFERENCE_RESULT": reference,
                 "RUN_EVENT": event,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
@@ -174,21 +170,6 @@ class AggregateGateTests(unittest.TestCase):
             self.gate("macos-paused", event="push", windows11="skipped")[0],
             0,
         )
-
-    def test_manual_full_requires_successful_pinned_linux_reference(self):
-        self.assertEqual(self.gate("full", full="true", reference="success")[0], 0)
-        for result in ("failure", "cancelled", "skipped", ""):
-            with self.subTest(reference=result):
-                self.assertNotEqual(
-                    self.gate("full", full="true", reference=result)[0], 0
-                )
-
-    def test_ordinary_runs_do_not_require_linux_reference(self):
-        for event in ("push", "pull_request", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assertEqual(
-                    self.gate("macos-paused", event=event, reference="skipped")[0], 0
-                )
 
     def test_manual_aggregate_is_not_the_pr_check(self):
         source = WORKFLOW.read_text(encoding="utf-8")

@@ -10,6 +10,10 @@ on:
         description: 'Run all three platforms (required for release qualification)'
         type: boolean
         default: false
+      migration_reference:
+        description: 'Temporary migration evidence for macOS and Windows (requires full platforms)'
+        type: boolean
+        default: false
       measure_performance:
         description: 'Opt-in Unix release-profile native wrapper timing (requires full platforms)'
         type: boolean
@@ -38,6 +42,7 @@ jobs:
           MACOS_CI_PAUSED: 'true'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
+          MIGRATION_REFERENCE: ${{ inputs.migration_reference && 'true' || 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -47,6 +52,10 @@ jobs:
             true|false) ;;
             *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
           esac
+          if [[ "${MIGRATION_REFERENCE:-false}" == true && "$FULL_PLATFORMS" != true ]]; then
+            echo "::error::Migration reference comparison requires full_platforms."
+            exit 1
+          fi
           if [[ "$MEASURE_PERFORMANCE" == true && "$FULL_PLATFORMS" != true ]]; then
             echo "::error::release-profile performance measurement requires full_platforms."
             exit 1
@@ -70,112 +79,8 @@ jobs:
           echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
           echo 'scope=full' >> "$GITHUB_OUTPUT"
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
-  build-linux-codex-reference:
-    needs: plan-platforms
-    if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
-    runs-on: ubuntu-22.04
-    timeout-minutes: ${{ inputs.measure_performance && 210 || 135 }}
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      manifest-digest: ${{ steps.build.outputs.manifest-digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.99.1
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: '3.12'
-      - name: Test reference artifact admission without native effects
-        run: |
-          python3 -B -m unittest discover -s scripts/tests -p test_linux_codex_reference.py
-          python3 -B -m unittest discover -s scripts/tests -p test_linux_codex_v8.py
-      - name: Prepare reference build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcap-dev
-      - name: Fetch exact pinned Codex source
-        timeout-minutes: 10
-        shell: bash
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-        run: |
-          set -euo pipefail
-          reference="$RUNNER_TEMP/codex-native-reference"
-          git init "$reference"
-          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
-          git -C "$reference" checkout --detach FETCH_HEAD
-          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
-      - name: Prepare exact upstream verified V8 GNU artifacts
-        id: v8
-        timeout-minutes: 15
-        run: |
-          python3 scripts/prepare-linux-codex-v8.py prepare "$RUNNER_TEMP/codex-native-reference"
-          df -h "$RUNNER_TEMP"
-      - name: Build exact pinned Codex Linux reference
-        id: build
-        timeout-minutes: ${{ inputs.measure_performance && 150 || 70 }}
-        shell: bash
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          CARGO_INCREMENTAL: '0'
-          CARGO_BUILD_JOBS: '2'
-          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
-        run: |
-          set -euo pipefail
-          trap 'rc=$?; df -h "$RUNNER_TEMP"; printf "Pinned Linux reference build exit: %s\n" "$rc" >> "$GITHUB_STEP_SUMMARY"; exit "$rc"' EXIT
-          df -h "$RUNNER_TEMP"
-          reference="$RUNNER_TEMP/codex-native-reference"
-          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
-          python3 scripts/prepare-linux-codex-v8.py verify
-          free -h
-          nproc
-          cd "$reference/codex-rs"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
-          export CARGO_PROFILE_DEV_DEBUG=0
-          profile=debug
-          build_profile=()
-          if [[ "$MEASURE_PERFORMANCE" == true ]]; then
-            profile=release
-            build_profile+=(--release)
-          fi
-          rustc -vV
-          cargo build --locked "${build_profile[@]}" --timings -p codex-bwrap --bin bwrap
-          bundle="$RUNNER_TEMP/codex-reference-artifact"
-          install -D -m 0755 "$CARGO_TARGET_DIR/$profile/bwrap" "$bundle/codex-resources/bwrap"
-          "$bundle/codex-resources/bwrap" --version
-          CODEX_BWRAP_SHA256=$(sha256sum "$bundle/codex-resources/bwrap" | cut -d' ' -f1)
-          [[ "$CODEX_BWRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          export CODEX_BWRAP_SHA256
-          cargo build --locked "${build_profile[@]}" --timings -p codex-cli --bin codex
-          install -m 0755 "$CARGO_TARGET_DIR/$profile/codex" "$bundle/codex"
-          cp Cargo.lock "$bundle/Cargo.lock"
-          digest=$(python3 "$GITHUB_WORKSPACE/scripts/qualify-linux-codex-reference.py" seal "$bundle" "$profile" "$reference")
-          printf 'manifest-digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          printf 'Pinned Codex source: %s, profile: %s, helper SHA-256: %s, manifest: %s\n' "$CODEX_REFERENCE_COMMIT" "$profile" "$CODEX_BWRAP_SHA256" "$digest" >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload immutable same-run reference artifact
-        id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: codex-linux-reference-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/codex-reference-artifact/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-      - name: Record reference qualification build disposition
-        if: always()
-        env:
-          V8_OUTCOME: ${{ steps.v8.outcome }}
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
-          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
-        run: |
-          df -h "$RUNNER_TEMP"
-          printf 'Linux Codex reference: v8=%s build=%s upload=%s\n' "$V8_OUTCOME" "$BUILD_OUTCOME" "$UPLOAD_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
-    needs: [plan-platforms, build-linux-codex-reference]
-    # Ordinary runs need no reference. A failed manual build is an explicit
-    # Linux qualification failure, not a skip of the other platform tests.
+    needs: plan-platforms
     if: always() && !cancelled() && needs.plan-platforms.result == 'success'
     # Full macOS now collects both independent ordinary and strict managed evidence.
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os != 'windows-latest' && 120) || 45 }}
@@ -192,34 +97,6 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Require successful same-run Linux reference build
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        env:
-          REFERENCE_RESULT: ${{ needs.build-linux-codex-reference.result }}
-          ARTIFACT_ID: ${{ needs.build-linux-codex-reference.outputs.artifact-id }}
-          MANIFEST_DIGEST: ${{ needs.build-linux-codex-reference.outputs.manifest-digest }}
-        run: |
-          test "$REFERENCE_RESULT" = success
-          test -n "$ARTIFACT_ID"
-          test -n "$MANIFEST_DIGEST"
-      - name: Download only the same-run Linux reference
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          artifact-ids: ${{ needs.build-linux-codex-reference.outputs.artifact-id }}
-          path: ${{ runner.temp }}/codex-reference-artifact
-      - name: Admit exact same-run Linux reference before product build
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        env:
-          MANIFEST_DIGEST: ${{ needs.build-linux-codex-reference.outputs.manifest-digest }}
-          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          profile=debug
-          if [[ "$MEASURE_PERFORMANCE" == true ]]; then profile=release; fi
-          python3 scripts/qualify-linux-codex-reference.py verify-download "$RUNNER_TEMP/codex-reference-artifact" "$profile" "$MANIFEST_DIGEST"
-          printf 'Verified exact same-run Linux reference manifest %s\n' "$MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -741,94 +618,26 @@ jobs:
           bash scripts/verify-native-test.sh "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
-      - name: Verify exact Linux reference provenance before native comparison
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        env:
-          MANIFEST_DIGEST: ${{ needs.build-linux-codex-reference.outputs.manifest-digest }}
-          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          profile=debug
-          if [[ "$MEASURE_PERFORMANCE" == true ]]; then profile=release; fi
-          bundle=$(python3 scripts/qualify-linux-codex-reference.py verify-download "$RUNNER_TEMP/codex-reference-artifact" "$profile" "$MANIFEST_DIGEST")
-          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$bundle/codex" >> "$GITHUB_ENV"
-          printf 'Verified exact same-run Linux reference manifest %s\n' "$MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
-      - name: Build the pinned Codex reference for the Unix comparison
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        timeout-minutes: ${{ inputs.measure_performance && 150 || 70 }}
-        shell: bash
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
-        run: |
-          set -euo pipefail
-          reference="$RUNNER_TEMP/codex-native-reference"
-          git init "$reference"
-          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
-          git -C "$reference" checkout --detach FETCH_HEAD
-          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
-          cd "$reference/codex-rs"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
-          export CARGO_PROFILE_DEV_DEBUG=0
-          profile=debug
-          build_profile=()
-          if [[ "$MEASURE_PERFORMANCE" == true ]]; then
-            profile=release
-            build_profile+=(--release)
-          fi
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo build --locked "${build_profile[@]}" -p codex-bwrap --bin bwrap
-            install -D -m 0755 "$CARGO_TARGET_DIR/$profile/bwrap" "$CARGO_TARGET_DIR/$profile/codex-resources/bwrap"
-            "$CARGO_TARGET_DIR/$profile/codex-resources/bwrap" --version
-            # The pinned launcher reads this digest at compilation, not at runtime.
-            CODEX_BWRAP_SHA256=$(sha256sum "$CARGO_TARGET_DIR/$profile/codex-resources/bwrap" | cut -d' ' -f1)
-            [[ "$CODEX_BWRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
-            export CODEX_BWRAP_SHA256
-            printf 'Pinned Codex bundled helper SHA-256: %s\n' "$CODEX_BWRAP_SHA256" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          cargo build --locked "${build_profile[@]}" -p codex-cli --bin codex
-          test -x "$CARGO_TARGET_DIR/$profile/codex"
-          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/$profile/codex" >> "$GITHUB_ENV"
-          printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
         env:
           REJENTT_REAL_SANDBOX: '1'
-          REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
           REJENTT_MEASURE_PACKAGE: '1'
           REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh target/release
-      - name: Compare native distribution Bubblewrap with pinned Codex
+      - name: Verify installed sandbox with distribution Bubblewrap
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 12
         shell: bash
         run: |
           set -euo pipefail
-          # This is an ordinary package install on the disposable CI runner,
-          # not a change to namespace settings, security policy or privileges.
           sudo apt-get install -y --no-install-recommends bubblewrap
-          dpkg-query -W -f='${Status} | ${Version}\n' bubblewrap
-          distro_bwrap=$(readlink -f /usr/bin/bwrap)
-          test -x "$distro_bwrap"
-          "$distro_bwrap" --version
-          sha256sum "$distro_bwrap"
-          # Neither executable can discover its adjacent bundled helper here.
-          # Both retain PATH-based selection and must execute the actual native
-          # payload; incompatible distro versions or denied namespaces fail.
+          /usr/bin/bwrap --version
+          sha256sum "$(readlink -f /usr/bin/bwrap)"
           system_dir=$(mktemp -d "$RUNNER_TEMP/native-system-bwrap.XXXXXXXX")
-          mkdir "$system_dir/product" "$system_dir/reference"
-          cp target/release/rejentt target/release/rejentt-sandbox-runner "$system_dir/product/"
-          cp "${REJENTT_CODEX_REFERENCE_BINARY:?missing pinned reference}" "$system_dir/reference/codex"
-          test ! -e "$system_dir/product/rejentt-bwrap"
-          test ! -e "$system_dir/reference/codex-resources/bwrap"
-          test ! -e "$system_dir/codex-resources/bwrap"
-          test ! -e "$system_dir/reference/bwrap"
-          REJENTT_CODEX_REFERENCE_BINARY="$system_dir/reference/codex" \
-            REJENTT_REQUIRE_CODEX_REFERENCE=1 \
-            python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/product/rejentt"
-          printf '%s\n' 'Distribution Bubblewrap: both same-host native paths matched with no bundled helper available.' >> "$GITHUB_STEP_SUMMARY"
+          trap 'rm -rf -- "$system_dir"' EXIT
+          cp target/release/rejentt target/release/rejentt-sandbox-runner "$system_dir/"
+          python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
       - name: Exercise the opt-in TUI in a native Windows pseudoconsole
         if: runner.os == 'Windows'
         timeout-minutes: 3
@@ -864,15 +673,41 @@ jobs:
         run: >-
           python3 scripts/smoke-portable-bundle.py target/release/rejentt
           target/release/rejentt-tui --native-pty
-      - name: Compare native macOS Seatbelt effects with pinned Codex
+      - name: Verify installed native macOS Seatbelt effects
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
-        env:
-          REJENTT_REQUIRE_CODEX_REFERENCE: '1'
         run: >-
           python3 -B scripts/smoke-installed-native-sandbox.py
           target/release/rejentt
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
+      - name: Build the pinned Codex reference for the Unix comparison
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference
+        timeout-minutes: 70
+        shell: bash
+        env:
+          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: |
+          set -euo pipefail
+          reference="$RUNNER_TEMP/codex-native-reference"
+          git init "$reference"
+          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
+          git -C "$reference" checkout --detach FETCH_HEAD
+          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
+          cd "$reference/codex-rs"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
+          export CARGO_PROFILE_DEV_DEBUG=0
+          profile=debug
+          cargo build --locked -p codex-cli --bin codex
+          test -x "$CARGO_TARGET_DIR/$profile/codex"
+          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/$profile/codex" >> "$GITHUB_ENV"
+          printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect remaining native macOS migration comparison
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference
+        timeout-minutes: 15
+        env:
+          REJENTT_REQUIRE_CODEX_REFERENCE: '1'
+        run: python3 -B scripts/smoke-installed-native-sandbox.py target/release/rejentt
       - name: Measure the standalone release App Server on Unix
         if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance
         timeout-minutes: 30
@@ -939,22 +774,7 @@ jobs:
       # not suppress independent ordinary macOS package, frontend, reference
       # and performance evidence. Run the managed checks even after a prior
       # non-cancellation failure; never continue-on-error.
-      - name: Compare pinned Codex macOS managed same-port TCP behavior
-        if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
-        timeout-minutes: 45
-        shell: bash
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          REJENTT_REAL_SANDBOX: '1'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          set -euo pipefail
-          bash scripts/verify-macos-managed-reference.sh
       - name: Qualify explicit macOS Seatbelt managed transport
-        # A failed observational reference must not suppress strict Product checks.
         if: ${{ !cancelled() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms }}
         timeout-minutes: 20
         shell: bash
@@ -1034,7 +854,7 @@ jobs:
           }
       - name: Build the pinned Codex Windows reference for full qualification
         id: codex-reference
-        if: github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        if: github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference
         timeout-minutes: 120
         shell: pwsh
         env:
@@ -1148,7 +968,7 @@ jobs:
         env:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS: '1'
-          REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && '1' || '0' }}
+          REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference && '1' || '0' }}
         shell: pwsh
         run: |
           $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
@@ -1312,192 +1132,22 @@ jobs:
           if ($env:TEST_OUTCOME -ne 'success' -or $env:CLEANUP_OUTCOME -ne 'success' -or $env:HOST_OUTCOME -ne 'success') {
             throw "Native offline managed proxy qualification incomplete (test=$env:TEST_OUTCOME, cleanup=$env:CLEANUP_OUTCOME, host=$env:HOST_OUTCOME)."
           }
-      - name: Build exact pinned Core managed proxy reference overlay
-        id: managed-reference-build
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.full_platforms && steps.codex-reference.outcome == 'success' && steps.managed-proxy-cleanup.outcome == 'success' && steps.managed-proxy-host-verify.outcome == 'success'
-        timeout-minutes: 100
-        shell: pwsh
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          $reference = Join-Path $env:RUNNER_TEMP 'codex-native-reference'
-          if ((git -C $reference rev-parse HEAD).Trim() -ne $env:CODEX_REFERENCE_COMMIT -or (git -C $reference status --porcelain --untracked-files=all)) {
-            throw 'Pinned Core reference checkout is not the exact clean source.'
-          }
-          $patchRelative = 'tests/fixtures/codex_reference/windows-managed-proxy.patch'
-          $patch = Join-Path $env:GITHUB_WORKSPACE $patchRelative
-          $patchBlob = (git -C $env:GITHUB_WORKSPACE rev-parse "HEAD:$patchRelative").Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $actualPatchBlob = (git hash-object --no-filters $patch).Trim()
-          if ($LASTEXITCODE -ne 0 -or $actualPatchBlob -cne $patchBlob) {
-            throw 'Reference overlay working-tree bytes differ from the exact Product blob.'
-          }
-          $sourceRelative = 'codex-rs/core/tests/windows_sandbox.rs'
-          $sourceBlob = (git -C $reference rev-parse "HEAD:$sourceRelative").Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $actualSourceBlob = (git -C $reference hash-object --no-filters (Join-Path $reference $sourceRelative)).Trim()
-          if ($LASTEXITCODE -ne 0 -or $actualSourceBlob -cne $sourceBlob) {
-            throw 'Reference overlay target working-tree bytes differ from the pinned source blob.'
-          }
-          git -C $reference apply --check $patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $reference apply $patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $changes = @(git -C $reference status --porcelain --untracked-files=all)
-          if ($changes.Count -ne 2 -or !($changes -contains ' M codex-rs/core/tests/windows_sandbox.rs') -or !($changes -contains '?? codex-rs/core/tests/windows_sandbox/managed_proxy_reference.rs')) {
-            throw 'Reference overlay modified paths outside the intended test files.'
-          }
-          "Pinned managed reference commit $env:CODEX_REFERENCE_COMMIT; test overlay SHA256 $((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash)." >> $env:GITHUB_STEP_SUMMARY
-          $env:RUSTUP_HOME = (rustup show home).Trim()
-          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
-          Set-Location (Join-Path $reference 'codex-rs')
-          $helperJson = @(cargo build --locked --target x86_64-pc-windows-msvc -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner --message-format=json)
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testJson = @(cargo test --locked --target x86_64-pc-windows-msvc -p codex-core --test windows_sandbox --no-run --message-format=json)
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
-          $manifest = Stage-NativeCargoFixture $helperJson $testJson 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
-          "CODEX_MANAGED_PROXY_TEST_MANIFEST=$($manifest.Path)" >> $env:GITHUB_ENV
-          "CODEX_MANAGED_PROXY_TEST_MANIFEST_SHA256=$($manifest.Sha256)" >> $env:GITHUB_ENV
-          $probe = Get-VerifiedNativeCargoFixture $manifest.Path $manifest.Sha256 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
-          $output = & $probe managed_proxy_reference::reference_file_cleanup_retains_marker_for_refused_paths --exact --nocapture
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Pinned reference ownership cleanup regression did not execute exactly once and pass.'
-          }
-      - name: Capture fresh Windows host state for pinned managed reference
-        id: managed-reference-capture
-        if: always() && steps.managed-reference-build.outcome == 'success'
-        timeout-minutes: 8
-        shell: pwsh
-        run: |
-          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:REJENTT_NATIVE_JOB_START
-          if ($elapsed -lt 0 -or $elapsed -gt (285 * 60)) { throw 'Not enough native runner time remains for pinned reference qualification and cleanup.' }
-          if (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'codex-managed-reference-native')) {
-            throw 'Refusing to reuse a pinned managed reference fixture directory.'
-          }
-          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Compare pinned Core elevated managed proxy native effects
-        id: managed-reference-test
-        if: always() && steps.managed-reference-capture.outcome == 'success'
-        timeout-minutes: 20
-        shell: pwsh
-        env:
-          CODEX_MANAGED_REFERENCE_FIXTURE: '1'
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          $env:RUSTUP_HOME = (rustup show home).Trim()
-          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
-          Set-Location (Join-Path $env:RUNNER_TEMP 'codex-native-reference\codex-rs')
-          . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
-          $probe = Get-VerifiedNativeCargoFixture $env:CODEX_MANAGED_PROXY_TEST_MANIFEST $env:CODEX_MANAGED_PROXY_TEST_MANIFEST_SHA256 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
-          $output = & $probe managed_proxy_reference::pinned_core_elevated_managed_proxy_capability --ignored --exact --nocapture
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Pinned Core elevated managed reference did not execute exactly once and pass.'
-          }
-      - name: Clean only the owned pinned managed reference fixture state
-        id: managed-reference-cleanup
-        if: always() && steps.managed-reference-capture.outcome == 'success'
-        timeout-minutes: 20
-        shell: pwsh
-        env:
-          CODEX_MANAGED_REFERENCE_FIXTURE: '1'
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
-            throw 'Refusing pinned managed reference cleanup outside disposable CI.'
-          }
-          $root = Join-Path $env:RUNNER_TEMP 'codex-managed-reference-native'
-          $marker = Join-Path $root '.owned-provisioning-attempt'
-          if (Test-Path -LiteralPath $root) {
-            $items = @((Get-Item -LiteralPath $root -Force)) + @(Get-ChildItem -LiteralPath $root -Recurse -Force)
-            if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
-              throw 'Refusing pinned reference fixture cleanup through a reparse point.'
-            }
-          }
-          if (Test-Path -LiteralPath $marker) {
-            $expected = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("codex-managed-reference-fixture-v1`n"))
-            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($marker)) -cne $expected) {
-              throw 'Invalid pinned managed reference provisioning ownership marker.'
-            }
-            $env:RUSTUP_HOME = (rustup show home).Trim()
-            $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'c'
-            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'codex-native-target'
-            Set-Location (Join-Path $env:RUNNER_TEMP 'codex-native-reference\codex-rs')
-            . "$env:GITHUB_WORKSPACE/scripts/stage-windows-native-fixture.ps1"
-            $probe = Get-VerifiedNativeCargoFixture $env:CODEX_MANAGED_PROXY_TEST_MANIFEST $env:CODEX_MANAGED_PROXY_TEST_MANIFEST_SHA256 'codex-windows-sandbox-setup' 'codex-command-runner' 'windows_sandbox'
-            $output = & $probe managed_proxy_reference::clean_up_owned_reference_fixture --ignored --exact --nocapture
-            $cleanupExit = $LASTEXITCODE
-            $output
-            if ($cleanupExit -ne 0) { exit $cleanupExit }
-            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-              throw 'Pinned managed reference native cleanup did not execute exactly once and pass.'
-            }
-          } elseif (Test-Path -LiteralPath $root) {
-            # Preflight refused without owning an account. The fresh directory
-            # is disposable; never invoke native account cleanup in this case.
-            Remove-Item -LiteralPath $root -Recurse -Force
-          }
-          if (Test-Path -LiteralPath $root) { throw 'Pinned managed reference fixture remains after cleanup.' }
-      - name: Verify unchanged host state after pinned managed reference
-        id: managed-reference-host-verify
-        if: always() && steps.managed-reference-capture.outcome == 'success'
-        timeout-minutes: 20
-        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
-      - name: Require matched pinned Core managed proxy native and cleanup evidence
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.full_platforms
-        shell: pwsh
-        env:
-          TEST_OUTCOME: ${{ steps.managed-reference-test.outcome }}
-          CLEANUP_OUTCOME: ${{ steps.managed-reference-cleanup.outcome }}
-          HOST_OUTCOME: ${{ steps.managed-reference-host-verify.outcome }}
-        run: |
-          if ($env:TEST_OUTCOME -ne 'success' -or $env:CLEANUP_OUTCOME -ne 'success' -or $env:HOST_OUTCOME -ne 'success') {
-            throw "Pinned Core managed proxy qualification incomplete (test=$env:TEST_OUTCOME, cleanup=$env:CLEANUP_OUTCOME, host=$env:HOST_OUTCOME)."
-          }
   verify:
     # Manual runs must not publish the PR's required/advisory check name.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, build-linux-codex-reference, verify-platforms, verify-windows11-native-sandbox]
+    needs: [plan-platforms, verify-platforms, verify-windows11-native-sandbox]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
-          REFERENCE_RESULT: ${{ needs.build-linux-codex-reference.result }}
-          FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           RUN_EVENT: ${{ github.event_name }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
           WINDOWS11_NATIVE_SANDBOX_RESULT: ${{ needs.verify-windows11-native-sandbox.result }}
         run: |
-          if [ "$RUN_EVENT" = "workflow_dispatch" ] && [ "$FULL_PLATFORMS" = "true" ]; then
-            printf '### Linux pinned Codex reference build: %s\n' "$REFERENCE_RESULT" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$REFERENCE_RESULT" != "success" ]; then
-              echo "::error::Required same-run Linux reference build did not pass."
-              exit 1
-            fi
-          fi
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
           if [ "$PLATFORM_SCOPE" = "full" ] || [ "$RUN_EVENT" = "pull_request" ]; then
             printf '### Windows 11 native MXC verification: %s\n' "$WINDOWS11_NATIVE_SANDBOX_RESULT" >> "$GITHUB_STEP_SUMMARY"
