@@ -76,8 +76,9 @@ must close and collect the old processes before incompatible admission.
 Uncertain cleanup retains the original evidence and blocks new incompatible
 work. Completed results remain available until collected within the existing
 bounded registry. This is the session-wide ownership contract, not a grant
-that persists unconditionally across tasks. The controlled managed-network
-background path remains qualification-only.
+that persists unconditionally across tasks. The managed-network background path is available only in the opt-in Linux
+`managed-network-runtime` candidate, with native qualification evidence
+recorded by exact revision; it is not selected in default distributed builds.
 
 Linux can select a compatible system or bundled Bubblewrap helper; the
 ordinary sandbox does not require systemd or cgroups. macOS uses the native
@@ -151,10 +152,11 @@ cargo test --locked --features explicit-proxy-host-fixture --test native_explici
 
 The second command must pass with actual payload evidence; unavailable host,
 setup failure, or an ignored-only test run is not qualification. This local
-echo test is not an attribution or HTTP/SOCKS policy test. The production
-Runtime does not select this path or grant saved network rules; the managed
-transport's session attribution, authorization, and cleanup with actual
-frontend dispatch remain required before enabling it.
+echo test is not an attribution or HTTP/SOCKS policy test. The echo fixture is not the production Runtime route and cannot grant saved
+network rules. The separate opt-in Linux candidate uses the shared host-owned
+Runtime route; see the exact managed frontend observations in the [parity
+matrix](codex-parity-matrix.md). The default distributed Runtime still refuses
+managed-controller admission.
 
 The same qualification-only feature also exercises the scoped managed HTTP and
 SOCKS transport with two independently owned private listener handoffs. The
@@ -329,7 +331,13 @@ Before enabling a production route:
   path; owner callbacks must not dispatch/reenter the process/session or
   mutate workspace state while a process poll holds its interaction lease.
 
-The managed transport can be linked without the echo qualification entry,
-but production feature selection must occur only after the relevant native
-backend and installed package have passed those checks. The linked
-qualification build is not a supported production configuration.
+The managed transport can be linked without the echo qualification entry.
+The 2026-12-26 exact opt-in Linux candidate passed managed frontend tests with
+installed development binaries; normal release packaging passed separately.
+This does not establish release-profile managed enforcement. Production feature
+selection must occur only after the relevant native backend and installed
+package have passed those checks. macOS and Windows managed routes remain
+fail-closed at this checkpoint. See the [parity matrix](codex-parity-matrix.md)
+for exact revisions, observed stronger and mismatched native effects, and
+remaining qualification. The linked qualification build is not a supported
+production configuration.
