@@ -58,14 +58,14 @@ unavailable backend, or setup failure is not a native sandbox pass.
 | Linux filesystem, network, and process session | On `core-01` as the ordinary `krypper-dev` account, the exact worktree test binary passed strict filesystem/workspace, restricted-network, and yield/resume fixtures using the trusted system Bubblewrap 0.9.0. The separately built and SHA-pinned Rejentt Bubblewrap binary was also exercised directly; this host rejected its user-namespace setup (`setting up uid map: Permission denied`). No host security setting was changed. | Local worktree evidence passed for system Bubblewrap; bundled-helper host compatibility and exact-head native CI remain pending |
 | macOS Seatbelt | Source and host fixture are present. The current worktree has no exact-head native macOS result; the path-mutation race window still needs native qualification. | Pending |
 | Windows MXC and restricted-token | Source and disposable-runner host-state checks are present. The latest published Win11 run stopped at pre-effect WFP snapshot admission; it did not execute the native fixture. | Pending |
-| Cancellation, descendant containment, resource limits, crash cleanup, and recovery | Existing sandbox and process regression coverage must pass with the final cleanup and on each supported native platform. | Pending exact-head qualification |
+| Cancellation, descendant containment, resource limits, crash cleanup, and recovery | The core-01 native fixture verified process yield/resume and cleanup. The actual offline-Cargo resource fixture was invoked, then stopped before payload launch with `SandboxUnavailable`: this account is outside a writable delegated user-manager cgroup subtree. This host result is not a resource-control pass; no host policy or cgroup state was changed. | Pending provisioned exact-head resource and lifecycle qualification |
 | Standalone packaging, source attribution, and licenses | Bubblewrap source and notices are retained. The final package/license audit must pass after dependency cleanup. | Pending |
 | Matched pinned-Codex comparisons | Earlier Linux comparison evidence exists on a prior revision. No matched-host macOS or Windows comparison exists for this exact cleanup revision. | Pending |
 | Independent review | Proxy and execution-policy packages are removed. Inactive fragments remain behind legacy cfg values; exact-head review must decide whether they can be deleted without changing Rejentt's baseline Runtime behavior. | Pending source cleanup and final-head review |
 
-The most recent published PR #1023 head is `14883c8efe3a37cf44f8c95beb5f750c87fc78dc`.
-Its required checks are not acceptance evidence for the unpublished cleanup
-working tree. Keep the PR in Draft until these items pass on the final head.
+GitHub checks are tied to the exact PR head that ran them. Recheck the PR's
+current head before treating any earlier result as acceptance evidence. Keep
+the PR in Draft until these items pass on the final head.
 
 ## Completion criteria
 

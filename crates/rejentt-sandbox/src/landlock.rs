@@ -271,8 +271,8 @@ fn abi_unavailable(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        abi_unavailable, PathBeneathAttr, ACCESS_FS_IOCTL_DEV, ACCESS_FS_REFER, ACCESS_FS_TRUNCATE,
-        ACCESS_FS_WRITE_FILE, NULL_DEVICE_WRITE_ACCESS, WRITE_ACCESS_ABI_1,
+        abi_unavailable, PathBeneathAttr, ACCESS_FS_IOCTL_DEV, ACCESS_FS_WRITE_FILE,
+        NULL_DEVICE_WRITE_ACCESS, WRITE_ACCESS_ABI_1,
     };
     use std::io;
 
