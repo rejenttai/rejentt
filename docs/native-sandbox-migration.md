@@ -300,7 +300,14 @@ override the owner authorization path. In the opt-in candidate and the
 qualification loader, an absent controller or a validated disabled controller
 with no saved network rules selects no managed route. Invalid configuration,
 unsupported platforms, and unavailable enforcement fail closed without
-ordinary-process fallback. If an owner
+ordinary-process fallback. The opt-in Linux controller path distinguishes a
+missing direct config from an unsafe existing authority source using
+no-follow, descriptor-anchored traversal. An unreadable, aliased, nonprivate,
+oversized or non-UTF-8 authority source produces typed refusal. A declared
+controller must match the initial validated text at its qualified reread;
+changing enabled to disabled during admission does not grant ordinary fallback.
+Private unrelated malformed settings retain the ordinary no-authority behavior.
+The default/distribution loaders are unchanged. If an owner
 controller change causes refusal between retained preflight and the task
 policy recheck, the host settles the earlier background lifetime before
 rolling back the unadmitted turn, retains actual cleanup evidence and holds
