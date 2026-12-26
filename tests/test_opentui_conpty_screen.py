@@ -1,6 +1,7 @@
 """Replay real ConPTY cursor deltas without requiring Windows in unit CI."""
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 
@@ -20,6 +21,36 @@ class StatusScreenTests(unittest.TestCase):
         output.chunks.put_nowait(b"\x1b[38;5;248m" + footer + b"\x1b[20;7H")
         output.expect(b"preview", also_visible=b"Write a draft...")
         self.assertIn("Write a draft...", output.screen.text_tail()[0])
+
+    def test_chat_denial_matches_across_real_soft_wraps_but_still_requires_failed_exit(self):
+        for cols in (32, 80):
+            for status in (1, 0):
+                with self.subTest(cols=cols, status=status):
+                    output = conpty.Output(cols, 24, replay_screen=True)
+                    output.chunks.put_nowait(b'\x1b[HError:\x1b[1CCustom { kind: Unsupported, error: "'
+                                             b'interactive workspace operations are ')
+                    output.chunks.put_nowait(b'unavailable on this platform; use rejentt-tui" }\r\n')
+                    output.chunks.put_nowait(None)
+                    console = SimpleNamespace(output=output, wait=lambda timeout: status)
+                    if status:
+                        conpty.exercise_session_chat(console)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "accepted unsupported"):
+                            conpty.exercise_session_chat(console)
+
+    def test_wrapped_match_rejects_hard_boundaries_and_repainted_wraps(self):
+        for boundary in (b"\r\n", b"\x1b[2;1H"):
+            screen = conpty.StatusScreen(4, 3)
+            screen.feed(b"abcd" + boundary + b"efgh")
+            self.assertIsNone(screen.find_fresh("cdef", 0, allow_wrap=True))
+        screen = conpty.StatusScreen(4, 3)
+        screen.feed(b"abcdefgh")
+        self.assertIsNone(screen.find_fresh("cdef", 0))  # ordinary UI markers stay row-local
+        rev = screen.find_fresh("cdef", 0, allow_wrap=True)
+        self.assertIsNotNone(rev)
+        self.assertIsNone(screen.find_fresh("cdef", rev, allow_wrap=True))
+        screen.feed(b"\x1b[1;4Hd")  # same visible text, but old row linkage is stale
+        self.assertIsNone(screen.find_fresh("cdef", 0, allow_wrap=True))
 
     def test_linefeed_at_the_bottom_scrolls_the_console_region(self):
         screen = conpty.StatusScreen(20, 3)

@@ -116,6 +116,10 @@ class StatusScreen:
 
     control = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[78=>]")
 
+    # A painted cell carries (text, revision, preceding right-edge revision).
+    # The third field is nonzero only when this cell was painted by autowrap.
+    empty = (" ", 0, 0)
+
     def __init__(self, cols, rows):
         self.cols, self.rows = cols, rows
         self.r = self.c = 1
@@ -248,33 +252,48 @@ class StatusScreen:
                 cell = self.cells.get((self.r, self.c - 1))
                 if cell is not None:
                     self.revision += 1
-                    self.cells[self.r, self.c - 1] = (cell[0] + ch, self.revision)
+                    self.cells[self.r, self.c - 1] = (cell[0] + ch, self.revision, cell[2])
             elif ch.isprintable():
+                wrap_from = 0
                 width = 2 if east_asian_width(ch) in ("W", "F") else 1
                 if self.c + width - 1 > self.cols:
                     if self.autowrap:
+                        if self.c > self.cols:
+                            wrap_from = self.cells.get((self.r, self.cols), self.empty)[1]
                         self.c = 1
                         self.linefeed()
                     else:
                         self.c = max(1, self.cols - width + 1)
                 self.revision += 1
-                self.cells[self.r, self.c] = (ch, self.revision)
+                self.cells[self.r, self.c] = (ch, self.revision, wrap_from)
                 if width == 2:
                     self.cells.pop((self.r, self.c + 1), None)
                 self.c += width
 
     def text_tail(self):
         lines = [
-            "".join(self.cells.get((r, c), (" ", 0))[0] for c in range(1, self.cols + 1)).rstrip()
+            "".join(self.cells.get((r, c), self.empty)[0] for c in range(1, self.cols + 1)).rstrip()
             for r in range(1, self.rows + 1)
         ]
         return [line for line in lines if line.strip()][-12:]
 
-    def find_fresh(self, marker, after):
+    def rendered_lines(self, allow_wrap):
+        line = []
         for r in range(1, self.rows + 1):
-            row = [self.cells.get((r, c), (" ", 0)) for c in range(1, self.cols + 1)]
-            text = "".join(ch for ch, _ in row)
-            revisions = [rev for ch, rev in row for _ in ch]
+            row = [self.cells.get((r, c), self.empty) for c in range(1, self.cols + 1)]
+            # Only join a real soft wrap whose two boundary cells still exist.
+            # A newline, cursor jump, erase or repaint must not join unrelated rows.
+            if line and not (allow_wrap and row[0][2] and row[0][2] == line[-1][1]):
+                yield line
+                line = []
+            line.extend(row)
+        if line:
+            yield line
+
+    def find_fresh(self, marker, after, *, allow_wrap=False):
+        for line in self.rendered_lines(allow_wrap):
+            text = "".join(ch for ch, _, _ in line)
+            revisions = [rev for ch, rev, _ in line for _ in ch]
             for match in re.finditer(re.escape(marker), text):
                 revision = max(revisions[match.start():match.end()])
                 if revision > after:
@@ -292,7 +311,7 @@ class Output:
         self.screen_seen = 0
         self.first_wire = bytearray()
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, allow_cursor_advance=False, raw=False, also_visible=None):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, allow_cursor_advance=False, raw=False, also_visible=None, allow_wrap=False):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -318,7 +337,7 @@ class Output:
 
         while True:
             if self.screen is not None and not raw:
-                revision = self.screen.find_fresh(marker.decode("utf-8"), self.screen_seen)
+                revision = self.screen.find_fresh(marker.decode("utf-8"), self.screen_seen, allow_wrap=allow_wrap)
                 companion = also_visible is None or self.screen.find_fresh(
                     also_visible.decode("utf-8"), 0
                 ) is not None
@@ -542,7 +561,7 @@ def exercise_compact_resize(c):
 
 
 def exercise_session_chat(c):
-    c.output.expect(b"interactive workspace operations are unavailable on this platform")
+    c.output.expect(b"interactive workspace operations are unavailable on this platform", allow_wrap=True)
     exit_code = c.wait(5000)
     if exit_code in (None, 0):
         raise AssertionError("Windows OpenTUI accepted unsupported interactive workspace chat")
