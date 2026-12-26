@@ -198,10 +198,11 @@ pub(crate) enum Command {
     Permissions,
     Sandbox,
     Network,
+    Background,
 }
 
 impl Command {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
@@ -210,6 +211,7 @@ impl Command {
         Self::Permissions,
         Self::Sandbox,
         Self::Network,
+        Self::Background,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -221,6 +223,7 @@ impl Command {
             Self::Permissions => "/permissions",
             Self::Sandbox => "/sandbox",
             Self::Network => "/network",
+            Self::Background => "/background",
             Self::Settings => "/settings",
         }
     }
@@ -234,6 +237,7 @@ impl Command {
             Self::Permissions => "Permissions",
             Self::Sandbox => "Sandbox",
             Self::Network => "Network",
+            Self::Background => "Background processes",
             Self::Settings => "Open settings",
         }
     }
@@ -266,6 +270,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Permissions,
             Command::Sandbox,
             Command::Network,
+            Command::Background,
         ]
     };
     order
@@ -289,6 +294,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
                     Command::Permissions => "Choose approval policy",
                     Command::Sandbox => "Choose sandbox scope",
                     Command::Network => "Choose network access",
+                    Command::Background => "List and close retained processes",
                     Command::Settings => "Choose follow-up behavior",
                 }
             }
@@ -331,6 +337,9 @@ enum Target {
     ApprovalMode(TuiApprovalMode),
     SandboxScope(TuiSandboxScope),
     NetworkScope(TuiNetworkScope),
+    CloseBackground(i32),
+    #[cfg(windows)]
+    PreviewScroll(bool),
 }
 
 #[derive(Clone)]
@@ -352,6 +361,8 @@ impl Row {
             Target::Command(Command::Permissions) => "Choose an approval policy.",
             Target::Command(Command::Sandbox) => "Choose the sandbox scope.",
             Target::Command(Command::Network) => "Choose the network policy.",
+            Target::Command(Command::Background) => "Inspect and close live session processes.",
+            Target::CloseBackground(_) => &self.description,
             Target::Connect => "Find a provider to connect.",
             Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
@@ -394,6 +405,8 @@ impl Row {
             Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
             Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
             Target::Reasoning(TuiReasoning::Thinking) => "Enable model reasoning.",
+            #[cfg(windows)]
+            Target::PreviewScroll(_) => &self.description,
             Target::Provider(_) | Target::Model(_) => &self.description,
         }
     }
@@ -888,6 +901,8 @@ pub(crate) enum MenuAction {
     SetApprovalMode(TuiApprovalMode),
     SetSandboxScope(TuiSandboxScope),
     SetNetworkScope(TuiNetworkScope),
+    OpenBackground,
+    CloseBackground(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -902,6 +917,7 @@ enum BrowseView {
     Permissions,
     Sandbox,
     Network,
+    Background,
 }
 
 impl BrowseView {
@@ -917,6 +933,7 @@ impl BrowseView {
             Self::Permissions => "Search permissions",
             Self::Sandbox => "Search sandbox scopes",
             Self::Network => "Search network policies",
+            Self::Background => "Search background processes",
         }
     }
 }
@@ -1252,6 +1269,24 @@ impl ProviderMenu {
         );
     }
 
+    #[cfg(windows)]
+    pub(crate) fn open_preview_viewport(&mut self, app: &App) {
+        self.history.clear();
+        let rows = [
+            ("Ctrl+Home", "Jump to first transcript row", false),
+            ("Ctrl+End", "Jump to latest transcript row", true),
+        ]
+        .into_iter()
+        .map(|(label, description, end)| Row {
+            label: label.into(),
+            description: description.into(),
+            category: String::new(),
+            target: Target::PreviewScroll(end),
+        })
+        .collect();
+        self.show_rows(app, BrowseView::Commands, rows);
+    }
+
     pub(crate) fn open_commands(
         &mut self,
         app: &App,
@@ -1308,7 +1343,7 @@ impl ProviderMenu {
             Command::Permissions => self.open_permissions(app),
             Command::Sandbox => self.open_sandbox(app),
             Command::Network => self.open_network(app),
-            Command::Reasoning => return false,
+            Command::Reasoning | Command::Background => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
         true
@@ -1483,6 +1518,48 @@ impl ProviderMenu {
         }) {
             browser.select(app, &self.list, chosen);
         }
+    }
+
+    pub(crate) fn show_background(
+        &mut self,
+        app: &App,
+        processes: &[rejentt::cli::ChatBackgroundProcess],
+    ) {
+        if matches!(self.page, Page::Browse) && self.browse_view == BrowseView::Commands {
+            self.remember_browse();
+        }
+        if processes.is_empty() {
+            self.show_form(
+                app,
+                Page::Info,
+                "Background",
+                "No retained processes.",
+                "Enter / Esc to close",
+            );
+            return;
+        }
+        let rows = processes
+            .iter()
+            .take(64)
+            .map(|process| Row {
+                label: format!(
+                    "{} #{}",
+                    if process.exited { "Collect" } else { "Stop" },
+                    process.process_id
+                ),
+                description: if !process.interaction_allowed {
+                    "Cleanup pending · verify and close"
+                } else if process.exited {
+                    "Exited · collect retained result"
+                } else {
+                    "Running · stop and collect result"
+                }
+                .into(),
+                category: "Session processes".into(),
+                target: Target::CloseBackground(process.process_id),
+            })
+            .collect();
+        self.show_rows(app, BrowseView::Background, rows);
     }
 
     fn open_network(&mut self, app: &App) {
@@ -1888,6 +1965,15 @@ impl ProviderMenu {
                     browser.selected(browser.selected_index)
                 };
                 match target {
+                    #[cfg(windows)]
+                    Some(Target::PreviewScroll(end)) => {
+                        if end {
+                            self.shell.transcript.scroll_to_bottom();
+                        } else {
+                            self.shell.transcript.scroll_to(0.0, 0.0);
+                        }
+                        return MenuAction::Close;
+                    }
                     Some(Target::Connect) => {
                         if !self.busy {
                             self.remember_browse();
@@ -1898,6 +1984,9 @@ impl ProviderMenu {
                         if command == Command::Reasoning && !self.busy {
                             return MenuAction::OpenReasoning;
                         }
+                        if command == Command::Background && !self.busy {
+                            return MenuAction::OpenBackground;
+                        }
                         if command.allowed(self.busy) {
                             self.remember_browse();
                             self.open_command(
@@ -1907,6 +1996,11 @@ impl ProviderMenu {
                                 self.follow_up_capabilities,
                                 self.busy,
                             );
+                        }
+                    }
+                    Some(Target::CloseBackground(id)) => {
+                        if !self.busy {
+                            return MenuAction::CloseBackground(id);
                         }
                     }
                     Some(Target::Reasoning(choice)) => {
@@ -2426,7 +2520,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 8);
+        assert_eq!(menu.browser.borrow().rows.len(), 9);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -2436,7 +2530,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 8);
+        assert_eq!(menu.browser.borrow().rows.len(), 9);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -2593,9 +2687,10 @@ mod tests {
 
         menu.open_network(&app);
         let browser = menu.browser.borrow();
-        assert!(browser.rows.iter().any(|row| {
-            row.target == Target::NetworkScope(TuiNetworkScope::Restricted)
-        }));
+        assert!(browser
+            .rows
+            .iter()
+            .any(|row| { row.target == Target::NetworkScope(TuiNetworkScope::Restricted) }));
         assert_eq!(
             browser.selected_target,
             Some(Target::NetworkScope(TuiNetworkScope::Default))
@@ -2608,12 +2703,18 @@ mod tests {
 
         menu.set_build_sandbox(TuiSandboxScope::DangerFullAccess);
         menu.open_network(&app);
-        assert!(menu.browser.borrow().rows.iter().all(|row| {
-            row.target != Target::NetworkScope(TuiNetworkScope::Restricted)
-        }));
-        assert!(menu.browser.borrow().rows.iter().any(|row| {
-            row.target == Target::NetworkScope(TuiNetworkScope::Enabled)
-        }));
+        assert!(menu
+            .browser
+            .borrow()
+            .rows
+            .iter()
+            .all(|row| { row.target != Target::NetworkScope(TuiNetworkScope::Restricted) }));
+        assert!(menu
+            .browser
+            .borrow()
+            .rows
+            .iter()
+            .any(|row| { row.target == Target::NetworkScope(TuiNetworkScope::Enabled) }));
     }
 
     #[test]

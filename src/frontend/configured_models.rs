@@ -92,7 +92,7 @@ fn project<'a>(
     groups
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use crate::catalog_data::builtin_text_tool_session_supported as builtin_session_model_allowed;
 
 #[cfg(test)]
@@ -109,7 +109,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     #[test]
     fn native_picker_and_host_agree_on_known_gemini_audio_model() {
         let groups = browse(&BTreeMap::from([("gemini", configured())])).unwrap();

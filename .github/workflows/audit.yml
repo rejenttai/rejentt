@@ -13,6 +13,8 @@ on:
       - .gitattributes
       - .github/workflows/audit.yml
       - scripts/check-crossterm-backport.py
+      - scripts/check-opentui-registry-advisories.py
+      - scripts/tests/test_opentui_registry_advisories.py
       - scripts/check-rama-backports.py
       - vendor/**
   pull_request:
@@ -27,6 +29,8 @@ on:
       - .gitattributes
       - .github/workflows/audit.yml
       - scripts/check-crossterm-backport.py
+      - scripts/check-opentui-registry-advisories.py
+      - scripts/tests/test_opentui_registry_advisories.py
       - scripts/check-rama-backports.py
       - vendor/**
   schedule:
@@ -71,12 +75,11 @@ jobs:
           command: check
           command-arguments: all
 
-      # Audit the isolated OpenTUI example's independently locked dependency
-      # graph too; it is not part of the Rejentt product binary.
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - name: Audit the shipped OpenTUI companion
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: examples/opentui-shell/Cargo.toml
-          arguments: --all-features --locked
+          arguments: --all-features --locked --config deny.toml
           command: check
           command-arguments: all
 
@@ -85,8 +88,13 @@ jobs:
       # version using the same policy in this disposable checkout.
       - name: Verify the localized backport and restore the registry audit view
         run: python3 scripts/check-crossterm-backport.py --registry-view
+      - name: Preserve upstream OpenTUI advisory and yank checks
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_opentui_registry_advisories.py
+          python3 scripts/check-opentui-registry-advisories.py
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          arguments: --all-features --locked
+          manifest-path: examples/opentui-shell/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
           command: check
           command-arguments: advisories

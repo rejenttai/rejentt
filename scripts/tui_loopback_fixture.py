@@ -21,6 +21,7 @@ class OllamaFixture(HTTPServer):
         expected_messages=None,
         timing_events=None,
         before_reply=None,
+        validate_task_request=None,
     ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
         self.terminal_usage = terminal_usage
@@ -33,6 +34,8 @@ class OllamaFixture(HTTPServer):
         self.request_rejection = None
         self.timing_events = timing_events
         self.before_reply = before_reply
+        self.validate_task_request = validate_task_request
+        self.cancel_before_reply = None
 
     @property
     def endpoint(self):
@@ -137,6 +140,9 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                     for token in expected
                 ):
                     raise ValueError("unexpected conversation history")
+                if self.server.validate_task_request is not None:
+                    stage = "fixture native observation"
+                    self.server.validate_task_request(self.server.request_count, request)
                 stage = "fixture reply count"
                 reply = next(self.server.replies)
         except (ValueError, KeyError, TypeError, StopIteration, TimeoutError):
@@ -171,12 +177,19 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         body = json.dumps(response).encode()
         if not metadata and self.server.before_reply is not None:
             self.server.before_reply(self.server.request_count)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-        self.server.record_timing("reply_written")
+        cancel, self.server.cancel_before_reply = self.server.cancel_before_reply, None
+        if cancel is not None:
+            cancel()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.server.record_timing("reply_written")
+        except (BrokenPipeError, ConnectionResetError):
+            if cancel is None:
+                raise
         if metadata:
             self.server.metadata_request_count += 1
         else:

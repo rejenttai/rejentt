@@ -131,3 +131,9 @@ mod tests {
         }
     }
 }
+
+/// Compatibility output from the standalone picker; excludes connection metadata.
+#[cfg(feature = "interactive-host")]
+pub fn format_picked_model(route: &SessionModelRoute) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&serde_json::json!({"provider": route.provider, "model": route.model}))
+}

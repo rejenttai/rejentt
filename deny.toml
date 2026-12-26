@@ -29,7 +29,8 @@ allow = [
     "Unlicense",
 ]
 
-# Optional Ratatui graph; re-review the published package before upgrading.
+# Starlark command-policy and tree-sitter build dependencies also require
+# the previously approved exact foldhash package, after renderer removal.
 [[licenses.exceptions]]
 name = "foldhash"
 version = "=0.2.0"

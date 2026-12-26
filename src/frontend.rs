@@ -4,6 +4,8 @@
 //! an actor, grant access to a task, or create an approval or execution route.
 
 pub mod configured_models;
+#[cfg(feature = "interactive-host")]
+pub mod event_viewer;
 #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 pub mod network_approval {
     //! Host-owned opaque network approval handles. Frontends cannot construct
@@ -18,6 +20,8 @@ pub mod network_approval {
 #[doc(hidden)]
 pub mod network_approval_qualification;
 pub mod provider_directory;
+#[cfg(feature = "interactive-host")]
+pub mod scripted_preview;
 pub mod session_model;
 pub mod turn_control;
 

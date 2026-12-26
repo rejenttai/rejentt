@@ -19,7 +19,7 @@ connection at selection and submission. No secret entry, live verification,
 or unsupported cloud authentication is claimed. No duplicate provider
 registry, credential store, or runtime is introduced.
 
-OpenTUI Rust 0.9.18 remains the only renderer for this experimental shell.
+OpenTUI Rust 0.9.19 remains the only renderer for the terminal companion.
 Exact-head CI, terminal evidence, provider integration and independent
 review are required before delivery. No release or live access is claimed.
 

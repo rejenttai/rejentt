@@ -11,6 +11,10 @@ tests/fixtures/codex_reference/windows-managed-proxy.patch -text whitespace=-bla
 vendor/crossterm-0.29.0/**/README.md whitespace=cr-at-eol,-blank-at-eol
 vendor/crossterm-0.29.0/** linguist-vendored=true
 
+# The native build verifies this exact upstream Rust source byte-for-byte.
+vendor/opentui-no-video-0.9.19/crates/*/src/** -text linguist-vendored=true
+vendor/opentui-no-video-0.9.19/crates/*/LICENSE -text linguist-vendored=true
+
 # Preserve exact original upstream registry notice bytes.
 vendor/registry-notices/*.txt -text whitespace=-blank-at-eof,cr-at-eol linguist-vendored=true
 

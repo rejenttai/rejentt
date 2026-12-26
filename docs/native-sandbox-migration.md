@@ -23,12 +23,13 @@ policy, App Server, agent behavior and managed proxy design independently.
 Existing supported profiles and host-owned controls remain part of regression
 verification.
 
-Normal Verify and manual full-platform qualification run against Rejentt's own
-fixtures and installed binaries. They require no Codex checkout. The temporary
-`migration_reference` option collects remaining same-host macOS and Windows
-native comparison evidence. Linux matched comparison is recorded in
-[Verify run 51909512690](https://github.com/rejenttai/rejentt/actions/runs/51909512690/job/160496435347).
-The opt-in performance measurements also run with Rejentt alone.
+Verify and manual full-platform qualification run against Rejentt's own
+fixtures and installed binaries. They require no Codex checkout. The Linux,
+macOS and Windows matched native comparisons are recorded under
+[Verify run 51909512690](https://github.com/rejenttai/rejentt/actions/runs/51909512690/job/160496435347)
+and [Verify run 51914132880](https://github.com/rejenttai/rejentt/actions/runs/51914132880).
+Those runs also recorded separate managed proxy failures. The opt-in
+performance measurements run with Rejentt alone.
 
 ## Dependency review
 

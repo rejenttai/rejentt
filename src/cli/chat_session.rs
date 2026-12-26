@@ -11,7 +11,7 @@ use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
 use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -557,7 +557,7 @@ impl ChatSession {
         Self::create_with_session(session, directory)
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub(super) fn from_captured_workspace(
         root: Arc<crate::tools::WorkspaceRoot>,
     ) -> io::Result<Self> {

@@ -1,5 +1,10 @@
 # Rejentt TUI preview and read-only viewers
 
+> Historical prototype reference. The renderer and source-build commands below
+> describe the original spike, not the current local bundle. See the
+> [OpenTUI build and usage guide](opentui-cutover.md) for current instructions.
+
+
 Use `rejentt-tui --help` (or `-h`) to see the modes available on your platform
 without taking over the terminal.
 

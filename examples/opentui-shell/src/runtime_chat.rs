@@ -1599,8 +1599,21 @@ fn safe_text(text: &str) -> String {
 mod tests {
     use super::*;
 
+    // These fixtures construct the real workspace host, which is Linux/macOS-only.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use opentui::testing::TestApp;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_workspace_is_explicitly_unsupported() {
+        let workspace = tempfile::tempdir().unwrap();
+        let err = LocalReadWorkspace::capture(workspace.path())
+            .err()
+            .expect("Windows must not silently substitute a workspace backend");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_chat(rows: u16) -> (TestApp, Rc<RefCell<Chat>>) {
         let app = TestApp::new(80, rows);
         let workspace = std::env::current_dir().unwrap();
@@ -1623,6 +1636,7 @@ mod tests {
         (app, chat)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn idle_worker(app: &App, chat: &mut Chat) -> LocalReadCancellation {
         let (_, rx) = mpsc::sync_channel(1);
         let cancellation = LocalReadCancellation::default();
@@ -1650,6 +1664,7 @@ mod tests {
         cancellation
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn select_audio_only_fixture(chat: &mut Chat) {
         chat.host.route = Some(SessionModelRoute {
             provider: "gemini".into(),
@@ -1658,6 +1673,7 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn drain_until_idle(app: &App, chat: &Rc<RefCell<Chat>>) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while chat.borrow().running.is_some() {
@@ -1670,6 +1686,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn last_history_slot_is_available_after_real_prestart_rejection() {
         let (app, chat) = test_chat(24);
@@ -1703,6 +1720,7 @@ mod tests {
         assert_eq!(chat.invocations, MAX_INVOCATIONS);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rejected_queued_launch_refunds_last_slot_without_replacing_current_draft() {
         let (app, chat) = test_chat(24);
@@ -1728,6 +1746,7 @@ mod tests {
         assert_eq!(chat.host.follow_ups.preview().unwrap().0, "queued goal");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn failed_event_delivery_or_missing_worker_result_keeps_the_slot_charged() {
         let (app, chat) = test_chat(24);
@@ -1749,6 +1768,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn repeat_rejection_does_not_accumulate_provisional_rows_with_a_newer_draft() {
         let (app, chat) = test_chat(24);
@@ -1776,6 +1796,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn modal_traps_tab_and_backtab_and_preserves_draft_on_escape() {
         let (app, chat) = test_chat(24);
@@ -1791,6 +1812,7 @@ mod tests {
         assert!(chat.borrow().shell.draft.is_focused());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn busy_inline_slash_escape_only_dismisses_until_the_composer() {
         let (app, chat) = test_chat(24);
@@ -1806,6 +1828,7 @@ mod tests {
         assert!(cancellation.requested());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
         let (app, chat) = test_chat(24);
@@ -1829,6 +1852,7 @@ mod tests {
         assert!(cancellation.requested());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn busy_modal_escape_backs_out_without_interrupting_until_the_composer() {
         let (app, chat) = test_chat(24);
@@ -1852,6 +1876,7 @@ mod tests {
         assert!(cancellation.requested());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn zero_option_rows_do_not_move_or_activate_retained_selection() {
         let (app, chat) = test_chat(24);
@@ -1870,6 +1895,7 @@ mod tests {
         assert!(chat.borrow().menu.is_open());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn unmatched_slash_submits_tab_only_completes_and_hidden_popup_does_not_navigate() {
         let (app, chat) = test_chat(24);
@@ -1903,6 +1929,7 @@ mod tests {
         assert_eq!(chat.borrow().shell.draft.text(), "/set");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_slash_inside_the_draft_is_literal_even_after_a_newline_or_whitespace() {
         for (prefix, literal) in [
@@ -1928,6 +1955,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn initial_slash_suggestions_still_activate_on_enter() {
         let (app, chat) = test_chat(24);
@@ -1940,6 +1968,7 @@ mod tests {
         assert!(chat.borrow().shell.draft.text().is_empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn resize_keeps_active_command_row_in_view() {
         let (app, chat) = test_chat(24);
@@ -1955,6 +1984,7 @@ mod tests {
         assert!(app.text().contains("Follow-up behavior"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn active_command_lists_refresh_without_losing_the_query() {
         let (app, chat) = test_chat(24);
@@ -2037,6 +2067,7 @@ mod tests {
         assert!(projection.accept(&outcome("current")));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn worked_duration_keeps_the_first_accepted_start_across_continued_turns() {
         let (app, chat) = test_chat(24);
@@ -2088,6 +2119,7 @@ mod tests {
         assert_eq!(running.started, Some(first));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn worked_line_has_one_blank_row_and_preserves_transcript_inset() {
         let (app, chat) = test_chat(24);
@@ -2133,6 +2165,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn token_labels_use_only_reported_counts_in_workspace_header() {
         assert_eq!(provider_token_label(None, None, None), None);
@@ -2163,6 +2196,7 @@ mod tests {
         assert!(!app.render().text().contains(&split));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn token_header_uses_outer_edge_and_status_keeps_composer_inner_edge() {
         let (app, chat) = test_chat(24);
@@ -2210,6 +2244,7 @@ mod tests {
         assert!(!compact.contains("95 tokens"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn enter_on_blank_drafts_is_a_noop_with_a_configured_model() {
         for rows in [7, 24] {
@@ -2231,6 +2266,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
         use rejentt::cli::{TuiApprovalMode, TuiSandboxScope, TuiWorkMode};
@@ -2283,6 +2319,7 @@ mod tests {
         assert!(!chat.shell.footer.text().contains("Read-only"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn network_command_updates_the_shared_turn_access() {
         use rejentt::cli::{TuiNetworkScope, TuiSandboxScope, TuiWorkMode};
@@ -2303,14 +2340,27 @@ mod tests {
         ));
         chat.activate_menu(&app);
         assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
-        assert_eq!(chat.mode.snapshot().effective_network(), TuiNetworkScope::Enabled);
-        assert_eq!(chat.mode.snapshot().effective_sandbox(), TuiSandboxScope::ReadOnly);
+        assert_eq!(
+            chat.mode.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        assert_eq!(
+            chat.mode.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
 
-        chat.mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess).unwrap();
-        chat.mode.select_build_network(TuiNetworkScope::Restricted).unwrap_err();
+        chat.mode
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        chat.mode
+            .select_build_network(TuiNetworkScope::Restricted)
+            .unwrap_err();
         assert_eq!(chat.mode.build_network(), TuiNetworkScope::Enabled);
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
-        assert_eq!(chat.mode.snapshot().effective_network(), TuiNetworkScope::Enabled);
+        assert_eq!(
+            chat.mode.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
     }
 
     #[test]
@@ -2341,6 +2391,7 @@ mod tests {
         assert_eq!(chat.shell.footer.text(), old_footer);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
         let (app, chat) = test_chat(24);

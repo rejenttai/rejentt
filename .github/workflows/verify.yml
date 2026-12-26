@@ -11,10 +11,6 @@ on:
         description: 'Run all three platforms (required for release qualification)'
         type: boolean
         default: false
-      migration_reference:
-        description: 'Temporary migration evidence for macOS and Windows (requires full platforms)'
-        type: boolean
-        default: false
       measure_performance:
         description: 'Opt-in Unix release-profile native wrapper timing (requires full platforms)'
         type: boolean
@@ -48,7 +44,6 @@ jobs:
           MACOS_CI_PAUSED: 'true'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
-          MIGRATION_REFERENCE: ${{ inputs.migration_reference && 'true' || 'false' }}
           DRAFT_INCREMENTAL: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft && 'true' || 'false' }}
           DRAFT_BEFORE: ${{ github.event.before }}
           DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -63,10 +58,6 @@ jobs:
             true|false) ;;
             *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
           esac
-          if [[ "${MIGRATION_REFERENCE:-false}" == true && "$FULL_PLATFORMS" != true ]]; then
-            echo "::error::Migration reference comparison requires full_platforms."
-            exit 1
-          fi
           if [[ "$MEASURE_PERFORMANCE" == true && "$FULL_PLATFORMS" != true ]]; then
             echo "::error::release-profile performance measurement requires full_platforms."
             exit 1
@@ -114,7 +105,7 @@ jobs:
     needs: plan-platforms
     if: always() && !cancelled() && needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-docs'
     # Full macOS now collects both independent ordinary and strict managed evidence.
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os != 'windows-latest' && 120) || 45 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -524,9 +515,6 @@ jobs:
         run: bash scripts/verify-external-sandbox-outer-boundary.sh
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
-      - name: Preserve the default Linux CLI before enabling the TUI
-        if: runner.os == 'Linux'
-        run: cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
       - name: Smoke-test optional App Server handshake
         shell: bash
         run: |
@@ -534,72 +522,33 @@ jobs:
           cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
           cargo build --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
           cargo run --locked --no-default-features --features app-server --example app_server_probe
-      - name: Test the opt-in offline TUI adapter and renderer
-        env:
-          REJENTT_TEST_HEADLESS_CLI: ${{ runner.os == 'Linux' && format('{0}/rejentt-headless', runner.temp) || '' }}
-        run: cargo test --features tui --bin rejentt-tui --test tui_checkpoint --locked -- --show-output
-      - name: Test the shared runtime in the isolated OpenTUI frontend
-        if: runner.os == 'Linux'
-        timeout-minutes: 15
+      - name: Test the renderer-independent interactive host
         shell: bash
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/opentui-native-v0.9.18-linux-x64.zip"
-          native="$RUNNER_TEMP/opentui-native-v0.9.18-linux-x64"
-          curl --fail --location --retry 3 --silent --show-error \
-            https://github.com/anomalyco/opentui/releases/download/v0.9.18/opentui-native-v0.9.18-linux-x64.zip \
-            --output "$archive"
-          printf '%s  %s\n' \
-            'ccebd8979fd7c8eb1c24f106eb95265f2dfbab39e60dbcd4276f136d82c81e83' \
-            "$archive" | sha256sum --check --status
-          mkdir -p "$native"
-          unzip -q "$archive" -d "$native"
-          OPENTUI_LIB_DIR="$native" cargo test \
-            --manifest-path examples/opentui-shell/Cargo.toml \
-            --locked --features runtime-host
-          OPENTUI_LIB_DIR="$native" cargo clippy \
-            --manifest-path examples/opentui-shell/Cargo.toml \
-            --locked --all-targets --features runtime-host -- -D warnings
-      - name: Exercise the isolated model composer in a native Linux PTY
+          cargo test --locked --features interactive-host --lib frontend::scripted_preview::tests
+          cargo test --locked --features interactive-host --test frontend_host -- --show-output
+      - name: Verify the shared runtime in the no-video OpenTUI companion
         if: runner.os == 'Linux'
-        timeout-minutes: 2
+        timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail
-          artifacts=$(mktemp "$RUNNER_TEMP/rejentt-tui-artifacts.XXXXXX")
-          trap 'rm -f "$artifacts"' EXIT
-          cargo test --locked --features tui --bin rejentt-tui --no-run --message-format=json > "$artifacts"
-          test_binary=$(python3 - "$artifacts" <<'PYTHON'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as artifacts:
-              paths = {
-                  artifact["executable"]
-                  for artifact in map(json.loads, artifacts)
-                  if artifact.get("reason") == "compiler-artifact"
-                  and artifact.get("target", {}).get("name") == "rejentt-tui"
-                  and artifact.get("profile", {}).get("test") is True
-                  and artifact.get("executable")
-              }
-          if len(paths) != 1:
-              raise SystemExit("expected one Cargo test executable for rejentt-tui")
-          print(paths.pop())
-          PYTHON
-          )
-          python3 -B scripts/smoke-tui-pty.py "$test_binary" --local-model-pilot-only
+          cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_CLIPPY_OPENTUI=1
+          bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         if: runner.os != 'Windows'
+        timeout-minutes: 50
         shell: bash
         run: |
           set -euo pipefail
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          bash scripts/build-opentui-bundle.sh "$bundle" release
           if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo build --locked --release -p rejentt-bwrap --bin rejentt-bwrap
-            bwrap_digest=$(sha256sum target/release/rejentt-bwrap | cut -d' ' -f1)
+            bwrap_digest=$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)
             printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
-            REJENTT_BWRAP_SHA256="$bwrap_digest" cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
-          else
-            cargo build --release --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
           fi
       - name: Prepare release-profile native test with bundled Bubblewrap helper
         if: runner.os == 'Linux'
@@ -656,7 +605,7 @@ jobs:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_MEASURE_PACKAGE: '1'
           REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
-        run: bash scripts/smoke-linux-binary-bundle.sh target/release
+        run: bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-release-bundle"
       - name: Verify installed sandbox with distribution Bubblewrap
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 12
@@ -668,78 +617,46 @@ jobs:
           sha256sum "$(readlink -f /usr/bin/bwrap)"
           system_dir=$(mktemp -d "$RUNNER_TEMP/native-system-bwrap.XXXXXXXX")
           trap 'rm -rf -- "$system_dir"' EXIT
-          cp target/release/rejentt target/release/rejentt-sandbox-runner "$system_dir/"
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
-      - name: Exercise the opt-in TUI in a native Windows pseudoconsole
+      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         if: runner.os == 'Windows'
-        timeout-minutes: 3
+        timeout-minutes: 50
         run: |
-          cargo build --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --features tui --example tui_windows_key_probe --locked
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/smoke-tui-conpty.py target/debug/rejentt-tui.exe --keyboard-probe target/debug/examples/tui_windows_key_probe.exe
-      - name: Build release CLI and TUI for the Windows package smoke test
+      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
         if: runner.os == 'Windows'
-        timeout-minutes: 15
-        run: |
-          cargo build --release --features tui --bin rejentt --bin rejentt-tui --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p rejentt-windows-sandbox --bin rejentt-command-runner --bin rejentt-windows-sandbox-setup --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Smoke-test an extracted CLI/TUI ZIP on Windows
-        if: runner.os == 'Windows'
-        timeout-minutes: 2
+        timeout-minutes: 50
         env:
           REJENTT_MEASURE_PACKAGE: '1'
-        run: >-
-          python scripts/smoke-portable-bundle.py target/release/rejentt.exe
-          target/release/rejentt-tui.exe
-          --windows-command-runner target/release/rejentt-command-runner.exe
-          --windows-sandbox-setup target/release/rejentt-windows-sandbox-setup.exe
-          --check-workspace-unavailable
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
         env:
           REJENTT_MEASURE_PACKAGE: '1'
-        run: >-
-          python3 scripts/smoke-portable-bundle.py target/release/rejentt
-          target/release/rejentt-tui --native-pty
+        run: |
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
       - name: Verify installed native macOS Seatbelt effects
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
         run: >-
           python3 -B scripts/smoke-installed-native-sandbox.py
-          target/release/rejentt
+          "${{ runner.temp }}/opentui-release-bundle/rejentt"
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
-      - name: Build the pinned Codex reference for the Unix comparison
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference
-        timeout-minutes: 70
-        shell: bash
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-        run: |
-          set -euo pipefail
-          reference="$RUNNER_TEMP/codex-native-reference"
-          git init "$reference"
-          git -C "$reference" fetch --no-tags --depth=1 https://github.com/openai/codex.git "$CODEX_REFERENCE_COMMIT"
-          git -C "$reference" checkout --detach FETCH_HEAD
-          test "$(git -C "$reference" rev-parse HEAD)" = "$CODEX_REFERENCE_COMMIT"
-          cd "$reference/codex-rs"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/codex-native-target"
-          export CARGO_PROFILE_DEV_DEBUG=0
-          profile=debug
-          cargo build --locked -p codex-cli --bin codex
-          test -x "$CARGO_TARGET_DIR/$profile/codex"
-          printf 'REJENTT_CODEX_REFERENCE_BINARY=%s\n' "$CARGO_TARGET_DIR/$profile/codex" >> "$GITHUB_ENV"
-          printf 'Built Codex source commit %s for the Unix comparison\n' "$CODEX_REFERENCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
-      - name: Collect remaining native macOS migration comparison
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference
-        timeout-minutes: 15
-        env:
-          REJENTT_REQUIRE_CODEX_REFERENCE: '1'
-        run: python3 -B scripts/smoke-installed-native-sandbox.py target/release/rejentt
       - name: Measure the standalone release App Server on Unix
         if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance
         timeout-minutes: 30
@@ -759,11 +676,12 @@ jobs:
         shell: pwsh
         run: |
           if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'App Server checkout does not match workflow head.' }
-          rustc -Vv
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          rustc +1.94.1-x86_64-pc-windows-msvc -Vv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --no-default-features --features app-server --bin rejentt-app-server
+          cargo +1.94.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --no-default-features --features app-server --bin rejentt-app-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/benchmark-app-server.py target/release/rejentt-app-server.exe --commit $env:GITHUB_SHA --samples 50
+          python -B scripts/benchmark-app-server.py "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/rejentt-app-server.exe" --commit $env:GITHUB_SHA --samples 50
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
@@ -803,7 +721,7 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/managed-release-target" \
             bash scripts/verify-installed-managed-runtime.sh target/release/rejentt-bwrap
       # Managed qualification remains a required gate, but its failure must
-      # not suppress independent ordinary macOS package, frontend, reference
+      # not suppress independent ordinary macOS package, frontend
       # and performance evidence. Run the managed checks even after a prior
       # non-cancellation failure; never continue-on-error.
       - name: Qualify explicit macOS Seatbelt managed transport
@@ -885,52 +803,6 @@ jobs:
           if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $harnessWrapper).Hash) {
             throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
           }
-      - name: Build the pinned Codex Windows reference for full qualification
-        id: codex-reference
-        if: github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference
-        timeout-minutes: 120
-        shell: pwsh
-        env:
-          CODEX_REFERENCE_COMMIT: 68d847b07bcc38a7ca8cbf623f74bb0abefcf962
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-        run: |
-          $rustupHome = (rustup show home).Trim()
-          if ($LASTEXITCODE -ne 0 -or !$rustupHome) { throw 'Could not resolve the installed Rust toolchain home.' }
-          $env:RUSTUP_HOME = $rustupHome
-          $cargoHome = Join-Path $env:RUNNER_TEMP 'c'
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          $env:CARGO_HOME = $cargoHome
-          $reference = Join-Path $env:RUNNER_TEMP 'codex-native-reference'
-          $target = Join-Path $env:RUNNER_TEMP 'codex-native-target'
-          git init $reference
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Keep this private checkout's source bytes identical to the pinned
-          # blobs, independently of the Windows runner's global Git config.
-          git -C $reference config --local core.autocrlf false
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $reference fetch --no-tags --depth=1 https://github.com/openai/codex.git $env:CODEX_REFERENCE_COMMIT
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $reference checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((git -C $reference rev-parse HEAD).Trim() -ne $env:CODEX_REFERENCE_COMMIT) {
-            throw 'Pinned Codex source checkout does not match the requested commit.'
-          }
-          Set-Location (Join-Path $reference 'codex-rs')
-          # Install the Windows target for Codex's pinned 1.99.1 toolchain,
-          # rather than the toolchain selected in the Rejentt checkout.
-          rustup target add x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:CARGO_TARGET_DIR = $target
-          cargo build --locked --target x86_64-pc-windows-msvc -p codex-cli --bin codex
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $codex = Join-Path $target 'x86_64-pc-windows-msvc\debug\codex.exe'
-          if (!(Test-Path -LiteralPath $codex -PathType Leaf)) {
-            throw 'The pinned Codex Windows reference binary was not produced.'
-          }
-          "REJENTT_CODEX_REFERENCE_BINARY=$codex" >> $env:GITHUB_ENV
-          "Built pinned Codex commit $env:CODEX_REFERENCE_COMMIT for same-host Windows sandbox comparison." >> $env:GITHUB_STEP_SUMMARY
       - name: Verify exact preprovisioned Windows managed proxy admission
         timeout-minutes: 10
         shell: pwsh
@@ -1001,7 +873,6 @@ jobs:
         env:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS: '1'
-          REJENTT_REQUIRE_CODEX_REFERENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.migration_reference && '1' || '0' }}
         shell: pwsh
         run: |
           $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
@@ -1017,19 +888,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterIntegrated
-      - name: Clean exact pinned Codex Windows sandbox state
-        id: codex-cleanup
-        if: always() && steps.host-state.outcome == 'success' && steps.codex-reference.outcome == 'success'
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $output = & $env:REJENTT_CODEX_REFERENCE_BINARY sandbox uninstall 2>&1
-          $cleanupExit = $LASTEXITCODE
-          $output
-          if ($cleanupExit -ne 0) {
-            throw "Pinned Codex sandbox uninstall failed (exit: $cleanupExit)."
-          }
-          'Pinned Codex native sandbox state removed with the pinned `codex sandbox uninstall` command.' >> $env:GITHUB_STEP_SUMMARY
       - name: Clean exact temporary native Windows sandbox state
         id: native-cleanup
         if: always() && steps.host-state.outcome == 'success'

@@ -18,12 +18,15 @@ permissions:
 jobs:
   msrv:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Read rust-version from Cargo.toml
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = \"\(.*\)\"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
@@ -42,7 +45,7 @@ jobs:
         run: cargo check --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
       - name: Qualify the isolated OpenTUI native renderer on Linux
         if: hashFiles('examples/opentui-shell/Cargo.toml') != ''
-        timeout-minutes: 10
+        timeout-minutes: 45
         run: bash scripts/check-opentui-shell.sh
       - name: Test Linux sandbox crate with the minimum supported Rust version
         run: cargo test -p rejentt-sandbox --all-targets --locked
