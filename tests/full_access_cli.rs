@@ -363,7 +363,7 @@ fn declining_full_access_action_does_not_start_host_process() {
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Approve one danger-full-access host command?",
+        "because the host selected danger-full-access.",
         PTY_READ_TIMEOUT,
     );
     assert!(
@@ -538,7 +538,7 @@ fn full_access_host_process_reaches_public_https_only_after_confirmation() {
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Approve one danger-full-access host command?",
+        "because the host selected danger-full-access.",
         PTY_READ_TIMEOUT,
     );
     assert!(
@@ -752,7 +752,7 @@ fn terminal_sigint_cancels_full_access_host_process_group_before_another_model_r
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Approve one danger-full-access host command?",
+        "because the host selected danger-full-access.",
         PTY_READ_TIMEOUT,
     );
     assert!(
