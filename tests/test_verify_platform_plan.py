@@ -174,6 +174,32 @@ class AggregateGateTests(unittest.TestCase):
         )
         self.assertNotIn("verify-windows11-native-sandbox", source)
 
+        # This block shares the Linux and macOS matrix job. Native Windows
+        # setup, execution and cleanup must not run there: a Windows-target
+        # BLAKE3 build needs the MSVC assembler, and host mutation is Windows
+        # specific.
+        for step in (
+            "Record native qualification start time",
+            "Install x64 Rust target for native Windows MXC qualification",
+            "Build the CLI MXC wrapper and integrated x64 native fixture",
+            "Capture Windows host security state before native sandbox tests",
+            "Verify native MXC through the integrated x64 exec path",
+        ):
+            with self.subTest(step=step):
+                self.assertIn(
+                    f"      - name: {step}\n        if: runner.os == 'Windows'\n",
+                    source,
+                )
+        for step in (
+            "Observe WFP state after integrated native execution",
+            "Clean exact temporary native Windows sandbox state",
+            "Verify native MXC cleanup and unchanged host state",
+        ):
+            with self.subTest(step=step):
+                start = source.index(f"      - name: {step}\n")
+                conditional = source[start:source.index("\n      - ", start + 1)]
+                self.assertIn("if: runner.os == 'Windows' && always()", conditional)
+
     def test_required_verify_name_is_stable_for_pr_and_manual_runs(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(source.splitlines()[0], "name: Verify")
