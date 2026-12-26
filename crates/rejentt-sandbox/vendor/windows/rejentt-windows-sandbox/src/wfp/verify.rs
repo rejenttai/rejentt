@@ -89,17 +89,32 @@ fn verify_objects(engine: &Engine) -> Result<()> {
     )?;
     let provider = provider.get()?;
     let sublayer = sublayer.get()?;
+    let provider_key_matches = same_guid(&provider.providerKey, &PROVIDER_KEY);
+    let provider_flags_match = provider.flags == wfp::FWPM_PROVIDER_FLAG_PERSISTENT;
+    let provider_data_empty = provider.providerData.size == 0;
+    let provider_service_name_absent = provider.serviceName.is_null();
+    let sublayer_key_matches = same_guid(&sublayer.subLayerKey, &SUBLAYER_KEY);
+    let sublayer_provider_matches = same_provider(sublayer.providerKey, Some(&PROVIDER_KEY));
+    let sublayer_flags_match = sublayer.flags == wfp::FWPM_SUBLAYER_FLAG_PERSISTENT;
+    let sublayer_data_empty = sublayer.providerData.size == 0;
+    let sublayer_weight_matches = sublayer.weight == 0x8000;
     ensure!(
-        same_guid(&provider.providerKey, &PROVIDER_KEY)
-            && provider.flags == wfp::FWPM_PROVIDER_FLAG_PERSISTENT
-            && provider.providerData.size == 0
-            && provider.serviceName.is_null()
-            && same_guid(&sublayer.subLayerKey, &SUBLAYER_KEY)
-            && same_provider(sublayer.providerKey, Some(&PROVIDER_KEY))
-            && sublayer.flags == wfp::FWPM_SUBLAYER_FLAG_PERSISTENT
-            && sublayer.providerData.size == 0
-            && sublayer.weight == 0x8000,
-        "live WFP provider or sublayer differs from the owned policy"
+        provider_key_matches
+            && provider_flags_match
+            && provider_data_empty
+            && provider_service_name_absent
+            && sublayer_key_matches
+            && sublayer_provider_matches
+            && sublayer_flags_match
+            && sublayer_data_empty
+            && sublayer_weight_matches,
+        "live WFP provider or sublayer differs from the owned policy (provider key/flags/data/service={provider_key_matches}/{:08X}/{}/{}, sublayer key/provider/flags/data/weight={sublayer_key_matches}/{sublayer_provider_matches}/{:08X}/{}/{:04X})",
+        provider.flags,
+        provider.providerData.size,
+        !provider_service_name_absent,
+        sublayer.flags,
+        sublayer.providerData.size,
+        sublayer.weight
     );
     Ok(())
 }
