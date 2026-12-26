@@ -572,8 +572,8 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False, busy_it
     expected_stdout = "stdin:process-session-input\nprocess-stdout-marker\n"
     expected_stderr = "process-stderr-marker\n"
     busy = busy_iterations is not None
-    if busy and (not active_memory or codex is None):
-        raise ValueError("busy workload requires matched native resource measurement")
+    if busy and not active_memory:
+        raise ValueError("busy workload requires native resource measurement")
     if busy:
         expected_stdout = f"busy:{busy_iterations}\n" + expected_stdout
         command = 'printf "%s%s\\n" NATIVE_RSS_ READY_V1; ' + busy_loop(busy_iterations) + PROCESS_SESSION_COMMAND
@@ -704,6 +704,17 @@ def verify_process_session(cli, bundle_only, codex, active_memory=False, busy_it
                     raise RuntimeError(f"active Rejentt native sample or cleanup incomplete: {sampling_errors!r}")
 
     if codex is None:
+        if active_memory:
+            label = "NATIVE_FIXED_WORKLOAD" if busy else "NATIVE_ACTIVE_MEMORY"
+            print(label + " " + json.dumps({
+                "platform": platform.platform(),
+                "machine": platform.machine(),
+                "bundled_bwrap": bundle_only,
+                "fixed_iterations": busy_iterations,
+                "scope": "Rejentt CLI and descendants while the native payload is active",
+                "samples": active_samples,
+            }, sort_keys=True), flush=True)
+            return active_samples
         print(
             "Installed CLI yielded and resumed a native direct-argv session with stdin/stdout/stderr.",
             flush=True,
@@ -1013,7 +1024,7 @@ def measure_native_wrapper(cli, codex, bundled_bwrap, rounds):
         pairs = []
         traces = []
         for index in range(rounds + 5):
-            reference_first = bool(index % 2)
+            reference_first = codex is not None and bool(index % 2)
             details = {"pair_index": index, "reference_first": reference_first}
             pair = verify_mode(cli, mode, bundled_bwrap, codex,
                                reference_first=reference_first, timing_details=details)
@@ -1021,7 +1032,8 @@ def measure_native_wrapper(cli, codex, bundled_bwrap, rounds):
                 pairs.append(pair)
                 traces.append(details)
         results = {}
-        for role, values in zip(("rejentt", "codex"), zip(*pairs)):
+        roles = ("rejentt", "codex") if codex is not None else ("rejentt",)
+        for role, values in zip(roles, zip(*pairs)):
             ms = [value / 1e6 for value in values]
             results[role] = {"raw_ms": ms, "median_ms": median(ms),
                              "p95_ms": sorted(ms)[math.ceil(len(ms) * .95) - 1]}
@@ -1035,7 +1047,7 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("--bundled-bwrap", action="store_true")
     parser.add_argument("--measure-rounds", type=int, default=0,
-                        help="after all native comparisons pass, run alternating warm timed pairs")
+                        help="after native checks pass, collect warm launch timings")
     args = parser.parse_args()
     if args.measure_rounds != 0 and args.measure_rounds < 30:
         parser.error("measurement requires at least 30 pairs")
@@ -1046,8 +1058,6 @@ def main():
     if os.environ.get("REJENTT_REQUIRE_CODEX_REFERENCE") == "1" and not reference:
         parser.error("this full-platform comparison requires the pinned Codex reference binary")
     codex = Path(reference).resolve(strict=True) if reference else None
-    if args.measure_rounds and codex is None:
-        parser.error("measurement requires the pinned Codex release binary")
     if codex is not None and args.bundled_bwrap:
         verify_bundled_reference_pin(codex)
     failures = []
@@ -1099,8 +1109,8 @@ def main():
             print(f"Comparison mismatch: {failures[-1]}", file=sys.stderr, flush=True)
     if failures:
         raise SystemExit(
-            f"{len(failures)} pinned Codex native sandbox comparison(s) diverged; see the "
-            "individual scenario evidence above. Divergences are not parity passes."
+            f"{len(failures)} native sandbox scenario(s) failed; see the "
+            "individual scenario evidence above."
         )
 
     if args.measure_rounds:
@@ -1115,9 +1125,10 @@ def main():
 
         print("NATIVE_WRAPPER_TIMING " + json.dumps({
             "platform": platform.platform(), "machine": platform.machine(),
-            "cli_sha256": binary_digest(cli), "codex_sha256": binary_digest(codex),
-            "boundary": "process start through exit and output drain; Rejentt additionally requires cleanup=true and recovery_hold=false; Codex launcher exit is not independent cleanup telemetry",
-            "scope": "same /usr/bin/touch payload; Rejentt CLI+local model driver vs Codex sandbox launcher, NOT pure native backend overhead",
+            "cli_sha256": binary_digest(cli),
+            "codex_sha256": binary_digest(codex) if codex is not None else None,
+            "boundary": "process start through exit and output drain; Rejentt requires cleanup=true and recovery_hold=false",
+            "scope": "/usr/bin/touch payload through Rejentt CLI and local model fixture; includes launcher and fixture overhead",
             "bundled_bwrap": args.bundled_bwrap, "warmups": 5, "samples": measurements,
             "phase_samples": phase_samples,
             "phase_scope": "Rejentt diagnostic offsets from the existing start boundary; includes fixture instrumentation overhead, not pure native backend timing",

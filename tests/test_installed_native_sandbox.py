@@ -171,7 +171,7 @@ class NativeWrapperTimingTest(unittest.TestCase):
             return elapsed, elapsed * 2
 
         with patch.object(SMOKE, "verify_mode", side_effect=measure) as mocked:
-            results, traces = SMOKE.measure_native_wrapper(None, None, True, 30)
+            results, traces = SMOKE.measure_native_wrapper(None, Path("reference"), True, 30)
         self.assertEqual(mocked.call_count, 70)
         for mode in ("read-only", "workspace-write"):
             self.assertEqual(results[mode]["rejentt"]["raw_ms"], list(range(5, 35)))
@@ -183,6 +183,13 @@ class NativeWrapperTimingTest(unittest.TestCase):
             self.assertEqual([trace["elapsed_ns"] / 1e6 for trace in traces[mode]],
                              results[mode]["rejentt"]["raw_ms"])
 
+
+    def test_standalone_timings_report_only_rejentt_samples(self):
+        with patch.object(SMOKE, "verify_mode", return_value=(2_000_000, None)):
+            results, _ = SMOKE.measure_native_wrapper(None, None, True, 30)
+        for timings in results.values():
+            self.assertEqual(set(timings), {"rejentt"})
+            self.assertEqual(timings["rejentt"]["raw_ms"], [2] * 30)
 
     def test_verify_mode_only_records_after_strict_payload_evidence(self):
         payload = f"touch: cannot touch '{SMOKE.OUTPUT_NAME}': Read-only file system"
