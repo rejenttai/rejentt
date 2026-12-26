@@ -5,6 +5,8 @@
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod agent_loop;
 mod brain;
 pub mod catalog_data;

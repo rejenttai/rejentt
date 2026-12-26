@@ -25,9 +25,9 @@ mod provider_profiles;
 mod providers;
 mod settings;
 mod setup;
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use setup::PendingCatalogProfile;
 mod setup_probe;
 mod task;
@@ -36,9 +36,9 @@ mod task_history;
 mod thread_title;
 pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
 mod session_host;
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 mod tui_reasoning;
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use self::session_host::run_session_input_events;
 pub use self::session_host::{
     prepare_tui_full_access_confirmation, run_chat_session_message_events,
@@ -51,12 +51,12 @@ pub use self::session_host::{
     TuiMessageTurn, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
     TuiWorkspacePermission,
 };
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use self::session_host::{
     run_tui_access_message_events, run_tui_access_message_events_with_full_access,
     run_tui_access_streaming_message_events, run_tui_work_mode_message_events_with_reasoning,
 };
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub use self::tui_reasoning::{
     tui_reasoning_options, TuiReasoning, TuiReasoningState, TuiReasoningTurn,
 };
@@ -77,7 +77,7 @@ const MAX_FILE_SIZE: usize = 1024 * 1024;
 ///
 /// This local host adapter reads a bounded regular file and returns only saved
 /// identity and state. It neither loads an executable session nor resumes it.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub fn inspect_local_saved_task(
     path: &std::path::Path,
 ) -> io::Result<crate::frontend::FrontendSavedTask> {
@@ -112,10 +112,27 @@ pub fn inspect_local_saved_task(
     }
 }
 
+/// Prints the renderer-independent, read-only saved-task summary.
+#[cfg(feature = "interactive-host")]
+pub fn write_saved_task_inspection(
+    path: &std::path::Path,
+    output: &mut dyn Write,
+) -> io::Result<()> {
+    let saved = inspect_local_saved_task(path)?;
+    writeln!(output, "Session ID: {}", saved.session_id)?;
+    writeln!(output, "Task ID: {}", saved.task_id)?;
+    writeln!(
+        output,
+        "Recorded state: {} (saved; not resumed)",
+        saved.state
+    )?;
+    output.flush()
+}
+
 /// Reads ordinary user connection readiness for a local model picker.
 /// Returns descriptive model candidates only; never returns credentials,
 /// recovers a credential transaction, probes a provider, or selects a route.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub fn configured_model_groups_for_current_user(
 ) -> io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>> {
     match model_routing::ModelRoutingService::for_current_user() {
@@ -125,7 +142,7 @@ pub fn configured_model_groups_for_current_user(
 }
 
 /// Native session picker with catalog-linked, configured profile routes.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub fn configured_session_model_groups_for_current_user(
 ) -> io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
     match model_routing::ModelRoutingService::for_current_user() {
@@ -136,7 +153,7 @@ pub fn configured_session_model_groups_for_current_user(
 
 /// Read the same non-secret model preference as a fresh CLI task without
 /// resolving automatic routing or contacting a provider.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub fn session_model_default() -> io::Result<crate::frontend::session_model::SessionModelDefault> {
     use crate::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 

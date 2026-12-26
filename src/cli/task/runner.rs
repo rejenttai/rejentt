@@ -150,7 +150,7 @@ where
             Err(cause) => return report_task_option_error(cause, error),
         },
     };
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     if let Some(think) = host.reasoning {
         let source = model_source
             .as_mut()

@@ -18,6 +18,7 @@ class OllamaFixture(HTTPServer):
         self.replies = iter(replies)
         self.request_count = 0
         self.request_rejection = None
+        self.cancel_before_reply = None
 
     @property
     def endpoint(self):
@@ -99,9 +100,16 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             prompt, output = self.server.terminal_usage
             response.update(done=True, prompt_eval_count=prompt, eval_count=output)
         body = json.dumps(response).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        cancel, self.server.cancel_before_reply = self.server.cancel_before_reply, None
+        if cancel is not None:
+            cancel()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            if cancel is None:
+                raise
         self.server.request_count += 1

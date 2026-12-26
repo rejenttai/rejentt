@@ -52,7 +52,7 @@ runtime and installation limits.
 
 ## Rust toolchain
 
-The minimum supported Rust version is `1.89.0`, declared by `rust-version` in
+The minimum supported Rust version is `1.94.1`, declared by `rust-version` in
 `Cargo.toml`. The MSRV workflow runs all-target tests and documentation examples
 with that version; stable toolchains are used for the platform verification
 matrix.

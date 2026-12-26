@@ -2,6 +2,7 @@
 """Exercise the scripted TUI preview using Windows' native pseudoconsole APIs."""
 
 import argparse
+import codecs
 import ctypes as C
 from ctypes import wintypes as W
 from contextlib import ExitStack
@@ -13,6 +14,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 from time import monotonic
+from unicodedata import combining, east_asian_width
 
 TIMEOUT = 12
 CHUNK = 4096
@@ -108,14 +110,189 @@ def hresult(value):
         raise RuntimeError(f"ConPTY API failed: HRESULT 0x{value & 0xffffffff:08x}")
 
 
+class StatusScreen:
+    """Replay visible cells so a cursor skip can retain an unchanged letter."""
+
+    control = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[78=>]")
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.r = self.c = 1
+        self.autowrap = True
+        self.saved = (1, 1)
+        self.top, self.bottom = 1, rows
+        self.revision = 0
+        self.cells = {}
+        self.pending = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def resize(self, cols, rows):
+        if self.bottom == self.rows:
+            self.bottom = rows
+        self.cols, self.rows = cols, rows
+        self.r = min(self.r, rows)
+        self.c = min(self.c, cols)
+        self.cells = {(r, c): cell for (r, c), cell in self.cells.items()
+                      if r <= rows and c <= cols}
+
+    def scroll(self, lines):
+        cells = {}
+        for (r, c), cell in self.cells.items():
+            if self.top <= r <= self.bottom:
+                new = r - lines
+                if self.top <= new <= self.bottom:
+                    cells[new, c] = cell
+            else:
+                cells[r, c] = cell
+        self.cells = cells
+
+    def linefeed(self):
+        if self.r == self.bottom:
+            self.scroll(1)
+        else:
+            self.r = min(self.rows, self.r + 1)
+        self.c = min(self.c, self.cols)
+
+    def feed(self, data):
+        text = self.pending + self.decoder.decode(data)
+        self.pending = ""
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            i += 1
+            if ch == "\x1b":
+                match = self.control.match(text, i - 1)
+                if match is None:
+                    self.pending = text[i - 1:]
+                    if len(self.pending) > 1024:
+                        raise AssertionError("unexpected unbounded console control sequence")
+                    return
+                i = match.end()
+                params, _, final = match.groups()
+                if final is None:
+                    if match[0] == "\x1b7":
+                        self.saved = self.r, self.c
+                    elif match[0] == "\x1b8":
+                        self.r, self.c = self.saved
+                    continue
+                if final in "HfABCDGdeEFa`" and re.fullmatch(r"[0-9;]*", params):
+                    args = [int(arg or "0") or 1 for arg in params.split(";")]
+                    n = args[0]
+                    if final in "Hf":
+                        self.r, self.c = n, args[1] if len(args) > 1 else 1
+                    elif final == "A":
+                        self.r -= n
+                    elif final in "Be":
+                        self.r += n
+                    elif final in "Ca":
+                        self.c += n
+                    elif final == "D":
+                        self.c -= n
+                    elif final in "G`":
+                        self.c = n
+                    elif final == "E":
+                        self.r, self.c = self.r + n, 1
+                    elif final == "F":
+                        self.r, self.c = self.r - n, 1
+                    else:
+                        self.r = n
+                    self.r = max(1, min(self.r, self.rows))
+                    self.c = max(1, min(self.c, self.cols))
+                if final == "s" and not params:
+                    self.saved = self.r, self.c
+                elif final == "u" and not params:
+                    self.r, self.c = self.saved
+                elif final in "hl" and params == "?7":
+                    self.autowrap = final == "h"
+                    self.c = min(self.c, self.cols)
+                elif final in "ST" and re.fullmatch(r"[0-9]*", params):
+                    n = int(params or "0") or 1
+                    self.scroll(n if final == "S" else -n)
+                elif final == "r" and re.fullmatch(r"[0-9;]*", params):
+                    bounds = params.split(";")
+                    top = int(bounds[0] or "1") or 1
+                    bottom = (int(bounds[1] or "0") or self.rows) if len(bounds) > 1 else self.rows
+                    if 1 <= top < bottom <= self.rows:
+                        self.top, self.bottom = top, bottom
+                        self.r = self.c = 1
+                if final in "hl" and params == "?1049":
+                    self.cells.clear()
+                    self.top, self.bottom = 1, self.rows
+                    self.r = self.c = 1
+                elif final == "J" and params in ("", "0", "1", "2"):
+                    if params == "2":
+                        self.cells.clear()
+                    elif params == "1":
+                        self.cells = {key: val for key, val in self.cells.items()
+                                      if key > (self.r, self.c)}
+                    else:
+                        self.cells = {key: val for key, val in self.cells.items()
+                                      if key < (self.r, self.c)}
+                if final in "KX" and re.fullmatch(r"[0-9]*", params):
+                    n = int(params or "0")
+                    start = 1 if final == "K" and n in (1, 2) else self.c
+                    end = min(self.cols, self.c + max(n, 1) - 1) if final == "X" else (
+                        self.c if n == 1 else self.cols)
+                    for c in range(start, end + 1):
+                        self.cells.pop((self.r, c), None)
+            elif ch == "\r":
+                self.c = 1
+            elif ch in "\n\v\f":
+                self.linefeed()
+            elif ch == "\b":
+                self.c = max(1, self.c - 1)
+            elif ch == "\t":
+                self.c = min(self.cols, ((self.c - 1) // 8 + 1) * 8 + 1)
+            elif combining(ch):
+                cell = self.cells.get((self.r, self.c - 1))
+                if cell is not None:
+                    self.revision += 1
+                    self.cells[self.r, self.c - 1] = (cell[0] + ch, self.revision)
+            elif ch.isprintable():
+                width = 2 if east_asian_width(ch) in ("W", "F") else 1
+                if self.c + width - 1 > self.cols:
+                    if self.autowrap:
+                        self.c = 1
+                        self.linefeed()
+                    else:
+                        self.c = max(1, self.cols - width + 1)
+                self.revision += 1
+                self.cells[self.r, self.c] = (ch, self.revision)
+                if width == 2:
+                    self.cells.pop((self.r, self.c + 1), None)
+                self.c += width
+
+    def text_tail(self):
+        lines = [
+            "".join(self.cells.get((r, c), (" ", 0))[0] for c in range(1, self.cols + 1)).rstrip()
+            for r in range(1, self.rows + 1)
+        ]
+        return [line for line in lines if line.strip()][-12:]
+
+    def find_fresh(self, marker, after):
+        for r in range(1, self.rows + 1):
+            row = [self.cells.get((r, c), (" ", 0)) for c in range(1, self.cols + 1)]
+            text = "".join(ch for ch, _ in row)
+            revisions = [rev for ch, rev in row for _ in ch]
+            for match in re.finditer(re.escape(marker), text):
+                revision = max(revisions[match.start():match.end()])
+                if revision > after:
+                    return revision
+        return None
+
+
 class Output:
     """Consume each marker exactly once, even across a read boundary."""
 
-    def __init__(self):
+    def __init__(self, cols, rows, *, replay_screen=False):
         self.chunks = Queue(maxsize=32)
         self.remaining = b""
+        self.screen = StatusScreen(cols, rows) if replay_screen else None
+        self.screen_seen = 0
+        self.first_wire = bytearray()
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, raw=False,
+               also_visible=None):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -124,8 +301,25 @@ class Output:
             re.compile(rb"(?:\x1b\[\?25[hl])*".join(re.escape(bytes([byte])) for byte in marker))
             if allow_cursor_visibility else None
         )
+        def evidence():
+            if self.screen is not None and not raw:
+                return (f"visible rows={self.screen.text_tail()!r}; "
+                        f"cursor={(self.screen.r, self.screen.c)!r}; "
+                        f"wire start={bytes(self.first_wire[:800])!r}; tail={data[-520:]!r}")
+            return f"tail={data[-320:]!r}"
+
         while True:
-            if pattern is None:
+            if self.screen is not None and not raw:
+                revision = self.screen.find_fresh(marker.decode("utf-8"), self.screen_seen)
+                companion = also_visible is None or self.screen.find_fresh(
+                    also_visible.decode("utf-8"), 0
+                ) is not None
+                if revision is not None and companion:
+                    self.screen_seen = revision
+                    self.remaining = b""
+                    return
+                end = None
+            elif pattern is None:
                 index = data.find(marker)
                 end = index + len(marker) if index >= 0 else None
             else:
@@ -137,14 +331,18 @@ class Output:
             try:
                 chunk = self.chunks.get(timeout=max(0, deadline - monotonic()))
             except Empty:
-                raise AssertionError(f"ConPTY did not show {marker!r}; tail={data[-320:]!r}") from None
+                raise AssertionError(f"ConPTY did not show {marker!r}; {evidence()}") from None
             if chunk is None:
-                raise AssertionError(f"ConPTY closed before showing {marker!r}; tail={data[-320:]!r}")
+                raise AssertionError(f"ConPTY closed before showing {marker!r}; {evidence()}")
             if isinstance(chunk, OSError):
                 raise chunk
+            if self.screen:
+                if len(self.first_wire) < 800:
+                    self.first_wire.extend(chunk[:800 - len(self.first_wire)])
+                self.screen.feed(chunk)
             data = (data[-CHUNK:] + chunk)
             if monotonic() >= deadline:
-                raise AssertionError(f"Timed out waiting for {marker!r}; tail={data[-320:]!r}")
+                raise AssertionError(f"Timed out waiting for {marker!r}; {evidence()}")
 
     def drain(self):
         while True:
@@ -170,6 +368,8 @@ class Console:
 
     def resize(self, cols, rows):
         hresult(self.kernel.ResizePseudoConsole(self.handle, Coord(cols, rows)))
+        if self.output.screen:
+            self.output.screen.resize(cols, rows)
 
     def wait(self, milliseconds):
         result = self.kernel.WaitForSingleObject(self.process, milliseconds)
@@ -182,8 +382,12 @@ class Console:
         return n.value
 
 
-def exercise(c):
-    c.output.expect(b"preview")
+def exercise(c, *, verify_empty_draft=False):
+    if verify_empty_draft:
+        # Capability replies must never become text in the input editor.
+        c.output.expect(b"preview", also_visible=b"Write a draft...")
+    else:
+        c.output.expect(b"preview")
     c.write(b"check windows\x0fsecondline")
     c.output.expect(b"lines)")
     c.write(b"\r")
@@ -196,7 +400,7 @@ def exercise(c):
     exit_with_escape(c)
 
 
-def exercise_compact(c):
+def exercise_compact(c, *, verify_draft_cells=False):
     # Start small instead of relying on when Windows delivers a resize event.
     # These markers must come from this console, not the earlier wide session.
     c.output.expect(b"preview")
@@ -213,9 +417,14 @@ def exercise_compact(c):
     c.write(b"seconddraft")
     c.output.expect(b"seconddraft", allow_cursor_visibility=True)
     c.write(b"\x1b[A")
-    # The fresh prefix uniquely identifies line one. ConPTY writes changed
-    # cells only, so the suffix may already be present and not sent again.
-    c.output.expect(b"first", allow_cursor_visibility=True)
+    if verify_draft_cells:
+        # OpenTUI may leave both lines visible, so Up can be cursor-only.
+        # A new prefix must be inserted in line one, not line two.
+        c.write(b"\x1b[Hproof")
+        c.output.expect(b"prooffirstdraft")
+    else:
+        # The single-line compatibility preview scrolls back to line one.
+        c.output.expect(b"first", allow_cursor_visibility=True)
     c.write(b"\r")
     c.output.expect(b"running")
     c.write(b"\x03")
@@ -240,6 +449,25 @@ def exercise_compact_palette(c):
     c.output.expect(b"Ctrl+End", allow_cursor_visibility=True)
     c.write(b"l\r")
     # A real viewport action returns input to the same composer.
+    c.write(b"freshpalette\r")
+    c.output.expect(b"running")
+    c.output.expect(b"succeeded")
+    exit_with_escape(c)
+
+
+def exercise_opentui_compact_palette(c):
+    c.output.expect(b"preview")
+    c.write(b"draft")
+    c.output.expect(b"draft", allow_cursor_visibility=True)
+    c.write(b"\x1b[D\x1b[D\x10")
+    c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
+    c.write(b"z")
+    c.output.expect(b"No results found", allow_cursor_visibility=True)
+    c.write(b"\r\x10X")
+    c.output.expect(b"Xft", allow_cursor_visibility=True)
+    c.write(b"\x1b[H" + b"\x1b[3~" * 6 + b"/help\r")
+    c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
+    c.write(b"End\r")
     c.write(b"freshpalette\r")
     c.output.expect(b"running")
     c.output.expect(b"succeeded")
@@ -358,7 +586,7 @@ def capture_thai_input(k, source, output, original):
         require(k.SetConsoleMode(source, original))
 
 
-def run_console_child(binary, *, no_echo=False, thai_control=False):
+def run_console_child(binary, *, no_echo=False, thai_control=False, opentui_preview=False):
     # A process can be attached to ConPTY while inheriting the CI runner's
     # redirected standard streams. Open the attached console devices explicitly
     # for the TUI; keep its production is_terminal() checks intact.
@@ -370,6 +598,8 @@ def run_console_child(binary, *, no_echo=False, thai_control=False):
         devices.callback(os.close, console_out)
         kernel = configure_kernel()
         handle = console_handle(console_in)
+        output_handle = console_handle(console_out)
+        original_output = input_mode(kernel, output_handle) if opentui_preview else None
         original = input_mode(kernel, handle)
         expected = original
         if no_echo:
@@ -379,7 +609,6 @@ def run_console_child(binary, *, no_echo=False, thai_control=False):
             if thai_control:
                 # Compare with the Win32 console API directly, without input
                 # processing or the TUI renderer in the path.
-                output_handle = console_handle(console_out)
                 write_console(kernel, output_handle, THAI_OUTPUT_CONTROL + "\r\n")
                 capture_thai_input(kernel, handle, output_handle, expected)
             if input_mode(kernel, handle) != expected:
@@ -397,13 +626,19 @@ def run_console_child(binary, *, no_echo=False, thai_control=False):
                 raise AssertionError(
                     f"ConPTY input mode changed after exit: expected {expected:#x}, got {actual:#x}"
                 )
+            if original_output is not None:
+                actual_output = input_mode(kernel, output_handle)
+                if actual_output != original_output:
+                    raise AssertionError(
+                        f"ConPTY output mode changed after exit: expected {original_output:#x}, got {actual_output:#x}"
+                    )
             return result.returncode
         finally:
             if no_echo:
                 require(kernel.SetConsoleMode(handle, original))
 
 
-def attach_process(k, binary, hpc, resources, *, no_echo, thai_control):
+def attach_process(k, binary, hpc, resources, *, no_echo, thai_control, opentui_preview):
     size = C.c_size_t()
     k.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
     if not size.value:
@@ -423,6 +658,8 @@ def attach_process(k, binary, hpc, resources, *, no_echo, thai_control):
         launcher.append("--no-echo")
     if thai_control:
         launcher.append("--thai-console-control")
+    if opentui_preview:
+        launcher.append("--opentui-preview")
     command = C.create_unicode_buffer(subprocess.list2cmdline(launcher))
     require(k.CreateProcessW(sys.executable, command, None, None, False,
                              EXTENDED_STARTUPINFO_PRESENT, None, None,
@@ -459,9 +696,9 @@ def drain_pipe(k, handle, output, draining):
             output.chunks.put_nowait(OSError("ConPTY output queue overflow at EOF"))
 
 
-def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False):
+def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
     kernel = configure_kernel()
-    output = Output()
+    output = Output(cols, rows, replay_screen=opentui_preview)
     draining = Event()
     with ExitStack() as resources:
         def pipe():
@@ -487,16 +724,16 @@ def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai
                 kernel.CloseHandle(copy)
                 copy.value = None
             process = attach_process(kernel, binary, hpc, resources, no_echo=no_echo,
-                                     thai_control=thai_control)
+                                     thai_control=thai_control, opentui_preview=opentui_preview)
             console = Console(kernel, input_write, hpc, process, output)
             if thai_control:
                 print(f"Windows ConPTY control: {sys.getwindowsversion()}", flush=True)
-                output.expect(THAI_OUTPUT_CONTROL.encode("utf-8"), allow_cursor_visibility=True)
+                output.expect(THAI_OUTPUT_CONTROL.encode("utf-8"), allow_cursor_visibility=True, raw=True)
                 print("Windows ConPTY control: direct Win32 Thai mark rendered", flush=True)
-                output.expect(b"input-probe-ready")
+                output.expect(b"input-probe-ready", raw=True)
                 for keys, done in (("กA", b"base-probe-done"), ("้R", b"mark-probe-done")):
                     console.write(keys.encode("utf-8"))
-                    observed = output.expect(done)
+                    observed = output.expect(done, raw=True)
                     records = re.findall(rb"(?:base|mark):[0-9a-f]{4}:[01]:[0-9a-f]{8}", observed)
                     print(f"Windows ConPTY input control VK/down/state: {done!r} {records!r}",
                           flush=True)
@@ -522,6 +759,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--keyboard-probe", type=Path)
+    parser.add_argument("--opentui-preview", action="store_true", help="verify the isolated OpenTUI companion")
     parser.add_argument("--console-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-echo", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--thai-console-control", action="store_true", help=argparse.SUPPRESS)
@@ -531,7 +769,8 @@ def main():
     binary = args.binary.resolve(strict=True)
     if args.console_child:
         raise SystemExit(run_console_child(binary, no_echo=args.no_echo,
-                                           thai_control=args.thai_console_control))
+                                           thai_control=args.thai_console_control,
+                                           opentui_preview=args.opentui_preview))
     if args.keyboard_probe is not None:
         def check_keyboard_probe(c):
             c.output.expect(b"Windows keyboard records verified")
@@ -540,17 +779,22 @@ def main():
 
         run(args.keyboard_probe.resolve(strict=True), check_keyboard_probe, no_echo=True)
         print("Windows Win32: Unicode, AltGr, shortcuts, and no duplicate key-up text verified")
-    run(binary)
+    native = {"opentui_preview": args.opentui_preview}
+    run(binary, lambda c: exercise(c, verify_empty_draft=args.opentui_preview), **native)
     print("Windows ConPTY: streaming, Ctrl+C cancellation, resize, and Escape exit verified")
-    run(binary, exercise_compact, cols=32, rows=9, no_echo=True)
+    run(binary, lambda c: exercise_compact(c, verify_draft_cells=args.opentui_preview),
+        cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: ready, running, succeeded, cancelled and Escape exit verified")
     print("Windows ConPTY 32x9: multiline draft stays editable before submission")
     print("Windows ConPTY: original default and echo-disabled input modes restored exactly")
-    run(binary, exercise_compact_palette, cols=32, rows=9, no_echo=True)
+    if args.opentui_preview:
+        print("Windows ConPTY: original output mode restored exactly")
+    palette = exercise_opentui_compact_palette if args.opentui_preview else exercise_compact_palette
+    run(binary, palette, cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: palette filtering and draft/caret restoration verified")
-    run(binary, exercise_compact_thai, cols=32, rows=9, no_echo=True, thai_control=True)
+    run(binary, exercise_compact_thai, cols=32, rows=9, no_echo=True, thai_control=True, **native)
     print("Windows ConPTY: Thai draft and caret survive widening before grapheme deletion")
-    run(binary, exercise_compact_resize, cols=32, rows=9, no_echo=True)
+    run(binary, exercise_compact_resize, cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: draft and caret preserved after shrinking to five rows and back")
 
 

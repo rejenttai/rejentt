@@ -447,7 +447,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 pinned_setup_source: None,
                 use_config: false,
                 workspace_reads_only: true,
-                #[cfg(feature = "tui")]
+                #[cfg(feature = "interactive-host")]
                 reasoning: None,
                 auto_workspace_build: false,
                 frontend_full_access_confirmed: false,

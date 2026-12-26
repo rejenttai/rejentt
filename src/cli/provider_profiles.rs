@@ -323,7 +323,7 @@ fn catalog_links(path: &Path) -> Result<CatalogLinks, ProviderProfilesLoadError>
         .collect()
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub(super) fn session_connection(
     path: &Path,
     profile: &ProviderProfile,
@@ -357,7 +357,7 @@ pub(super) fn session_connection(
     ))
 }
 
-#[cfg(all(test, feature = "tui"))]
+#[cfg(all(test, feature = "interactive-host"))]
 pub(super) fn session_connection_binding(
     path: &Path,
     profile: &ProviderProfile,
@@ -626,7 +626,7 @@ impl SelectedProfile<'_> {
         self.profile.protocol.decision_protocol()
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub(super) fn with_wire_model(mut self, name: String) -> Result<Self, &'static str> {
         self.profile.protocol.validate_model(&name)?;
         self.model = name;
@@ -646,7 +646,7 @@ pub(super) fn selected_profile<'a>(
     select_profile_with_catalog_wire(profiles, id, model, false)
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub(super) fn selected_session_profile<'a>(
     profiles: &'a [ProviderProfile],
     id: &str,
@@ -894,7 +894,7 @@ mod tests {
         assert!(!catalog_links_path(&path).exists());
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     #[test]
     fn recreated_binding_is_new_without_disturbing_other_connections() {
         let directory = TempDir::new();
@@ -981,7 +981,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     #[test]
     fn only_native_vertex_compatible_gemini_requests_are_publisher_qualified() {
         let mut profile = compatible_profile("fixture", "https://example.invalid/v1");

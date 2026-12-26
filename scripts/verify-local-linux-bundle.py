@@ -18,6 +18,8 @@ import tarfile
 import tempfile
 import zlib
 
+from opentui_notices import NATIVE_NOTICE_DIR, NATIVE_NOTICE_FILES
+
 
 BLOCK = 512
 MIB = 1024 * 1024
@@ -38,6 +40,7 @@ FILES = {
     "notices/models-dev/LICENSE": MIB,
     "notices/models-dev/metadata.json": MIB,
 }
+NATIVE_NOTICES = dict.fromkeys(NATIVE_NOTICE_FILES, MIB)
 HEX_DIGEST = re.compile(r"[a-f0-9]{64}")
 SOURCE_ID = re.compile(rb"[a-f0-9]{40}\n")
 VERSION = re.compile(rb"rejentt [0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?\n")
@@ -95,6 +98,8 @@ def process_file(stream, member, staging):
 
 def scan_bundle(stream, staging=None):
     seen = set()
+    directories = DIRECTORIES | {NATIVE_NOTICE_DIR}
+    sizes = FILES | NATIVE_NOTICES
     total = 0
     while True:
         block = read_exact(stream, BLOCK)
@@ -106,16 +111,16 @@ def scan_bundle(stream, staging=None):
         name = member.name
         if name in seen:
             raise ValueError("duplicate bundle member")
-        if name in DIRECTORIES:
+        if name in directories:
             if member.type != tarfile.DIRTYPE or member.size != 0:
                 raise ValueError("expected a zero-size directory record")
-        elif name in FILES:
+        elif name in sizes:
             if member.type != tarfile.REGTYPE:
                 raise ValueError(f"{name}: expected a regular file")
-            if not 0 < member.size <= FILES[name]:
+            if not 0 < member.size <= sizes[name]:
                 raise ValueError(
                     f"{name}: size {member.size} is not within its member size limit "
-                    f"({FILES[name]} bytes)"
+                    f"({sizes[name]} bytes)"
                 )
         else:
             raise ValueError("unexpected bundle member")
@@ -126,7 +131,7 @@ def scan_bundle(stream, staging=None):
         if total > MAX_CONTENT:
             raise ValueError("archive exceeds the uncompressed content limit")
 
-        if name in FILES:
+        if name in sizes:
             process_file(stream, member, staging)
         if any(read_exact(stream, -member.size % BLOCK)):
             raise ValueError("nonzero member padding")
@@ -136,8 +141,13 @@ def scan_bundle(stream, staging=None):
     trailing = stream.read(MAX_TRAILING_PADDING + 1)
     if len(trailing) > MAX_TRAILING_PADDING or len(trailing) % BLOCK or any(trailing):
         raise ValueError("unexpected data after the tar end blocks")
-    if seen != DIRECTORIES | set(FILES):
+    previous = DIRECTORIES | set(FILES)
+    native = (previous - {"notices/crossterm", "notices/crossterm/LICENSE"}) | {
+        NATIVE_NOTICE_DIR,
+    } | set(NATIVE_NOTICES)
+    if seen not in (previous, native):
         raise ValueError("required bundle members are missing")
+    return seen
 
 
 def remove_original_stage(staging, identity):
@@ -165,13 +175,15 @@ def stage_bundle(snapshot, parent):
         if not os.path.samestat(identity, os.fstat(stage_fd)):
             raise ValueError("private staging directory changed")
         # Retain the descriptor through cleanup so this inode cannot be reused.
-        for name in sorted(DIRECTORIES):
+        for name in sorted(DIRECTORIES | {NATIVE_NOTICE_DIR}):
             directory = staging / name
             directory.mkdir(mode=0o700)
             directory.chmod(0o700)
         snapshot.seek(0)
         with gzip.GzipFile(fileobj=snapshot) as stream:
-            scan_bundle(stream, staging)
+            members = scan_bundle(stream, staging)
+        unused = "notices/crossterm" if NATIVE_NOTICE_DIR in members else NATIVE_NOTICE_DIR
+        (staging / unused).rmdir()
         yield staging
         cleanup.pop_all()
 
