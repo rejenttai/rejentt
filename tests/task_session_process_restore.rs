@@ -67,7 +67,6 @@ fn save_and_resume_in_separate_processes_preserves_lifecycle_and_caller_state() 
     let save = run_child("save", &state_dir, None, false);
     assert_child_succeeded(&save);
     let saved_output = String::from_utf8_lossy(&save.stdout);
-    let session_id = output_value(&saved_output, "session_id");
     let task_id = output_value(&saved_output, "task_id");
     let first_turn_id = output_value(&saved_output, "first_turn_id");
     assert_eq!(output_value(&saved_output, "task_state"), "running");
@@ -93,7 +92,6 @@ fn save_and_resume_in_separate_processes_preserves_lifecycle_and_caller_state() 
     );
     assert_child_succeeded(&resume);
     let resumed_output = String::from_utf8_lossy(&resume.stdout);
-    assert_eq!(output_value(&resumed_output, "session_id"), session_id);
     assert_eq!(output_value(&resumed_output, "task_id"), task_id);
     assert_eq!(
         output_value(&resumed_output, "first_turn_id"),

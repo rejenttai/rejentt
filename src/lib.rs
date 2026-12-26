@@ -18,6 +18,7 @@ pub mod frontend;
 pub mod harness;
 mod http_tls;
 pub mod memory;
+mod owner_config;
 pub mod routing;
 pub mod streaming;
 pub mod task_lifecycle;
@@ -31,8 +32,8 @@ pub use contracts::thread_input::{prepare_text_input, InputError, InputPart};
 pub use contracts::tool_call_id::{ToolCallId, ToolCallIdError};
 pub use rejentt_sandbox::{ProcessOutputChunk, ProcessOutputObserver};
 pub use tools::process::{
-    OfflineBoundedWorkspaceExecRequest, OfflineCargoPolicy, OfflineCargoPolicyError,
-    OfflineReadOnlyExecRequest, SandboxExecutable,
+    HostProcessRequest, OfflineBoundedWorkspaceExecRequest, OfflineCargoPolicy,
+    OfflineCargoPolicyError, OfflineReadOnlyExecRequest, SandboxExecutable,
 };
 
 pub use brain::{

@@ -484,3 +484,96 @@ fn managed_workspace_change_during_prompt_denies_the_effect() {
     ));
     assert_eq!(HANDLER_CALLS.load(Ordering::SeqCst), 0);
 }
+
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[test]
+fn registered_extension_is_refused_under_managed_controller_even_after_reentrant_approval() {
+    use crate::tools::permission_policy::TaskExecutionPolicy;
+    use std::os::unix::fs::PermissionsExt;
+    static MANAGED_HANDLER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn handler(_: &serde_json::Value) {
+        MANAGED_HANDLER_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let owner = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = owner.path().join("config.toml");
+    std::fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("managed extension denial").id();
+    let task = session.get_task_mut(task_id).unwrap();
+    task.transition(TaskState::Running).unwrap();
+    let turn_id = task.create_turn().unwrap();
+    task.transition_turn(turn_id, TurnState::Running).unwrap();
+    let policy = TaskExecutionPolicy::default();
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let grant = CapabilityGrant {
+        task_id,
+        namespace: "external".into(),
+        operation: "read".into(),
+        effect: ExtensionEffect::ReadWorkspace,
+        generation: 1,
+        host_approved: false,
+    };
+    let registry = [RegisteredExtensionWithArguments {
+        tool: ExtensionTool {
+            descriptor: ExtensionDescriptor {
+                version: EXTENSION_CONTRACT_VERSION,
+                namespace: "external",
+                name: "read",
+                effect: ExtensionEffect::ReadWorkspace,
+                authority: ExtensionAuthority::Task,
+            },
+            description: "Read",
+            parameters: json!({"type":"object","properties":{}}),
+            grant: &grant,
+        },
+        execute: handler,
+    }];
+    let context = CapabilityContext {
+        task_id,
+        generation: 1,
+        task_authorized: true,
+    };
+    let mut source = || Ok(context);
+    let mut prompt = |_: &ExtensionApprovalRequest| {
+        session
+            .set_task_qualified_network_policy_from_owner_settings(task_id, policy, &config)
+            .unwrap();
+        Ok(true)
+    };
+    let mut gate = ExtensionApprovalGate::new(&mut source, &mut prompt);
+    assert!(matches!(
+        dispatch_registered_extension_with_approval_for_turn(
+            &session,
+            task_id,
+            turn_id,
+            &registry,
+            context,
+            &mut gate,
+            "external_read",
+            &json!({}),
+        ),
+        Err(ExtensionDispatchError::AuthorizationUnavailable)
+    ));
+    assert_eq!(MANAGED_HANDLER_CALLS.load(Ordering::SeqCst), 0);
+    let mut source = || panic!("active controller must deny before fetching extension context");
+    let mut prompt =
+        |_: &ExtensionApprovalRequest| panic!("active controller must deny before prompt");
+    let mut gate = ExtensionApprovalGate::new(&mut source, &mut prompt);
+    assert!(matches!(
+        dispatch_registered_extension_with_approval_for_turn(
+            &session,
+            task_id,
+            turn_id,
+            &registry,
+            context,
+            &mut gate,
+            "external_read",
+            &json!({}),
+        ),
+        Err(ExtensionDispatchError::AuthorizationUnavailable)
+    ));
+    assert_eq!(MANAGED_HANDLER_CALLS.load(Ordering::SeqCst), 0);
+}

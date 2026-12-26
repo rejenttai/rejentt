@@ -1,0 +1,14 @@
+# Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
+[package]
+name = "rejentt-windows-sandbox-test-support"
+version = "0.0.0-dev.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+dirs = "=6.0.0"

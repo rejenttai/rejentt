@@ -103,10 +103,20 @@ fn write_process_observation(
             "Observation {number}: managed CONNECT read-only exec (one approved TCP destination) {:?}; cleanup={} truncated={}",
             result.outcome, result.cleanup_confirmed, result.truncated
         )?;
+    } else if result.profile == crate::ProcessExecutionProfile::SandboxedExecCommandV1 {
+        writeln!(
+            output,
+            "Observation {number}: sandboxed command {:?}; cleanup={} recovery_hold={} truncated={}; diagnostic={:?}",
+            result.outcome,
+            result.cleanup_confirmed,
+            result.recovery_hold,
+            result.truncated,
+            result.diagnostic
+        )?;
     } else {
         writeln!(
             output,
-            "Observation {number}: Full Access host process {:?}; process_group_cleanup={} recovery_hold={} truncated={}; diagnostic={:?}",
+            "Observation {number}: danger-full-access command {:?}; process_group_cleanup={} recovery_hold={} truncated={}; diagnostic={:?}",
             result.outcome,
             result.cleanup_confirmed,
             result.recovery_hold,
@@ -114,11 +124,15 @@ fn write_process_observation(
             result.diagnostic
         )?;
     }
-    writeln!(
-        output,
-        "stdout: {:?}\nstderr: {:?}",
-        result.stdout, result.stderr
-    )
+    if let Some(combined_output) = result.combined_output.as_ref() {
+        writeln!(output, "output: {combined_output:?}")
+    } else {
+        writeln!(
+            output,
+            "stdout: {:?}\nstderr: {:?}",
+            result.stdout, result.stderr
+        )
+    }
 }
 
 pub(in crate::cli) fn write_observation(
@@ -309,15 +323,16 @@ mod tests {
     #[test]
     fn process_observations_keep_profile_labels_and_escape_output() {
         use crate::ProcessExecutionProfile::{
-            FullAccessHostProcessV1, IsolatedLoopbackReadOnlyExecV1, OfflineReadOnlyExecV1,
-            RestrictedEgressReadOnlyExecV1,
+            DangerFullAccessExecCommandV1, IsolatedLoopbackReadOnlyExecV1, OfflineReadOnlyExecV1,
+            RestrictedEgressReadOnlyExecV1, SandboxedExecCommandV1,
         };
 
         for (profile, expected) in [
             (OfflineReadOnlyExecV1, "offline read-only exec Denied; cleanup=true truncated=false"),
             (IsolatedLoopbackReadOnlyExecV1, "isolated-loopback read-only exec (no external network) Denied; cleanup=true truncated=false"),
             (RestrictedEgressReadOnlyExecV1, "managed CONNECT read-only exec (one approved TCP destination) Denied; cleanup=true truncated=false"),
-            (FullAccessHostProcessV1, "Full Access host process Denied; process_group_cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
+            (DangerFullAccessExecCommandV1, "danger-full-access command Denied; process_group_cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
+            (SandboxedExecCommandV1, "sandboxed command Denied; cleanup=true recovery_hold=false truncated=false; diagnostic=None"),
         ] {
             let mut result = ProcessResult::denied(None);
             result.profile = profile;
@@ -344,10 +359,13 @@ mod tests {
                 WorkspaceObservation::ProcessFinished {
                     result: ProcessResult {
                         run_id: uuid::Uuid::new_v4(),
+                        session_id: None,
+                        stdin_write_queued: None,
                         outcome: ProcessOutcome::NoTestsMatched,
                         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                         stdout: String::new(),
                         stderr: String::new(),
+                        combined_output: None,
                         truncated: false,
                         diagnostic: Some("test filter executed no tests".to_owned()),
                         cleanup_confirmed: true,
@@ -502,6 +520,28 @@ mod tests {
             write_observation(&mut output, 3, &observation).unwrap();
             assert_eq!(String::from_utf8(output).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn yielded_process_output_is_rendered_in_codex_stream_order() {
+        let mut result = ProcessResult::empty(ProcessOutcome::Running);
+        result.profile = crate::ProcessExecutionProfile::SandboxedExecCommandV1;
+        result.stdout = "stdout".to_owned();
+        result.stderr = "stderr".to_owned();
+        result.combined_output = Some("stderrstdout".to_owned());
+
+        let mut output = Vec::new();
+        write_observation(
+            &mut output,
+            1,
+            &WorkspaceObservation::ProcessFinished { result },
+        )
+        .expect("render yielded process output");
+
+        let rendered = String::from_utf8(output).expect("observation is UTF-8");
+        assert!(rendered.ends_with("output: \"stderrstdout\"\n"));
+        assert!(!rendered.contains("stdout: \""));
+        assert!(!rendered.contains("stderr: \""));
     }
 
     #[test]

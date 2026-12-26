@@ -15,6 +15,12 @@ lets a green check be misread as confinement.
 PR 11 puts the real-sandbox evidence in `src/tools/process/host_fixtures/`, one fixture per
 boundary, behind a second gate on top of `#[ignore]`.
 
+The general macOS Seatbelt `exec_command` fixture is separate from the Linux-only
+Bubblewrap/Cargo fixture requirements below. It runs on native macOS with
+`REJENTT_REAL_SANDBOX=1` and checks payload start, allowed and denied filesystem
+effects, sibling temporary-file denial, parent-environment exclusion, network
+policy and process cleanup.
+
 ## The two gates
 
 1. `#[ignore]` — ordinary `cargo test` never runs them.
@@ -107,6 +113,19 @@ invocations would contend for the same host resource.
 | `real_bounded_workspace_writes_are_disposable_and_setup_fails_closed` | Exercises the distinct exact one-shot approval and Harness dispatch. A Cargo test reads the copied source, proves the lower source mount is unreadable, writes and reads a private copy file, and confirms an out-of-scope `/tmp` write is denied. The host workspace stays unchanged, applied evidence includes the snapshot and Landlock controls, and an over-quota snapshot fails before payload execution with confirmed cleanup and no recovery hold. |
 | `real_isolated_loopback_is_namespace_local_and_has_no_external_route` | Uses the exact isolated-loopback one-shot grant and direct Cargo argv. Compares observed payload UID/GID against an offline-profile run and the invoking non-root host user. An exec descendant repeats confinement assertions. Namespace-creation probes fork single-thread children so libtest threading cannot produce a misleading `EINVAL`; user-namespace denial accepts `EPERM` or the `ENOSPC` from Bubblewrap's namespace-local limit. The payload proves its network namespace differs from the host; IPv4/IPv6 TCP and UDP work on namespace-local loopback; IPv4/IPv6 host TCP and UDP canaries are unreachable inside but reachable before and after outside; a workspace pathname Unix socket is reachable on the host but denied in the payload; datagram and raw AF_UNIX socket pairs are denied, and a host pathname datagram canary that is reachable by `sendto` and by a redirected pair end receives nothing from the payload, including through an allowed seqpacket pair; no AF_UNIX socket descriptor reaches the payload; only `lo` is present; usable IPv4/IPv6 default routes are absent; NNP is set; CapEff, CapPrm and CapInh are zero; and further user, network, mount, PID, IPC, UTS or cgroup namespace creation plus joining the current network namespace are denied. This is evidence for only the host and kernel where it runs. |
 | `real_managed_connect_routes_one_public_destination_and_blocks_bypass` | Requires working host IPv4 and IPv6 routes to `example.com:443`. Uses the exact one-shot destination grant, confirms a distinct network namespace, verifies one HTTP CONNECT reaches the public endpoint, rejects a different hostname and port, clears proxy variables, and checks direct IPv4/IPv6 TCP plus DNS/UDP bypass attempts fail. Separately checks applied payload Landlock, broker seccomp, broker no-filesystem-access Landlock, proxy setup evidence and confirmed cgroup cleanup after Cargo and its test descendant exit. It sends no TLS or application request bytes and establishes evidence only for the tested host and kernel. |
+| `real_macos_sandboxed_exec_enforces_filesystem_and_network_modes` | Native macOS Seatbelt boundary. Requires `REJENTT_REAL_SANDBOX=1` and a parent-only `REJENTT_TEST_PARENT_SENTINEL`. Proves the payload starts; read-only writes and sibling temporary-file reads are denied; workspace writes are allowed while protected metadata and external aliases stay protected; the parent sentinel is absent inside; restricted networking denies external access while enabled mode permits the fixture's loopback connection; and cleanup is confirmed. |
+
+Run the macOS fixture alone on native macOS:
+
+```bash
+REJENTT_REAL_SANDBOX=1 \
+REJENTT_TEST_PARENT_SENTINEL=must-not-reach-sandbox-payload \
+cargo test --locked --lib \
+  tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes \
+  -- --ignored --exact --show-output --test-threads=1
+```
+
+The current exact-head native macOS result is recorded in [the migration verification record](native-sandbox-migration.md#verification-recorded). A generic macOS build or a normal test run that leaves this ignored fixture untouched is not native sandbox evidence.
 
 
 The C3 fixtures require the same host prerequisites and pinned toolchain/registry above, with the

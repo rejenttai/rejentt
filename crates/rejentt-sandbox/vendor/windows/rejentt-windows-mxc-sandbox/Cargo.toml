@@ -1,0 +1,41 @@
+# Modified by Rejentt: adapted from OpenAI Codex commit
+# 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
+[package]
+name = "rejentt-windows-mxc-sandbox"
+version = "0.0.0-dev.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "rejentt_windows_mxc_sandbox"
+doctest = false
+
+[dependencies]
+anyhow = "=1.0.103"
+mxc-sdk = { version = "=1.2.0", git = "https://github.com/microsoft/mxc", rev = "d666552e8d88074f337ac522973341221f5f15cb", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.157"
+rejentt-absolute-path = { version = "=0.0.0-dev.1", path = "../rejentt-absolute-path" }
+rejentt-path-uri = { version = "=0.0.0-dev.1", path = "../rejentt-path-uri" }
+rejentt-sandbox-permissions = { version = "=0.0.0-dev.1", path = "../rejentt-sandbox-permissions" }
+rejentt-windows-sandbox = { version = "=0.0.0-dev.1", path = "../rejentt-windows-sandbox" }
+thiserror = "=2.0.21"
+
+[target.'cfg(windows)'.dependencies]
+tracelogging = "=1.2.3"
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+] }
+rejentt-pty = { version = "=0.0.0-dev.1", path = "../rejentt-pty" }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+pretty_assertions = "=1.4.1"
+tempfile = "=3.27.0"

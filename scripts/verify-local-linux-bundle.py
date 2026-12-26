@@ -28,14 +28,40 @@ MAX_COMPRESSED = 128 * MIB
 MAX_EXECUTABLE = 192 * MIB
 MAX_CONTENT = 384 * MIB
 MAX_TRAILING_PADDING = 20 * BLOCK
-DIRECTORIES = {"bin", "notices", "notices/crossterm", "notices/models-dev"}
+DIRECTORIES = {
+    "bin",
+    "notices",
+    "notices/bubblewrap",
+    "notices/bubblewrap/src",
+    "notices/bubblewrap/vendor",
+    "notices/bubblewrap/vendor/bubblewrap",
+    "notices/crossterm",
+    "notices/models-dev",
+}
 FILES = {
     "bin/rejentt": MAX_EXECUTABLE,
     "bin/rejentt-tui": MAX_EXECUTABLE,
     "bin/rejentt-sandbox-runner": MAX_EXECUTABLE,
+    "bin/rejentt-bwrap": 8 * MIB,
     "LICENSE": MIB,
+    "NOTICE": 16 * 1024,
+    "notices/RUST-THIRD-PARTY.txt": 32 * MIB,
     "SOURCE_COMMIT": 41,
+    "BWRAP_SHA256": 65,
     "VERSION": 128,
+    "notices/bubblewrap/COPYING": MIB,
+    "notices/bubblewrap/UPSTREAM.md": 16 * 1024,
+    "notices/bubblewrap/Cargo.toml": 16 * 1024,
+    "notices/bubblewrap/Cargo.lock": 16 * 1024,
+    "notices/bubblewrap/build.rs": 16 * 1024,
+    "notices/bubblewrap/src/main.rs": 16 * 1024,
+    "notices/bubblewrap/vendor/bubblewrap/bubblewrap.c": MIB,
+    "notices/bubblewrap/vendor/bubblewrap/bind-mount.c": MIB,
+    "notices/bubblewrap/vendor/bubblewrap/bind-mount.h": MIB,
+    "notices/bubblewrap/vendor/bubblewrap/network.c": MIB,
+    "notices/bubblewrap/vendor/bubblewrap/network.h": MIB,
+    "notices/bubblewrap/vendor/bubblewrap/utils.c": MIB,
+    "notices/bubblewrap/vendor/bubblewrap/utils.h": MIB,
     "notices/crossterm/LICENSE": MIB,
     "notices/models-dev/LICENSE": MIB,
     "notices/models-dev/metadata.json": MIB,
@@ -44,6 +70,7 @@ NATIVE_NOTICES = dict.fromkeys(NATIVE_NOTICE_FILES, MIB)
 HEX_DIGEST = re.compile(r"[a-f0-9]{64}")
 SOURCE_ID = re.compile(rb"[a-f0-9]{40}\n")
 VERSION = re.compile(rb"rejentt [0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?\n")
+BWRAP_SHA256 = re.compile(rb"[a-f0-9]{64}\n")
 
 
 def snapshot_archive(path, destination, expected_digest):
@@ -80,20 +107,29 @@ def process_file(stream, member, staging):
     with context as output:
         if output is not None:
             os.fchmod(output.fileno(), 0o700 if name.startswith("bin/") else 0o600)
-        if name in ("SOURCE_COMMIT", "VERSION"):
+        if name in ("SOURCE_COMMIT", "VERSION", "BWRAP_SHA256"):
             data = read_exact(stream, member.size)
-            pattern = SOURCE_ID if name == "SOURCE_COMMIT" else VERSION
+            pattern = {
+                "SOURCE_COMMIT": SOURCE_ID,
+                "VERSION": VERSION,
+                "BWRAP_SHA256": BWRAP_SHA256,
+            }[name]
             if not pattern.fullmatch(data):
                 raise ValueError(f"invalid {name}")
             if output is not None:
                 output.write(data)
+            return data if name == "BWRAP_SHA256" else None
         else:
+            helper_digest = hashlib.sha256() if name == "bin/rejentt-bwrap" else None
             remaining = member.size
             while remaining:
                 data = read_exact(stream, min(remaining, MIB))
                 remaining -= len(data)
+                if helper_digest is not None:
+                    helper_digest.update(data)
                 if output is not None:
                     output.write(data)
+            return helper_digest.hexdigest() if helper_digest is not None else None
 
 
 def scan_bundle(stream, staging=None):
@@ -101,6 +137,8 @@ def scan_bundle(stream, staging=None):
     directories = DIRECTORIES | {NATIVE_NOTICE_DIR}
     sizes = FILES | NATIVE_NOTICES
     total = 0
+    bubblewrap_digest = None
+    expected_bubblewrap_digest = None
     while True:
         block = read_exact(stream, BLOCK)
         if block == bytes(BLOCK):
@@ -132,7 +170,11 @@ def scan_bundle(stream, staging=None):
             raise ValueError("archive exceeds the uncompressed content limit")
 
         if name in sizes:
-            process_file(stream, member, staging)
+            file_result = process_file(stream, member, staging)
+            if name == "bin/rejentt-bwrap":
+                bubblewrap_digest = file_result
+            elif name == "BWRAP_SHA256":
+                expected_bubblewrap_digest = file_result.decode("ascii").strip()
         if any(read_exact(stream, -member.size % BLOCK)):
             raise ValueError("nonzero member padding")
 
@@ -147,6 +189,8 @@ def scan_bundle(stream, staging=None):
     } | set(NATIVE_NOTICES)
     if seen not in (previous, native):
         raise ValueError("required bundle members are missing")
+    if bubblewrap_digest is None or expected_bubblewrap_digest != bubblewrap_digest:
+        raise ValueError("Bubblewrap binary does not match its SHA-256 manifest")
     return seen
 
 

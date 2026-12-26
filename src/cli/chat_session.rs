@@ -8,13 +8,20 @@ use super::settings::{
     persist_private_file_with, user_settings_paths, CredentialFileLock,
 };
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "interactive-host")]
+use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
 
 const NEW_CHAT: &str = "New chat";
 const MAX_TITLE_CHARS: usize = 80;
+const PROCESS_LIFETIME_PENDING: &[u8] = b"REJENTT_PROCESS_LIFETIME_PENDING_V1
+";
+const PROCESS_LIFETIME_CLEAR: &[u8] = b"REJENTT_PROCESS_LIFETIME_CLEAR_V1
+";
 
 /// Read-only metadata from a validated, saved thread in the selected workspace.
 pub struct ChatSessionSummary {
@@ -29,8 +36,26 @@ pub struct ChatSessionList {
     pub skipped: usize,
 }
 
+/// Metadata for a live host-owned process. No command or input is exposed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChatBackgroundProcess {
+    pub process_id: i32,
+    pub run_id: Uuid,
+    pub origin_task_id: Uuid,
+    pub origin_turn_id: Uuid,
+    pub profile: crate::ProcessExecutionProfile,
+    pub exited: bool,
+    pub cleanup_confirmed: bool,
+    pub interaction_allowed: bool,
+}
+
 pub struct ChatSession {
     session: TaskSession,
+    background_settlements: Vec<crate::ProcessResult>,
+    // Only the live host that successfully wrote the workspace admission
+    // marker may clear it, after verified process settlement and checkpoint.
+    workspace_claimed: Cell<bool>,
+    workspace_state: PathBuf,
     path: PathBuf,
     // One writer for the entire open/resume lifetime; never share a live chat
     // across independent host processes.
@@ -40,13 +65,23 @@ pub struct ChatSession {
 impl ChatSession {
     /// Create and save an empty chat with a stable thread identity.
     pub fn new(workspace: &Path) -> io::Result<Self> {
-        Self::create_at(workspace, &session_directory()?)
+        let session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        Self::create_with_workspace_state(
+            session,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
     }
 
     /// Reopen a saved chat only in its original validated workspace.
     /// No saved action or permission grant is executed or restored here.
     pub fn resume(id: Uuid, workspace: &Path) -> io::Result<Self> {
-        Self::resume_at(id, workspace, &session_directory()?)
+        Self::resume_with_workspace_state(
+            id,
+            workspace,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
     }
 
     /// List saved threads in the selected workspace without taking writer locks.
@@ -109,12 +144,277 @@ impl ChatSession {
         &self.session
     }
 
+    /// Only the trusted retained host can list native process handles bound
+    /// to this live chat. No authority or handle is restored from disk.
+    pub fn background_processes(&self) -> io::Result<Vec<ChatBackgroundProcess>> {
+        self.session
+            .retained_background_entries()
+            .map_err(io::Error::other)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| ChatBackgroundProcess {
+                        process_id: entry.process_id,
+                        run_id: entry.run_id,
+                        origin_task_id: entry.owner.task_id,
+                        origin_turn_id: entry.owner.turn_id,
+                        profile: entry.profile,
+                        exited: entry.exited,
+                        cleanup_confirmed: entry.cleanup_confirmed,
+                        interaction_allowed: entry.interaction_allowed,
+                    })
+                    .collect()
+            })
+    }
+
+    /// True only for unconfirmed cleanup or historical recovery, not for
+    /// an authorized live background process still under the selected policy.
+    pub fn background_cleanup_pending(&self) -> bool {
+        self.session.retained_process_cleanup_pending()
+    }
+
+    /// Explicit host close under the existing runtime cleanup contract.
+    /// The trusted local caller receives actual bounded terminal evidence.
+    pub fn close_background_processes(
+        &mut self,
+        process_id: Option<i32>,
+    ) -> io::Result<Vec<crate::ProcessResult>> {
+        if process_id.is_some_and(|id| id <= 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid background process ID",
+            ));
+        }
+        if self.session.list_tasks().iter().any(|task| {
+            task.turns()
+                .iter()
+                .any(|turn| turn.state() == TurnState::Running)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "background controls require a quiescent retained host",
+            ));
+        }
+        self.session
+            .close_retained_background(process_id)
+            .map_err(io::Error::other)
+    }
+
+    /// Trusted host shutdown or panic recovery. Settle both retained earlier
+    /// process lifetimes and any actual current admitted task, then persist
+    /// only verified cleanup. No process authority can be restored from disk.
+    pub fn recover_after_host_failure(&mut self) -> io::Result<()> {
+        let cleanup = self.session.close_retained_background(None).map(|results| {
+            self.background_settlements.extend(results);
+        });
+        let tasks = self.session.list_tasks();
+        let active = tasks.last().is_some_and(|task| {
+            task.state() == TaskState::Running
+                || task
+                    .turns()
+                    .iter()
+                    .any(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
+        });
+        let count = tasks.len();
+        if active {
+            self.finalize_failed_submission(count.saturating_sub(1), false)?;
+        } else {
+            self.save()?;
+        }
+        cleanup.map_err(io::Error::other)?;
+        if self.background_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
+    }
+
+    /// Retained host only: collect actual results from implicit transition
+    /// cleanup. Never send old command output to a changed model connection.
+    pub fn take_background_settlements(&mut self) -> Vec<crate::ProcessResult> {
+        std::mem::take(&mut self.background_settlements)
+    }
+
+    pub(super) fn prepare_background_policy(
+        &mut self,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        allow: bool,
+    ) -> io::Result<()> {
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before starting another task",
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        let results = if let Some(paths) = user_settings_paths() {
+            let controller = self
+                .session
+                .load_owner_background_controller(policy, &paths.model)?;
+            self.session
+                .prepare_qualified_retained_background_access(policy, allow, controller)
+        } else {
+            self.session
+                .prepare_retained_background_access(policy, allow)
+        };
+        #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
+        let results = {
+            if let Some(paths) = user_settings_paths() {
+                crate::tools::owner_settings::authority::read_unqualified_command_config(
+                    &paths.model,
+                )?;
+            }
+            self.session
+                .prepare_retained_background_access(policy, allow)
+        };
+        self.background_settlements = results.map_err(io::Error::other)?;
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    pub(crate) fn prepare_qualified_background_policy(
+        &mut self,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+        allow: bool,
+        config_path: &Path,
+    ) -> io::Result<()> {
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before starting another task",
+            ));
+        }
+        let controller = match self
+            .session
+            .load_qualified_background_controller(policy, config_path)
+        {
+            Ok(controller) => controller,
+            Err(cause) => {
+                self.close_background_for_transition()?;
+                return Err(io::Error::other(cause));
+            }
+        };
+        self.background_settlements = self
+            .session
+            .prepare_qualified_retained_background_access(policy, allow, controller)
+            .map_err(io::Error::other)?;
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(())
+    }
+
+    // An owner-controller refusal is a policy transition even if the new
+    // turn was never delivered. Keep normal unadmitted transport failures
+    // distinct: they do not revoke a previously compatible background.
+    pub(super) fn settle_unadmitted_owner_refusal(
+        &mut self,
+        cause: Option<&io::Error>,
+    ) -> io::Result<()> {
+        if cause
+            .is_some_and(crate::tools::owner_settings::authority::is_unqualified_network_controller)
+        {
+            self.close_background_for_transition()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_background_for_transition(&mut self) -> io::Result<()> {
+        // A retained host must collect any previous transition's real terminal
+        // results first. Do not overwrite or silently discard evidence.
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before another transition",
+            ));
+        }
+        self.background_settlements = self
+            .session
+            .close_retained_background(None)
+            .map_err(io::Error::other)?;
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        // At an idle preflight failure the history is already quiescent.
+        // Commit verified cleanup before clearing its durable marker.
+        if !self.background_settlements.is_empty()
+            && !self.session.list_tasks().iter().any(|task| {
+                task.turns()
+                    .iter()
+                    .any(|turn| turn.state() == TurnState::Running)
+            })
+        {
+            self.save()?;
+        }
+        Ok(())
+    }
+
     /// Save quiescent lifecycle state atomically. The private file is
     /// record-bounded rather than limited to a single transport checkpoint.
     pub fn save(&self) -> io::Result<()> {
         persist_private_file_with(&self.path, "chat session", |file| {
             self.session.export_chat_checkpoint(file)
         })
+        .map_err(io::Error::other)?;
+        // Clear only after the quiescent snapshot is durably committed and
+        // every exact native lifetime is verified. A crash between writes
+        // leaves the conservative pending marker in place.
+        if !self.session.unresolved_retained_process_lifetime() {
+            match std::fs::symlink_metadata(self.process_lifetime_path()) {
+                Ok(_) => persist_private_file(
+                    &self.process_lifetime_path(),
+                    PROCESS_LIFETIME_CLEAR,
+                    "chat process lifetime",
+                )
+                .map_err(io::Error::other)?,
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+                Err(cause) => return Err(cause),
+            }
+            if self.workspace_claimed.get() {
+                release_workspace_lifetime(&self.workspace_lifetime_path()?, self.thread_id())?;
+                self.workspace_claimed.set(false);
+            }
+        }
+        Ok(())
+    }
+
+    fn process_lifetime_path(&self) -> PathBuf {
+        self.path.with_extension("process-lifetime")
+    }
+
+    fn workspace_root(&self) -> io::Result<&crate::tools::WorkspaceRoot> {
+        let task = self
+            .session
+            .list_tasks()
+            .first()
+            .ok_or_else(|| io::Error::other("missing chat task"))?;
+        self.session
+            .task_workspace_root(task.id())
+            .map_err(io::Error::other)
+    }
+
+    fn workspace_lifetime_path(&self) -> io::Result<PathBuf> {
+        workspace_lifetime_path(&self.workspace_state, self.workspace_root()?.identity()?)
+    }
+
+    // Write-ahead lifetime marker before any retained task admission. The
+    // existing private-file transaction lock now serializes same-workspace
+    // claims across host processes as well as the individual chat writer.
+    // The durable claim is written first: even a crash between the two
+    // markers cannot permit a different thread to acquire stale authority.
+    fn mark_process_lifetime_pending(&self) -> io::Result<()> {
+        claim_workspace_lifetime(
+            &self.path,
+            &self.workspace_state,
+            self.workspace_root()?,
+            self.thread_id(),
+            self.workspace_claimed.get(),
+        )?;
+        self.workspace_claimed.set(true);
+        persist_private_file(
+            &self.process_lifetime_path(),
+            PROCESS_LIFETIME_PENDING,
+            "chat process lifetime",
+        )
         .map_err(io::Error::other)
     }
 
@@ -137,6 +437,9 @@ impl ChatSession {
                 "expected a bounded chat message",
             ));
         }
+        if self.session.retained_process_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
         let initial = self.session.list_tasks().len() == 1
             && self.session.list_tasks()[0].state() == TaskState::Pending;
         if !initial
@@ -150,6 +453,7 @@ impl ChatSession {
                 "chat has unfinished work; recover it before a new submission",
             ));
         }
+        self.mark_process_lifetime_pending()?;
         let task_id = if initial {
             self.session.list_tasks()[0].id()
         } else {
@@ -197,6 +501,43 @@ impl ChatSession {
             .filter(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
             .map(|turn| (turn.id(), turn.state()))
             .collect();
+        // A host error may bypass the normal Harness completion seam.
+        // Settle admitted task processes before recording recovery, preserving
+        // terminal process metadata through the same lifecycle codec.
+        for (turn_id, state) in active_turns {
+            if state == TurnState::Running {
+                let results = self
+                    .session
+                    .settle_retained_turn_processes(task_id, turn_id)
+                    .map_err(io::Error::other)?;
+                let activity: Vec<_> = results
+                    .into_iter()
+                    .map(|result| {
+                        crate::contracts::goal_turn::summarize_observation(
+                            &crate::contracts::goal_turn::WorkspaceObservation::ProcessFinished {
+                                result,
+                            },
+                        )
+                    })
+                    .collect();
+                self.session
+                    .complete_turn_with_activity(
+                        task_id,
+                        turn_id,
+                        crate::task_lifecycle::TurnOutcome::Failure {
+                            detail: "Chat host stopped before turn completion".into(),
+                        },
+                        &activity,
+                    )
+                    .map_err(io::Error::other)?;
+            } else {
+                self.session
+                    .get_task_mut(task_id)
+                    .ok_or_else(|| io::Error::other("missing chat task"))?
+                    .transition_turn(turn_id, TurnState::Cancelled)
+                    .map_err(io::Error::other)?;
+            }
+        }
         let task = self
             .session
             .get_task_mut(task_id)
@@ -204,29 +545,46 @@ impl ChatSession {
         if task.state() == TaskState::Pending {
             task.cancel().map_err(io::Error::other)?;
         } else if task.state() == TaskState::Running {
-            for (turn_id, state) in active_turns {
-                if state == TurnState::Running {
-                    task.complete_turn(
-                        turn_id,
-                        crate::task_lifecycle::TurnOutcome::Failure {
-                            detail: "Chat host stopped before turn completion".into(),
-                        },
-                    )
-                    .map_err(io::Error::other)?;
-                } else {
-                    task.transition_turn(turn_id, TurnState::Cancelled)
-                        .map_err(io::Error::other)?;
-                }
-            }
             task.transition(TaskState::Failed)
                 .map_err(io::Error::other)?;
         }
         self.save()
     }
 
+    #[cfg(test)]
     fn create_at(workspace: &Path, directory: &Path) -> io::Result<Self> {
-        let mut session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
-        session.create_task(NEW_CHAT);
+        let session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        Self::create_with_session(session, directory)
+    }
+
+    #[cfg(feature = "interactive-host")]
+    pub(super) fn from_captured_workspace(
+        root: Arc<crate::tools::WorkspaceRoot>,
+    ) -> io::Result<Self> {
+        Self::create_with_workspace_state(
+            TaskSession::with_workspace_root(root),
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn create_with_session(session: TaskSession, directory: &Path) -> io::Result<Self> {
+        Self::create_with_workspace_state(session, directory, directory)
+    }
+
+    fn create_with_workspace_state(
+        mut session: TaskSession,
+        directory: &Path,
+        workspace_state: &Path,
+    ) -> io::Result<Self> {
+        session.close_processes_on_retained_turn_end();
+        let task = session.create_task(NEW_CHAT).id();
+        let root = session
+            .task_workspace_root(task)
+            .map_err(io::Error::other)?;
+        verify_private_state_outside_workspace(root, directory)?;
+        verify_private_state_outside_workspace(root, workspace_state)?;
         let path = session_path(directory, session.id());
         let lock = acquire_lock(&path, session.id())?;
         match std::fs::symlink_metadata(&path) {
@@ -241,6 +599,9 @@ impl ChatSession {
         }
         let chat = Self {
             session,
+            background_settlements: Vec::new(),
+            workspace_claimed: Cell::new(false),
+            workspace_state: workspace_state.to_path_buf(),
             path,
             _lock: lock,
         };
@@ -248,12 +609,45 @@ impl ChatSession {
         Ok(chat)
     }
 
+    #[cfg(test)]
     fn resume_at(id: Uuid, workspace: &Path, directory: &Path) -> io::Result<Self> {
+        Self::resume_with_workspace_state(id, workspace, directory, directory)
+    }
+
+    fn resume_with_workspace_state(
+        id: Uuid,
+        workspace: &Path,
+        directory: &Path,
+        workspace_state: &Path,
+    ) -> io::Result<Self> {
+        let captured = crate::tools::capture_workspace_root_at(workspace)
+            .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+        verify_private_state_outside_workspace(&captured, directory)?;
+        verify_private_state_outside_workspace(&captured, workspace_state)?;
         let path = session_path(directory, id);
         let lock = acquire_lock(&path, id)?;
-        let (session, _) = read_saved_session(&path, id, workspace)?;
+        let (mut session, _) = read_saved_session(&path, id, workspace)?;
+        session.close_processes_on_retained_turn_end();
+        let root = session
+            .task_workspace_root(session.list_tasks()[0].id())
+            .map_err(io::Error::other)?;
+        let workspace_marker = workspace_lifetime_path(workspace_state, root.identity()?)?;
+        let legacy_marker = workspace_lifetime_path(directory, root.identity()?)?;
+        let interrupted_claim = [&workspace_marker, &legacy_marker].iter().any(|marker|
+            matches!(read_workspace_lifetime_owner(marker), Ok(Some(owner)) if owner == id));
+        if interrupted_claim
+            || process_lifetime_pending(&path.with_extension("process-lifetime")).unwrap_or(true)
+        {
+            // Invalid, inaccessible or pending marker: the historical chat is
+            // still readable, but admission remains blocked. No process from
+            // another host instance can be reauthorized or claimed stopped.
+            session.mark_recovered_process_cleanup_pending();
+        }
         Ok(Self {
             session,
+            background_settlements: Vec::new(),
+            workspace_claimed: Cell::new(false),
+            workspace_state: workspace_state.to_path_buf(),
             path,
             _lock: lock,
         })
@@ -294,7 +688,8 @@ impl ChatSession {
     ) -> io::Result<()> {
         self.session
             .rollback_unadmitted_chat(previous_count, first_submission, NEW_CHAT)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        self.save()
     }
 
     fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
@@ -343,6 +738,367 @@ impl ChatSession {
     }
 }
 
+// Standalone CLI tasks (including the pinned non-chat frontend route) use
+// exactly the same workspace lifetime transaction as the retained hosts.
+// No checkpoint, process handle, authorization or owner is restored on resume.
+pub(super) struct StandaloneWorkspaceLifetime {
+    marker: PathBuf,
+    owner: Uuid,
+}
+
+impl StandaloneWorkspaceLifetime {
+    pub(super) fn acquire(session: &mut TaskSession, task: Uuid) -> io::Result<Self> {
+        Self::acquire_at(
+            session,
+            task,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
+    }
+
+    pub(super) fn acquire_at(
+        session: &mut TaskSession,
+        task: Uuid,
+        directory: &Path,
+        workspace_state: &Path,
+    ) -> io::Result<Self> {
+        let owner = session.id();
+        let path = session_path(directory, owner);
+        let root = session
+            .task_workspace_root(task)
+            .map_err(io::Error::other)?;
+        let marker = claim_workspace_lifetime(&path, workspace_state, root, owner, false)?;
+        session.close_processes_on_retained_turn_end();
+        Ok(Self { marker, owner })
+    }
+
+    pub(super) fn settle(self, session: &TaskSession) -> io::Result<()> {
+        // The normal Harness reports terminal evidence. Also drain on any
+        // host/I/O failure that interrupted it before normal completion.
+        for task in session.list_tasks() {
+            for turn in task.turns() {
+                session
+                    .settle_retained_turn_processes(task.id(), turn.id())
+                    .map_err(io::Error::other)?;
+            }
+        }
+        if session.unresolved_retained_process_lifetime() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        release_workspace_lifetime(&self.marker, self.owner)
+    }
+}
+
+fn claim_workspace_lifetime(
+    chat: &Path,
+    workspace_state: &Path,
+    root: &crate::tools::WorkspaceRoot,
+    owner: Uuid,
+    already_claimed: bool,
+) -> io::Result<PathBuf> {
+    let directory = chat
+        .parent()
+        .ok_or_else(|| io::Error::other("missing chat state directory"))?;
+    verify_private_state_outside_workspace(root, directory)?;
+    verify_private_state_outside_workspace(root, workspace_state)?;
+    let marker = workspace_lifetime_path(workspace_state, root.identity()?)?;
+    let _lock = workspace_lifetime_lock(&marker)?;
+    verify_private_state_outside_workspace(root, workspace_state)?;
+    let recorded = read_workspace_lifetime_owner(&marker)?;
+    if recorded.is_some_and(|recorded| recorded != owner || !already_claimed)
+        || (recorded.is_none() && already_claimed)
+    {
+        return Err(io::Error::other(ChatProcessCleanupPending));
+    }
+    if recorded.is_none() {
+        reject_legacy_workspace_lifetime(chat, directory, root.identity()?)?;
+        if workspace_state != directory {
+            let legacy_marker = workspace_lifetime_path(directory, root.identity()?)?;
+            if read_workspace_lifetime_owner(&legacy_marker)?.is_some() {
+                return Err(io::Error::other(ChatProcessCleanupPending));
+            }
+            reject_legacy_workspace_lifetime(chat, workspace_state, root.identity()?)?;
+        }
+        let contents = format!("REJENTT_WORKSPACE_PROCESS_PENDING_V1 {owner}\n");
+        persist_private_file(&marker, contents.as_bytes(), "workspace process lifetime")
+            .map_err(io::Error::other)?;
+    }
+    Ok(marker)
+}
+
+fn release_workspace_lifetime(marker: &Path, owner: Uuid) -> io::Result<()> {
+    let _lock = workspace_lifetime_lock(marker)?;
+    if read_workspace_lifetime_owner(marker)? != Some(owner) {
+        return Err(io::Error::other(ChatProcessCleanupPending));
+    }
+    persist_private_file(marker, PROCESS_LIFETIME_CLEAR, "workspace process lifetime")
+        .map_err(io::Error::other)
+}
+
+fn workspace_lifetime_path(
+    directory: &Path,
+    identity: crate::tools::FileIdentity,
+) -> io::Result<PathBuf> {
+    Ok(directory.join(format!(
+        "workspace-{:016x}-{:016x}.process-workspace",
+        identity.volume, identity.file
+    )))
+}
+
+fn workspace_lifetime_lock(marker: &Path) -> io::Result<CredentialFileLock> {
+    let lock_name = marker.with_extension("process-workspace-lock");
+    let file_name = lock_name
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid workspace lifetime lock"))?;
+    CredentialFileLock::try_acquire_named(marker, file_name, "workspace process lifetime lock")
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace process admission is busy",
+            )
+        })
+}
+
+fn read_workspace_lifetime_owner(marker: &Path) -> io::Result<Option<Uuid>> {
+    let path_metadata = match std::fs::symlink_metadata(marker) {
+        Ok(metadata) => metadata,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(cause) => return Err(cause),
+    };
+    if !path_metadata.file_type().is_file() {
+        return Err(io::Error::other(ChatProcessCleanupPending));
+    }
+    let file = open_private_file(marker)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(ChatProcessCleanupPending));
+    }
+    ensure_private_permissions_with_source(marker, &metadata, "workspace process lifetime")
+        .map_err(io::Error::other)?;
+    let mut contents = Vec::new();
+    file.take(128).read_to_end(&mut contents)?;
+    if contents == PROCESS_LIFETIME_CLEAR {
+        return Ok(None);
+    }
+    let id = std::str::from_utf8(&contents)
+        .ok()
+        .and_then(|s| s.strip_prefix("REJENTT_WORKSPACE_PROCESS_PENDING_V1 "))
+        .and_then(|s| s.strip_suffix('\n'))
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| io::Error::other(ChatProcessCleanupPending))?;
+    Ok(Some(id))
+}
+
+fn reject_legacy_workspace_lifetime(
+    chat: &Path,
+    directory: &Path,
+    identity: crate::tools::FileIdentity,
+) -> io::Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(cause) => return Err(cause),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("process-lifetime") {
+            continue;
+        }
+        if matches!(process_lifetime_pending(&path), Ok(false)) {
+            continue;
+        }
+        let checkpoint = path.with_extension("json");
+        if checkpoint == chat {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        let id = checkpoint
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| Uuid::parse_str(name).ok())
+            .ok_or_else(|| io::Error::other(ChatProcessCleanupPending))?;
+        let saved = read_saved_workspace_identity(&checkpoint, id);
+        // A renamed workspace retains its file identity. Only an actually
+        // different verified identity can be ignored, irrespective of path.
+        if !matches!(saved, Ok(saved_identity) if saved_identity != identity) {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+    }
+    Ok(())
+}
+
+fn read_saved_workspace_identity(path: &Path, id: Uuid) -> io::Result<crate::tools::FileIdentity> {
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(ChatProcessCleanupPending));
+    }
+    ensure_private_permissions_with_source(path, &metadata, "chat session")
+        .map_err(io::Error::other)?;
+    TaskSession::chat_checkpoint_workspace_identity(BufReader::new(file), id)
+}
+
+fn verify_private_state_outside_workspace(
+    root: &crate::tools::WorkspaceRoot,
+    directory: &Path,
+) -> io::Result<()> {
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private process lifetime state must be outside the task workspace",
+        )
+    };
+    if !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(denied());
+    }
+    let identity = root.identity()?;
+    let live = crate::tools::capture_workspace_root_at(root.path())
+        .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+    if live.identity()? != identity || directory.starts_with(root.path()) {
+        return Err(denied());
+    }
+    let projected = resolve_private_state_path(root, directory, 0)?;
+    if crate::tools::process::paths_overlap_with_mounts(root.path(), &projected)
+        .map_err(io::Error::other)?
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+// Resolve every existing directory/link hop before accepting the final path.
+// Canonicalizing the final path alone would miss an outside alias that enters
+// the workspace through one link and exits again through another, leaving a
+// model-writable intermediate link controlling the private state path.
+fn resolve_private_state_path(
+    root: &crate::tools::WorkspaceRoot,
+    directory: &Path,
+    depth: usize,
+) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private process lifetime state must be outside the task workspace",
+        )
+    };
+    if depth > 32 || !directory.is_absolute() {
+        return Err(denied());
+    }
+    let identity = root.identity()?;
+    let mut resolved = PathBuf::new();
+    for component in directory.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return Err(denied());
+                }
+            }
+            Component::Normal(name) => {
+                let next = resolved.join(name);
+                if next.starts_with(root.path()) {
+                    return Err(denied());
+                }
+                let metadata = match std::fs::symlink_metadata(&next) {
+                    Ok(metadata) => metadata,
+                    Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+                        resolved = next;
+                        continue;
+                    }
+                    Err(cause) => return Err(cause),
+                };
+                if is_state_path_link(&metadata) {
+                    // A bind-mounted workspace subdirectory can have a
+                    // different identity from the root; do not follow links
+                    // from an aliased writable directory either.
+                    if !root.path().starts_with(&resolved)
+                        && crate::tools::process::paths_overlap_with_mounts(root.path(), &resolved)
+                            .map_err(io::Error::other)?
+                    {
+                        return Err(denied());
+                    }
+                    let target = std::fs::read_link(&next)?;
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved.join(target)
+                    };
+                    resolved = resolve_private_state_path(root, &target, depth + 1)?;
+                } else {
+                    let captured = crate::tools::capture_workspace_root_at(&next)
+                        .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+                    if captured.identity()? == identity {
+                        return Err(denied());
+                    }
+                    resolved = captured.path().to_owned();
+                }
+            }
+        }
+        if resolved.starts_with(root.path()) {
+            return Err(denied());
+        }
+    }
+    Ok(resolved)
+}
+
+fn is_state_path_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions and other reparse-point directory aliases. If
+        // Windows cannot identify their target with read_link, fail closed.
+        metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn process_lifetime_pending(path: &Path) -> io::Result<bool> {
+    let path_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(cause) => return Err(cause),
+    };
+    if !path_metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid process lifetime marker",
+        ));
+    }
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid process lifetime marker",
+        ));
+    }
+    ensure_private_permissions_with_source(path, &metadata, "chat process lifetime")
+        .map_err(io::Error::other)?;
+    let mut marker = Vec::new();
+    file.take((PROCESS_LIFETIME_PENDING.len() + 1) as u64)
+        .read_to_end(&mut marker)?;
+    if marker == PROCESS_LIFETIME_PENDING {
+        Ok(true)
+    } else if marker == PROCESS_LIFETIME_CLEAR {
+        Ok(false)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid process lifetime marker",
+        ))
+    }
+}
+
 fn read_saved_session(
     path: &Path,
     id: Uuid,
@@ -368,11 +1124,29 @@ fn read_saved_session(
     Ok((session, metadata.modified().ok()))
 }
 
+/// Admission is blocked because prior process cleanup could not be proven.
+#[derive(Debug)]
+pub struct ChatProcessCleanupPending;
+impl std::fmt::Display for ChatProcessCleanupPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chat has unconfirmed process cleanup; recover it before a new submission")
+    }
+}
+impl std::error::Error for ChatProcessCleanupPending {}
+
+/// The retained conversation is bound to a different or unverifiable connection.
+#[derive(Debug)]
+pub struct ChatConnectionRefused;
+
+impl std::fmt::Display for ChatConnectionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chat history cannot be sent to this connection; select its original connection or start a new thread")
+    }
+}
+impl std::error::Error for ChatConnectionRefused {}
+
 fn connection_refused() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "chat history cannot be sent to this connection; select its original connection or start a new thread",
-    )
+    io::Error::new(io::ErrorKind::PermissionDenied, ChatConnectionRefused)
 }
 
 fn saved_title(path: &Path) -> io::Result<Option<String>> {
@@ -414,6 +1188,16 @@ fn session_directory() -> io::Result<PathBuf> {
     user_settings_paths()
         .map(|paths| paths.model.with_file_name("sessions"))
         .ok_or_else(|| io::Error::other("user session directory is unavailable"))
+}
+
+// Keep native lifetime coordination stable across XDG configuration roots
+// belonging to the same existing host home. Per-chat history remains under
+// its selected settings root; no process authority is stored or restored.
+fn workspace_state_directory() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    super::config::ordinary_config_path(None, home)
+        .map(|path| path.with_file_name("sessions"))
+        .ok_or_else(|| io::Error::other("host private workspace lifetime directory is unavailable"))
 }
 
 fn session_path(directory: &Path, id: Uuid) -> PathBuf {
@@ -543,6 +1327,346 @@ mod tests {
         assert_eq!(chat.thread_id(), id);
     }
 
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_managed_background_preflight_closes_changed_controller_and_holds_unknown() {
+        use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        for unknown in [false, true] {
+            let workspace = TempDir::with_prefix("managed-bg-chat-workspace-");
+            let state = TempDir::with_prefix("managed-bg-chat-state-");
+            let owner = TempDir::with_prefix("managed-bg-chat-owner-");
+            std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config = owner.path().join("config.toml");
+            std::fs::write(
+                &config,
+                "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'allow' }\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut chat =
+                ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+            let policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..TaskExecutionPolicy::default()
+            };
+            chat.prepare_qualified_background_policy(policy, true, &config)
+                .unwrap();
+            let (first, turn) = chat.begin_submission("controlled background").unwrap();
+            chat.session()
+                .set_task_qualified_network_policy_from_owner_settings(first, policy, &config)
+                .unwrap();
+            let cleanup = Arc::new(AtomicBool::new(!unknown));
+            let id = chat.session().insert_controlled_managed_background_process(
+                first,
+                turn,
+                Arc::clone(&cleanup),
+            );
+            assert!(chat
+                .session()
+                .retain_completed_turn_processes(first, turn)
+                .unwrap());
+            finish(&mut chat, first, turn);
+            chat.save().unwrap();
+            assert_eq!(chat.background_processes().unwrap().len(), 1);
+            let mut encoded = Vec::new();
+            chat.session().export_chat_checkpoint(&mut encoded).unwrap();
+            assert!(!String::from_utf8_lossy(&encoded).contains("1.1.1.1"));
+            let restored = TaskSession::restore_chat_checkpoint(
+                std::io::Cursor::new(encoded),
+                workspace.path(),
+            )
+            .unwrap();
+            assert!(restored.retained_background_entries().unwrap().is_empty());
+            assert!(restored.retained_process_cleanup_pending());
+            // Same controller and build preserves live handle. Changed traffic policy closes before admission.
+            chat.prepare_qualified_background_policy(policy, true, &config)
+                .unwrap();
+            assert_eq!(chat.background_processes().unwrap()[0].process_id, id);
+            std::fs::write(
+                &config,
+                "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'deny' }\n",
+            )
+            .unwrap();
+            let transition = chat.prepare_qualified_background_policy(policy, true, &config);
+            let settlements = chat.take_background_settlements();
+            assert_eq!(settlements.len(), 1);
+            if unknown {
+                assert!(transition.is_err());
+                assert_eq!(
+                    settlements[0].outcome,
+                    crate::ProcessOutcome::OutcomeUnknown
+                );
+                assert!(!settlements[0].cleanup_confirmed && settlements[0].recovery_hold);
+                assert!(chat
+                    .begin_submission("must refuse pending cleanup")
+                    .is_err());
+                // Release the controlled cleanup latch before dropping the fixture.
+                cleanup.store(true, Ordering::SeqCst);
+                let _ = chat.session_mut().close_retained_background(None);
+            } else {
+                transition.unwrap();
+                assert!(settlements[0].cleanup_confirmed && !settlements[0].recovery_hold);
+                assert_eq!(settlements[0].outcome, crate::ProcessOutcome::Cancelled);
+                assert!(chat.background_processes().unwrap().is_empty());
+                assert!(chat.begin_submission("new controller admitted").is_ok());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+    #[test]
+    fn qualified_managed_background_mode_changes_and_explicit_host_stop_drain_route() {
+        use crate::tools::permission_policy::{ApprovalPolicy, SandboxMode, TaskExecutionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{atomic::AtomicBool, Arc};
+        for transition in ["plan", "approval", "full", "stop"] {
+            let workspace = TempDir::with_prefix("managed-bg-mode-workspace-");
+            let state = TempDir::with_prefix("managed-bg-mode-state-");
+            let owner = TempDir::with_prefix("managed-bg-mode-owner-");
+            std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config = owner.path().join("config.toml");
+            std::fs::write(
+                &config,
+                "[features.network_proxy]\nenabled = true\ndomains = { '1.1.1.1' = 'allow' }\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut chat =
+                ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+            let policy = TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..TaskExecutionPolicy::default()
+            };
+            chat.prepare_qualified_background_policy(policy, true, &config)
+                .unwrap();
+            let (task, turn) = chat.begin_submission("controlled background").unwrap();
+            chat.session()
+                .set_task_qualified_network_policy_from_owner_settings(task, policy, &config)
+                .unwrap();
+            let id = chat.session().insert_controlled_managed_background_process(
+                task,
+                turn,
+                Arc::new(AtomicBool::new(true)),
+            );
+            assert!(chat
+                .session()
+                .retain_completed_turn_processes(task, turn)
+                .unwrap());
+            finish(&mut chat, task, turn);
+            chat.save().unwrap();
+            let closed = match transition {
+                "plan" => {
+                    chat.prepare_qualified_background_policy(
+                        TaskExecutionPolicy {
+                            sandbox: SandboxMode::ReadOnly,
+                            ..policy
+                        },
+                        false,
+                        &config,
+                    )
+                    .unwrap();
+                    chat.take_background_settlements()
+                }
+                "approval" => {
+                    chat.prepare_qualified_background_policy(
+                        TaskExecutionPolicy {
+                            approval: ApprovalPolicy::UnlessTrusted,
+                            ..policy
+                        },
+                        true,
+                        &config,
+                    )
+                    .unwrap();
+                    chat.take_background_settlements()
+                }
+                "full" => {
+                    chat.prepare_background_policy(
+                        TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest),
+                        true,
+                    )
+                    .unwrap();
+                    chat.take_background_settlements()
+                }
+                "stop" => chat.close_background_processes(Some(id)).unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(closed.len(), 1, "{transition}");
+            assert_eq!(
+                closed[0].outcome,
+                crate::ProcessOutcome::Cancelled,
+                "{transition}"
+            );
+            assert!(
+                closed[0].cleanup_confirmed && !closed[0].recovery_hold,
+                "{transition}"
+            );
+            assert!(
+                chat.background_processes().unwrap().is_empty(),
+                "{transition}"
+            );
+            assert!(
+                chat.begin_submission("after verified drain").is_ok(),
+                "{transition}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unadmitted_controller_change_drains_earlier_background_before_rollback() {
+        use crate::tools::owner_settings::{
+            authority::read_unqualified_command_config,
+            exec_policy::load_exec_policy_rules_for_workspace,
+        };
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = TempDir::with_prefix("rejentt-chat-policy-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-policy-state-");
+        let owner = TempDir::with_prefix("rejentt-chat-policy-owner-");
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = owner.path().join("config.toml");
+        let mut chat =
+            ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+        chat.prepare_background_policy(policy, true).unwrap();
+        let (first, turn) = chat.begin_submission("Earlier background").unwrap();
+        chat.session()
+            .set_task_execution_policy(first, policy)
+            .unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            "printf ready; IFS= read -r line".into(),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_yield_time_ms(100);
+        let started = chat
+            .session()
+            .run_exec_command(first, turn, &request)
+            .unwrap();
+        assert_eq!(started.outcome, crate::ProcessOutcome::Running);
+        assert!(chat
+            .session()
+            .retain_completed_turn_processes(first, turn)
+            .unwrap());
+        finish(&mut chat, first, turn);
+        chat.save().unwrap();
+
+        // Same ordinary policy initially allows the retained lifetime.
+        assert!(read_unqualified_command_config(&config).unwrap().is_none());
+        chat.prepare_background_policy(policy, true).unwrap();
+        chat.settle_unadmitted_owner_refusal(Some(&io::Error::other("unrelated error")))
+            .unwrap();
+        assert_eq!(chat.background_processes().unwrap().len(), 1);
+        let previous_count = chat.session().list_tasks().len();
+        chat.begin_submission("Unadmitted task").unwrap();
+        // Replace private owner settings between preflight and the same rule
+        // loader used by the task runner, before any task event is delivered.
+        std::fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refusal =
+            load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).unwrap_err();
+        assert!(
+            crate::tools::owner_settings::authority::is_unqualified_network_controller(&refusal)
+        );
+        chat.settle_unadmitted_owner_refusal(Some(&refusal))
+            .unwrap();
+        chat.restore_unadmitted(previous_count, false).unwrap();
+        let drained = chat.take_background_settlements();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].outcome, crate::ProcessOutcome::Cancelled);
+        assert!(drained[0].cleanup_confirmed && !drained[0].recovery_hold);
+        assert!(chat.background_processes().unwrap().is_empty());
+        assert!(!chat.background_cleanup_pending());
+        assert_eq!(chat.session().list_tasks().len(), previous_count);
+        assert_eq!(
+            chat.session().get_task(first).unwrap().state(),
+            TaskState::Succeeded
+        );
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_host_recovers_retained_and_current_native_processes_before_clearing_marker() {
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        let workspace = TempDir::with_prefix("rejentt-chat-lost-host-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-lost-host-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+        chat.prepare_background_policy(policy, true).unwrap();
+        let (first, first_turn) = chat.begin_submission("Background fixture").unwrap();
+        let launch = |chat: &mut ChatSession, task, turn, filename: &str| {
+            let session = chat.session_mut();
+            session.set_task_execution_policy(task, policy).unwrap();
+            let request = crate::tools::process::HostProcessRequest::new_shell(
+                format!("sleep 2; printf late > {filename}"),
+                None,
+                Some("/bin/sh".into()),
+                Some(false),
+            )
+            .unwrap()
+            .with_yield_time_ms(100);
+            // This local recovery fixture explicitly selects the actual
+            // Full Access native host profile, which has no managed grant.
+            let result = session.run_exec_command(task, turn, &request).unwrap();
+            assert_eq!(result.outcome, crate::ProcessOutcome::Running);
+        };
+        launch(&mut chat, first, first_turn, "first-late.txt");
+        assert!(chat
+            .session()
+            .retain_completed_turn_processes(first, first_turn)
+            .unwrap());
+        finish(&mut chat, first, first_turn);
+        chat.save().unwrap();
+        assert_eq!(chat.background_processes().unwrap().len(), 1);
+        let mut other_chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert!(other_chat
+            .begin_submission("Must not bypass retained process")
+            .is_err());
+        let (second, second_turn) = chat
+            .begin_submission("Current interrupted fixture")
+            .unwrap();
+        launch(&mut chat, second, second_turn, "second-late.txt");
+        assert!(process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        chat.recover_after_host_failure().unwrap();
+        let earlier = chat.take_background_settlements();
+        assert_eq!(earlier.len(), 1);
+        assert!(earlier[0].cleanup_confirmed);
+        assert_eq!(earlier[0].outcome, crate::ProcessOutcome::Cancelled);
+        assert_eq!(
+            chat.session().get_task(first).unwrap().state(),
+            TaskState::Succeeded
+        );
+        assert_eq!(
+            chat.session().get_task(second).unwrap().state(),
+            TaskState::Failed
+        );
+        assert!(!chat.background_cleanup_pending());
+        assert!(chat.background_processes().unwrap().is_empty());
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        assert!(!workspace.path().join("first-late.txt").exists());
+        assert!(!workspace.path().join("second-late.txt").exists());
+        let (other_task, other_turn) = other_chat
+            .begin_submission("After verified native cleanup")
+            .unwrap();
+        finish(&mut other_chat, other_task, other_turn);
+        other_chat.save().unwrap();
+        drop(chat);
+        let mut restored = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(restored.begin_submission("New authorized task").is_ok());
+    }
+
     #[test]
     fn host_rejected_initial_boundary_does_not_retain_or_replay_the_draft() {
         use crate::cli::{run_chat_session_message_events, LocalReadCancellation};
@@ -582,6 +1706,213 @@ mod tests {
         let chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
         let context = super::super::chat_context::prepare(chat.session(), &route, "retry").unwrap();
         assert_eq!(context.goal, "retry");
+    }
+
+    #[test]
+    fn workspace_admission_survives_restart_and_never_reuses_an_unknown_claim() {
+        let workspace = TempDir::with_prefix("rejentt-workspace-claim-");
+        let other = TempDir::with_prefix("rejentt-other-workspace-claim-");
+        let state = TempDir::with_prefix("rejentt-workspace-claim-state-");
+        let directory = state.path().join("sessions");
+        let first = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = first.thread_id();
+        // Simulate a crash after the workspace write-ahead record, before
+        // even the individual chat marker is persisted.
+        let marker = first.workspace_lifetime_path().unwrap();
+        let contents = format!("REJENTT_WORKSPACE_PROCESS_PENDING_V1 {id}\n");
+        persist_private_file(&marker, contents.as_bytes(), "workspace process lifetime").unwrap();
+        drop(first);
+        let mut different_chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert!(different_chat
+            .begin_submission("Do not bypass unknown cleanup")
+            .is_err());
+        let mut original = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(original.background_cleanup_pending());
+        assert!(original.recover_after_host_failure().is_err());
+        assert_eq!(read_workspace_lifetime_owner(&marker).unwrap(), Some(id));
+        assert!(original.begin_submission("No old grant").is_err());
+        let mut unrelated = ChatSession::create_at(other.path(), &directory).unwrap();
+        assert!(unrelated
+            .begin_submission("Allowed different workspace")
+            .is_ok());
+    }
+
+    #[test]
+    fn atomic_workspace_claim_blocks_other_live_chat_until_verified_save() {
+        let workspace = TempDir::with_prefix("rejentt-live-workspace-claim-");
+        let state = TempDir::with_prefix("rejentt-live-workspace-claim-state-");
+        let directory = state.path().join("sessions");
+        let mut first = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let mut second = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let (task, turn) = first.begin_submission("First task").unwrap();
+        assert!(second.begin_submission("Concurrent task").is_err());
+        finish(&mut first, task, turn);
+        first.save().unwrap();
+        assert_eq!(
+            read_workspace_lifetime_owner(&first.workspace_lifetime_path().unwrap()).unwrap(),
+            None
+        );
+        assert!(second.begin_submission("After verified completion").is_ok());
+    }
+
+    #[test]
+    fn private_lifetime_state_inside_workspace_is_refused_before_admission() {
+        let workspace = TempDir::with_prefix("rejentt-overlap-workspace-");
+        let outside = TempDir::with_prefix("rejentt-overlap-outside-");
+        let inside = workspace.path().join("config/sessions");
+        assert!(ChatSession::create_at(workspace.path(), &inside).is_err());
+        assert!(!inside.exists());
+        let root = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
+        assert!(verify_private_state_outside_workspace(&root, &inside).is_err());
+        assert!(
+            verify_private_state_outside_workspace(&root, &outside.path().join("sessions")).is_ok()
+        );
+        #[cfg(unix)]
+        {
+            let alias = outside.path().join("alias");
+            std::os::unix::fs::symlink(workspace.path(), &alias).unwrap();
+            assert!(
+                verify_private_state_outside_workspace(&root, &alias.join("config/sessions"))
+                    .is_err()
+            );
+            let inside_link = workspace.path().join("outside-link");
+            std::os::unix::fs::symlink(outside.path(), &inside_link).unwrap();
+            assert!(
+                verify_private_state_outside_workspace(&root, &inside_link.join("sessions"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn previous_custom_root_workspace_claim_is_not_silently_lost_on_migration() {
+        let workspace = TempDir::with_prefix("rejentt-custom-claim-workspace-");
+        let custom = TempDir::with_prefix("rejentt-custom-claim-state-");
+        let owner_home = TempDir::with_prefix("rejentt-stable-claim-state-");
+        let custom_directory = custom.path().join("sessions");
+        let stable_directory = owner_home.path().join("sessions");
+        let previous = ChatSession::create_at(workspace.path(), &custom_directory).unwrap();
+        let old_id = previous.thread_id();
+        let old_marker = previous.workspace_lifetime_path().unwrap();
+        // Old implementation crashed after its workspace claim but before
+        // the per-thread marker. Moving the state root cannot clear it.
+        persist_private_file(
+            &old_marker,
+            format!("REJENTT_WORKSPACE_PROCESS_PENDING_V1 {old_id}\n").as_bytes(),
+            "workspace process lifetime",
+        )
+        .unwrap();
+        drop(previous);
+        let session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let mut fresh =
+            ChatSession::create_with_workspace_state(session, &custom_directory, &stable_directory)
+                .unwrap();
+        assert!(fresh
+            .begin_submission("Refuse prior custom-root process claim")
+            .is_err());
+        let original = ChatSession::resume_with_workspace_state(
+            old_id,
+            workspace.path(),
+            &custom_directory,
+            &stable_directory,
+        )
+        .unwrap();
+        assert!(original.background_cleanup_pending());
+        assert_eq!(
+            read_workspace_lifetime_owner(&old_marker).unwrap(),
+            Some(old_id)
+        );
+    }
+
+    #[test]
+    fn legacy_pending_workspace_rename_does_not_erase_native_identity() {
+        let root = TempDir::with_prefix("rejentt-renamed-workspace-");
+        let before = root.path().join("before");
+        let after = root.path().join("after");
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir(&before).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        let state = TempDir::with_prefix("rejentt-renamed-workspace-state-");
+        let directory = state.path().join("sessions");
+        let old = ChatSession::create_at(&before, &directory).unwrap();
+        persist_private_file(
+            &old.process_lifetime_path(),
+            PROCESS_LIFETIME_PENDING,
+            "chat process lifetime",
+        )
+        .unwrap();
+        drop(old);
+        std::fs::rename(&before, &after).unwrap();
+        let mut renamed = ChatSession::create_at(&after, &directory).unwrap();
+        assert!(renamed
+            .begin_submission("Do not bypass renamed workspace")
+            .is_err());
+        let mut other = ChatSession::create_at(&unrelated, &directory).unwrap();
+        assert!(other
+            .begin_submission("Other actual identity is allowed")
+            .is_ok());
+    }
+
+    #[test]
+    fn legacy_thread_pending_marker_blocks_only_matching_workspace() {
+        let workspace = TempDir::with_prefix("rejentt-legacy-workspace-claim-");
+        let other = TempDir::with_prefix("rejentt-legacy-other-workspace-");
+        let state = TempDir::with_prefix("rejentt-legacy-workspace-state-");
+        let directory = state.path().join("sessions");
+        let old = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        persist_private_file(
+            &old.process_lifetime_path(),
+            PROCESS_LIFETIME_PENDING,
+            "chat process lifetime",
+        )
+        .unwrap();
+        drop(old);
+        let mut blocked = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert!(blocked.begin_submission("Same workspace denied").is_err());
+        let mut allowed = ChatSession::create_at(other.path(), &directory).unwrap();
+        assert!(allowed.begin_submission("Other workspace allowed").is_ok());
+    }
+
+    #[test]
+    fn crash_before_checkpoint_after_lifetime_marker_blocks_fresh_admission() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        chat.mark_process_lifetime_pending().unwrap();
+        assert!(process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        // Simulate restart after the write-ahead record, before a new private
+        // history checkpoint. No process handles or permissions are restored.
+        drop(chat);
+        let mut recovered = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(recovered.session().list_tasks().len(), 1);
+        assert!(recovered.session().retained_process_cleanup_pending());
+        let error = recovered.begin_submission("must not start").unwrap_err();
+        assert!(error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ChatProcessCleanupPending>()));
+        recovered.save().unwrap();
+        assert!(process_lifetime_pending(&recovered.process_lifetime_path()).unwrap());
+        drop(recovered);
+        let mut again = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(again.begin_submission("still blocked").is_err());
+    }
+
+    #[test]
+    fn clean_checkpoint_clears_only_previously_marked_lifetime() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        chat.mark_process_lifetime_pending().unwrap();
+        chat.save().unwrap(); // no task admitted or process launched
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        drop(chat);
+        let mut recovered = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(!recovered.session().retained_process_cleanup_pending());
+        assert!(recovered.begin_submission("clean admission").is_ok());
     }
 
     #[test]
@@ -784,6 +2115,10 @@ mod tests {
         let id = chat.thread_id();
         let (task, turn) = chat.begin_submission("First").unwrap();
         finish(&mut chat, task, turn);
+        // Emulate a genuinely clean legacy snapshot from before the
+        // write-ahead marker existed, not a crashed new-format admission.
+        chat.save().unwrap();
+        std::fs::remove_file(chat.process_lifetime_path()).unwrap();
         let legacy = chat.session().export_checkpoint().unwrap();
         persist_private_file(&chat.path, &legacy, "chat session").unwrap();
         let path = chat.path.clone();

@@ -227,8 +227,8 @@ pub enum TurnActivityAction {
     OfflineReadOnlyExec,
     /// An offline process using a disposable workspace copy.
     OfflineBoundedWorkspaceExec,
-    /// A direct host process requested under Full Access.
-    FullAccessHostProcess,
+    /// An `exec_command` request under the task's selected sandbox mode.
+    ExecCommand,
     /// A workspace file read failed.
     ReadFile,
     /// A bounded workspace file range read failed.
@@ -742,6 +742,7 @@ pub struct Task {
 pub(super) struct WorkspaceRevisionFence {
     lock: RwLock<()>,
     revision: AtomicU64,
+    active_process_sessions: AtomicU64,
     #[cfg(test)]
     pending_mutations: AtomicU64,
     #[cfg(test)]
@@ -824,6 +825,16 @@ impl WorkspaceRevisionFence {
         Ok((guard, revision))
     }
 
+    /// Keep Rejentt-managed workspace mutations fenced for the lifetime of a
+    /// yielded process without storing a self-referential `RwLockReadGuard`.
+    pub(super) fn begin_process_session(self: &Arc<Self>) -> Result<WorkspaceProcessLease, ()> {
+        let _read_guard = self.lock.read().map_err(|_| ())?;
+        self.active_process_sessions.fetch_add(1, Ordering::AcqRel);
+        Ok(WorkspaceProcessLease {
+            fence: Arc::clone(self),
+        })
+    }
+
     pub(super) fn begin_mutation(&self) -> Result<RwLockWriteGuard<'_, ()>, ()> {
         #[cfg(test)]
         self.pending_mutations.fetch_add(1, Ordering::SeqCst);
@@ -831,10 +842,27 @@ impl WorkspaceRevisionFence {
         #[cfg(test)]
         self.pending_mutations.fetch_sub(1, Ordering::SeqCst);
         let guard = result.map_err(|_| ())?;
+        if self.active_process_sessions.load(Ordering::Acquire) != 0 {
+            return Err(());
+        }
+        self.advance_revision()?;
+        Ok(guard)
+    }
+
+    /// Record an already-observed terminal process effect under the same
+    /// revision lock. This is not permission to mutate files: other live
+    /// process leases continue to fence every Product-managed mutation.
+    /// The caller must have confirmed this exact process's native cleanup.
+    pub(super) fn record_terminal_process_effect(&self) -> Result<(), ()> {
+        let _guard = self.lock.write().map_err(|_| ())?;
+        self.advance_revision()
+    }
+
+    fn advance_revision(&self) -> Result<(), ()> {
         let revision = self.revision.load(Ordering::Relaxed);
         let next = revision.checked_add(1).ok_or(())?;
         self.revision.store(next, Ordering::Release);
-        Ok(guard)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -858,6 +886,29 @@ impl WorkspaceRevisionFence {
 
     pub(super) fn current_revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct WorkspaceProcessLease {
+    fence: Arc<WorkspaceRevisionFence>,
+}
+
+impl Drop for WorkspaceProcessLease {
+    fn drop(&mut self) {
+        let counter = &self.fence.active_process_sessions;
+        let mut active = counter.load(Ordering::Acquire);
+        while active != 0 {
+            match counter.compare_exchange_weak(
+                active,
+                active - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
     }
 }
 

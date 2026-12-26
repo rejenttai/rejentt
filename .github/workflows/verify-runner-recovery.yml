@@ -79,7 +79,7 @@ jobs:
             if ((.total_count == 4 and (.jobs | length) == 4) or
                 (.total_count == 5 and (.jobs | length) == 5 and
                  one("plan-platforms"; "success"))) and
-               one("verify-platforms (ubuntu-latest, true)"; "success") and
+               one("verify-platforms (ubuntu-22.04, true)"; "success") and
                one("verify-platforms (windows-latest, false)"; "success") and
                one("verify"; "failure")
             then

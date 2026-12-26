@@ -201,7 +201,7 @@ fn ollama_stream_cancelled_after_one_effect_discards_the_in_flight_decision() {
     let goal = "Write a local report";
     let (mut session, task_id, turn_id) = running_turn_in_workspace(workspace.path(), goal);
     session
-        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+        .set_task_permission_mode(task_id, PermissionMode::Ask)
         .expect("install the existing task cancellation flag");
     let cancellation = session.task_cancellation_flag(task_id).unwrap();
     let (address, stop, server) = mock_server_recording_script(move |request| {

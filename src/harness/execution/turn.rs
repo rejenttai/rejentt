@@ -17,6 +17,10 @@ mod permission;
 pub(crate) use self::permission::{
     ActionPermissionGate, PermissionPrompt, ProcessInterruptRegistrar,
 };
+#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
+pub(crate) use permission::{
+    run_native_managed_tasksession_approval_denials, run_native_managed_tasksession_route,
+};
 
 #[path = "turn/bounded_loop.rs"]
 mod bounded_loop;
@@ -39,8 +43,14 @@ fn process_result_summary(result: &crate::ProcessResult) -> String {
         crate::contracts::process_execution::ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1 => {
             format!("offline temporary-workspace process {:?}", result.outcome)
         }
-        crate::contracts::process_execution::ProcessExecutionProfile::FullAccessHostProcessV1 => {
-            format!("Full Access host process {:?}", result.outcome)
+        crate::contracts::process_execution::ProcessExecutionProfile::DangerFullAccessExecCommandV1 => {
+            format!("danger-full-access command {:?}", result.outcome)
+        }
+        crate::contracts::process_execution::ProcessExecutionProfile::ExternalSandboxExecCommandV1 => {
+            format!("external-sandbox command {:?}", result.outcome)
+        }
+        crate::contracts::process_execution::ProcessExecutionProfile::SandboxedExecCommandV1 => {
+            format!("sandboxed command {:?}", result.outcome)
         }
     }
 }
@@ -64,9 +74,17 @@ fn execute_with_extensions(
     action: &super::WorkspaceAction,
     extensions: Option<&TurnExtensions<'_>>,
     expected_revision: Option<&str>,
-    permission_gate: Option<&mut ActionPermissionGate<'_>>,
+    mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
 ) -> Result<ActionExecution, GoalTurnError> {
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    if matches!(action, super::WorkspaceAction::Extension { .. })
+        && session.task_qualified_managed_network_active(task_id)
+    {
+        return Err(GoalTurnError::PermissionUnavailable {
+            action: "registered extension",
+        });
+    }
     if let (super::WorkspaceAction::Extension { name, arguments }, Some(extensions)) =
         (action, extensions)
     {
@@ -94,40 +112,49 @@ fn execute_with_extensions(
             },
         ));
     }
-    let _process_interrupt_registration = if let Some(permission_gate) = permission_gate {
-        let native_build_approval = permission_gate.uses_workspace_build_approval(action);
-        let authorization =
-            permission_gate.authorize_for_dispatch(session, task_id, turn_id, action, extensions);
-        if native_build_approval {
-            // The host prompt can wait after the loop's previous cancellation
-            // check. Honour an actual cancellation before dispatching a write.
-            if session.task_cancellation_requested(task_id) {
-                return Ok(ActionExecution::Cancel);
-            }
-            match authorization {
-                // Denial or an unavailable response terminates this admitted
-                // turn through normal failure reporting, not an early I/O exit.
-                Err(
-                    error @ (GoalTurnError::PermissionDenied { .. }
-                    | GoalTurnError::PermissionPromptFailed { .. }),
-                ) => {
-                    return Ok(ActionExecution::Failed {
-                        observation: WorkspaceObservation::ActionFailed {
-                            action: action.clone(),
-                            error: error.clone(),
-                        },
-                        error,
-                    });
+    let _process_interrupt_registration =
+        if let Some(permission_gate) = permission_gate.as_deref_mut() {
+            let native_build_approval = permission_gate.uses_workspace_build_approval(action);
+            let authorization = permission_gate
+                .authorize_for_dispatch(session, task_id, turn_id, action, extensions);
+            if native_build_approval {
+                // The host prompt can wait after the loop's previous cancellation
+                // check. Honour an actual cancellation before dispatching a write.
+                if session.task_cancellation_requested(task_id) {
+                    return Ok(ActionExecution::Cancel);
                 }
-                result => result?,
+                match authorization {
+                    // Denial or an unavailable response terminates this admitted
+                    // turn through normal failure reporting, not an early I/O exit.
+                    Err(
+                        error @ (GoalTurnError::PermissionDenied { .. }
+                        | GoalTurnError::PermissionPromptFailed { .. }),
+                    ) => {
+                        return Ok(ActionExecution::Failed {
+                            observation: WorkspaceObservation::ActionFailed {
+                                action: action.clone(),
+                                error: error.clone(),
+                            },
+                            error,
+                        });
+                    }
+                    result => result?,
+                }
+            } else {
+                authorization?
             }
         } else {
-            authorization?
-        }
-    } else {
-        None
-    };
-    execute_action_with_revision(session, task_id, turn_id, action, expected_revision)
+            None
+        };
+    let owner_wait = permission_gate.and_then(ActionPermissionGate::owner_wait);
+    execute_action_with_revision(
+        session,
+        task_id,
+        turn_id,
+        action,
+        expected_revision,
+        owner_wait,
+    )
 }
 
 fn extension_dispatch_error_to_goal_turn(error: super::ExtensionDispatchError) -> GoalTurnError {
@@ -511,14 +538,45 @@ pub(super) fn cancel_turn(
     )
 }
 
+/// Collect actual terminal process results before the retained task turn loses
+/// its authority. These results remain part of the existing turn observation
+/// and metadata record, never a renderer-owned process or replayable grant.
+fn settle_retained_turn(
+    session: &TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    observations: &mut Vec<WorkspaceObservation>,
+    activity: &mut Vec<CorrelatedTurnActivity>,
+) -> Result<(bool, usize), GoalTurnError> {
+    let results = session
+        .settle_retained_turn_processes(task_id, turn_id)
+        .map_err(|message| GoalTurnError::UnsupportedAction {
+            action: message.to_owned(),
+        })?;
+    let all_succeeded = results.iter().all(crate::ProcessResult::succeeded);
+    let count = results.len();
+    for result in results {
+        let observation = WorkspaceObservation::ProcessFinished { result };
+        activity.extend(
+            summarize_observation_activity(&observation)
+                .into_iter()
+                .map(CorrelatedTurnActivity::from),
+        );
+        observations.push(observation);
+    }
+    Ok((all_succeeded, count))
+}
+
 pub(super) fn cancel_turn_with_correlated_activity(
     session: &mut TaskSession,
     task_id: Uuid,
     turn_id: Uuid,
-    observations: Vec<WorkspaceObservation>,
+    mut observations: Vec<WorkspaceObservation>,
     mut activity: Vec<CorrelatedTurnActivity>,
     actions_taken: usize,
 ) -> Result<GoalTurnResult, GoalTurnError> {
+    let (_, settled_process_observations) =
+        settle_retained_turn(session, task_id, turn_id, &mut observations, &mut activity)?;
     activity.push(TurnActivitySummary::Cancelled.into());
     session
         .cancel_turn_with_correlated_activity(task_id, turn_id, &activity)
@@ -537,6 +595,7 @@ pub(super) fn cancel_turn_with_correlated_activity(
         turn_id,
         read_result,
         observations,
+        settled_process_observations,
         actions_taken,
         stop_reason: GoalTurnStopReason::Cancelled,
         outcome: None,
@@ -547,9 +606,41 @@ pub(super) fn finish_turn(
     session: &mut TaskSession,
     task_id: Uuid,
     turn_id: Uuid,
-    observations: Vec<WorkspaceObservation>,
-    completion: TurnCompletionData,
+    mut observations: Vec<WorkspaceObservation>,
+    mut completion: TurnCompletionData,
 ) -> Result<GoalTurnResult, GoalTurnError> {
+    let retain = completion.stop_reason == GoalTurnStopReason::Completed
+        && matches!(completion.outcome, TurnOutcome::Success { .. })
+        && session
+            .retain_completed_turn_processes(task_id, turn_id)
+            .map_err(|action| GoalTurnError::UnsupportedAction {
+                action: action.to_owned(),
+            })?;
+    let (all_succeeded, settled_process_observations) = if retain {
+        (true, 0)
+    } else {
+        settle_retained_turn(
+            session,
+            task_id,
+            turn_id,
+            &mut observations,
+            &mut completion.activity,
+        )?
+    };
+    if !all_succeeded && matches!(completion.outcome, TurnOutcome::Success { .. }) {
+        completion.stop_reason = GoalTurnStopReason::ActionFailed;
+        for event in &mut completion.activity {
+            if matches!(
+                event.summary,
+                TurnActivitySummary::Completed | TurnActivitySummary::Continued
+            ) {
+                event.summary = TurnActivitySummary::ActionFailed {
+                    action: crate::task_lifecycle::TurnActivityAction::ExecCommand,
+                };
+            }
+        }
+        completion.outcome = TurnOutcome::Failure { detail: "task ended before its authorized process completed successfully; terminal process cleanup was attempted".into() };
+    }
     session
         .complete_turn_with_correlated_activity(
             task_id,
@@ -572,6 +663,7 @@ pub(super) fn finish_turn(
         turn_id,
         read_result,
         observations,
+        settled_process_observations,
         actions_taken: completion.actions_taken,
         stop_reason: completion.stop_reason,
         outcome: Some(completion.outcome),
@@ -667,7 +759,7 @@ mod offline_read_only_exec_approval_tests {
         let toolchain = crate::test_support::TempDir::with_prefix("direct-exec-cancel-toolchain-");
         let (session, task_id, turn_id) = running_turn(workspace.path());
         session
-            .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+            .set_task_permission_mode(task_id, PermissionMode::Ask)
             .expect("permission mode");
         let task_cancellation = session
             .task_cancellation_flag(task_id)
@@ -1206,15 +1298,12 @@ mod offline_profile_permission_tests {
             request: direct_request(),
         };
         let mut decisions = |_: &str, _: &[WorkspaceObservation]| action.clone();
-        let prompt_calls = Cell::new(0);
-        let mut prompt = |_, _, _: &WorkspaceAction| {
-            prompt_calls.set(prompt_calls.get() + 1);
-            Ok(true)
-        };
-        let mut gate = ActionPermissionGate::with_offline_policy(
-            PermissionMode::FullAccess,
+        let mut gate = ActionPermissionGate::with_offline_execution_policy(
+            crate::tools::permission_policy::TaskExecutionPolicy::danger_full_access(
+                crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+            ),
             &policy,
-            Some(&mut prompt),
+            None,
         );
 
         let result = run_goal_turn_with_budget_and_permission_gate(
@@ -1229,10 +1318,9 @@ mod offline_profile_permission_tests {
 
         assert!(matches!(
             result,
-            Err(GoalTurnError::PermissionUnavailable {
+            Err(GoalTurnError::PermissionPromptUnavailable {
                 action: "offline_read_only_exec"
             })
         ));
-        assert_eq!(prompt_calls.get(), 0);
     }
 }

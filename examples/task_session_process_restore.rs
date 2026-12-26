@@ -129,7 +129,6 @@ fn save(state_directory: &Path) -> Result<(), Box<dyn Error>> {
     let checkpoint_bytes = session.export_checkpoint()?;
     write_checkpoint_exclusively(&checkpoint_path, &checkpoint_bytes)?;
 
-    println!("session_id={}", session.id());
     println!("task_id={task_id}");
     println!("first_turn_id={first_turn_id}");
     println!(
@@ -175,7 +174,6 @@ fn resume(
         .ok_or_else(missing_task)?
         .transition(TaskState::Succeeded)?;
 
-    println!("session_id={}", session.id());
     println!("task_id={task_id}");
     println!("first_turn_id={first_turn_id}");
     println!("second_turn_id={second_turn_id}");

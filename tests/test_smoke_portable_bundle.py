@@ -18,6 +18,14 @@ SMOKE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SMOKE)
 
 
+class PortableBuildPythonTest(unittest.TestCase):
+    def test_unsupported_python_fails_before_bundle_inputs(self):
+        # No inputs, repository or staging are touched by this early guard.
+        with patch.object(SMOKE.sys, "version_info", (3, 10, 0)):
+            with self.assertRaisesRegex(SystemExit, "Binary bundle packaging requires Python 3.11 or newer"):
+                SMOKE.main()
+
+
 @unittest.skipUnless(shutil.which("cargo"), "requires Cargo to inspect workspace metadata")
 class WorkspaceVersionTest(unittest.TestCase):
     def test_private_sandbox_requirement_matches_the_workspace_version(self):

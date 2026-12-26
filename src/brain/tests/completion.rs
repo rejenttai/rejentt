@@ -155,7 +155,8 @@ fn mocked_model_performs_multiple_actions_and_completes_the_task() {
             "offline_read_only_exec",
             "isolated_loopback_read_only_exec",
             "managed_connect_read_only_exec",
-            "full_access_host_process",
+            "exec_command",
+            "write_stdin",
             "complete_task"
         ]
     );

@@ -9,19 +9,41 @@ import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/verify.yml"
 PLATFORMS = [
-    {"os": "ubuntu-latest", "run_catalog": True},
+    {"os": "ubuntu-22.04", "run_catalog": True},
     {"os": "macos-15", "run_catalog": False},
     {"os": "windows-latest", "run_catalog": False},
 ]
 
 
+def workflow_run(step_name):
+    """Extract only a named literal run block, independent of later jobs."""
+    source = WORKFLOW.read_text(encoding="utf-8").splitlines(keepends=True)
+    header = f"      - name: {step_name}\n"
+    positions = [i for i, line in enumerate(source) if line == header]
+    if len(positions) != 1:
+        raise ValueError(f"expected exactly one workflow step: {step_name}")
+    step = []
+    for line in source[positions[0] + 1:]:
+        if line.strip() and not line.startswith("        "):
+            break
+        step.append(line)
+    start = step.index("        run: |\n") + 1
+    body = []
+    for line in step[start:]:
+        if line.strip() and not line.startswith("          "):
+            break
+        body.append(line)
+    shell = dedent("".join(body))
+    if not shell.strip():
+        raise ValueError(f"empty workflow run block: {step_name}")
+    return shell
+
+
 class WorkflowPauseTests(unittest.TestCase):
     # Exercise the actual planner shell step, rather than a second policy
     # implementation. No checkout, network, or GitHub credentials needed.
-    def select(self, event, full="false", paused="true"):
-        source = WORKFLOW.read_text(encoding="utf-8")
-        step = source.split("      - name: Select platform verification scope\n", 1)[1]
-        shell = dedent(step.split("        run: |\n", 1)[1].split("  verify-platforms:\n", 1)[0])
+    def select(self, event, full="false", paused="true", measure="false"):
+        shell = workflow_run("Select platform verification scope")
         with tempfile.TemporaryDirectory() as tmp:
             out, summary = Path(tmp) / "out", Path(tmp) / "summary"
             env = {
@@ -29,14 +51,17 @@ class WorkflowPauseTests(unittest.TestCase):
                 "GITHUB_EVENT_NAME": event,
                 "MACOS_CI_PAUSED": paused,
                 "FULL_PLATFORMS": full,
+                "MEASURE_PERFORMANCE": measure,
                 "GITHUB_OUTPUT": str(out),
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
-            if result.returncode:
-                return result.returncode, {}, ""
-            values = dict(line.split("=", 1) for line in out.read_text().splitlines())
-            return result.returncode, values, summary.read_text()
+            values = (
+                dict(line.split("=", 1) for line in out.read_text().splitlines())
+                if out.exists()
+                else {}
+            )
+            return result.returncode, values, summary.read_text() if summary.exists() else ""
 
     def test_normal_events_require_linux_and_windows_without_macos(self):
         for event in ("pull_request", "push", "workflow_dispatch"):
@@ -58,6 +83,19 @@ class WorkflowPauseTests(unittest.TestCase):
         _, values, _ = self.select("pull_request", full="true")
         self.assertEqual(values["scope"], "macos-paused")
 
+    def test_performance_measurement_requires_full_platforms(self):
+        code, values, summary = self.select("workflow_dispatch", measure="true")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(values)
+        self.assertFalse(summary)
+        code, values, summary = self.select(
+            "workflow_dispatch", full="true", measure="true"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(values["scope"], "full")
+        self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
+        self.assertIn("explicit manual qualification", summary)
+
     def test_restore_and_invalid_policy(self):
         for event in ("pull_request", "push", "workflow_dispatch"):
             with self.subTest(event=event):
@@ -72,26 +110,40 @@ class WorkflowPauseTests(unittest.TestCase):
 
 
 class AggregateGateTests(unittest.TestCase):
-    def gate(self, scope, plan="success", platform="success"):
-        source = WORKFLOW.read_text(encoding="utf-8")
-        step = source.split("      - name: Require all selected platform checks to pass\n", 1)[1]
-        shell = dedent(step.split("        run: |\n", 1)[1])
+    def gate(
+        self,
+        scope,
+        plan="success",
+        platform="success",
+        event="workflow_dispatch",
+        windows11="success",
+        draft="false",
+    ):
+        shell = workflow_run("Require all selected platform checks to pass")
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary"
             env = {
                 **os.environ,
                 "PLAN_RESULT": plan,
+                "RUN_EVENT": event,
+                "DRAFT_INCREMENTAL": draft,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
+                "WINDOWS11_NATIVE_SANDBOX_RESULT": windows11,
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
             return result.returncode, summary.read_text()
 
     def test_successful_selected_platforms(self):
-        for scope in ("full", "macos-paused"):
-            with self.subTest(scope=scope):
-                code, summary = self.gate(scope)
+        cases = (
+            ("full", "workflow_dispatch"),
+            ("macos-paused", "pull_request"),
+            ("macos-paused", "push"),
+        )
+        for scope, event in cases:
+            with self.subTest(scope=scope, event=event):
+                code, summary = self.gate(scope, event=event)
                 self.assertEqual(code, 0)
                 self.assertEqual("NOT_RUN" in summary, scope == "macos-paused")
 
@@ -107,9 +159,40 @@ class AggregateGateTests(unittest.TestCase):
             with self.subTest(scope=scope):
                 self.assertNotEqual(self.gate(scope)[0], 0)
 
+    def test_native_windows_mxc_is_required_on_pull_requests_and_manual_full_runs(self):
+        self.assertNotEqual(
+            self.gate("full", event="workflow_dispatch", windows11="skipped")[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.gate("macos-paused", event="pull_request", windows11="unavailable")[0],
+            0,
+        )
+        self.assertEqual(
+            self.gate("macos-paused", event="push", windows11="skipped")[0],
+            0,
+        )
+
     def test_manual_aggregate_is_not_the_pr_check(self):
         source = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}", source)
+        self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (startsWith(needs.plan-platforms.outputs.scope, 'draft-') && 'verify-draft' || 'verify') }}", source)
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
+
+    def test_focused_draft_gate_is_advisory_and_requires_actual_selected_results(self):
+        cases = (("draft-docs", "skipped", "skipped"),
+                 ("draft-linux", "success", "skipped"),
+                 ("draft-windows", "success", "success"))
+        for scope, platform, windows11 in cases:
+            args = dict(scope=scope, platform=platform, windows11=windows11, event="pull_request")
+            with self.subTest(scope=scope):
+                code, summary = self.gate(**args, draft="true")
+                self.assertEqual(code, 0)
+                self.assertIn("NOT_RUN", summary)
+                self.assertNotEqual(self.gate(**args)[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "event": "workflow_dispatch"}, draft="true")[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "platform": "failure"}, draft="true")[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "windows11": "cancelled"}, draft="true")[0], 0)
+                self.assertNotEqual(self.gate(**args, draft="true", plan="failure")[0], 0)
 
 
 if __name__ == "__main__":

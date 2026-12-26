@@ -222,15 +222,23 @@ def rehearse_local_install(archive, expected_digest, work, platform_name, script
 
 
 def main():
+    if sys.version_info < (3, 11):
+        raise SystemExit("Binary bundle packaging requires Python 3.11 or newer; select a supported build-host Python interpreter on PATH.")
     from portable_zip_verifier import verified_snapshot
     from opentui_notices import NATIVE_NOTICE_FILES, WINDOWS_NATIVE_NOTICE_FILES
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("tui", type=Path)
+    parser.add_argument("--windows-command-runner", type=Path,
+                        help="bundled native Windows sandbox command runner")
+    parser.add_argument("--windows-sandbox-setup", type=Path,
+                        help="bundled native Windows sandbox setup helper")
     parser.add_argument("--check-workspace-unavailable", action="store_true",
                         help="verify the extracted CLI rejects writes on an unsupported backend")
     parser.add_argument("--native-pty", action="store_true", help="run the existing Unix PTY smoke after extraction")
+    parser.add_argument("--native-sandbox", action="store_true",
+                        help="verify the installed macOS CLI enforces native filesystem policy")
     parser.add_argument("--opentui-notices", type=Path,
                         help="native OpenTUI notice directory from the pinned build")
     parser.add_argument("--windows-opentui-preview", action="store_true",
@@ -246,6 +254,8 @@ def main():
         parser.error("--opentui-notices requires macOS or Windows")
     if args.native_pty and sys.platform not in ("linux", "darwin"):
         parser.error("--native-pty requires Linux or macOS")
+    if args.native_sandbox and sys.platform != "darwin":
+        parser.error("--native-sandbox requires macOS")
     suffix = ".exe" if os.name == "nt" else ""
     cli_name = f"bin/rejentt{suffix}"
     tui_name = f"bin/rejentt-tui{suffix}"
@@ -253,10 +263,30 @@ def main():
         cli_name: args.cli,
         tui_name: args.tui,
         "LICENSE": ROOT / "LICENSE",
+        "NOTICE": ROOT / "NOTICE",
         "notices/crossterm/LICENSE": ROOT / "vendor/crossterm-0.29.0/LICENSE",
         "notices/models-dev/LICENSE": ROOT / "snapshots/models-dev/LICENSE",
         "notices/models-dev/metadata.json": ROOT / "snapshots/models-dev/metadata.json",
     }
+    if os.name == "nt":
+        if args.windows_command_runner is None:
+            parser.error("Windows bundles require --windows-command-runner")
+        if args.windows_sandbox_setup is None:
+            parser.error("Windows bundles require --windows-sandbox-setup")
+        inputs["bin/rejentt-command-runner.exe"] = args.windows_command_runner
+        inputs["bin/rejentt-windows-sandbox-setup.exe"] = args.windows_sandbox_setup
+        inputs["notices/windows-sandbox/LICENSE"] = (
+            ROOT / "crates/rejentt-sandbox/vendor/windows/LICENSE"
+        )
+        inputs["notices/windows-sandbox/MXC-LICENSE-MIT"] = (
+            ROOT
+            / "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox/LICENSE-MIT"
+        )
+        inputs["notices/windows-sandbox/UPSTREAM.md"] = (
+            ROOT / "crates/rejentt-sandbox/vendor/windows/UPSTREAM.md"
+        )
+    elif args.windows_command_runner is not None or args.windows_sandbox_setup is not None:
+        parser.error("Windows sandbox helpers require native Windows")
 
     if args.opentui_notices:
         if sys.platform == "darwin":
@@ -268,6 +298,13 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="rejentt-bundle-") as temporary:
         work = Path(temporary)
+        rust_notices = work / "RUST-THIRD-PARTY.txt"
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/bundle-rust-notices.py"),
+             "--layout", "opentui" if args.opentui_notices else "compatibility", "--output", str(rust_notices)],
+            check=True, timeout=120,
+        )
+        inputs["notices/RUST-THIRD-PARTY.txt"] = rust_notices
         # Match the Linux tarball's standalone CLI version line. Query the
         # trusted input only after checking which checkout is being packaged.
         expected_version = version(args.cli.resolve(strict=True), "rejentt", work)
@@ -368,6 +405,20 @@ def main():
                 )
             else:
                 native_pty_smoke(cli, tui, work)
+        if args.native_sandbox:
+            rounds = int(os.environ.get("REJENTT_MEASURE_NATIVE_ROUNDS", "0"))
+            subprocess.run(
+                [sys.executable, "-B", str(ROOT / "scripts/smoke-installed-native-sandbox.py"), str(cli),
+                 "--measure-rounds", str(rounds)],
+                check=True, timeout=3600 if rounds else (120 if os.environ.get("REJENTT_CODEX_REFERENCE_BINARY") else 60),
+            )
+
+        if os.environ.get("REJENTT_MEASURE_PACKAGE") == "1":
+            command = [sys.executable, str(ROOT / "scripts/package-footprint.py"),
+                       str(artifact), str(extracted), revision]
+            if sys.platform in installers:
+                command.append("--installed")
+            subprocess.run(command, check=True, timeout=60)
 
 
 if __name__ == "__main__":

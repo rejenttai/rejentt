@@ -23,6 +23,9 @@ const MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION: u32 = 1;
 /// A checkpoint could not be exported or did not describe a valid restorable session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TaskSessionCheckpointError {
+    /// A legacy transport checkpoint cannot safely represent uncertain live
+    /// retained process lifetime. Use the private chat history format.
+    ProcessCleanupPending,
     /// Checkpoints are only safe when no task-owned turn is currently running.
     RunningTurn { task_id: Uuid, turn_id: Uuid },
     /// A workspace root could not be resolved or duplicated.
@@ -40,6 +43,7 @@ pub enum TaskSessionCheckpointError {
 impl fmt::Display for TaskSessionCheckpointError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ProcessCleanupPending => formatter.write_str("cannot export a transferable checkpoint while retained process cleanup is unresolved"),
             Self::RunningTurn { task_id, turn_id } => write!(
                 formatter,
                 "cannot checkpoint task '{task_id}' while turn '{turn_id}' is running"
@@ -88,6 +92,10 @@ struct ChatCheckpointHeader {
     version: u32,
     session_id: String,
     task_count: usize,
+    // Marker only. Old clean private snapshots omit this field; a marked
+    // snapshot never restores native handles or permission capabilities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unresolved_process_lifetime: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -275,7 +283,8 @@ enum CheckpointActivityAction {
     OfflineCargoTest,
     OfflineReadOnlyExec,
     OfflineBoundedWorkspaceExec,
-    FullAccessHostProcess,
+    #[serde(alias = "full_access_host_process")]
+    ExecCommand,
     ReadFile,
     ReadRange,
     ListDirectory,
@@ -293,7 +302,7 @@ impl From<TurnActivityAction> for CheckpointActivityAction {
             TurnActivityAction::OfflineCargoTest => Self::OfflineCargoTest,
             TurnActivityAction::OfflineReadOnlyExec => Self::OfflineReadOnlyExec,
             TurnActivityAction::OfflineBoundedWorkspaceExec => Self::OfflineBoundedWorkspaceExec,
-            TurnActivityAction::FullAccessHostProcess => Self::FullAccessHostProcess,
+            TurnActivityAction::ExecCommand => Self::ExecCommand,
             TurnActivityAction::ReadFile => Self::ReadFile,
             TurnActivityAction::ReadRange => Self::ReadRange,
             TurnActivityAction::ListDirectory => Self::ListDirectory,
@@ -315,7 +324,7 @@ impl From<CheckpointActivityAction> for TurnActivityAction {
             CheckpointActivityAction::OfflineBoundedWorkspaceExec => {
                 Self::OfflineBoundedWorkspaceExec
             }
-            CheckpointActivityAction::FullAccessHostProcess => Self::FullAccessHostProcess,
+            CheckpointActivityAction::ExecCommand => Self::ExecCommand,
             CheckpointActivityAction::ReadFile => Self::ReadFile,
             CheckpointActivityAction::ReadRange => Self::ReadRange,
             CheckpointActivityAction::ListDirectory => Self::ListDirectory,
@@ -572,6 +581,9 @@ impl TaskSession {
     /// encoded checkpoint exceeds 1 MiB. Restore the bytes from the same current directory, or
     /// use [`Self::restore_checkpoint_in_workspace`] to supply the captured workspace explicitly.
     pub fn export_checkpoint(&self) -> Result<Vec<u8>, TaskSessionCheckpointError> {
+        if self.unresolved_retained_process_lifetime() {
+            return Err(TaskSessionCheckpointError::ProcessCleanupPending);
+        }
         if checkpoint_text_size(self).is_none_or(|size| size > MAX_TASK_SESSION_CHECKPOINT_BYTES) {
             return Err(TaskSessionCheckpointError::TooLarge);
         }
@@ -621,6 +633,7 @@ impl TaskSession {
             version: TASK_SESSION_CHECKPOINT_VERSION,
             session_id: self.id.to_string(),
             task_count: self.tasks.len(),
+            unresolved_process_lifetime: self.unresolved_retained_process_lifetime(),
         };
         write_chat_record(&mut writer, &header)?;
         for task in self.checkpoint_tasks() {
@@ -666,7 +679,81 @@ impl TaskSession {
             session_id: header.session_id,
             tasks,
         };
-        Self::restore_decoded_checkpoint(checkpoint, Some(workspace)).map_err(io::Error::other)
+        let mut session = Self::restore_decoded_checkpoint(checkpoint, Some(workspace))
+            .map_err(io::Error::other)?;
+        if header.unresolved_process_lifetime {
+            session.mark_recovered_process_cleanup_pending();
+        }
+        Ok(session)
+    }
+
+    /// Read only the validated record binding needed to distinguish a legacy
+    /// pending process lifetime from an unrelated workspace. A workspace rename
+    /// changes its saved path but never proves a different physical identity.
+    pub(crate) fn chat_checkpoint_workspace_identity(
+        mut reader: impl BufRead,
+        expected_session: Uuid,
+    ) -> io::Result<FileIdentity> {
+        let (session_id, version, tasks) = if reader.fill_buf()?.first() == Some(&b'R') {
+            let mut magic = [0; CHAT_CHECKPOINT_MAGIC.len()];
+            reader.read_exact(&mut magic)?;
+            if magic.as_slice() != CHAT_CHECKPOINT_MAGIC {
+                return Err(invalid_chat_record());
+            }
+            let header: ChatCheckpointHeader =
+                read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
+            if header.version != TASK_SESSION_CHECKPOINT_VERSION {
+                return Err(invalid_chat_record());
+            }
+            let mut identity = None;
+            for _ in 0..header.task_count {
+                let task: CheckpointTask =
+                    read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
+                let current = FileIdentity {
+                    volume: task.workspace_device,
+                    file: task.workspace_inode,
+                };
+                if identity.is_some_and(|id| id != current) {
+                    return Err(invalid_chat_record());
+                }
+                identity = Some(current);
+            }
+            if !reader.fill_buf()?.is_empty()
+                || Uuid::parse_str(&header.session_id).ok() != Some(expected_session)
+            {
+                return Err(invalid_chat_record());
+            }
+            return identity.ok_or_else(invalid_chat_record);
+        } else {
+            let mut bytes = Vec::new();
+            reader
+                .take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_TASK_SESSION_CHECKPOINT_BYTES {
+                return Err(invalid_chat_record());
+            }
+            let checkpoint: CheckpointSession =
+                serde_json::from_slice(&bytes).map_err(|_| invalid_chat_record())?;
+            (checkpoint.session_id, checkpoint.version, checkpoint.tasks)
+        };
+        if Uuid::parse_str(&session_id).ok() != Some(expected_session)
+            || !(MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION..=TASK_SESSION_CHECKPOINT_VERSION)
+                .contains(&version)
+        {
+            return Err(invalid_chat_record());
+        }
+        let mut identity = None;
+        for task in tasks {
+            let current = FileIdentity {
+                volume: task.workspace_device,
+                file: task.workspace_inode,
+            };
+            if identity.is_some_and(|id| id != current) {
+                return Err(invalid_chat_record());
+            }
+            identity = Some(current);
+        }
+        identity.ok_or_else(invalid_chat_record)
     }
 
     /// Restores a checkpoint only when every task remains bound to the current directory.
@@ -794,6 +881,15 @@ impl TaskSession {
             restored_activity_positions,
             process_grants: Default::default(),
             permission_modes: Arc::new(std::sync::Mutex::default()),
+            process_sessions: Default::default(),
+            close_processes_on_turn_end: false,
+            recovered_process_cleanup_pending: false,
+            background_policy: None,
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+            background_managed_network: None,
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+            network_approval_turn: Default::default(),
+            background_interaction: Default::default(),
             #[cfg(test)]
             test_process_results: Default::default(),
             #[cfg(test)]

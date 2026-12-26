@@ -91,33 +91,94 @@ caller decision per line from standard input when `--model` is omitted. Enter `r
 `search <directory> <query>`, `search-tree <directory> <query>`, `continue`,
 `complete [result]`, or `cancel`.
 
-### Permission modes
+### Approval and sandbox policy
 
-The default permission mode is `ask`. Save a per-user preference or override it
-for one task:
+Tasks use Codex-compatible `untrusted`, `on-request`, `granular`, and `never`
+approval policies independently from `read-only`, `workspace-write`, and
+`danger-full-access` sandbox modes. The default task profile is `on-request`,
+`workspace-write`, and restricted networking. Save the default per user or
+override each axis for one task:
 
 ```sh
-rejentt setup --permission-mode ask
-rejentt setup --permission-mode risk-based
-rejentt setup --permission-mode full-access
+rejentt setup --approval-policy on-request
+rejentt setup --approval-policy granular:sandbox_approval,rules
 rejentt setup --offline-process --toolchain-root /opt/rejentt/toolchain --registry-root /opt/rejentt/cargo/registry
-rejentt task --goal "Review this workspace" --max-actions 5 --permission-mode ask
+rejentt task --goal "Review this workspace" --max-actions 5 --approval-policy untrusted
 rejentt task --goal "Review and test this workspace" --max-actions 5 --sandbox-profile offline
+rejentt task --goal "Inspect this workspace" --max-actions 5 --approval-policy on-request --sandbox-mode read-only --network-policy restricted
 ```
 
-The permission preference is stored in a separate per-user file, independent of
-provider credentials and model defaults. `REJENTT_CONFIG`, workspace files,
-model output, and checkpoints cannot select or elevate a permission mode.
-`task --no-config` uses Ask unless the task has an explicit `--permission-mode`.
-The active mode is printed before the task runs. It is chosen for each
-invocation; a checkpoint does not restore an older mode.
+Task-level `--approval-policy untrusted|on-request|granular[:CATEGORIES]|never`,
+`--sandbox-mode read-only|workspace-write|external-sandbox|danger-full-access`, and
+`--network-policy restricted|enabled` select independent policy axes. The former `--permission-mode ask|risk-based` spelling remains a compatibility
+alias (`ask` maps to `on-request`; `risk-based` maps to granular with all five
+categories enabled); new settings should use `--approval-policy`.
+On Windows, `--windows-sandbox-mode auto|mxc|elevated|unelevated` selects the
+native backend for managed read-only or workspace-write execution. Automatic
+selection checks host availability and policy compatibility before launch;
+setup or launch failure never retries through another backend. An explicit
+backend is strict, and is rejected with Full Access, external sandbox mode, or
+on non-Windows hosts. The user-level `config.toml` accepts Codex-compatible
+`[windows]` settings: `sandbox` may be `mxc`, `elevated`, or `unelevated`, and
+`allow_mxc = false` disables MXC. Command-line options override those backend
+preferences. `windows.sandbox` is strict, and an unavailable explicit backend
+fails closed. `--windows-allow-mxc false` disables MXC for this task;
+automatic selection then considers only the compatible restricted-token or
+pre-provisioned elevated backend, and explicit MXC selection fails closed.
+The legacy `full-access` permission preset is not an approval policy; select
+`--sandbox-mode danger-full-access` to explicitly authorize unsandboxed host
+execution for this invocation. `--approval-policy never` does not select or
+escalate the sandbox mode. A trusted user execpolicy `allow` rule may authorize
+one exact `exec_command` request to run without Rejentt-managed filesystem or
+network confinement only when every lowered command segment matches an
+explicit rule. Its explicit resource policy and task/turn scope still apply;
+the rule does not change policy for later requests, and sandbox failure never
+selects this path. The CLI flag is the trusted host selection for
+task-wide Danger Full Access; the TUI requires selecting the disclosed scope
+in its Sandbox menu.
+`external-sandbox` is a distinct caller-owned mode: the outer boundary must already
+be in place, and Rejentt does not create or verify it. The TUI describes this
+responsibility in its Sandbox menu. It is never selected automatically.
+`granular` enables all five Codex approval categories;
+`granular:none` disables their prompts, and
+`granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`
+selects individual categories. Use a comma-separated subset of those exact
+names to enable only the listed categories.
 
-Both Ask and Risk-based keep the existing workspace boundary for file actions.
-The host policy asks before process or external effects in Ask mode. Risk-based
-automatically permits bounded workspace actions and the fixed offline Cargo
-profile only when its trusted host configuration is present. Ask requires a
-trusted exact-action prompt where an effect supports one; unknown Full Access
-effects remain unavailable. Offline process tools stay unavailable unless the
+The approval preference is stored in the dedicated per-user settings file,
+independent of provider credentials and model defaults. Windows backend
+preferences are read only from the ordinary per-user `config.toml`; the
+`REJENTT_CONFIG` model-default override, workspace files, model output, and
+checkpoints cannot select or elevate a policy. `task --no-config` uses
+`on-request` and the automatic Windows backend choice. Every task prints the effective
+approval, sandbox, and network policies before provider work starts; a checkpoint
+does not restore older policy settings.
+
+`on-request` asks before a command runs under a restricted filesystem profile.
+Codex does not request sandbox escalation for `danger-full-access`; ordinary
+commands therefore use that selected mode without a per-command prompt.
+Dangerous or unclassified commands still require command approval under
+`on-request`, and `never` denies them. Task-wide host execution starts only
+when the trusted CLI or TUI explicitly selects `danger-full-access`; this is
+separate from command approval.
+`untrusted` asks for every applicable process action. `granular` allows a
+category approval flow only when its switch is enabled and rejects it when
+disabled. `sandbox_approval` controls sandbox escalation; unrestricted
+`danger-full-access` does not request that escalation. A direct command
+approval and a heuristic allow keep the selected sandbox. A trusted user
+execpolicy `allow` rule can authorize the matching command request to run
+without Rejentt-managed filesystem and network confinement when every lowered
+segment matches; its explicit resource policy and task/turn scope still apply,
+and other actions and later requests keep the selected policy. The five category names
+are `sandbox_approval`, `rules`,
+`skill_approval`, `request_permissions`, and `mcp_elicitations`. `never` removes
+approval prompts but does not change sandbox policy.
+Every approved process action receives an exact one-shot task/turn grant.
+Noninteractive execution fails closed when an approval channel is unavailable.
+The explicit task-wide `danger-full-access` mode still requires trusted-host
+startup confirmation. A matching user execpolicy allow rule is a request-scoped
+preauthorization for `exec_command`; the result reports the host process
+profile, and sandbox failure never triggers this route. Offline process tools stay unavailable unless the
 task opts in with `--sandbox-profile offline`. Configure private user-level
 toolchain and offline registry roots with `rejentt setup --offline-process
 --toolchain-root PATH --registry-root PATH`; setup validates existing roots but
@@ -140,35 +201,59 @@ requests still use the selected provider and may send task data.
 
 With the offline profile selected, each `offline_read_only_exec` request is
 shown as a closed executable identity, separately escaped argv items, and a
-workspace-relative working directory. Ask and Risk-based both require a fresh
-controlling-terminal `yes` for each direct-argv action. The fixed
-`offline_cargo_test` keeps its mode behavior: Ask prompts for that exact filter,
-while Risk-based permits only the fixed offline profile when the user roots
-are configured. Missing TTY or denied approval prevents dispatch. Full Access
-does not auto-grant either sandbox process action: fixed Cargo still requires
-its exact per-action prompt, and direct argv remains unavailable in Full Access.
+workspace-relative working directory. The active approval policy controls each process action. An applicable
+`on-request`, `untrusted`, or enabled granular category requires a fresh local
+approval; disabled granular categories and unavailable approval channels fail
+closed. `never` suppresses the prompt while retaining the selected native
+sandbox and exact host-owned grant checks.
+`danger-full-access` does not auto-grant either offline process action: fixed
+Cargo still requires its exact per-action prompt, and offline direct argv still
+requires its configured profile and exact host approval.
 A resumed task needs the profile flag again and receives new one-shot grants.
 `rejentt setup --status`
-continues to report the selected permission mode and Linux host-process path.
+continues to report the selected approval policy and the available host-process path.
 
-Full Access is Linux-only and applies to the registered direct-argv host
-process action. Before provider startup, the CLI displays the risk and requires
-the user to type `yes` in the controlling terminal for that task. A saved
-preference or `--permission-mode full-access` alone is not authorization. If
-the terminal is unavailable or the user declines, the task stops before the
-provider starts. The action runs as the current OS user with inherited
+The `danger-full-access` direct-argv and `exec_command` shell paths are available
+on Linux, macOS, and Windows; Windows process-tree cleanup uses a Job Object.
+Before provider startup, the CLI displays the risk and requires the user to type
+`yes` in the controlling terminal for that task. Selecting
+`--sandbox-mode danger-full-access` alone is not authorization. If
+the terminal is unavailable or the user declines, task-wide Full Access stops
+before the provider starts. A separately matched user execpolicy allow rule
+can authorize one exact `exec_command` request through the host path without
+Rejentt-managed filesystem or network confinement; its explicit resource policy
+still applies. These
+host actions run as the current OS user with inherited
 environment, filesystem and network access; Rejentt provides no process
 sandbox, workspace boundary, or egress restriction for it. Outer OS/container
-policy still applies, and Full Access does not grant root. Checkpoint restore
-does not restore this confirmation; resume prompts again.
+policy still applies, and `danger-full-access` does not grant root. Checkpoint
+restore does not restore this confirmation; resume prompts again.
 The reported `process_group_cleanup` value checks only the original process
 group and captured output pipes; detached descendants can escape that check.
 
-Offline Cargo keeps its existing separate host authorization. The Full Access
-selection does not widen it or the bounded offline read-only profile.
+Offline Cargo keeps its existing separate host authorization. Selecting
+danger-full-access does not widen that profile or the bounded offline
+read-only profile.
 Captured host-process output may be sent to the selected AI provider in the
 next request, so commands that read local secrets can expose them to that
 provider or over the process's unrestricted network access.
+
+`exec_command` accepts Codex's `cmd`, optional `shell`, `login`, `workdir`, and
+`timeout_ms` fields and uses the TaskSession workspace when `workdir` is omitted.
+An explicit `timeout_ms` terminates the supervised process after that wall time.
+When omitted, Rejentt imposes no command wall-time limit. Commands support PTY,
+`write_stdin`, yield/resume, bounded output, cancellation, and cleanup through
+the shared process session. Linux uses a compatible system or bundled
+Bubblewrap, macOS uses Seatbelt, and Windows selects an available configured
+native backend for sandboxed `read-only` and `workspace-write`; an unavailable
+or failed selected backend returns a typed error and never falls back to the
+host. `danger-full-access` runs through the host process path after trusted
+host selection. A matching user execpolicy allow rule can authorize one exact
+`exec_command` request through that path when every lowered command segment
+matches; this exact request runs without Rejentt-managed filesystem and network
+confinement while its explicit resource policy remains active. Other task
+actions keep the selected policy, and a caller-owned outer `external-sandbox`
+boundary remains in force.
 
 ### Verified planning and correction
 
@@ -994,7 +1079,10 @@ backward-compatible config changes.
 
 Use `rejentt setup --status` to show provider readiness, the selected route and
 reason, and catalog provenance without printing credentials. Add `--json` for
-a machine-readable status object.
+a machine-readable status object. JSON includes the canonical `approval_policy`
+and retains the deprecated `permission_mode` alias only where the old value is
+exact; currently `ask` maps to `on-request`, while Codex granular policies and
+the other modes are `null`.
 
 Automatic model choice is per-user and opt-in:
 
@@ -1287,7 +1375,8 @@ unknown.
 ### Default model from a user configuration file (opt in)
 
 Creating the file below is your opt-in: when it exists and you pass neither
-`--model` nor `--provider`, `rejentt task` uses its model selection. Manual
+`--model` nor `--provider`, `rejentt task` uses its model selection. The same
+per-user file can set Windows backend defaults. Manual
 mode preserves the configured provider/model exactly; automatic mode uses the
 saved provider as its scope anchor and reports a selected route and reason.
 Without the file, nothing changes.
@@ -1295,28 +1384,37 @@ Without the file, nothing changes.
 ```toml
 # ~/.config/rejentt/config.toml
 provider = "ollama"   # optional; built-in selector or enabled profile ID
-model = "qwen3"       # required when the file sets anything
+model = "qwen3"       # required when configuring a model selection
 # routing_mode = "automatic"
 # allow_cross_provider_data_transfer = "true"
 # fallback_budget_micro_usd = "250000"
+#
+# [windows]
+# sandbox = "unelevated" # or "elevated" or "mxc"
+# allow_mxc = false
 ```
 
 - **Location:** `$REJENTT_CONFIG` (absolute path), else
   `$XDG_CONFIG_HOME/rejentt/config.toml`, else `$HOME/.config/rejentt/config.toml`.
   Rejentt never reads a configuration file from a task workspace, so repository
-  contents cannot choose where your task data is sent.
+  contents cannot choose where your task data is sent. The `[windows]` block is
+  read only from this ordinary per-user path; `REJENTT_CONFIG` does not set the
+  sandbox backend.
 - **Precedence:** passing `--model` or `--provider` (alone or together) ignores
-  the file entirely; the file's provider is never combined with a flag.
+  its model selection; the file's provider is never combined with a flag.
+  Windows backend settings still apply unless a task flag overrides them.
   `--no-config` ignores model defaults and saved credentials for one run.
 - **Visibility:** when the file applies, Rejentt prints
   `rejentt: using model '...' (provider: ...) from <path>` to standard error
   before the task starts.
-- **Format:** a small TOML subset: single-line, quoted `key = "value"`
-  assignments, blank lines, and `#` comments. Basic and literal TOML strings are
-  supported; decoded control characters are rejected. `provider`, `model`,
-  `routing_mode`, `allow_cross_provider_data_transfer`, and
-  `fallback_budget_micro_usd` are accepted; tables, multiline strings, duplicate
-  or unknown keys, files over 16 KiB, and non-UTF-8 files are rejected. Routing
+- **Format:** a small TOML subset: single-line assignments, blank lines, and
+  `#` comments. Basic and literal TOML strings are
+  supported; decoded control characters are rejected. The `windows.allow_mxc`
+  field accepts the TOML booleans `true` or `false`. `provider`, `model`,
+  `routing_mode`, `allow_cross_provider_data_transfer`,
+  `fallback_budget_micro_usd`, and the `[windows]` `sandbox` and `allow_mxc`
+  keys are accepted; other tables, multiline strings, duplicate or unknown keys,
+  files over 16 KiB, and non-UTF-8 files are rejected. Routing
   settings require a model default. A
   present but invalid file fails the command with status 2 instead of being
   skipped.

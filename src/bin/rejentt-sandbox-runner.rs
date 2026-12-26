@@ -4,6 +4,10 @@
 #[path = "rejentt-sandbox-runner/loopback_verify.rs"]
 mod loopback_verify;
 
+#[cfg(all(target_os = "linux", feature = "managed-proxy-transport"))]
+#[path = "rejentt-sandbox-runner/native_proxy_inner.rs"]
+mod native_proxy_inner;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use rejentt_sandbox::runner_contract::{
@@ -124,14 +128,11 @@ mod linux {
         let mut status = runner_status_after_landlock_setup(policy_result, bounded_copy);
         if invocation.managed_connect {
             if let RunnerStatus::Applied { abi } = status {
-                let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                    Ok(listener) => listener,
-                    Err(error) => return report_failure(error.raw_os_error().unwrap_or(libc::EIO)),
+                let Some(handoff) = take_fd(NETWORK_HANDOFF_FD) else {
+                    return report_failure(libc::EBADF);
                 };
-                let broker_ready = match rejentt_sandbox::hand_managed_connect_listener(
-                    NETWORK_HANDOFF_FD,
-                    &listener,
-                ) {
+                let broker_ready = match rejentt_sandbox::activate_managed_connect_listener(handoff)
+                {
                     Ok(ready) => ready,
                     Err(error) => return report_failure(error.raw_os_error().unwrap_or(libc::EIO)),
                 };
@@ -791,6 +792,22 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 pub fn entry() {
+    #[cfg(feature = "managed-proxy-transport")]
+    {
+        let arguments = std::env::args_os().collect::<Vec<_>>();
+        if arguments
+            .get(1)
+            .is_some_and(|arg| native_proxy_inner::recognizes(arg))
+        {
+            match native_proxy_inner::run(&arguments) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("native proxy route refused before payload: {error}");
+                    std::process::exit(125);
+                }
+            }
+        }
+    }
     let arguments = std::env::args().collect::<Vec<_>>();
     if arguments
         .get(1)

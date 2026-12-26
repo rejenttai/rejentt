@@ -12,6 +12,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic
 from unicodedata import combining, east_asian_width
@@ -291,8 +292,7 @@ class Output:
         self.screen_seen = 0
         self.first_wire = bytearray()
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, raw=False,
-               also_visible=None):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, allow_cursor_advance=False, raw=False, also_visible=None):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -301,6 +301,14 @@ class Output:
             re.compile(rb"(?:\x1b\[\?25[hl])*".join(re.escape(bytes([byte])) for byte in marker))
             if allow_cursor_visibility else None
         )
+        if allow_cursor_advance:
+            parts = [
+                rb"(?: |\x1b\[\d+C)" if byte == ord(" ") else re.escape(bytes([byte]))
+                for byte in marker
+            ]
+            pattern = re.compile(
+                rb"(?:\x1b\[\d+C)*".join(parts)
+            )
         def evidence():
             if self.screen is not None and not raw:
                 return (f"visible rows={self.screen.text_tail()!r}; "
@@ -533,6 +541,14 @@ def exercise_compact_resize(c):
     exit_with_escape(c)
 
 
+def exercise_session_chat(c):
+    if c.output.screen is not None:
+        c.output.expect(b"Manual model required")
+    else:
+        c.output.expect(b"No manual model selected", allow_cursor_advance=True)
+    exit_with_escape(c)
+
+
 def exit_with_escape(c):
     c.write(b"\x1b")
     if c.wait(5000) != 0:
@@ -586,7 +602,7 @@ def capture_thai_input(k, source, output, original):
         require(k.SetConsoleMode(source, original))
 
 
-def run_console_child(binary, *, no_echo=False, thai_control=False, opentui_preview=False):
+def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=False, opentui_preview=False):
     # A process can be attached to ConPTY while inheriting the CI runner's
     # redirected standard streams. Open the attached console devices explicitly
     # for the TUI; keep its production is_terminal() checks intact.
@@ -614,7 +630,7 @@ def run_console_child(binary, *, no_echo=False, thai_control=False, opentui_prev
             if input_mode(kernel, handle) != expected:
                 raise AssertionError("ConPTY input mode differs from the requested baseline")
             result = subprocess.run(
-                [str(binary), "--take-terminal"],
+                [str(binary), "--take-terminal", *child_args],
                 stdin=console_in,
                 stdout=console_out,
                 stderr=console_out,
@@ -638,7 +654,7 @@ def run_console_child(binary, *, no_echo=False, thai_control=False, opentui_prev
                 require(kernel.SetConsoleMode(handle, original))
 
 
-def attach_process(k, binary, hpc, resources, *, no_echo, thai_control, opentui_preview):
+def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_control, opentui_preview):
     size = C.c_size_t()
     k.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
     if not size.value:
@@ -654,6 +670,8 @@ def attach_process(k, binary, hpc, resources, *, no_echo, thai_control, opentui_
     startup.attrs = C.cast(buf, C.c_void_p)
     proc = ProcessInfo()
     launcher = [sys.executable, str(Path(__file__).resolve()), "--console-child", str(binary)]
+    for argument in child_args:
+        launcher.append(f"--child-arg={argument}")
     if no_echo:
         launcher.append("--no-echo")
     if thai_control:
@@ -696,7 +714,7 @@ def drain_pipe(k, handle, output, draining):
             output.chunks.put_nowait(OSError("ConPTY output queue overflow at EOF"))
 
 
-def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
+def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
     kernel = configure_kernel()
     output = Output(cols, rows, replay_screen=opentui_preview)
     draining = Event()
@@ -723,8 +741,7 @@ def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai
             for copy in (con_in, con_out):
                 kernel.CloseHandle(copy)
                 copy.value = None
-            process = attach_process(kernel, binary, hpc, resources, no_echo=no_echo,
-                                     thai_control=thai_control, opentui_preview=opentui_preview)
+            process = attach_process(kernel, binary, hpc, resources, child_args=child_args, no_echo=no_echo, thai_control=thai_control, opentui_preview=opentui_preview)
             console = Console(kernel, input_write, hpc, process, output)
             if thai_control:
                 print(f"Windows ConPTY control: {sys.getwindowsversion()}", flush=True)
@@ -761,6 +778,7 @@ def main():
     parser.add_argument("--keyboard-probe", type=Path)
     parser.add_argument("--opentui-preview", action="store_true", help="verify the isolated OpenTUI companion")
     parser.add_argument("--console-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--child-arg", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--no-echo", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--thai-console-control", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -768,9 +786,7 @@ def main():
         parser.error("this test requires a native Windows runner")
     binary = args.binary.resolve(strict=True)
     if args.console_child:
-        raise SystemExit(run_console_child(binary, no_echo=args.no_echo,
-                                           thai_control=args.thai_console_control,
-                                           opentui_preview=args.opentui_preview))
+        raise SystemExit(run_console_child(binary, child_args=args.child_arg, no_echo=args.no_echo, thai_control=args.thai_console_control, opentui_preview=args.opentui_preview))
     if args.keyboard_probe is not None:
         def check_keyboard_probe(c):
             c.output.expect(b"Windows keyboard records verified")
@@ -796,6 +812,12 @@ def main():
     print("Windows ConPTY: Thai draft and caret survive widening before grapheme deletion")
     run(binary, exercise_compact_resize, cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: draft and caret preserved after shrinking to five rows and back")
+    with TemporaryDirectory(prefix="rejentt-tui-chat-data-") as app_data:
+        os.environ["APPDATA"] = app_data
+        os.environ["LOCALAPPDATA"] = app_data
+        with TemporaryDirectory(prefix="rejentt-tui-chat-workspace-") as workspace:
+            run(binary, exercise_session_chat, child_args=("--chat", workspace), **native)
+    print("Windows ConPTY: shared-runtime session chat starts and exits with terminal restoration")
 
 
 if __name__ == "__main__":

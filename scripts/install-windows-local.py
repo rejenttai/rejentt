@@ -61,7 +61,12 @@ def install(snapshot, prefix):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with bundle.open(member) as source, path.open("xb") as output:
                     shutil.copyfileobj(source, output, 1024 * 1024)
-        for executable in ("rejentt.exe", "rejentt-tui.exe"):
+        for executable in (
+            "rejentt.exe",
+            "rejentt-tui.exe",
+            "rejentt-command-runner.exe",
+            "rejentt-windows-sandbox-setup.exe",
+        ):
             check_x64_executable(staging / "bin" / executable)
         current_parent = parent.lstat()
         if not stat.S_ISDIR(current_parent.st_mode) or not os.path.samestat(parent_info, current_parent):

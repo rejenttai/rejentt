@@ -323,7 +323,6 @@ fn catalog_links(path: &Path) -> Result<CatalogLinks, ProviderProfilesLoadError>
         .collect()
 }
 
-#[cfg(feature = "interactive-host")]
 pub(super) fn session_connection(
     path: &Path,
     profile: &ProviderProfile,
@@ -646,7 +645,6 @@ pub(super) fn selected_profile<'a>(
     select_profile_with_catalog_wire(profiles, id, model, false)
 }
 
-#[cfg(feature = "interactive-host")]
 pub(super) fn selected_session_profile<'a>(
     profiles: &'a [ProviderProfile],
     id: &str,

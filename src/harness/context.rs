@@ -424,10 +424,13 @@ mod tests {
         let observation = WorkspaceObservation::ProcessFinished {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
+                session_id: None,
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::NoTestsMatched,
                 profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                 stdout: String::new(),
                 stderr: String::new(),
+                combined_output: None,
                 truncated: false,
                 diagnostic: Some("test filter executed no tests".to_owned()),
                 cleanup_confirmed: true,
@@ -456,6 +459,41 @@ mod tests {
     }
 
     #[test]
+    fn yielded_process_observation_uses_one_combined_output_field() {
+        let observation = WorkspaceObservation::ProcessFinished {
+            result: crate::ProcessResult {
+                run_id: uuid::Uuid::new_v4(),
+                session_id: Some(7),
+                stdin_write_queued: None,
+                outcome: crate::ProcessOutcome::Running,
+                profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                stdout: "stdout chunk".to_owned(),
+                stderr: "stderr chunk".to_owned(),
+                combined_output: Some("stderr chunkstdout chunk".to_owned()),
+                truncated: false,
+                diagnostic: None,
+                cleanup_confirmed: false,
+                test_filter: None,
+                tests_ran: false,
+                executed_tests: None,
+                elapsed_ms: 10,
+                output_bytes: 24,
+                output_limit: 1_048_576,
+                resource_events: Vec::new(),
+                memory_event_evidence: None,
+                recovery_hold: false,
+                sandbox_evidence: None,
+            },
+        };
+
+        let json = observations_json(&[observation]).expect("serialize process observation");
+
+        assert!(json.contains("\"output\":\"stderr chunkstdout chunk\""));
+        assert!(!json.contains("\"stdout\""));
+        assert!(!json.contains("\"stderr\""));
+    }
+
+    #[test]
     fn process_sandbox_evidence_counts_toward_the_observation_budget() {
         const OBSERVATION_LIMIT: usize = 2 * 1024 * 1024;
         let evidence = rejentt_sandbox::SandboxIsolationEvidence::new(Some(
@@ -467,10 +505,13 @@ mod tests {
         let within = WorkspaceObservation::ProcessFinished {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
+                session_id: None,
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::Exited(0),
                 profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                 stdout: "x".repeat(OBSERVATION_LIMIT - fixed_size),
                 stderr: String::new(),
+                combined_output: None,
                 truncated: false,
                 diagnostic: None,
                 cleanup_confirmed: true,
@@ -491,10 +532,13 @@ mod tests {
         let over = WorkspaceObservation::ProcessFinished {
             result: crate::ProcessResult {
                 run_id: uuid::Uuid::new_v4(),
+                session_id: None,
+                stdin_write_queued: None,
                 outcome: crate::ProcessOutcome::Exited(0),
                 profile: crate::ProcessExecutionProfile::OfflineCargoTest,
                 stdout: "x".repeat(OBSERVATION_LIMIT - fixed_size + 1),
                 stderr: String::new(),
+                combined_output: None,
                 truncated: false,
                 diagnostic: None,
                 cleanup_confirmed: true,

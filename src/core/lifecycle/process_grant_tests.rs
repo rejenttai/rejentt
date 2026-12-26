@@ -90,12 +90,7 @@ fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     );
     assert_eq!(
         session
-            .run_full_access_host_process_with_output_observer(
-                task_id,
-                turn_id,
-                &host_request,
-                &mut observer,
-            )
+            .run_exec_command_with_output_observer(task_id, turn_id, &host_request, &mut observer,)
             .unwrap()
             .outcome,
         crate::ProcessOutcome::Denied
@@ -1237,4 +1232,531 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
     assert!(matches!(result, Err(SpawnGateError::Spawn(_))));
     assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
     assert!(state.lock().unwrap().current.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn exec_command_gate_can_authorize_a_native_process_session_handle() {
+    #[derive(Debug, Eq, PartialEq)]
+    struct NativeSessionHandle(u8);
+
+    let workspace = TempDir::with_prefix("sandboxed-native-session-gate-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("sandboxed native session gate").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+        )
+        .unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+        "native-session-probe".into(),
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    session
+        .authorize_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            false,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_revision_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
+    let (generation, cancellation, sandbox_bypass) = session
+        .consume_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .unwrap();
+    assert!(!sandbox_bypass);
+
+    let cancellation_for_mismatch = Arc::clone(&cancellation);
+    let gate = exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
+        permission_modes: Arc::clone(&session.permission_modes),
+        task_id,
+        turn_id,
+        generation,
+        expected_policy: session.task_execution_policy(task_id).unwrap(),
+        #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
+        managed_network: None,
+        request: request.clone(),
+        sandbox_bypass,
+        workspace_identity,
+        workspace_revision,
+        cancellation,
+    });
+    let spawn_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawn_called_by_action = Arc::clone(&spawn_called);
+    let result = gate(
+        std::process::Command::new("native-session-probe"),
+        Box::new(move |_command| {
+            spawn_called_by_action.store(true, Ordering::SeqCst);
+            Ok(NativeSessionHandle(7))
+        }),
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => panic!("a current sandbox grant must authorize its native process session"),
+    };
+
+    assert_eq!(result, NativeSessionHandle(7));
+    assert!(spawn_called.load(Ordering::SeqCst));
+
+    let mismatched_gate =
+        exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&session.permission_modes),
+            task_id,
+            turn_id,
+            generation,
+            expected_policy: session.task_execution_policy(task_id).unwrap(),
+            #[cfg(all(test, target_os = "linux", feature = "managed-network-runtime"))]
+            managed_network: None,
+            request,
+            sandbox_bypass: true,
+            workspace_identity,
+            workspace_revision,
+            cancellation: cancellation_for_mismatch,
+        });
+    let mismatch_spawn_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mismatch_spawn_called_by_action = Arc::clone(&mismatch_spawn_called);
+    let mismatch_result = mismatched_gate(
+        std::process::Command::new("native-session-probe"),
+        Box::new(move |_command| {
+            mismatch_spawn_called_by_action.store(true, Ordering::SeqCst);
+            Ok(NativeSessionHandle(8))
+        }),
+    );
+    assert!(matches!(mismatch_result, Err(SpawnGateError::Denied)));
+    assert!(!mismatch_spawn_called.load(Ordering::SeqCst));
+}
+
+#[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
+#[test]
+fn consumed_exec_authority_and_final_gate_reject_stale_external_route_after_managed_activation() {
+    use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = TempDir::with_prefix("qualified-stale-dispatch-workspace-");
+    let owner = TempDir::with_prefix("qualified-stale-dispatch-owner-");
+    std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = owner.path().join("config.toml");
+    std::fs::write(&config, "[features.network_proxy]\nenabled = true\n").unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("qualified stale route").id();
+    let turn_id = running_turn(&mut session, task_id);
+    let external = TaskExecutionPolicy {
+        sandbox: SandboxMode::ExternalSandbox,
+        ..TaskExecutionPolicy::default()
+    };
+    session
+        .set_task_execution_policy(task_id, external)
+        .unwrap();
+    let stale = session.task_execution_policy(task_id).unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+        "native-probe".into(),
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    // Deterministically interleave the old route selection and a newer host
+    // policy installation + exact grant for the same request.
+    let native = TaskExecutionPolicy {
+        sandbox: SandboxMode::WorkspaceWrite,
+        ..TaskExecutionPolicy::default()
+    };
+    session
+        .set_task_qualified_network_policy_from_owner_settings(task_id, native, &config)
+        .unwrap();
+    let (authority, _) = session
+        .task_qualified_network_rules(task_id, turn_id)
+        .unwrap();
+    session
+        .authorize_qualified_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            Duration::from_secs(60),
+            &authority,
+        )
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
+    let consumed = session
+        .consume_exec_command_authorization(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .unwrap();
+    assert_eq!(consumed.policy, native);
+    assert_ne!(consumed.policy, stale);
+    assert!(consumed.managed_network.is_some() && !consumed.sandbox_bypass);
+    let make_gate = |expected_policy, managed_network, sandbox_bypass| {
+        exec_command_spawn_gate::<u8>(ExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&session.permission_modes),
+            task_id,
+            turn_id,
+            generation: consumed.generation,
+            expected_policy,
+            managed_network,
+            request: request.clone(),
+            sandbox_bypass,
+            workspace_identity,
+            workspace_revision,
+            cancellation: Arc::clone(&consumed.cancellation),
+        })
+    };
+    let refused = make_gate(stale, consumed.managed_network.clone(), false)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| panic!("stale external route spawned")),
+    );
+    assert!(matches!(refused, Err(SpawnGateError::Denied)));
+    let refused = make_gate(native, None, false)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| panic!("missing managed route spawned")),
+    );
+    assert!(matches!(refused, Err(SpawnGateError::Denied)));
+    let refused = make_gate(native, consumed.managed_network.clone(), true)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| panic!("managed bypass spawned")),
+    );
+    assert!(matches!(refused, Err(SpawnGateError::Denied)));
+    let accepted = make_gate(native, consumed.managed_network, false)(
+        std::process::Command::new("native-probe"),
+        Box::new(|_| Ok(7)),
+    );
+    assert!(matches!(accepted, Ok(7)));
+}
+
+#[test]
+fn exec_command_grant_is_exact_one_shot_and_revision_bound() {
+    let workspace = TempDir::with_prefix("sandboxed-exec-command-grant-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("sandboxed command grant").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+        )
+        .unwrap();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf grant".into(),
+        None,
+        None,
+        Some(false),
+    )
+    .unwrap();
+    session
+        .authorize_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            false,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let workspace_identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, workspace_revision) = task.workspace_revision.begin_read().unwrap();
+
+    let other_request = crate::tools::process::HostProcessRequest::new_shell(
+        "touch must-not-run".into(),
+        None,
+        None,
+        Some(false),
+    )
+    .unwrap();
+    assert!(session
+        .consume_exec_command_once(
+            task_id,
+            turn_id,
+            &other_request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .is_err());
+
+    let (generation, cancellation, sandbox_bypass) = session
+        .consume_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .unwrap();
+    assert!(!sandbox_bypass);
+    assert_eq!(
+        generation,
+        session.permission_modes.lock().unwrap()[&task_id].generation
+    );
+    assert!(session
+        .consume_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .is_err());
+    assert!(Arc::ptr_eq(
+        &cancellation,
+        &session.task_cancellation_flag(task_id).unwrap()
+    ));
+
+    let stale_revision = Arc::clone(&session.get_task(task_id).unwrap().workspace_revision);
+    drop(_lease);
+    let _mutation = stale_revision.begin_mutation().unwrap();
+    assert!(session
+        .consume_exec_command_once(
+            task_id,
+            turn_id,
+            &request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .is_err());
+}
+
+#[test]
+fn exec_command_without_a_current_sandbox_grant_never_uses_the_host_process_route() {
+    let workspace = TempDir::with_prefix("sandboxed-exec-command-no-fallback-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("sandboxed command no-fallback").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+        )
+        .unwrap();
+    let marker = workspace.path().join("must-not-be-created");
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        format!("touch '{}'", marker.display()),
+        None,
+        None,
+        Some(false),
+    )
+    .unwrap();
+
+    let result = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("a denied command is represented in the process result");
+
+    assert_eq!(result.outcome, crate::ProcessOutcome::Denied);
+    assert_eq!(
+        result.profile,
+        crate::contracts::process_execution::ProcessExecutionProfile::SandboxedExecCommandV1
+    );
+    assert!(!result.succeeded());
+    assert!(!marker.exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
+    let workspace = TempDir::with_prefix("external-sandbox-task-grant-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("external sandbox command").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy {
+                approval: ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ExternalSandbox,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+        )
+        .unwrap();
+    let request = {
+        #[cfg(unix)]
+        {
+            crate::tools::process::HostProcessRequest::new(
+                "/usr/bin/printf".into(),
+                vec!["shared-grant".into()],
+                workspace.path().display().to_string(),
+            )
+            .unwrap()
+        }
+        #[cfg(windows)]
+        {
+            crate::tools::process::HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec!["/C".into(), "echo".into(), "shared-grant".into()],
+                workspace.path().display().to_string(),
+            )
+            .unwrap()
+        }
+    };
+
+    let denied = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("a missing grant is represented as a denied result");
+    assert_eq!(denied.outcome, crate::ProcessOutcome::Denied);
+    assert_eq!(
+        denied.profile,
+        crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+    );
+
+    session
+        .authorize_exec_command_once(
+            task_id,
+            turn_id,
+            request.clone(),
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let result = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("an exact one-shot grant dispatches the selected mode");
+
+    assert_eq!(
+        result.outcome,
+        crate::ProcessOutcome::Exited(0),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.profile,
+        crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+    );
+    assert!(result.cleanup_confirmed, "{result:?}");
+    assert!(!result.recovery_hold);
+}
+
+#[test]
+fn yielded_process_session_blocks_revision_changes_until_cleanup_releases_lease() {
+    let fence = Arc::new(WorkspaceRevisionFence::default());
+    let lease = fence
+        .begin_process_session()
+        .expect("begin yielded process lease");
+    assert!(fence.begin_mutation().is_err());
+    assert_eq!(fence.current_revision(), 0);
+
+    drop(lease);
+    let _mutation = fence.begin_mutation().expect("release process lease");
+    assert_eq!(fence.current_revision(), 1);
+}
+
+#[test]
+fn recording_terminal_process_effect_keeps_other_process_mutation_fences() {
+    let fence = Arc::new(WorkspaceRevisionFence::default());
+    let first = fence.begin_process_session().unwrap();
+    let second = fence.begin_process_session().unwrap();
+    drop(first);
+    fence.record_terminal_process_effect().unwrap();
+    assert_eq!(fence.current_revision(), 1);
+    assert!(
+        fence.begin_mutation().is_err(),
+        "the second live lease still fences file mutations"
+    );
+    drop(second);
+    fence.record_terminal_process_effect().unwrap();
+    assert_eq!(fence.current_revision(), 2);
+    let _mutation = fence.begin_mutation().unwrap();
+    assert_eq!(fence.current_revision(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_command_session_rejects_unknown_session_without_revoking_the_active_process() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
+    let workspace = TempDir::with_prefix("process-session-ownership-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("resume an authorized process").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy {
+                approval: ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::DangerFullAccess,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                network: NetworkPolicy::Enabled,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+        )
+        .unwrap();
+
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "IFS= read -r line; printf 'received:%s\\n' \"$line\"".into(),
+        Some(workspace.path().display().to_string()),
+        None,
+        None,
+    )
+    .unwrap()
+    .with_yield_time_ms(250);
+    let started = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("authorized command starts through the shared Runtime");
+    assert_eq!(
+        started.outcome,
+        crate::ProcessOutcome::Running,
+        "{started:?}"
+    );
+    let process_id = started
+        .session_id
+        .expect("running process has a session ID");
+
+    let unknown = session
+        .write_stdin(
+            task_id,
+            turn_id,
+            process_id.saturating_add(1_000_000),
+            "wrong\n",
+            250,
+            None,
+        )
+        .expect("unknown process IDs return a typed result");
+    assert_eq!(unknown.outcome, crate::ProcessOutcome::Denied);
+
+    let mut completed = session
+        .write_stdin(task_id, turn_id, process_id, "right\n", 2_000, None)
+        .expect("the original process session remains authorized");
+    let mut stdout = completed.stdout.clone();
+    // A yield is a maximum wait, not a completion guarantee under scheduler delay.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while completed.outcome == crate::ProcessOutcome::Running
+        && std::time::Instant::now() < deadline
+    {
+        let remaining_ms = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .clamp(1, 1_000) as u64;
+        completed = session
+            .write_stdin(task_id, turn_id, process_id, "", remaining_ms, None)
+            .expect("the original process session remains authorized while it finishes");
+        stdout.push_str(&completed.stdout);
+    }
+    assert_eq!(
+        completed.outcome,
+        crate::ProcessOutcome::Exited(0),
+        "{completed:?}"
+    );
+    assert!(stdout.contains("received:right"), "{completed:?}");
+    assert!(completed.cleanup_confirmed, "{completed:?}");
 }

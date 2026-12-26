@@ -7,7 +7,8 @@ enum WorkspaceOperation {
     OfflineReadOnlyExec,
     IsolatedLoopbackReadOnlyExec,
     ManagedConnectReadOnlyExec,
-    FullAccessHostProcess,
+    ExecCommand,
+    WriteStdin,
     ReadFile,
     ReadRange,
     ListDirectory,
@@ -26,7 +27,8 @@ impl WorkspaceOperation {
             Self::OfflineReadOnlyExec => "offline_read_only_exec",
             Self::IsolatedLoopbackReadOnlyExec => "isolated_loopback_read_only_exec",
             Self::ManagedConnectReadOnlyExec => "managed_connect_read_only_exec",
-            Self::FullAccessHostProcess => "full_access_host_process",
+            Self::ExecCommand => "exec_command",
+            Self::WriteStdin => "write_stdin",
             Self::ReadFile => "read_file",
             Self::ReadRange => "read_range",
             Self::ListDirectory => "list_directory",
@@ -48,7 +50,7 @@ pub(crate) enum EffectClass {
     SandboxedOfflineReadOnlyExec,
     SandboxedIsolatedLoopbackReadOnlyExec,
     SandboxedManagedConnectReadOnlyExec,
-    FullAccessHostProcess,
+    ExecCommand,
 }
 
 impl EffectClass {
@@ -66,8 +68,8 @@ impl EffectClass {
             Self::SandboxedManagedConnectReadOnlyExec => {
                 "bounded sandboxed direct-argv execution with one exact hostname and TCP port through a host-managed CONNECT route; direct egress and other destinations are denied"
             }
-            Self::FullAccessHostProcess => {
-                "direct-argv host process with current-user filesystem and network access"
+            Self::ExecCommand => {
+                "shell command or literal direct argv routed through the task's selected sandbox, network, approval, resource, and cancellation policies"
             }
         }
     }
@@ -75,15 +77,15 @@ impl EffectClass {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthorizationPrerequisite {
-    ExistingTaskAuthorization,
-    ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+    TaskScoped,
+    Confined,
 }
 
 impl AuthorizationPrerequisite {
     pub(crate) const fn as_description(self) -> &'static str {
         match self {
-            Self::ExistingTaskAuthorization => "usable only within the existing task authorization",
-            Self::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement => {
+            Self::TaskScoped => "usable only within the existing task authorization",
+            Self::Confined => {
                 "usable only within the existing task authorization and additionally requires the existing host authorization and verified Linux confinement"
             }
         }
@@ -93,6 +95,7 @@ impl AuthorizationPrerequisite {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ArgumentSchema {
     String,
+    StringArray,
     NonEmptyString,
     BoundedString {
         max_length: usize,
@@ -107,15 +110,18 @@ enum ArgumentSchema {
         max_item_length: usize,
     },
     PositiveInteger,
+    NonNegativeInteger,
     BoundedPositiveInteger {
         maximum: usize,
     },
+    Boolean,
 }
 
 impl ArgumentSchema {
     fn as_json(self) -> Value {
         match self {
             Self::String => json!({"type":"string"}),
+            Self::StringArray => json!({"type":"array","items":{"type":"string"}}),
             Self::NonEmptyString => json!({"type":"string","minLength":1}),
             Self::BoundedString { max_length } => {
                 json!({"type":"string","minLength":1,"maxLength":max_length})
@@ -141,9 +147,11 @@ impl ArgumentSchema {
                 })
             }
             Self::PositiveInteger => json!({"type":"integer","minimum":1}),
+            Self::NonNegativeInteger => json!({"type":"integer","minimum":0}),
             Self::BoundedPositiveInteger { maximum } => {
                 json!({"type":"integer","minimum":1,"maximum":maximum})
             }
+            Self::Boolean => json!({"type":"boolean"}),
         }
     }
 }
@@ -228,6 +236,30 @@ const fn non_empty_string(name: &'static str) -> ArgumentDefinition {
     }
 }
 
+const fn optional_string(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::String,
+        required: false,
+    }
+}
+
+const fn optional_non_empty_string(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::NonEmptyString,
+        required: false,
+    }
+}
+
+const fn optional_string_array(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::StringArray,
+        required: false,
+    }
+}
+
 const fn bounded_string(name: &'static str, max_length: usize) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -262,24 +294,6 @@ const fn bounded_string_array(
     }
 }
 
-const fn bounded_string_array_allow_empty_items(
-    name: &'static str,
-    min_items: usize,
-    max_items: usize,
-    max_item_length: usize,
-) -> ArgumentDefinition {
-    ArgumentDefinition {
-        name,
-        schema: ArgumentSchema::BoundedStringArray {
-            min_items,
-            max_items,
-            min_item_length: 0,
-            max_item_length,
-        },
-        required: true,
-    }
-}
-
 const fn optional_bounded_string(name: &'static str, max_length: usize) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -296,6 +310,14 @@ const fn positive_integer(name: &'static str) -> ArgumentDefinition {
     }
 }
 
+const fn optional_nonnegative_integer(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::NonNegativeInteger,
+        required: false,
+    }
+}
+
 const fn bounded_positive_integer(name: &'static str, maximum: usize) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -304,19 +326,27 @@ const fn bounded_positive_integer(name: &'static str, maximum: usize) -> Argumen
     }
 }
 
-const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
+const fn optional_boolean(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::Boolean,
+        required: false,
+    }
+}
+
+const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
     OperationDefinition {
         operation: WorkspaceOperation::ReadFile,
         description: "Read one safe UTF-8 workspace file.",
         effect_class: EffectClass::ReadOnlyWorkspaceAccess,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[string("path")],
     },
     OperationDefinition {
         operation: WorkspaceOperation::ReadRange,
         description: "Read a bounded one-based line range from one safe UTF-8 file.",
         effect_class: EffectClass::ReadOnlyWorkspaceAccess,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
             string("path"),
             positive_integer("start_line"),
@@ -327,28 +357,28 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         operation: WorkspaceOperation::ListDirectory,
         description: "List immediate entries in a safe workspace directory.",
         effect_class: EffectClass::ReadOnlyWorkspaceAccess,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[string("path")],
     },
     OperationDefinition {
         operation: WorkspaceOperation::CreateDirectory,
         description: "Create one directory inside the workspace.",
         effect_class: EffectClass::WorkspaceMutation,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[string("path")],
     },
     OperationDefinition {
         operation: WorkspaceOperation::SearchText,
         description: "Find a literal query in immediate regular UTF-8 workspace files, honoring applicable root and nested .gitignore glob rules and negation.",
         effect_class: EffectClass::ReadOnlyWorkspaceAccess,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[string("directory"), bounded_string("query", 4096)],
     },
     OperationDefinition {
         operation: WorkspaceOperation::SearchTreeText,
         description: "Find a literal query recursively in regular UTF-8 workspace files, honoring applicable root and nested .gitignore glob rules and negation, and skipping .git metadata directories.",
         effect_class: EffectClass::ReadOnlyWorkspaceAccess,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[string("directory"), bounded_string("query", 4096)],
     },
     OperationDefinition {
@@ -356,14 +386,14 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         description:
             "Create one new UTF-8 file inside the workspace without replacing an existing path.",
         effect_class: EffectClass::WorkspaceMutation,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[string("path"), string("contents")],
     },
     OperationDefinition {
         operation: WorkspaceOperation::ReplaceText,
         description: "Replace one unique exact match in a safe UTF-8 workspace file.",
         effect_class: EffectClass::WorkspaceMutation,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
             string("path"),
             non_empty_string("match_text"),
@@ -374,7 +404,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         operation: WorkspaceOperation::ApplyPatch,
         description: "Apply one bounded single-file unified diff to an existing safe UTF-8 workspace file with exact hunk context.",
         effect_class: EffectClass::WorkspaceMutation,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
             string("path"),
             bounded_string("patch", MAX_PATCH_BYTES),
@@ -384,7 +414,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         operation: WorkspaceOperation::OfflineCargoTest,
         description: "Run the fixed offline locked Cargo test profile with an optional literal test-name filter.",
         effect_class: EffectClass::FixedSandboxedOfflineCargoTest,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+        authorization_prerequisite: AuthorizationPrerequisite::Confined,
         arguments: &[optional_bounded_string(
             "test_filter",
             crate::tools::process::MAX_TEST_FILTER_BYTES,
@@ -394,7 +424,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         operation: WorkspaceOperation::OfflineReadOnlyExec,
         description: "Run bounded direct argv through the host-pinned Cargo or Rustc executable in the offline read-only workspace profile.",
         effect_class: EffectClass::SandboxedOfflineReadOnlyExec,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+        authorization_prerequisite: AuthorizationPrerequisite::Confined,
         arguments: &[
             string_enum("executable", &["cargo", "rustc"]),
             bounded_string_array(
@@ -410,7 +440,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         operation: WorkspaceOperation::IsolatedLoopbackReadOnlyExec,
         description: "Run bounded direct argv through the host-pinned Cargo or Rustc executable in a read-only workspace with namespace-local IPv4 and IPv6 loopback only. External network access is unavailable.",
         effect_class: EffectClass::SandboxedIsolatedLoopbackReadOnlyExec,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+        authorization_prerequisite: AuthorizationPrerequisite::Confined,
         arguments: &[
             string_enum("executable", &["cargo", "rustc"]),
             bounded_string_array(
@@ -426,7 +456,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         operation: WorkspaceOperation::ManagedConnectReadOnlyExec,
         description: "Run bounded direct argv through the host-pinned Cargo or Rustc executable with one exact DNS hostname and TCP port routed through a host-managed HTTP CONNECT bridge; direct egress, other hosts and other ports are denied.",
         effect_class: EffectClass::SandboxedManagedConnectReadOnlyExec,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+        authorization_prerequisite: AuthorizationPrerequisite::Confined,
         arguments: &[
             string_enum("executable", &["cargo", "rustc"]),
             bounded_string_array(
@@ -441,19 +471,33 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
         ],
     },
     OperationDefinition {
-        operation: WorkspaceOperation::FullAccessHostProcess,
-        description: "Run one bounded direct-argv host process as the current OS user, from the requested host working directory, with inherited environment, filesystem and network access. This has no Rejentt sandbox, workspace fence, or egress restriction; use only in a task explicitly confirmed for Full Access.",
-        effect_class: EffectClass::FullAccessHostProcess,
-        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        operation: WorkspaceOperation::ExecCommand,
+        description: "Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. yield_time_ms controls how long this call waits before returning a resumable process session; use write_stdin with its session_id to send input or collect more output. max_output_tokens bounds the combined model-facing output, defaulting to 10000. Set tty to request a terminal. Runtime applies the task's host-selected sandbox and network policy. A trusted user execpolicy allow rule may authorize one request to run without Rejentt-managed filesystem or network confinement only when it explicitly matches every lowered command segment; explicit resource policy and task/turn scope still apply, and later requests keep their selected policy. Without that rule, read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
+        effect_class: EffectClass::ExecCommand,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
-            bounded_string("executable", crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES),
-            bounded_string_array_allow_empty_items(
-                "argv",
-                0,
-                crate::tools::process::MAX_HOST_EXEC_ARGUMENTS,
-                crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES,
-            ),
-            bounded_string("working_directory", crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES),
+            optional_string("cmd"),
+            optional_non_empty_string("executable"),
+            optional_string_array("argv"),
+            optional_string("shell"),
+            optional_boolean("login"),
+            optional_string("workdir"),
+            optional_nonnegative_integer("timeout_ms"),
+            optional_nonnegative_integer("yield_time_ms"),
+            optional_nonnegative_integer("max_output_tokens"),
+            optional_boolean("tty"),
+        ],
+    },
+    OperationDefinition {
+        operation: WorkspaceOperation::WriteStdin,
+        description: "Write input to, or collect more output from, a task-authorized resumable exec_command session. A session is bound to the task, turn, selected process mode, permission generation and resource policy that launched it. Check stdin_write_queued in the result after sending input; false means the input was not accepted and can be retried after polling the session. Use an empty chars string to poll without writing.",
+        effect_class: EffectClass::ExecCommand,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
+        arguments: &[
+            bounded_positive_integer("session_id", i32::MAX as usize),
+            string("chars"),
+            optional_nonnegative_integer("yield_time_ms"),
+            optional_nonnegative_integer("max_output_tokens"),
         ],
     },
 ];
@@ -492,72 +536,77 @@ mod tests {
                 (
                     "read_file",
                     EffectClass::ReadOnlyWorkspaceAccess,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "read_range",
                     EffectClass::ReadOnlyWorkspaceAccess,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "list_directory",
                     EffectClass::ReadOnlyWorkspaceAccess,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "create_directory",
                     EffectClass::WorkspaceMutation,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "search_text",
                     EffectClass::ReadOnlyWorkspaceAccess,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "search_tree_text",
                     EffectClass::ReadOnlyWorkspaceAccess,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "create_file",
                     EffectClass::WorkspaceMutation,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "replace_text",
                     EffectClass::WorkspaceMutation,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "apply_patch",
                     EffectClass::WorkspaceMutation,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
                 (
                     "offline_cargo_test",
                     EffectClass::FixedSandboxedOfflineCargoTest,
-                    AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+                    AuthorizationPrerequisite::Confined,
                 ),
                 (
                     "offline_read_only_exec",
                     EffectClass::SandboxedOfflineReadOnlyExec,
-                    AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+                    AuthorizationPrerequisite::Confined,
                 ),
                 (
                     "isolated_loopback_read_only_exec",
                     EffectClass::SandboxedIsolatedLoopbackReadOnlyExec,
-                    AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+                    AuthorizationPrerequisite::Confined,
                 ),
                 (
                     "managed_connect_read_only_exec",
                     EffectClass::SandboxedManagedConnectReadOnlyExec,
-                    AuthorizationPrerequisite::ExistingTaskAuthorizationHostAuthorizationAndVerifiedConfinement,
+                    AuthorizationPrerequisite::Confined,
                 ),
                 (
-                    "full_access_host_process",
-                    EffectClass::FullAccessHostProcess,
-                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                    "exec_command",
+                    EffectClass::ExecCommand,
+                    AuthorizationPrerequisite::TaskScoped,
+                ),
+                (
+                    "write_stdin",
+                    EffectClass::ExecCommand,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
             ]
         );
@@ -596,6 +645,21 @@ mod tests {
             effect_class_for("offline_read_only_exec"),
             Some(EffectClass::SandboxedOfflineReadOnlyExec)
         );
+    }
+
+    #[test]
+    fn exec_command_schema_does_not_add_fixed_direct_argv_caps() {
+        let operation = workspace_operations()
+            .iter()
+            .find(|operation| operation.name() == "exec_command")
+            .expect("exec_command is registered");
+        let argv = operation.parameters()["properties"]["argv"].clone();
+        assert_eq!(argv["type"], "array");
+        assert!(argv.get("maxItems").is_none());
+        assert!(argv["items"].get("maxLength").is_none());
+        assert!(operation.parameters()["properties"]["executable"]
+            .get("maxLength")
+            .is_none());
     }
 
     #[test]
@@ -647,28 +711,65 @@ mod tests {
     }
 
     #[test]
-    fn full_access_host_process_schema_has_only_direct_argv_fields() {
+    fn full_access_process_has_no_duplicate_provider_tool() {
+        assert!(workspace_operations()
+            .iter()
+            .all(|operation| operation.name() != "full_access_host_process"));
+        assert_eq!(effect_class_for("full_access_host_process"), None);
+    }
+
+    #[test]
+    fn shell_command_schema_names_its_host_execution_authority() {
         let operation = workspace_operations()
             .iter()
-            .find(|operation| operation.name() == "full_access_host_process")
-            .expect("host process is registered");
+            .find(|operation| operation.name() == "exec_command")
+            .expect("shell command is registered");
 
         assert_eq!(
             operation.parameters(),
             serde_json::json!({
                 "type":"object",
                 "properties":{
-                    "executable":{"type":"string", "minLength":1, "maxLength":crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES},
-                    "argv":{
-                        "type":"array",
-                        "minItems":0,
-                        "maxItems":crate::tools::process::MAX_HOST_EXEC_ARGUMENTS,
-                        "items":{"type":"string", "maxLength":crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES}
-                    },
-                    "working_directory":{"type":"string", "minLength":1, "maxLength":crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES}
+                    "cmd":{"type":"string"},
+                    "executable":{"type":"string","minLength":1},
+                    "argv":{"type":"array","items":{"type":"string"}},
+                    "shell":{"type":"string"},
+                    "login":{"type":"boolean"},
+                    "workdir":{"type":"string"},
+                    "timeout_ms":{"type":"integer","minimum":0},
+                    "yield_time_ms":{"type":"integer","minimum":0},
+                    "max_output_tokens":{"type":"integer","minimum":0},
+                    "tty":{"type":"boolean"}
                 },
-                "required":["argv", "executable", "working_directory"],
+                "required":[],
                 "additionalProperties":false
+            })
+        );
+        assert_eq!(operation.effect_class(), EffectClass::ExecCommand);
+        assert_eq!(
+            operation.authorization_prerequisite,
+            AuthorizationPrerequisite::TaskScoped
+        );
+    }
+
+    #[test]
+    fn write_stdin_schema_is_task_scoped_and_reuses_exec_authority() {
+        let operation = workspace_operations()
+            .iter()
+            .find(|operation| operation.name() == "write_stdin")
+            .expect("write_stdin is registered");
+        assert_eq!(operation.effect_class(), EffectClass::ExecCommand);
+        assert_eq!(
+            operation.authorization_prerequisite,
+            AuthorizationPrerequisite::TaskScoped
+        );
+        assert_eq!(
+            operation.parameters()["properties"],
+            serde_json::json!({
+                "session_id":{"type":"integer","minimum":1,"maximum":i32::MAX},
+                "chars":{"type":"string"},
+                "yield_time_ms":{"type":"integer","minimum":0},
+                "max_output_tokens":{"type":"integer","minimum":0}
             })
         );
     }

@@ -468,6 +468,8 @@ fn verified_process_failure_correction_is_impact_reviewed_and_reruns_tests() {
 fn process_result(outcome: ProcessOutcome, succeeded: bool) -> ProcessResult {
     ProcessResult {
         run_id: Uuid::new_v4(),
+        session_id: None,
+        stdin_write_queued: None,
         outcome,
         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
         stdout: if succeeded {
@@ -476,6 +478,7 @@ fn process_result(outcome: ProcessOutcome, succeeded: bool) -> ProcessResult {
             "running 1 test\ntest api_smoke ... FAILED\n".to_owned()
         },
         stderr: String::new(),
+        combined_output: None,
         truncated: false,
         diagnostic: None,
         cleanup_confirmed: true,

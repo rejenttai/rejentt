@@ -20,21 +20,66 @@ pub(super) fn run_with_containment(
     contained: bool,
     observer: &mut dyn ProcessOutputObserver,
 ) -> SandboxRunResult {
+    run_with_containment_and_lock_acquirer(request, contained, observer, try_active_lock)
+}
+
+fn run_with_containment_and_lock_acquirer(
+    request: SandboxRunRequest,
+    contained: bool,
+    observer: &mut dyn ProcessOutputObserver,
+    acquire_active_lock: impl FnOnce() -> Result<std::sync::MutexGuard<'static, ()>, ActiveLockError>,
+) -> SandboxRunResult {
+    let run_id = request.run_id;
+    if is_cleanup_uncertain() {
+        let mut result = SandboxRunResult::empty(run_id, SandboxOutcome::SandboxUnavailable, 0);
+        hold_for_recovery(&mut result, "previous process cleanup is unconfirmed");
+        return result;
+    }
+    let guard = match acquire_active_lock() {
+        Ok(guard) => guard,
+        Err(ActiveLockError::Busy) => {
+            return SandboxRunResult::empty(run_id, SandboxOutcome::Denied, 0);
+        }
+        Err(ActiveLockError::Poisoned) => {
+            let mut result = SandboxRunResult::empty(run_id, SandboxOutcome::SandboxUnavailable, 0);
+            hold_for_recovery(
+                &mut result,
+                "process supervisor lock is poisoned; restart to recheck the persisted cleanup receipt",
+            );
+            return result;
+        }
+    };
+    if request.cancelled.load(Ordering::SeqCst) {
+        return SandboxRunResult::empty(run_id, SandboxOutcome::Cancelled, 0);
+    }
     let prepared = match PreparedRun::prepare(request, contained) {
         Ok(prepared) => prepared,
         Err(result) => return *result,
     };
-    let active = match ActiveRun::start(prepared) {
+    let active = match ActiveRun::start(prepared, guard) {
         Ok(active) => active,
         Err(result) => return *result,
     };
     active.run(observer)
 }
 
+#[cfg(test)]
+pub(super) fn run_with_containment_for_test_lock_result(
+    request: SandboxRunRequest,
+    contained: bool,
+    observer: &mut dyn ProcessOutputObserver,
+    lock_result: Result<std::sync::MutexGuard<'static, ()>, ActiveLockError>,
+) -> SandboxRunResult {
+    run_with_containment_and_lock_acquirer(request, contained, observer, || lock_result)
+}
+
 struct PreparedRun {
     result: SandboxRunResult,
     evidence: SandboxIsolationEvidence,
     directories: crate::DirectoryDescriptors,
+    bubblewrap_executable: std::path::PathBuf,
+    // Keep a digest-verified bundled helper open until Bubblewrap has been spawned.
+    _pinned_bubblewrap: Option<std::fs::File>,
     landlock_requirement: LandlockRequirement,
     requirements: crate::ValidatedExecutionRequirements,
     test_filter: Option<String>,
@@ -86,6 +131,16 @@ impl PreparedRun {
         if !contained {
             return Err(Box::new(finish_before_launch(result, evidence)));
         }
+        let bubblewrap = match crate::bubblewrap_runtime::resolve_compatible_bubblewrap(None) {
+            Ok(executable) => executable,
+            Err(_) => {
+                evidence.unavailable(crate::SandboxControl::SandboxRuntime);
+                result.diagnostic = Some("trusted Bubblewrap runtime is unavailable".into());
+                return Err(Box::new(finish_before_launch(result, evidence)));
+            }
+        };
+        let bubblewrap_executable = bubblewrap.program;
+        let pinned_bubblewrap = bubblewrap.pinned_file;
         let runner = match landlock_requirement {
             LandlockRequirement::Disabled => None,
             LandlockRequirement::Optional | LandlockRequirement::Required => {
@@ -124,6 +179,8 @@ impl PreparedRun {
             result,
             evidence,
             directories,
+            bubblewrap_executable,
+            _pinned_bubblewrap: pinned_bubblewrap,
             landlock_requirement,
             requirements,
             test_filter,
@@ -171,28 +228,10 @@ pub(super) struct ActiveRun {
 }
 
 impl ActiveRun {
-    fn start(mut prepared: PreparedRun) -> Result<Self, Box<SandboxRunResult>> {
-        if is_cleanup_uncertain() {
-            hold_for_recovery(
-                &mut prepared.result,
-                "previous process cleanup is unconfirmed",
-            );
-            return Err(Box::new(prepared.finish_before_launch()));
-        }
-        let guard = match try_active_lock() {
-            Ok(guard) => guard,
-            Err(ActiveLockError::Busy) => {
-                prepared.result.outcome = SandboxOutcome::Denied;
-                return Err(Box::new(prepared.finish_before_launch()));
-            }
-            Err(ActiveLockError::Poisoned) => {
-                hold_for_recovery(
-                    &mut prepared.result,
-                    "process supervisor lock is poisoned; restart to recheck the persisted cleanup receipt",
-                );
-                return Err(Box::new(prepared.finish_before_launch()));
-            }
-        };
+    fn start(
+        mut prepared: PreparedRun,
+        guard: std::sync::MutexGuard<'static, ()>,
+    ) -> Result<Self, Box<SandboxRunResult>> {
         if prepared.cancelled.load(Ordering::SeqCst) {
             prepared.result.outcome = SandboxOutcome::Cancelled;
             return Err(Box::new(prepared.finish_before_launch()));

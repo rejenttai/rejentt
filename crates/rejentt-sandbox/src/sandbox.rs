@@ -19,13 +19,14 @@ use std::process::{Command, Stdio};
 
 const SECCOMP_FD: RawFd = 203;
 const NETWORK_HANDOFF_FD: RawFd = crate::runner_protocol::NETWORK_HANDOFF_FD;
-const FIRST_PINNED_FD: RawFd = 211;
+use crate::runner_contract::FIRST_PINNED_FD;
 const MAX_BPF_INSTRUCTIONS: usize = 4096;
 const BPF_INSTRUCTION_BYTES: usize = 8;
 const MFD_CLOEXEC: libc::c_uint = 0x0001;
 const MFD_ALLOW_SEALING: libc::c_uint = 0x0002;
 
 pub(super) struct SandboxLaunch<'a> {
+    pub(super) bubblewrap_executable: &'a Path,
     pub(super) group: &'a Path,
     pub(super) cpu_budget_usec: u64,
     pub(super) filter: &'a [u8],
@@ -43,6 +44,7 @@ pub(super) fn sandbox(
     evidence: &mut SandboxIsolationEvidence,
 ) -> io::Result<Command> {
     let SandboxLaunch {
+        bubblewrap_executable,
         group,
         cpu_budget_usec,
         filter,
@@ -140,7 +142,7 @@ pub(super) fn sandbox(
         .write(true)
         .open(group.join("cgroup.procs"))?;
     let isolated_loopback = requirements.uses_isolated_loopback();
-    let mut command = crate::host::host_command("/usr/bin/bwrap");
+    let mut command = crate::host::host_command(bubblewrap_executable.as_os_str());
     evidence.request(SandboxControl::SandboxRuntime);
     command.stderr(Stdio::piped());
     push_control_args(
@@ -383,7 +385,7 @@ pub(super) fn sandbox(
         &["--remount-ro", "/"],
     );
     // Pinned directory descriptors remove validation-to-mount pathname races; cgroup
-    // attachment precedes sandbox exec. Sources stay at or above 211; fixed child descriptors
+    // attachment precedes sandbox exec. Sources stay at or above 212; fixed child descriptors
     // 200-208 are populated only after close_range marks ambient descriptors close-on-exec.
     //
     // SAFETY: the closure runs between fork and exec, where only async-signal-safe calls are
@@ -704,6 +706,7 @@ mod tests {
             &directories,
             &ValidatedExecutionRequirements::offline_cargo_test(),
             SandboxLaunch {
+                bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
                 group: &group,
                 cpu_budget_usec: crate::RunLimits::offline_cargo_test().cpu_budget_usec,
                 filter: &filter,
@@ -726,7 +729,7 @@ mod tests {
         assert_eq!(args.get(seccomp + 1).map(String::as_str), Some("203"));
         assert_eq!(SECCOMP_FD, 203);
         assert_eq!(RUNNER_MOUNT_FD, 206);
-        assert_eq!(FIRST_PINNED_FD, 211);
+        assert_eq!(FIRST_PINNED_FD, 212);
         assert!(evidence.controls().iter().any(|record| {
             record.control == SandboxControl::SandboxRuntime
                 && record.status == SandboxEvidenceStatus::Requested
@@ -789,6 +792,7 @@ mod tests {
         )
         .unwrap();
         let launch = |runner, handshake| SandboxLaunch {
+            bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
             group: &group,
             cpu_budget_usec: requirements.profile_limits().cpu_ms * 1_000,
             filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],
@@ -909,6 +913,7 @@ mod tests {
             &directories,
             &requirements,
             SandboxLaunch {
+                bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
                 group: &group,
                 cpu_budget_usec: requirements.profile_limits().cpu_ms * 1_000,
                 filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],

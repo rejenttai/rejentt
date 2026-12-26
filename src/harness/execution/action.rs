@@ -14,6 +14,7 @@ pub(super) fn execute_action_with_revision(
     turn_id: Uuid,
     action: &WorkspaceAction,
     expected_revision: Option<&str>,
+    owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
 ) -> Result<ActionExecution, GoalTurnError> {
     if session.task_cancellation_requested(task_id) {
         return Ok(ActionExecution::Cancel);
@@ -63,19 +64,63 @@ pub(super) fn execute_action_with_revision(
                 ActionExecution::Failed { observation, error }
             })
         }
-        WorkspaceAction::FullAccessHostProcess { request } => {
-            let result = session
-                .run_full_access_host_process(task_id, turn_id, request)
-                .map_err(GoalTurnError::WorkspaceRead)?;
-            let error = GoalTurnError::Process(result.outcome);
+        WorkspaceAction::ExecCommand { request } => {
+            let result = match owner_wait {
+                Some(hook) => session.run_exec_command_with_owner_wait(
+                    task_id,
+                    turn_id,
+                    request,
+                    &mut crate::tools::process::discard_process_output,
+                    Some(hook),
+                ),
+                None => session.run_exec_command(task_id, turn_id, request),
+            }
+            .map_err(GoalTurnError::WorkspaceRead)?;
+            let error = GoalTurnError::ExecCommand(result.outcome);
             let succeeded = result.succeeded();
+            let accepted = succeeded || result.outcome == crate::ProcessOutcome::Running;
             let observation = WorkspaceObservation::ProcessFinished { result };
             let cancelled = matches!(
                 &observation,
                 WorkspaceObservation::ProcessFinished { result }
                     if result.outcome == crate::ProcessOutcome::Cancelled
             ) && session.task_cancellation_requested(task_id);
-            Ok(if cancelled || succeeded {
+            Ok(if cancelled || accepted {
+                ActionExecution::Observation(observation)
+            } else {
+                ActionExecution::Failed { observation, error }
+            })
+        }
+        WorkspaceAction::WriteStdin {
+            session_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+        } => {
+            let result = match owner_wait {
+                Some(hook) => session.write_stdin_with_owner_wait(
+                    task_id,
+                    turn_id,
+                    *session_id,
+                    chars,
+                    *yield_time_ms,
+                    *max_output_tokens,
+                    Some(hook),
+                ),
+                None => session.write_stdin(
+                    task_id,
+                    turn_id,
+                    *session_id,
+                    chars,
+                    *yield_time_ms,
+                    *max_output_tokens,
+                ),
+            }
+            .map_err(GoalTurnError::WorkspaceRead)?;
+            let error = GoalTurnError::ExecCommand(result.outcome);
+            let accepted = result.succeeded() || result.outcome == crate::ProcessOutcome::Running;
+            let observation = WorkspaceObservation::ProcessFinished { result };
+            Ok(if accepted {
                 ActionExecution::Observation(observation)
             } else {
                 ActionExecution::Failed { observation, error }

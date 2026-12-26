@@ -1,5 +1,9 @@
 //! Task option resolution and model-source preparation.
 
+#[cfg(any(windows, test))]
+use super::super::config::load_windows_sandbox_defaults;
+#[cfg(any(windows, test))]
+use super::super::config::WindowsSandboxDefaults;
 use super::super::config::{ModelDefaults, RoutingMode};
 use super::super::help::usage_error;
 use super::super::model_routing::{ModelRoutingService, RouteResolution};
@@ -14,18 +18,20 @@ use super::super::settings::{
 use super::options::TaskArguments;
 use super::repository_context::read_repository_context_json;
 use crate::brain::{ModelDecisionSource, ModelProvider};
-use crate::tools::permission_policy::PermissionMode;
+#[cfg(any(windows, test))]
+use crate::tools::permission_policy::WindowsSandboxMode;
+use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", test))]
 use std::path::Path;
 use std::path::PathBuf;
 
 pub(super) struct ResolvedTaskOptions {
     pub(super) arguments: TaskArguments,
     pub(super) max_actions: usize,
-    pub(super) permission_mode: PermissionMode,
+    pub(super) execution_policy: TaskExecutionPolicy,
     pub(super) offline_process_configuration: Option<OfflineProcessConfiguration>,
     pub(super) offline_process_settings_path: Option<PathBuf>,
     pub(super) repository_context: Option<serde_json::Value>,
@@ -112,18 +118,48 @@ where
         }
     }
 
-    let permission_mode = match arguments.requested_permission_mode {
-        Some(mode) => mode,
+    let approval_policy = match arguments.requested_permission_mode {
+        Some(mode) => mode.approval_policy(),
         None if use_config && !arguments.no_config => {
             match user_settings_paths().map(|paths| load_permission_mode(&paths.permission_mode)) {
-                Some(Ok(mode)) => mode,
+                Some(Ok(policy)) => policy,
                 Some(Err(cause)) => return Err(TaskOptionError::usage(cause.to_string())),
-                None => PermissionMode::Ask,
+                None => ApprovalPolicy::OnRequest,
             }
         }
-        None => PermissionMode::Ask,
+        None => ApprovalPolicy::OnRequest,
     };
-
+    let mut execution_policy = TaskExecutionPolicy::for_approval(approval_policy);
+    #[cfg(windows)]
+    if use_config && !arguments.no_config {
+        if let Some(paths) = user_settings_paths() {
+            load_and_apply_windows_sandbox_defaults(&mut execution_policy, &paths.model)
+                .map_err(TaskOptionError::usage)?;
+        }
+    }
+    if let Some(approval) = arguments.requested_approval_policy {
+        execution_policy.approval = approval;
+    }
+    if let Some(sandbox) = arguments.requested_sandbox_mode {
+        execution_policy.sandbox = sandbox;
+        if sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
+            && arguments.requested_network_policy.is_none()
+        {
+            execution_policy.network = crate::tools::permission_policy::NetworkPolicy::Enabled;
+        }
+    }
+    if let Some(windows_sandbox) = arguments.requested_windows_sandbox_mode {
+        execution_policy.windows_sandbox = windows_sandbox;
+    }
+    if let Some(allow_mxc) = arguments.requested_windows_mxc_allowed {
+        execution_policy.windows_mxc_allowed = allow_mxc;
+    }
+    if let Some(network) = arguments.requested_network_policy {
+        execution_policy.network = network;
+    }
+    execution_policy
+        .validate()
+        .map_err(TaskOptionError::usage)?;
     let Some(max_actions) = arguments.max_actions else {
         return Err(TaskOptionError::usage(
             "the following argument is required: --max-actions",
@@ -272,7 +308,7 @@ where
     Ok(ResolvedTaskOptions {
         arguments,
         max_actions,
-        permission_mode,
+        execution_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -332,4 +368,175 @@ pub(super) fn prepare_model_source(
     }
 
     Ok(model_source)
+}
+
+#[cfg(any(windows, test))]
+fn load_and_apply_windows_sandbox_defaults(
+    execution_policy: &mut TaskExecutionPolicy,
+    path: &Path,
+) -> Result<(), String> {
+    let Some(configured) =
+        load_windows_sandbox_defaults(path).map_err(|cause| cause.to_string())?
+    else {
+        return Ok(());
+    };
+    apply_windows_sandbox_defaults(execution_policy, configured).map_err(str::to_owned)
+}
+
+#[cfg(any(windows, test))]
+fn apply_windows_sandbox_defaults(
+    execution_policy: &mut TaskExecutionPolicy,
+    configured: WindowsSandboxDefaults,
+) -> Result<(), &'static str> {
+    if let Some(mode) = configured.sandbox {
+        execution_policy.windows_sandbox = WindowsSandboxMode::parse(&mode)?;
+    }
+    if let Some(allow_mxc) = configured.allow_mxc {
+        execution_policy.windows_mxc_allowed = allow_mxc;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod execution_policy_tests {
+    use super::*;
+    use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, SandboxMode};
+    use std::ffi::OsString;
+
+    fn resolve(args: &[&str]) -> Result<ResolvedTaskOptions, TaskOptionError> {
+        let args = super::super::options::parse_task_arguments(
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        )
+        .expect("task arguments parse");
+        resolve_task_options(args, false, &mut Vec::new(), |_| Ok(None))
+    }
+
+    #[test]
+    fn danger_full_access_defaults_network_to_enabled_and_keeps_approval_separate() {
+        let resolved = resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "danger-full-access",
+        ])
+        .expect("valid policy combination");
+
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::OnRequest
+        );
+        assert_eq!(
+            resolved.execution_policy.sandbox,
+            SandboxMode::DangerFullAccess
+        );
+        assert_eq!(resolved.execution_policy.network, NetworkPolicy::Enabled);
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::OnRequest
+        );
+    }
+
+    #[test]
+    fn restricted_network_cannot_be_claimed_for_unconfined_full_access() {
+        assert!(resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "danger-full-access",
+            "--network-policy",
+            "restricted",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn sandbox_override_does_not_replace_saved_approval_selection() {
+        let resolved = resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--permission-mode",
+            "risk-based",
+            "--sandbox-mode",
+            "read-only",
+        ])
+        .expect("valid independent overrides");
+
+        assert_eq!(resolved.execution_policy.approval, ApprovalPolicy::ALL[2]);
+        assert_eq!(resolved.execution_policy.sandbox, SandboxMode::ReadOnly);
+        assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
+    }
+
+    #[test]
+    fn external_sandbox_preserves_the_other_policy_axes() {
+        let resolved = resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "external-sandbox",
+        ])
+        .expect("external sandbox uses the common execution policy");
+
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::OnRequest
+        );
+        assert_eq!(
+            resolved.execution_policy.sandbox,
+            SandboxMode::ExternalSandbox
+        );
+        assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
+    }
+
+    #[test]
+    fn windows_user_defaults_select_a_strict_backend_and_veto_mxc() {
+        let mut policy = TaskExecutionPolicy::default();
+        apply_windows_sandbox_defaults(
+            &mut policy,
+            WindowsSandboxDefaults {
+                sandbox: Some("unelevated".to_owned()),
+                allow_mxc: Some(false),
+            },
+        )
+        .expect("supported Codex-compatible backend settings");
+
+        assert_eq!(policy.windows_sandbox, WindowsSandboxMode::Unelevated);
+        assert!(!policy.windows_mxc_allowed);
+
+        apply_windows_sandbox_defaults(
+            &mut policy,
+            WindowsSandboxDefaults {
+                sandbox: Some("mxc".to_owned()),
+                allow_mxc: Some(false),
+            },
+        )
+        .expect("parser validates supported backend names");
+        assert!(
+            policy.validate().is_err(),
+            "explicit MXC must obey its veto"
+        );
+    }
+
+    #[test]
+    fn windows_user_config_loads_from_a_file_into_the_shared_policy() {
+        let directory = crate::test_support::TempDir::new();
+        let path = directory.write_file(
+            "config.toml",
+            b"[windows]\nsandbox = 'elevated'\nallow_mxc = false\n",
+        );
+        let mut policy = TaskExecutionPolicy::default();
+
+        load_and_apply_windows_sandbox_defaults(&mut policy, &path)
+            .expect("parse and apply per-user Windows defaults");
+
+        assert_eq!(policy.windows_sandbox, WindowsSandboxMode::Elevated);
+        assert!(!policy.windows_mxc_allowed);
+    }
 }

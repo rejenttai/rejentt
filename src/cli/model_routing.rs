@@ -99,7 +99,6 @@ pub(crate) struct ModelRoutingService {
 
 /// Entries with missing descriptions stay advisory. An explicit mismatch
 /// cannot satisfy the text and function-tool contract of a session turn.
-#[cfg(feature = "interactive-host")]
 pub(super) fn session_model_supported(model: &crate::catalog_data::ModelSpec) -> bool {
     model.status.as_deref() != Some("deprecated")
         && model.tool_calling != Some(false)
@@ -115,7 +114,6 @@ pub(super) fn session_model_supported(model: &crate::catalog_data::ModelSpec) ->
 
 /// Resolve the same bounded key for picker readiness and native admission.
 /// The browse copy is wiped on drop and an invalid override never falls back.
-#[cfg(feature = "interactive-host")]
 pub(super) fn session_profile_key(
     name: &str,
     saved: impl FnOnce() -> Option<String>,
@@ -176,7 +174,6 @@ impl ModelRoutingService {
         self.configured_model_groups_with_policy(true)
     }
 
-    #[cfg(feature = "interactive-host")]
     fn configured_model_groups_with_policy(
         &self,
         strict: bool,
@@ -249,7 +246,6 @@ impl ModelRoutingService {
 
     /// Native picker snapshot including configured, catalog-linked profiles.
     /// Catalog metadata cannot supply credentials, protocol, or destinations.
-    #[cfg(feature = "interactive-host")]
     pub(super) fn session_model_groups(
         &self,
     ) -> std::io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {

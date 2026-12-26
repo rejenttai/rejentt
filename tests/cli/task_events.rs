@@ -5,29 +5,24 @@ use base64::Engine;
 #[test]
 fn task_json_history_events_advance_through_a_live_invocations_turns() {
     let workspace = TempDir::new();
-    let mut child = KillOnDrop(
-        command(
-            Some(workspace.path()),
-            &[
-                "task",
-                "--json",
-                "--task-history-events",
-                "--task-outcome-events",
-                "--no-config",
-                "--goal",
-                "private-history-goal",
-                "--max-actions",
-                "4",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start live Rejentt task"),
-    );
-    let mut input = child.0.stdin.take().expect("piped task input");
-    let (receiver, readers) = spawn_task_cli_output_readers(&mut child.0);
+    let mut child = KillOnDrop::spawn(command(
+        Some(workspace.path()),
+        &[
+            "task",
+            "--json",
+            "--task-history-events",
+            "--task-outcome-events",
+            "--no-config",
+            "--goal",
+            "private-history-goal",
+            "--max-actions",
+            "4",
+        ],
+    ))
+    .expect("start live Rejentt task");
+    let config_root = child._config_root.path().to_owned();
+    let mut input = child.child.stdin.take().expect("piped task input");
+    let (receiver, readers) = spawn_task_cli_output_readers(&mut child.child);
     let mut output = Vec::new();
     let mut error = Vec::new();
     input
@@ -40,13 +35,17 @@ fn task_json_history_events_advance_through_a_live_invocations_turns() {
         "task_activity_recorded",
     );
     assert!(
-        child.0.try_wait().unwrap().is_none(),
+        child.child.try_wait().unwrap().is_none(),
         "first page must be live"
+    );
+    assert!(
+        config_root.is_dir(),
+        "private state owner must outlive the live child"
     );
     input.write_all(b"read first.txt\ncomplete done\n").unwrap();
     drop(input);
     read_task_cli_until_stdout_contains(&receiver, &mut output, &mut error, "task_outcome");
-    let status = child.0.wait().expect("reap completed Rejentt task");
+    let status = child.child.wait().expect("reap completed Rejentt task");
     for message in receiver {
         match message {
             TaskCliOutput::Stdout(bytes) => output.extend(bytes),
@@ -57,6 +56,15 @@ fn task_json_history_events_advance_through_a_live_invocations_turns() {
         reader.join().expect("join CLI output reader");
     }
     assert!(status.success(), "{}", String::from_utf8_lossy(&error));
+    assert!(
+        config_root.is_dir(),
+        "private state remains owned through actual child settlement"
+    );
+    drop(child);
+    assert!(
+        !config_root.exists(),
+        "reaped interactive fixture removes its private state"
+    );
     let raw = String::from_utf8(output).unwrap();
     assert!(!raw.contains("private-history"));
     assert!(!raw.contains("first.txt"));
@@ -269,13 +277,18 @@ fn task_history_recovers_disconnected_stdout_from_saved_pause_without_replay() {
         .write_all(b"create first.txt private-content-sentinel\ncontinue\n")
         .unwrap();
     let disconnected = child.wait_with_output().unwrap();
-    assert_eq!(
-        disconnected.status.code(),
-        Some(1),
-        "{}",
-        stderr(&disconnected)
-    );
-    assert!(stderr(&disconnected).contains("rejentt: error:"));
+    match disconnected.status.code() {
+        Some(1) => assert!(stderr(&disconnected).contains("rejentt: error:")),
+        Some(0) => {
+            // Some Unix socket implementations accept a small write into the
+            // local buffer after the peer shuts down. Without a wire-level
+            // acknowledgement, the sender cannot distinguish that from a
+            // delivered event; the checkpoint and task report still must be
+            // preserved and the disconnected client must not replay effects.
+            assert!(stderr(&disconnected).contains("Task outcome: paused (still running)"));
+        }
+        status => panic!("unexpected exit after stdout disconnect: {status:?}"),
+    }
     assert!(disconnected.stdout.is_empty());
     let saved_bytes = fs::read(&checkpoint).expect("pause survived the disconnected stdout");
     let first = workspace.join("first.txt");
@@ -712,8 +725,8 @@ fn task_history_resume_starts_after_a_verified_saved_prefix() {
             &workspace,
             &[
                 "task",
-                "--permission-mode",
-                "full-access",
+                "--sandbox-mode",
+                "danger-full-access",
                 "--json",
                 "--task-history-events",
                 "--no-config",

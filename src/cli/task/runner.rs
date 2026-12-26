@@ -7,12 +7,14 @@ use super::super::fallback_runtime::{
 };
 use super::super::help::{contains_help_before_terminator, usage_error, write_task_help};
 use super::super::model_selection::ProviderSelection;
+#[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
+use super::super::settings::load_exec_policy_rules_for_workspace;
 use super::super::settings::user_settings_paths;
 use super::super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
 };
 use super::options::{parse_task_arguments, TaskArguments};
-use super::permissions::{confirm_full_access_for_task, OfflinePermissionPrompter};
+use super::permissions::OfflinePermissionPrompter;
 use super::report::{write_task_report, TaskReport};
 use super::selection::{
     prepare_model_source, report_task_option_error, resolve_task_options, ResolvedTaskOptions,
@@ -26,7 +28,8 @@ use crate::agent_loop::WorkspaceAction;
 use crate::brain::{ModelDecisionSource, ModelProvider};
 use crate::harness::execution::{ActionPermissionGate, ProcessInterruptRegistrar};
 use crate::task_lifecycle::TaskState;
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::SandboxMode;
+use rejentt_execpolicy::Policy;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -38,7 +41,7 @@ pub(super) fn run_task_impl<F>(
     output: &mut dyn Write,
     error: &mut dyn Write,
     model_endpoint: SocketAddr,
-    host: TaskHost<'_>,
+    host: TaskHost<'_, '_>,
     load_configured_selection: F,
 ) -> io::Result<i32>
 where
@@ -49,6 +52,7 @@ where
         super::super::model_selection::ConfiguredModelSelectionError,
     >,
 {
+    let pinned_frontend = host.pinned_session.is_some() || host.retained_chat.is_some();
     // Pinned host wrappers supply their own known arguments and literal goals.
     // In particular, a goal of "--help" is model data there.
     if host.pinned_session.is_none()
@@ -68,7 +72,6 @@ where
             Ok(options) => options,
             Err(cause) => return report_task_option_error(cause, error),
         };
-
     let early_task_session = if resolved.arguments.task_history_after.is_some() {
         let task_arguments = &resolved.arguments;
         Some(
@@ -92,54 +95,27 @@ where
         None
     };
 
-    let full_access_confirmed = if resolved.permission_mode == PermissionMode::FullAccess {
-        if !cfg!(target_os = "linux") {
+    let full_access_selected = resolved.execution_policy.sandbox == SandboxMode::DangerFullAccess;
+    if full_access_selected {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
             return usage_error(
                 error,
                 Some("task"),
-                "Full Access host execution is currently available only on Linux; no task was started",
+                "danger-full-access host execution is unavailable on this platform; no task was started",
             );
         }
-        if host.pinned_session.is_some() {
-            if !host.frontend_full_access_confirmed
-                || host.workspace_reads_only
-                || host.auto_workspace_build
-                || host.workspace_build_prompt.is_some()
-                || !matches!(
-                    resolved.arguments.provider,
-                    Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
-                )
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Full Access requires a trusted confirmation for the pinned local turn",
-                ));
-            }
-            true
-        } else {
-            match confirm_full_access_for_task() {
-                Ok(true) => true,
-                Ok(false) => {
-                    return usage_error(
-                        error,
-                        Some("task"),
-                        "Full Access was not confirmed; no task was started",
-                    );
-                }
-                Err(cause) => {
-                    return usage_error(
-                    error,
-                    Some("task"),
-                    &format!(
-                        "Full Access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
-                    ),
-                );
-                }
-            }
+        if host.pinned_session.is_some() && (host.workspace_reads_only || host.auto_workspace_build)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "danger-full-access conflicts with the pinned read-only workspace contract",
+            ));
         }
-    } else {
-        false
-    };
+    }
 
     let stream_text_jsonl = resolved.arguments.stream_text_jsonl;
     let verified = resolved.arguments.verified;
@@ -267,7 +243,7 @@ where
                 ..
             },
         max_actions,
-        permission_mode,
+        execution_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -295,10 +271,14 @@ where
     let mut owned_session;
     let mut pending_chat_context = None;
     let retained = host.retained_chat;
+    let standalone = retained.is_none();
     let (session, task_id, turn_id, goal, history_start) = if let Some(retained) = retained {
         let super::RetainedChat {
             chat,
             route,
+            plan_mode,
+            report_process_settlement,
+            allow_background,
             cancelled,
             report,
             on_admission,
@@ -316,10 +296,46 @@ where
         let source = model_source
             .as_mut()
             .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
-        chat.verify_connection(source)?;
-        let context = super::super::chat_context::prepare(chat.session(), route, &goal)?;
+        if let Err(cause) = chat.verify_connection(source) {
+            chat.close_background_for_transition()?;
+            return Err(cause);
+        }
+        chat.prepare_background_policy(execution_policy, allow_background && !plan_mode)?;
+        let mut model_goal = if plan_mode {
+            format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.
+
+User request:
+{goal}")
+        } else {
+            goal.clone()
+        };
+        // Reference command_sessions_state: expose only actual current-session
+        // IDs/status, not old raw output or original approval grants.
+        let background = chat.background_processes()?;
+        if !background.is_empty() {
+            let mut state = String::from("Live session process state (host-owned IDs; use write_stdin to poll or request input):
+");
+            for process in background.into_iter().take(64) {
+                use std::fmt::Write as _;
+                let status = if process.exited {
+                    "Exited; result awaiting collection"
+                } else {
+                    "Running"
+                };
+                writeln!(&mut state, "{}: {status}", process.process_id)
+                    .map_err(io::Error::other)?;
+            }
+            model_goal = format!(
+                "{state}
+User request:
+{model_goal}"
+            );
+        }
+        let context = super::super::chat_context::prepare(chat.session(), route, &model_goal)?;
         pending_chat_context = Some(super::PendingChatContext {
             context,
+            model_goal,
+            report_process_settlement,
             path: chat.compaction_path(),
             cancelled,
             report,
@@ -357,6 +373,36 @@ where
         owned_session = session;
         (&mut owned_session, task_id, turn_id, goal, history_start)
     };
+    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
+    let command_exec_policy = match user_settings_paths() {
+        Some(paths) => {
+            let workspace_path = session
+                .task_workspace_root(task_id)
+                .ok()
+                .map(|workspace_root| workspace_root.path());
+            match load_exec_policy_rules_for_workspace(&paths.model, workspace_path) {
+                Ok(policy) => policy,
+                Err(cause)
+                    if !standalone
+                        && crate::tools::owner_settings::authority::is_unqualified_network_controller(
+                            &cause,
+                        ) =>
+                {
+                    // Preserve the typed refusal for retained host cleanup,
+                    // including a controller change after preflight.
+                    return Err(cause);
+                }
+                Err(cause) => {
+                    return usage_error(
+                        error,
+                        Some("task"),
+                        &format!("cannot load execution policy rules: {cause}"),
+                    )
+                }
+            }
+        }
+        None => Policy::empty(),
+    };
     #[cfg(target_os = "linux")]
     if let (Some(configuration), Some(settings_path)) = (
         offline_process_configuration.as_ref(),
@@ -372,14 +418,26 @@ where
             return usage_error(error, Some("task"), message);
         }
     }
-    session
-        .set_task_permission_mode(task_id, permission_mode, full_access_confirmed)
-        .map_err(io::Error::other)?;
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let command_exec_policy = match user_settings_paths() {
+        Some(paths) => match session.set_task_owner_execution_policy_for_host(task_id, execution_policy, &paths.model) {
+            Ok(policy) => policy,
+            Err(cause) if !standalone && crate::tools::owner_settings::authority::is_unqualified_network_controller(&cause) => return Err(cause),
+            Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => return Err(cause),
+            Err(cause) => return usage_error(error, Some("task"), &format!("cannot load execution policy rules: {cause}")),
+        },
+        None => {
+            session.set_task_execution_policy_for_host(task_id, execution_policy)?;
+            Policy::empty()
+        }
+    };
+    #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
+    session.set_task_execution_policy_for_host(task_id, execution_policy)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
         bind(Arc::clone(flag))?;
     }
-    let _task_cancellation_signal = if (full_access_confirmed && host.bind_cancellation.is_none())
+    let _task_cancellation_signal = if (full_access_selected && host.bind_cancellation.is_none())
         || offline_process_configuration.is_some()
         || bounded_fallback_enabled
         || local_interrupt_enabled
@@ -500,36 +558,97 @@ where
         }
     }
     let reader = BufReader::new(input);
-    let mut offline_permission_prompter =
-        OfflinePermissionPrompter::new(offline_process_configuration.is_some());
-    let mut offline_permission_prompt = |_, _, action: &WorkspaceAction| {
-        offline_permission_prompter.confirm(action).map_err(|_| ())
+    // Both owner prompts are serialized on this task host thread.
+    let permission_prompter =
+        std::cell::RefCell::new(OfflinePermissionPrompter::new(!pinned_frontend));
+    let mut frontend_permission_prompt = host.workspace_build_prompt;
+    let has_frontend_permission_prompt = frontend_permission_prompt.is_some();
+    let mut action_permission_prompt = |task_id, turn_id, action: &WorkspaceAction| {
+        if let Some(prompt) = frontend_permission_prompt.as_deref_mut() {
+            prompt(task_id, turn_id, action)
+        } else {
+            permission_prompter
+                .try_borrow_mut()
+                .map_err(|_| ())?
+                .confirm(action, execution_policy)
+                .map_err(|_| ())
+        }
     };
     let mut offline_interrupt_registrar: &mut ProcessInterruptRegistrar<'_> = &mut |cancellation| {
         TaskCancellationSignal::register(cancellation)
             .map(|registration| Box::new(registration) as Box<dyn std::any::Any>)
     };
-    let mut workspace_build_prompt = host.workspace_build_prompt;
-    let has_workspace_build_prompt = workspace_build_prompt.is_some();
-    let mut workspace_build_approval = |task_id, turn_id, action: &WorkspaceAction| {
-        workspace_build_prompt.as_deref_mut().ok_or(())?(task_id, turn_id, action)
-    };
     let mut permission_gate = match offline_process_configuration.as_ref() {
-        Some(configuration) => ActionPermissionGate::with_offline_policy(
-            permission_mode,
+        Some(configuration) => ActionPermissionGate::with_offline_execution_policy(
+            execution_policy,
             &configuration.policy,
-            Some(&mut offline_permission_prompt),
+            Some(&mut action_permission_prompt),
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
-        None => ActionPermissionGate::new(permission_mode, false, None),
+        None => ActionPermissionGate::with_execution_policy(
+            execution_policy,
+            false,
+            Some(&mut action_permission_prompt),
+        )
+        .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
+    permission_gate = permission_gate.with_exec_policy(command_exec_policy);
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let cli_network_owner = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Separate exclusive, idle canonical controlling-terminal description.
+        // No change to user terminal settings. Failure closes/denies the route.
+        let mut terminal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open("/dev/tty")?;
+        permission_prompter
+            .try_borrow_mut()
+            .map_err(|_| io::Error::other("terminal approval already active"))?
+            .confirm_qualified_network_with_terminal(&mut terminal, context, pending, cancelled)
+            .map(|_| ())
+    };
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let mut frontend_network_owner = host.network_owner;
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let has_network_owner = !pinned_frontend || frontend_network_owner.is_some();
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let mut local_owner_handler = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
+        if pinned_frontend {
+            frontend_network_owner
+                .as_deref_mut()
+                .ok_or_else(|| io::Error::other("network owner channel unavailable"))?(
+                context, pending, cancelled,
+            )
+        } else {
+            cli_network_owner(context, pending, cancelled)
+        }
+    };
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let network_owner =
+        if session.task_qualified_managed_network_active(task_id) && has_network_owner {
+            Some(super::permissions::NetworkApprovalOwnerPump::new(
+                &mut local_owner_handler,
+            ))
+        } else {
+            None
+        };
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let mut network_owner_wait = || match network_owner.as_ref() {
+        Some(owner) => owner.poll(),
+        None => std::ops::ControlFlow::Continue(()),
+    };
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    if network_owner.is_some() {
+        permission_gate = permission_gate.with_owner_wait(&mut network_owner_wait);
+    }
+
     if host.workspace_reads_only {
         permission_gate = if host.auto_workspace_build {
-            permission_gate.with_auto_workspace_build(
-                has_workspace_build_prompt.then_some(&mut workspace_build_approval),
-            )
-        } else if has_workspace_build_prompt {
-            permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
+            permission_gate.with_auto_workspace_build_shared_prompt()
+        } else if has_frontend_permission_prompt {
+            permission_gate.with_approved_workspace_build_shared_prompt()
         } else {
             permission_gate.with_workspace_reads_only()
         };
@@ -537,23 +656,44 @@ where
     let mut writers = TaskOutput::new(output, error, json);
     writeln!(
         writers.human(),
-        "Permission mode: {}",
-        permission_mode.display_name()
+        "Approval policy: {}",
+        execution_policy.approval.setting_value()
     )?;
-    if full_access_confirmed {
+    writeln!(
+        writers.human(),
+        "Sandbox mode: {}",
+        execution_policy.sandbox.as_str()
+    )?;
+    writeln!(
+        writers.human(),
+        "Network policy: {}",
+        execution_policy.network.as_str()
+    )?;
+    if full_access_selected {
         writeln!(
             writers.human(),
-            "Full Access: confirmed for this task; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
+            "danger-full-access: explicitly selected by the host; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
         )?;
     }
-    let TaskTurnRun {
-        turn_id,
-        turn_results,
-        verified_report,
-        paused_checkpoint,
-        actions_taken,
-        usage_delivery_error,
-    } = run_task_turns(
+    // All standalone and retained CLI/TUI/App Server admissions use the
+    // same workspace identity-bound durable lifetime claim. A new standalone
+    // task must not bypass another host's unresolved native effects.
+    let standalone_lifetime = if standalone {
+        use super::super::chat_session::StandaloneWorkspaceLifetime;
+        #[cfg(test)]
+        let lifetime = match host.private_lifetime_directory {
+            Some(directory) => {
+                StandaloneWorkspaceLifetime::acquire_at(session, task_id, directory, directory)
+            }
+            None => StandaloneWorkspaceLifetime::acquire(session, task_id),
+        };
+        #[cfg(not(test))]
+        let lifetime = StandaloneWorkspaceLifetime::acquire(session, task_id);
+        Some(lifetime?)
+    } else {
+        None
+    };
+    let turn_run = run_task_turns(
         session,
         reader,
         &mut writers,
@@ -589,7 +729,20 @@ where
                 .as_ref()
                 .map(|resolution| resolution.selection.clone()),
         },
-    )?;
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        network_owner.as_ref(),
+    );
+    if let Some(lifetime) = standalone_lifetime {
+        lifetime.settle(session)?;
+    }
+    let TaskTurnRun {
+        turn_id,
+        turn_results,
+        verified_report,
+        paused_checkpoint,
+        actions_taken,
+        usage_delivery_error,
+    } = turn_run?;
 
     let task_state = write_task_report(
         writers.human(),

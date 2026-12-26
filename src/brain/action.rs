@@ -471,54 +471,223 @@ mod offline_read_only_exec_action_tests {
 }
 
 #[cfg(test)]
-mod full_access_host_process_action_tests {
+mod full_access_exec_command_contract_tests {
     use super::{action_from_call, ModelError, WorkspaceAction};
     use crate::brain::tool_set::AdvertisedToolNames;
     use serde_json::json;
 
-    fn parse(arguments: serde_json::Value) -> Result<WorkspaceAction, ModelError> {
-        action_from_call(
-            "full_access_host_process",
-            &arguments,
+    #[test]
+    fn removed_full_access_tool_is_rejected_as_unadvertised() {
+        assert!(matches!(
+            action_from_call(
+                "full_access_host_process",
+                &json!({"executable":"/usr/bin/true", "argv":[], "working_directory":"/tmp"}),
+                &AdvertisedToolNames::all_builtins(),
+            ),
+            Err(ModelError::InvalidToolCall("tool was not advertised"))
+        ));
+    }
+
+    #[test]
+    fn exec_command_accepts_only_codex_command_fields() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x", "shell":"/bin/sh", "login":false}),
             &AdvertisedToolNames::all_builtins(),
         )
+        .expect("parse Codex command fields");
+        let expected = crate::tools::process::HostProcessRequest::new_shell(
+            "printf x".into(),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert_eq!(action, WorkspaceAction::ExecCommand { request: expected });
+        assert!(action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x", "argv":["id"]}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .is_err());
     }
 
     #[test]
-    fn host_process_preserves_direct_argv_without_shell_interpretation() {
-        let literal = "$(touch marker); still-one-argument";
-        let action = parse(json!({
-            "executable":"/usr/bin/printf",
-            "argv":["%s", literal],
-            "working_directory":"/tmp"
-        }))
-        .unwrap();
-
-        let WorkspaceAction::FullAccessHostProcess { request } = action else {
-            panic!("expected a typed direct-argv host action");
-        };
-        assert_eq!(request.executable(), "/usr/bin/printf");
-        assert_eq!(request.arguments(), &["%s", literal]);
-        assert_eq!(request.working_directory(), std::path::Path::new("/tmp"));
+    fn exec_command_direct_argv_preserves_shell_metacharacters_as_literal_arguments() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"executable":"printf", "argv":["%s", "literal; text", ""], "workdir":"."}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse direct argv form");
+        let expected = crate::tools::process::HostProcessRequest::new_direct_argv(
+            "printf".into(),
+            vec!["%s".into(), "literal; text".into(), String::new()],
+            Some(".".into()),
+        )
+        .expect("valid direct argv");
+        assert_eq!(action, WorkspaceAction::ExecCommand { request: expected });
     }
 
     #[test]
-    fn shell_and_environment_fields_are_rejected() {
-        for extra in [json!({"shell":"sh -c id"}), json!({"env":{"PATH":"/tmp"}})] {
-            let mut arguments = json!({
-                "executable":"/usr/bin/true",
-                "argv":[],
-                "working_directory":"/tmp"
-            });
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
+    fn exec_command_accepts_native_scale_direct_argv() {
+        let mut argv = (0..33)
+            .map(|index| json!(format!("arg-{index}")))
+            .collect::<Vec<_>>();
+        argv[0] = json!("x".repeat(2_048));
+        let action = action_from_call(
+            "exec_command",
+            &json!({"executable":"printf", "argv":argv}),
+            &AdvertisedToolNames::all_builtins(),
+        );
+        assert!(
+            action.is_ok(),
+            "Codex-compatible direct argv was rejected: {action:?}"
+        );
+    }
 
-            assert!(matches!(
-                parse(arguments),
-                Err(ModelError::InvalidArguments(_))
-            ));
+    #[test]
+    fn exec_command_accepts_long_direct_executable_and_workdir_values() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({
+                "executable": "x".repeat(4_097),
+                "argv": [],
+                "workdir": "w".repeat(4_097),
+            }),
+            &AdvertisedToolNames::all_builtins(),
+        );
+        assert!(
+            action.is_ok(),
+            "exec_command must leave path-length validation to the host OS: {action:?}"
+        );
+    }
+
+    #[test]
+    fn exec_command_rejects_missing_or_mixed_invocation_forms() {
+        for arguments in [
+            json!({}),
+            json!({"cmd":"true", "executable":"true", "argv":[]}),
+            json!({"cmd":"true", "argv":[]}),
+            json!({"executable":"true"}),
+            json!({"executable":"true", "argv":[], "shell":"cmd"}),
+        ] {
+            assert!(
+                action_from_call(
+                    "exec_command",
+                    &arguments,
+                    &AdvertisedToolNames::all_builtins(),
+                )
+                .is_err(),
+                "{arguments}"
+            );
         }
+    }
+
+    #[test]
+    fn exec_command_accepts_codex_timeout_ms() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"cmd":"sleep 1", "timeout_ms":250}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("timeout_ms is part of the exec_command contract");
+        let WorkspaceAction::ExecCommand { request } = action else {
+            panic!("expected exec_command action");
+        };
+        assert_eq!(request.timeout_ms(), Some(250));
+    }
+
+    #[test]
+    fn exec_and_stdin_defaults_match_codex_yield_and_output_budget_contracts() {
+        let exec = action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x"}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse default exec request");
+        let WorkspaceAction::ExecCommand { request } = exec else {
+            panic!("expected exec_command action");
+        };
+        assert_eq!(request.yield_time_ms(), 10_000);
+        assert_eq!(request.max_output_tokens(), None);
+
+        let custom = action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x", "yield_time_ms":500, "max_output_tokens":0}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse explicit output budget");
+        let WorkspaceAction::ExecCommand { request } = custom else {
+            panic!("expected exec_command action");
+        };
+        assert_eq!(request.yield_time_ms(), 500);
+        assert_eq!(request.max_output_tokens(), Some(0));
+
+        let stdin = action_from_call(
+            "write_stdin",
+            &json!({"session_id":1, "chars":""}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse default stdin poll");
+        let WorkspaceAction::WriteStdin {
+            yield_time_ms,
+            max_output_tokens,
+            ..
+        } = stdin
+        else {
+            panic!("expected write_stdin action");
+        };
+        assert_eq!(yield_time_ms, 250);
+        assert_eq!(max_output_tokens, None);
+    }
+
+    #[test]
+    fn exec_command_rejects_non_integer_timeout_ms() {
+        for timeout_ms in [json!(-1), json!(1.5), json!("250"), json!(null)] {
+            assert!(action_from_call(
+                "exec_command",
+                &json!({"cmd":"sleep 1", "timeout_ms":timeout_ms}),
+                &AdvertisedToolNames::all_builtins(),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn exec_command_carries_an_explicit_terminal_request() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"executable":"echo", "argv":["example"], "tty":true}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .unwrap();
+        let WorkspaceAction::ExecCommand { request } = action else {
+            panic!("expected exec_command action");
+        };
+        assert!(request.approval_summary().contains("terminal output: PTY"));
+        assert!(action_from_call(
+            "exec_command",
+            &json!({"cmd":"echo example", "tty":"false"}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn exec_command_timeout_range_matches_the_platform_instant_capacity() {
+        let timeout_ms = u64::MAX;
+        let platform_supports_timeout = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(timeout_ms))
+            .is_some();
+        assert_eq!(
+            action_from_call(
+                "exec_command",
+                &json!({"cmd":"sleep 1", "timeout_ms":timeout_ms}),
+                &AdvertisedToolNames::all_builtins(),
+            )
+            .is_ok(),
+            platform_supports_timeout
+        );
     }
 }

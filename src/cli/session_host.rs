@@ -7,6 +7,7 @@ pub use MessageTurn as TuiMessageTurn;
 pub use SessionTurn as TuiSessionTurn;
 
 use crate::task_lifecycle::TaskSession;
+use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
 use crate::{prepare_text_input, InputError, InputPart};
 use std::io::{self, Write};
@@ -27,6 +28,23 @@ impl LocalReadWorkspace {
                 "local frontend tasks require a supported workspace backend",
             ));
         }
+        Self::capture_session(path)
+    }
+
+    /// Capture a chat workspace identity before terminal takeover. A Windows
+    /// session may run native commands, but this does not enable unsupported
+    /// descriptor-relative file tools or bypass their per-action checks.
+    pub fn capture_session(path: &Path) -> io::Result<Self> {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native chat requires a supported host",
+            ));
+        }
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -36,6 +54,12 @@ impl LocalReadWorkspace {
         capture_workspace_root_at(path)
             .map(|root| Self(Arc::new(root)))
             .map_err(|_| io::Error::other("could not capture selected workspace"))
+    }
+
+    /// Create a retained chat using this exact captured workspace capability.
+    #[cfg(feature = "interactive-host")]
+    pub fn new_chat(&self) -> io::Result<super::ChatSession> {
+        super::ChatSession::from_captured_workspace(Arc::clone(&self.0))
     }
 
     pub fn validate_path(path: &str) -> io::Result<()> {
@@ -355,32 +379,135 @@ impl TuiWorkMode {
     }
 }
 
-/// Session preference for bounded build edits, or a request for separately
-/// confirmed Full Access. Selecting a preference never grants authority.
+/// Codex-compatible approval policy choice. It never grants sandbox capabilities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TuiWorkspacePermission {
-    ReadOnly,
-    Ask,
-    Auto,
-    FullAccess,
+pub enum TuiApprovalMode {
+    Untrusted,
+    OnRequest,
+    Granular,
+    GranularCategories(TuiGranularApprovals),
+    Never,
 }
 
-impl TuiWorkspacePermission {
+/// Independent Codex granular-approval switches exposed to native frontends.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TuiGranularApprovals {
+    pub sandbox_approval: bool,
+    pub rules: bool,
+    pub skill_approval: bool,
+    pub request_permissions: bool,
+    pub mcp_elicitations: bool,
+}
+
+impl TuiApprovalMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ReadOnly => "Read-only",
-            Self::Ask => "Ask",
-            Self::Auto => "Auto",
-            Self::FullAccess => "Full Access",
+            Self::Untrusted => "Untrusted",
+            Self::OnRequest => "On request",
+            Self::Granular | Self::GranularCategories(_) => "Granular",
+            Self::Never => "Never",
+        }
+    }
+
+    /// Canonical value accepted by the shared Runtime's `--approval-policy` option.
+    pub fn setting_value(self) -> String {
+        use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+
+        let policy = match self {
+            Self::Untrusted => ApprovalPolicy::UnlessTrusted,
+            Self::OnRequest => ApprovalPolicy::OnRequest,
+            Self::Granular => ApprovalPolicy::ALL[2],
+            Self::GranularCategories(settings) => {
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: settings.sandbox_approval,
+                    rules: settings.rules,
+                    skill_approval: settings.skill_approval,
+                    request_permissions: settings.request_permissions,
+                    mcp_elicitations: settings.mcp_elicitations,
+                })
+            }
+            Self::Never => ApprovalPolicy::Never,
+        };
+        policy.setting_value()
+    }
+
+    /// Parse the same canonical per-user approval setting for a trusted host
+    /// frontend that explicitly selects a policy for its Runtime process.
+    pub fn parse_setting(value: &str) -> Result<Self, &'static str> {
+        use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+
+        Ok(match ApprovalPolicy::parse(value)? {
+            ApprovalPolicy::UnlessTrusted => Self::Untrusted,
+            ApprovalPolicy::OnRequest => Self::OnRequest,
+            ApprovalPolicy::Granular(GranularApprovalPolicy {
+                sandbox_approval,
+                rules,
+                skill_approval,
+                request_permissions,
+                mcp_elicitations,
+            }) => Self::GranularCategories(TuiGranularApprovals {
+                sandbox_approval,
+                rules,
+                skill_approval,
+                request_permissions,
+                mcp_elicitations,
+            }),
+            ApprovalPolicy::Never => Self::Never,
+        })
+    }
+
+    const fn needs_approval_channel(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::GranularCategories(settings) => {
+                settings.sandbox_approval
+                    || settings.rules
+                    || settings.skill_approval
+                    || settings.request_permissions
+                    || settings.mcp_elicitations
+            }
+            Self::Untrusted | Self::OnRequest | Self::Granular => true,
         }
     }
 }
 
-/// A bounded workspace scope independent of the edit-approval policy.
+/// Read the same per-user approval choice used by a fresh CLI task. A
+/// frontend can relay individual decisions, but cannot change this policy.
+pub fn session_approval_default() -> io::Result<TuiApprovalMode> {
+    use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+
+    let policy = match super::settings::user_settings_paths() {
+        Some(paths) => super::settings::load_permission_mode(&paths.permission_mode)
+            .map_err(io::Error::other)?,
+        None => ApprovalPolicy::OnRequest,
+    };
+    Ok(match policy {
+        ApprovalPolicy::UnlessTrusted => TuiApprovalMode::Untrusted,
+        ApprovalPolicy::OnRequest => TuiApprovalMode::OnRequest,
+        ApprovalPolicy::Granular(GranularApprovalPolicy {
+            sandbox_approval,
+            rules,
+            skill_approval,
+            request_permissions,
+            mcp_elicitations,
+        }) => TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+            sandbox_approval,
+            rules,
+            skill_approval,
+            request_permissions,
+            mcp_elicitations,
+        }),
+        ApprovalPolicy::Never => TuiApprovalMode::Never,
+    })
+}
+
+/// A filesystem sandbox selection independent of the edit-approval policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TuiSandboxScope {
     ReadOnly,
     Workspace,
+    ExternalSandbox,
+    DangerFullAccess,
 }
 
 impl TuiSandboxScope {
@@ -388,6 +515,28 @@ impl TuiSandboxScope {
         match self {
             Self::ReadOnly => "Read-only",
             Self::Workspace => "Workspace",
+            Self::ExternalSandbox => "External Sandbox",
+            Self::DangerFullAccess => "Danger Full Access",
+        }
+    }
+}
+
+/// A session-level network selection that remains separate from the filesystem sandbox.
+/// `Default` keeps the existing mode-specific default; an explicit choice is carried through
+/// the same task policy as the selected sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiNetworkScope {
+    Default,
+    Restricted,
+    Enabled,
+}
+
+impl TuiNetworkScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Restricted => "Restricted",
+            Self::Enabled => "Enabled",
         }
     }
 }
@@ -397,7 +546,8 @@ impl TuiSandboxScope {
 pub struct TuiTurnAccess {
     mode: TuiWorkMode,
     build_scope: TuiSandboxScope,
-    build_approval: TuiWorkspacePermission,
+    build_network: TuiNetworkScope,
+    build_approval: TuiApprovalMode,
 }
 
 impl TuiTurnAccess {
@@ -408,10 +558,19 @@ impl TuiTurnAccess {
         }
     }
 
-    pub const fn effective_permission(self) -> TuiWorkspacePermission {
-        match self.effective_sandbox() {
-            TuiSandboxScope::ReadOnly => TuiWorkspacePermission::ReadOnly,
-            TuiSandboxScope::Workspace => self.build_approval,
+    pub const fn effective_approval(self) -> TuiApprovalMode {
+        self.build_approval
+    }
+
+    pub const fn effective_network(self) -> TuiNetworkScope {
+        match self.build_network {
+            TuiNetworkScope::Default => match self.effective_sandbox() {
+                TuiSandboxScope::DangerFullAccess => TuiNetworkScope::Enabled,
+                TuiSandboxScope::ReadOnly
+                | TuiSandboxScope::Workspace
+                | TuiSandboxScope::ExternalSandbox => TuiNetworkScope::Restricted,
+            },
+            selected => selected,
         }
     }
 }
@@ -425,7 +584,8 @@ impl TuiWorkModeState {
         Self(TuiTurnAccess {
             mode: TuiWorkMode::Plan,
             build_scope: TuiSandboxScope::Workspace,
-            build_approval: TuiWorkspacePermission::Ask,
+            build_network: TuiNetworkScope::Default,
+            build_approval: TuiApprovalMode::OnRequest,
         })
     }
 
@@ -433,49 +593,58 @@ impl TuiWorkModeState {
         self.0.mode
     }
 
-    pub fn build_permission(&self) -> TuiWorkspacePermission {
-        match self.0.build_scope {
-            TuiSandboxScope::ReadOnly => TuiWorkspacePermission::ReadOnly,
-            TuiSandboxScope::Workspace => self.0.build_approval,
-        }
-    }
-
     pub fn build_sandbox(&self) -> TuiSandboxScope {
         self.0.build_scope
     }
 
-    pub fn build_approval(&self) -> TuiWorkspacePermission {
+    pub fn build_network(&self) -> TuiNetworkScope {
+        self.0.build_network
+    }
+
+    pub fn build_approval(&self) -> TuiApprovalMode {
         self.0.build_approval
     }
 
-    pub fn select_build_sandbox(&mut self, scope: TuiSandboxScope) -> TuiSandboxScope {
+    pub fn select_build_sandbox(&mut self, scope: TuiSandboxScope) -> io::Result<TuiSandboxScope> {
+        if scope == TuiSandboxScope::DangerFullAccess
+            && self.0.build_network == TuiNetworkScope::Restricted
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Full Access cannot enforce restricted networking; choose Default or Enabled first",
+            ));
+        }
         self.0.build_scope = scope;
-        self.0.effective_sandbox()
+        Ok(self.0.effective_sandbox())
+    }
+
+    pub fn select_build_network(
+        &mut self,
+        network: TuiNetworkScope,
+    ) -> io::Result<TuiNetworkScope> {
+        if network == TuiNetworkScope::Restricted
+            && self.0.build_scope == TuiSandboxScope::DangerFullAccess
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Full Access cannot enforce restricted networking",
+            ));
+        }
+        self.0.build_network = network;
+        Ok(self.0.effective_network())
     }
 
     /// Set how a Workspace-scoped Build requests permission for a file edit.
     /// Plan and Read-only sandbox selections never turn into write authority.
     pub fn select_build_approval(
         &mut self,
-        approval: TuiWorkspacePermission,
+        approval: TuiApprovalMode,
         supports_build_approvals: bool,
-    ) -> io::Result<TuiWorkspacePermission> {
-        if approval == TuiWorkspacePermission::ReadOnly {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Read-only is a sandbox scope, not an approval policy",
-            ));
-        }
-        if approval == TuiWorkspacePermission::Ask && !supports_build_approvals {
+    ) -> io::Result<TuiApprovalMode> {
+        if approval.needs_approval_channel() && !supports_build_approvals {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Ask requires workspace approval support",
-            ));
-        }
-        if approval == TuiWorkspacePermission::FullAccess && !cfg!(target_os = "linux") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Full Access requires Linux",
+                "the selected approval policy requires approval-channel support",
             ));
         }
         self.0.build_approval = approval;
@@ -486,37 +655,27 @@ impl TuiWorkModeState {
         self.0
     }
 
-    pub fn select_build_permission(
-        &mut self,
-        permission: TuiWorkspacePermission,
-        supports_build_approvals: bool,
-    ) -> io::Result<TuiWorkspacePermission> {
-        match permission {
-            TuiWorkspacePermission::ReadOnly => {
-                self.select_build_sandbox(TuiSandboxScope::ReadOnly);
-            }
-            TuiWorkspacePermission::Ask
-            | TuiWorkspacePermission::Auto
-            | TuiWorkspacePermission::FullAccess => {
-                self.select_build_approval(permission, supports_build_approvals)?;
-                self.select_build_sandbox(TuiSandboxScope::Workspace);
-            }
-        }
-        Ok(self.0.effective_permission())
-    }
-
     pub fn select(
         &mut self,
         mode: TuiWorkMode,
         supports_build_approvals: bool,
     ) -> io::Result<TuiWorkMode> {
         if mode == TuiWorkMode::Build
-            && self.build_permission() == TuiWorkspacePermission::Ask
+            && self.0.build_approval.needs_approval_channel()
             && !supports_build_approvals
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Build with Ask requires workspace approval support",
+                "Build with this approval policy requires approval-channel support",
+            ));
+        }
+        if mode == TuiWorkMode::Build
+            && self.0.build_scope == TuiSandboxScope::DangerFullAccess
+            && self.0.build_network == TuiNetworkScope::Restricted
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Full Access cannot enforce restricted networking",
             ));
         }
         self.0.mode = mode;
@@ -530,9 +689,16 @@ impl Default for TuiWorkModeState {
     }
 }
 
-/// Decision for one exact registered workspace mutation. Errors deny the
-/// action and surface an unavailable frontend. No process requests are routed.
-pub type TuiBuildApproval<'a> = crate::harness::execution::PermissionPrompt<'a>;
+/// Decision for one exact task action requiring approval under the immutable
+/// runtime policy. This includes process execution requests; a frontend must
+/// present the full bounded command and its working directory before returning
+/// approval. Errors and unavailable prompts deny the action. The Runtime owns
+/// policy evaluation and the one-shot grant.
+pub type TuiActionApproval<'a> = crate::harness::execution::PermissionPrompt<'a>;
+
+/// Compatibility alias for the action approval callback. Despite its legacy
+/// name, the callback can receive process execution requests as well as edits.
+pub type TuiBuildApproval<'a> = TuiActionApproval<'a>;
 
 pub fn run_tui_work_mode_message_events(
     workspace: &LocalReadWorkspace,
@@ -540,7 +706,7 @@ pub fn run_tui_work_mode_message_events(
     goal: &str,
     mode: TuiWorkMode,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_internal(
@@ -550,7 +716,8 @@ pub fn run_tui_work_mode_message_events(
         TuiTurnAccess {
             mode,
             build_scope: TuiSandboxScope::Workspace,
-            build_approval: TuiWorkspacePermission::Ask,
+            build_network: TuiNetworkScope::Default,
+            build_approval: TuiApprovalMode::OnRequest,
         },
         None,
         cancellation,
@@ -570,7 +737,7 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
     mode: TuiWorkMode,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events(
@@ -580,7 +747,8 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
         TuiTurnAccess {
             mode,
             build_scope: TuiSandboxScope::Workspace,
-            build_approval: TuiWorkspacePermission::Ask,
+            build_network: TuiNetworkScope::Default,
+            build_approval: TuiApprovalMode::OnRequest,
         },
         reasoning,
         cancellation,
@@ -589,9 +757,9 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
     )
 }
 
-/// One-use confirmation for an exact native turn. The untrusted model never
-/// receives this value; a typed trusted frontend interaction must mint it.
-pub struct TuiFullAccessConfirmation {
+/// One-use host authorization for an exact native turn. The untrusted model
+/// never receives this value; a trusted frontend selection must mint it.
+pub struct TuiFullAccessAuthorization {
     workspace: Arc<WorkspaceRoot>,
     route: crate::frontend::session_model::SessionModelRoute,
     goal: String,
@@ -613,21 +781,20 @@ pub struct TuiFullAccessSession {
 }
 
 impl TuiFullAccessSession {
-    pub fn confirm(
+    pub fn authorize_selection(
         &mut self,
         workspace: &LocalReadWorkspace,
         route: &crate::frontend::session_model::SessionModelRoute,
         access: TuiTurnAccess,
     ) -> io::Result<()> {
-        // This is the explicit, disclosed Full Access menu choice, not
+        // This is the explicit, disclosed danger-full-access sandbox choice, not
         // merely restoring a saved approval preference. Plan stays read-only.
         if !tui_full_access_supported(route)
-            || access.build_scope != TuiSandboxScope::Workspace
-            || access.build_approval != TuiWorkspacePermission::FullAccess
+            || access.build_scope != TuiSandboxScope::DangerFullAccess
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Full Access cannot be granted on this route or scope",
+                "danger-full-access cannot be granted on this route or scope",
             ));
         }
         self.scope = Some(Arc::new(FullAccessSessionScope {
@@ -649,7 +816,7 @@ impl TuiFullAccessSession {
         route: &crate::frontend::session_model::SessionModelRoute,
         goal: &str,
         access: TuiTurnAccess,
-    ) -> io::Result<TuiFullAccessConfirmation> {
+    ) -> io::Result<TuiFullAccessAuthorization> {
         let scope = self
             .scope
             .as_ref()
@@ -657,11 +824,11 @@ impl TuiFullAccessSession {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Full Access is not confirmed for this session and route",
+                    "danger-full-access was not selected for this session and route",
                 )
             })?;
         let mut proof =
-            prepare_tui_full_access_confirmation(workspace, route, goal, access, "yes")?;
+            prepare_tui_full_access_authorization(workspace, route, goal, access, "yes")?;
         proof.session = Some(Arc::downgrade(scope));
         Ok(proof)
     }
@@ -670,24 +837,26 @@ impl TuiFullAccessSession {
 pub fn tui_full_access_supported(
     route: &crate::frontend::session_model::SessionModelRoute,
 ) -> bool {
-    cfg!(target_os = "linux")
-        && route.provider == "ollama"
-        && crate::brain::validate_model_name(&route.model).is_ok()
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )) && crate::brain::validate_model_name(&route.model).is_ok()
 }
 
-/// Confirm only after the user deliberately acknowledges the host-process
-/// disclosure on a trusted UI surface. Do not pass model text or a saved setting.
-pub fn prepare_tui_full_access_confirmation(
+/// Prepare the turn authorization only after the user selects the disclosed
+/// host-process mode on a trusted UI surface. Do not pass model text or saved settings.
+pub fn prepare_tui_full_access_authorization(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
     access: TuiTurnAccess,
-    confirmation: &str,
-) -> io::Result<TuiFullAccessConfirmation> {
-    validate_full_access_consent(route, access, confirmation)?;
+    acknowledgement: &str,
+) -> io::Result<TuiFullAccessAuthorization> {
+    validate_full_access_consent(route, access, acknowledgement)?;
     prepare_text_input(&[InputPart::Text(goal)])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    Ok(TuiFullAccessConfirmation {
+    Ok(TuiFullAccessAuthorization {
         workspace: Arc::clone(&workspace.0),
         route: route.clone(),
         goal: goal.to_owned(),
@@ -700,55 +869,54 @@ pub fn prepare_tui_full_access_confirmation(
 fn validate_full_access_consent(
     route: &crate::frontend::session_model::SessionModelRoute,
     access: TuiTurnAccess,
-    confirmation: &str,
+    acknowledgement: &str,
 ) -> io::Result<()> {
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Full Access requires Linux and the built-in local Ollama route",
+            "danger-full-access host execution is unavailable on this platform or model route",
         ));
     }
-    if access.effective_permission() != TuiWorkspacePermission::FullAccess || confirmation != "yes"
-    {
+    if access.effective_sandbox() != TuiSandboxScope::DangerFullAccess || acknowledgement != "yes" {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Full Access was not confirmed for this turn",
+            "danger-full-access was not selected for this turn",
         ));
     }
     Ok(())
 }
 
-fn check_full_access_confirmation(
+fn check_full_access_authorization(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
     access: TuiTurnAccess,
     cancellation: &LocalReadCancellation,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    authorization: Option<TuiFullAccessAuthorization>,
 ) -> io::Result<()> {
-    if access.effective_permission() != TuiWorkspacePermission::FullAccess {
-        return if confirmation.is_none() {
+    if access.effective_sandbox() != TuiSandboxScope::DangerFullAccess {
+        return if authorization.is_none() {
             Ok(())
         } else {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Full Access confirmation does not match this turn",
+                "danger-full-access authorization does not match this turn",
             ))
         };
     }
     if cancellation.requested() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "Full Access turn was canceled",
+            "danger-full-access turn was canceled",
         ));
     }
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Full Access requires Linux and the built-in local Ollama route",
+            "danger-full-access host execution is unavailable on this platform or model route",
         ));
     }
-    if !confirmation.is_some_and(|proof| {
+    if !authorization.is_some_and(|proof| {
         Arc::ptr_eq(&workspace.0, &proof.workspace)
             && &proof.route == route
             && proof.goal == goal
@@ -761,7 +929,7 @@ fn check_full_access_confirmation(
     }) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Full Access requires a fresh confirmation for this exact turn",
+            "danger-full-access requires a fresh host authorization for this exact turn",
         ));
     }
     Ok(())
@@ -778,7 +946,7 @@ pub fn run_tui_access_message_events(
     access: TuiTurnAccess,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_with_full_access(
@@ -803,8 +971,8 @@ pub fn run_tui_access_message_events_with_full_access(
     access: TuiTurnAccess,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    approval: Option<&mut TuiActionApproval<'_>>,
+    authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_internal(
@@ -815,14 +983,14 @@ pub fn run_tui_access_message_events_with_full_access(
         reasoning.value_for(route)?,
         cancellation,
         approval,
-        confirmation,
+        authorization,
         deliver,
         SessionDelivery::MessageMetadata,
     )
 }
 
 /// Opt the native renderer into provisional text without changing the
-/// effective permission or the requirements for Full Access confirmation.
+/// effective permission or the requirements for danger-full-access authorization.
 #[cfg(feature = "interactive-host")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui_access_streaming_message_events(
@@ -832,8 +1000,8 @@ pub fn run_tui_access_streaming_message_events(
     access: TuiTurnAccess,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    approval: Option<&mut TuiActionApproval<'_>>,
+    authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_internal(
@@ -844,7 +1012,7 @@ pub fn run_tui_access_streaming_message_events(
         reasoning.value_for(route)?,
         cancellation,
         approval,
-        confirmation,
+        authorization,
         deliver,
         SessionDelivery::TransientTui,
     )
@@ -858,24 +1026,25 @@ fn run_tui_access_message_events_internal(
     access: TuiTurnAccess,
     reasoning: Option<bool>,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
-    confirmation: Option<TuiFullAccessConfirmation>,
+    approval: Option<&mut TuiActionApproval<'_>>,
+    authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     delivery: SessionDelivery,
 ) -> io::Result<TuiMessageTurn> {
-    check_full_access_confirmation(workspace, route, goal, access, cancellation, confirmation)?;
+    check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)?;
     let mut sink = FrontendFrameSink::new(deliver);
     let input = [InputPart::Text(goal)];
-    let approval = match (access.effective_permission(), approval) {
-        (TuiWorkspacePermission::ReadOnly | TuiWorkspacePermission::FullAccess, _) => None,
-        (TuiWorkspacePermission::Auto, approval) => approval,
-        (TuiWorkspacePermission::Ask, Some(approval)) => Some(approval),
-        (TuiWorkspacePermission::Ask, None) => {
+    let approval = match (access.effective_approval(), approval) {
+        (TuiApprovalMode::Never, _) => None,
+        (TuiApprovalMode::OnRequest, approval) => approval,
+        (mode, Some(approval)) if mode.needs_approval_channel() => Some(approval),
+        (mode, None) if mode.needs_approval_channel() => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Ask requires workspace approval support",
+                "the selected approval policy requires approval-channel support",
             ));
         }
+        _ => None,
     };
     run_session_message_turn_with_mode(
         workspace,
@@ -886,7 +1055,9 @@ fn run_tui_access_message_events_internal(
         delivery,
         Some(access.mode),
         reasoning,
-        access.effective_permission(),
+        access.effective_approval(),
+        access.effective_sandbox(),
+        access.effective_network(),
         approval,
     )
 }
@@ -915,29 +1086,366 @@ pub fn run_chat_session_message_events(
     cancellation: &LocalReadCancellation,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
-    use crate::brain::ModelProvider;
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        TuiTurnAccess {
+            mode: TuiWorkMode::Plan,
+            build_scope: TuiSandboxScope::ReadOnly,
+            build_network: TuiNetworkScope::Restricted,
+            build_approval: TuiApprovalMode::OnRequest,
+        },
+        true,
+        None,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        None,
+        false,
+        false,
+        None,
+        false,
+        false,
+    )
+}
 
-    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a built-in session provider",
-        )
-    })?;
-    crate::brain::validate_model_name_for_provider(&route.model, provider)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
-        .map_err(io::Error::other)?
-    {
+/// Execute a retained chat turn with the same host-selected access and
+/// one-shot approval path used by the native TUI. The frontend relays a
+/// decision for each exact action; it cannot change the selected policy after
+/// the turn starts. Danger Full Access still requires the separate native
+/// host authorization flow and is rejected by this entry point.
+pub fn run_chat_session_access_message_events<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    run_chat_session_access_internal(
+        chat,
+        route,
+        goal,
+        access,
+        cancellation,
+        approval,
+        deliver,
+        false,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        None,
+    )
+}
+
+/// Negotiated trusted App Server host with explicit background cleanup controls.
+/// A capability does not change the host-selected sandbox or approval policy.
+pub fn run_chat_session_background_message_events<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    run_chat_session_access_internal(
+        chat,
+        route,
+        goal,
+        access,
+        cancellation,
+        approval,
+        deliver,
+        true,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        None,
+    )
+}
+
+/// Qualification-only host adapter; no network policy or managed route
+/// capability activated. The ordinary retained runtime and approval paths
+/// remain in control. The typed handler receives only the existing held request.
+#[doc(hidden)]
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_chat_session_with_network_owner(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiActionApproval<'_>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    allow_background: bool,
+    network: &mut dyn FnMut(
+        crate::frontend::network_approval::PendingNetworkApproval,
+        &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    let mut approval = approval;
+    let has_approval = approval.is_some();
+    let mut action_relay = |task, turn, action: &crate::harness::execution::WorkspaceAction| {
+        approval.as_deref_mut().ok_or(())?(task, turn, action)
+    };
+    let mut network_relay =
+        |_, pending, cancelled: &std::sync::atomic::AtomicBool| network(pending, cancelled);
+    run_chat_session_access_internal(
+        chat,
+        route,
+        goal,
+        access,
+        cancellation,
+        has_approval.then_some(&mut action_relay),
+        deliver,
+        allow_background,
+        Some(&mut network_relay),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chat_session_access_internal<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    allow_background: bool,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut super::task::NetworkOwnerHandler<'approval>,
+    >,
+) -> io::Result<ChatMessageTurn> {
+    if access.effective_sandbox() == TuiSandboxScope::DangerFullAccess {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            InputError::IncompatibleTextToolModel,
+            io::ErrorKind::PermissionDenied,
+            "Danger Full Access requires its separate host authorization flow",
         ));
     }
+    if access.effective_approval().needs_approval_channel() && approval.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the selected approval policy requires approval-channel support",
+        ));
+    }
+    let workspace_reads_only = access.effective_sandbox() == TuiSandboxScope::ReadOnly;
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        access,
+        workspace_reads_only,
+        approval,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        network_owner,
+        false,
+        false,
+        None,
+        false,
+        allow_background
+            && access.mode == TuiWorkMode::Build
+            && access.effective_sandbox() == TuiSandboxScope::Workspace,
+    )
+}
+
+/// A native renderer may retain provisional answers and selected reasoning in
+/// the same host-owned chat used by App Server, with the existing one-use
+/// Full Access proof and strict workspace/connection checks.
+#[cfg(feature = "interactive-host")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_retained_tui_streaming_message_events<'approval>(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    run_retained_tui_streaming_internal(
+        workspace,
+        chat,
+        route,
+        goal,
+        access,
+        reasoning,
+        cancellation,
+        approval,
+        authorization,
+        deliver,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        None,
+    )
+}
+
+#[doc(hidden)]
+#[cfg(all(
+    target_os = "linux",
+    feature = "interactive-host",
+    feature = "managed-network-runtime"
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_retained_tui_with_network_owner(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiActionApproval<'_>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    network: &mut dyn FnMut(
+        crate::frontend::network_approval::PendingNetworkApproval,
+        &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    let mut approval = approval;
+    let has_approval = approval.is_some();
+    let mut action_relay = |task, turn, action: &crate::harness::execution::WorkspaceAction| {
+        approval.as_deref_mut().ok_or(())?(task, turn, action)
+    };
+    let mut network_relay =
+        |_, pending, cancelled: &std::sync::atomic::AtomicBool| network(pending, cancelled);
+    run_retained_tui_streaming_internal(
+        workspace,
+        chat,
+        route,
+        goal,
+        access,
+        reasoning,
+        cancellation,
+        has_approval.then_some(&mut action_relay),
+        authorization,
+        deliver,
+        Some(&mut network_relay),
+    )
+}
+
+#[cfg(feature = "interactive-host")]
+#[allow(clippy::too_many_arguments)]
+fn run_retained_tui_streaming_internal<'approval>(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut super::task::NetworkOwnerHandler<'approval>,
+    >,
+) -> io::Result<ChatMessageTurn> {
+    // Compare live capabilities, not paths. A newly captured/replaced directory
+    // or resumed chat cannot reuse an earlier native Full Access proof.
+    let first_task = chat
+        .session()
+        .list_tasks()
+        .first()
+        .ok_or_else(|| io::Error::other("missing chat task"))?;
+    if !chat
+        .session()
+        .task_workspace_root(first_task.id())
+        .is_ok_and(|root| std::ptr::eq(root, workspace.0.as_ref()))
+    {
+        chat.close_background_for_transition()?;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "chat workspace capture does not match",
+        ));
+    }
+    let reasoning = match reasoning.value_for(route) {
+        Ok(reasoning) => reasoning,
+        Err(cause) => {
+            chat.close_background_for_transition()?;
+            return Err(cause);
+        }
+    };
+    if let Err(cause) =
+        check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)
+    {
+        chat.close_background_for_transition()?;
+        return Err(cause);
+    }
+    let approval = match (access.effective_approval(), approval) {
+        (TuiApprovalMode::Never, _) => None,
+        (TuiApprovalMode::OnRequest, approval) => approval,
+        (mode, None) if mode.needs_approval_channel() => {
+            chat.close_background_for_transition()?;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the selected approval policy requires approval-channel support",
+            ));
+        }
+        (_, approval) => approval,
+    };
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        access,
+        access.effective_sandbox() == TuiSandboxScope::ReadOnly,
+        approval,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        network_owner,
+        true,
+        true,
+        reasoning,
+        access.mode == TuiWorkMode::Plan,
+        access.mode == TuiWorkMode::Build,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chat_session_message_events_internal<'approval>(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    access: TuiTurnAccess,
+    workspace_reads_only: bool,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
+        &'approval mut super::task::NetworkOwnerHandler<'approval>,
+    >,
+    allow_catalog: bool,
+    stream_answers: bool,
+    reasoning: Option<bool>,
+    plan_mode: bool,
+    allow_background: bool,
+) -> io::Result<ChatMessageTurn> {
+    let profile_source = match prepare_session_route_source(route, allow_catalog) {
+        Ok(source) => source,
+        Err(cause) => {
+            chat.close_background_for_transition()?;
+            return Err(cause);
+        }
+    };
+    let frontend_answers = stream_answers && profile_source.is_none();
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
     let context_report = std::cell::RefCell::new(None);
-    let args = session_turn_arguments(route, goal);
+    let args = session_turn_arguments_with_policy(
+        route,
+        goal,
+        access.effective_approval(),
+        access.effective_sandbox(),
+        access.effective_network(),
+    );
     let admitted = std::cell::Cell::new(false);
     let prepared = std::cell::RefCell::new(None);
     let title = std::cell::RefCell::new(None);
@@ -970,10 +1478,17 @@ pub fn run_chat_session_message_events(
         super::task::RetainedChat {
             chat,
             route,
+            plan_mode,
+            report_process_settlement: stream_answers || allow_background,
+            // Only hosts implementing explicit lifecycle controls opt in.
+            allow_background,
             cancelled: &|| cancellation.requested(),
             report: &context_report,
             on_admission: &|admitted, source| {
-                if first_submission && !cancellation.requested() {
+                // The native renderer currently has no thread-title consumer.
+                // Preserve its existing request count; the durable fallback title
+                // remains available without launching an unconsumed metadata job.
+                if first_submission && !stream_answers && !cancellation.requested() {
                     *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
                         admitted, source,
                     ));
@@ -984,7 +1499,19 @@ pub fn run_chat_session_message_events(
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
+        workspace_reads_only,
+        approval,
+        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+        network_owner,
+        profile_source,
+        reasoning,
+        frontend_answers,
     );
+    let unadmitted_policy_cleanup = if !admitted.get() {
+        chat.settle_unadmitted_owner_refusal(execution.as_ref().err())
+    } else {
+        Ok(())
+    };
     if !admitted.get() {
         // No decision or title request can run before the initial delivery
         // succeeds. Roll back only the new, unexecuted task.
@@ -993,6 +1520,13 @@ pub fn run_chat_session_message_events(
     let turn = match complete_frontend_result(execution, answer.into_inner()) {
         Ok(turn) => turn,
         Err(cause) => {
+            let background_cleanup = if admitted.get() {
+                chat.close_background_for_transition()
+            } else {
+                unadmitted_policy_cleanup
+            };
+            // Even if cleanup evidence is uncertain, finish recording the
+            // actual admitted task failure and keep the durable marker.
             if let Err(recovery) = chat.finalize_failed_submission(previous_count, first_submission)
             {
                 return Err(io::Error::new(
@@ -1000,6 +1534,7 @@ pub fn run_chat_session_message_events(
                     format!("{cause}; chat recovery failed: {}", recovery.kind()),
                 ));
             }
+            background_cleanup?;
             return Err(cause);
         }
     };
@@ -1164,7 +1699,9 @@ fn run_session_message_turn(
         delivery,
         None,
         None,
-        TuiWorkspacePermission::ReadOnly,
+        TuiApprovalMode::OnRequest,
+        TuiSandboxScope::ReadOnly,
+        TuiNetworkScope::Default,
         None,
     )
 }
@@ -1179,49 +1716,16 @@ fn run_session_message_turn_with_mode(
     delivery: SessionDelivery,
     mode: Option<TuiWorkMode>,
     reasoning: Option<bool>,
-    permission: TuiWorkspacePermission,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval_mode: TuiApprovalMode,
+    sandbox_scope: TuiSandboxScope,
+    network_scope: TuiNetworkScope,
+    approval: Option<&mut TuiActionApproval<'_>>,
 ) -> io::Result<MessageTurn> {
     #[cfg(not(feature = "interactive-host"))]
     let _ = reasoning;
-    use crate::brain::ModelProvider;
-
     let goal = prepare_text_input(input)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let profile_source = if let Some(provider) = ModelProvider::parse(&route.provider) {
-        crate::brain::validate_model_name_for_provider(&route.model, provider)
-            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
-            .map_err(io::Error::other)?
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                InputError::IncompatibleTextToolModel,
-            ));
-        }
-        None
-    } else {
-        if !delivery.allows_catalog_profile() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a built-in session provider",
-            ));
-        }
-        #[cfg(feature = "interactive-host")]
-        {
-            Some(super::model_selection::prepare_session_profile_source(
-                &route.provider,
-                &route.model,
-                SESSION_MAX_ACTIONS,
-                route.connection_binding,
-            )?)
-        }
-        #[cfg(not(feature = "interactive-host"))]
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "catalog session providers require the TUI feature",
-        ));
-    };
+    let profile_source = prepare_session_route_source(route, delivery.allows_catalog_profile())?;
     let plan_goal;
     let goal = if mode == Some(TuiWorkMode::Plan) {
         plan_goal = format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.\n\nUser request:\n{goal}");
@@ -1229,8 +1733,13 @@ fn run_session_message_turn_with_mode(
     } else {
         goal
     };
-    let full_access = permission == TuiWorkspacePermission::FullAccess;
-    let args = session_turn_arguments_with_permission(route, goal, full_access);
+    let args = session_turn_arguments_with_policy(
+        route,
+        goal,
+        approval_mode,
+        sandbox_scope,
+        network_scope,
+    );
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
     let mut approval = approval;
@@ -1252,12 +1761,59 @@ fn run_session_message_turn_with_mode(
             profile_source,
             #[cfg(feature = "interactive-host")]
             reasoning,
-            auto_workspace_build: permission == TuiWorkspacePermission::Auto,
-            frontend_full_access_confirmed: full_access,
+            workspace_reads_only: sandbox_scope == TuiSandboxScope::ReadOnly,
             workspace_build_prompt: has_approval.then_some(&mut relay),
+            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+            network_owner: None,
         },
     );
     complete_frontend_result(execution, answer.into_inner())
+}
+
+fn prepare_session_route_source(
+    route: &crate::frontend::session_model::SessionModelRoute,
+    allow_catalog: bool,
+) -> io::Result<Option<crate::brain::ModelDecisionSource>> {
+    use crate::brain::ModelProvider;
+    Ok(
+        if let Some(provider) = ModelProvider::parse(&route.provider) {
+            crate::brain::validate_model_name_for_provider(&route.model, provider)
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            if !crate::catalog_data::builtin_text_tool_session_supported(
+                &route.provider,
+                &route.model,
+            )
+            .map_err(io::Error::other)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    InputError::IncompatibleTextToolModel,
+                ));
+            }
+            None
+        } else {
+            if !allow_catalog {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a built-in session provider",
+                ));
+            }
+            #[cfg(feature = "interactive-host")]
+            {
+                Some(super::model_selection::prepare_session_profile_source(
+                    &route.provider,
+                    &route.model,
+                    SESSION_MAX_ACTIONS,
+                    route.connection_binding,
+                )?)
+            }
+            #[cfg(not(feature = "interactive-host"))]
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "catalog session providers require the TUI feature",
+            ));
+        },
+    )
 }
 
 fn complete_frontend_result(
@@ -1285,23 +1841,52 @@ fn complete_frontend_result(
 
 const SESSION_MAX_ACTIONS: usize = 4;
 
+#[cfg(test)]
 fn session_turn_arguments(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
-) -> [std::ffi::OsString; 14] {
-    session_turn_arguments_with_permission(route, goal, false)
+) -> Vec<std::ffi::OsString> {
+    session_turn_arguments_with_policy(
+        route,
+        goal,
+        TuiApprovalMode::OnRequest,
+        TuiSandboxScope::ReadOnly,
+        TuiNetworkScope::Default,
+    )
 }
 
-fn session_turn_arguments_with_permission(
+fn session_turn_arguments_with_policy(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
-    full_access: bool,
-) -> [std::ffi::OsString; 14] {
+    approval_mode: TuiApprovalMode,
+    sandbox_scope: TuiSandboxScope,
+    network_scope: TuiNetworkScope,
+) -> Vec<std::ffi::OsString> {
     // This sink carries bounded metadata. The host delivers the final reply
     // separately, so raw provider deltas must never compete with the outcome.
+    let (sandbox, default_network) = match sandbox_scope {
+        TuiSandboxScope::ReadOnly => (SandboxMode::ReadOnly, NetworkPolicy::Restricted),
+        TuiSandboxScope::Workspace => (SandboxMode::WorkspaceWrite, NetworkPolicy::Restricted),
+        TuiSandboxScope::ExternalSandbox => {
+            (SandboxMode::ExternalSandbox, NetworkPolicy::Restricted)
+        }
+        TuiSandboxScope::DangerFullAccess => {
+            (SandboxMode::DangerFullAccess, NetworkPolicy::Enabled)
+        }
+    };
+    let network = match network_scope {
+        TuiNetworkScope::Default => default_network,
+        TuiNetworkScope::Restricted => NetworkPolicy::Restricted,
+        TuiNetworkScope::Enabled => NetworkPolicy::Enabled,
+    };
+    let approval = approval_mode.setting_value();
     [
-        "--permission-mode",
-        if full_access { "full-access" } else { "ask" },
+        "--approval-policy",
+        &approval,
+        "--sandbox-mode",
+        sandbox.as_str(),
+        "--network-policy",
+        network.as_str(),
         "--provider",
         &route.provider,
         "--model",
@@ -1316,6 +1901,7 @@ fn session_turn_arguments_with_permission(
         "--task-outcome-events",
     ]
     .map(std::ffi::OsString::from)
+    .into()
 }
 
 fn final_message(
@@ -1369,8 +1955,237 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn full_access_session_requires_consent_and_cannot_leak_or_survive_revocation() {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn native_chat_capture_preserves_descriptor_relative_read_boundary() {
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-native-chat-capture-");
+        let native = LocalReadWorkspace::capture_session(dir.path()).unwrap();
+        let reference = capture_workspace_root_at(dir.path()).unwrap();
+        assert_eq!(native.0.identity().unwrap(), reference.identity().unwrap());
+        assert!(LocalReadWorkspace::capture_session(Path::new("relative-workspace")).is_err());
+        #[cfg(windows)]
+        assert_eq!(
+            LocalReadWorkspace::capture(dir.path())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            LocalReadWorkspace::capture(dir.path())
+                .unwrap()
+                .0
+                .identity()
+                .unwrap(),
+            native.0.identity().unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn native_retained_chat_rejects_other_capture_and_unconfirmed_full_access() {
+        use crate::frontend::session_model::SessionModelRoute;
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-native-retained-");
+        let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let other_capture = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let state = crate::test_support::TempDir::with_prefix("rejentt-native-retained-state-");
+        let mut chat = super::super::ChatSession::create_with_session(
+            TaskSession::with_workspace_root(Arc::clone(&workspace.0)),
+            state.path(),
+        )
+        .unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let mut mode = TuiWorkModeState::default();
+        mode.select(TuiWorkMode::Build, true).unwrap();
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        let reasoning = super::super::TuiReasoningState::default().snapshot(&route);
+        let cancellation = LocalReadCancellation::default();
+        let proof = prepare_tui_full_access_authorization(
+            &other_capture,
+            &route,
+            "native retained request",
+            mode.snapshot(),
+            "yes",
+        )
+        .unwrap();
+        let error = run_retained_tui_streaming_message_events(
+            &other_capture,
+            &mut chat,
+            &route,
+            "native retained request",
+            mode.snapshot(),
+            reasoning,
+            &cancellation,
+            None,
+            Some(proof),
+            &mut |_| panic!("wrong workspace must not admit"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = run_retained_tui_streaming_message_events(
+            &workspace,
+            &mut chat,
+            &route,
+            "native retained request",
+            mode.snapshot(),
+            super::super::TuiReasoningState::default().snapshot(&route),
+            &cancellation,
+            None,
+            None,
+            &mut |_| panic!("missing proof must not admit"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!cancellation.task_was_bound());
+        assert_eq!(
+            chat.session().list_tasks()[0].state(),
+            crate::task_lifecycle::TaskState::Pending
+        );
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn native_retained_chat_refuses_new_connection_before_admission() {
+        use crate::brain::ModelProvider;
+        use crate::frontend::session_model::SessionModelRoute;
+        use crate::task_lifecycle::{TaskState, TurnOutcome};
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-native-connection-");
+        let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let state = crate::test_support::TempDir::with_prefix("rejentt-native-connection-state-");
+        let mut chat = super::super::ChatSession::create_with_session(
+            TaskSession::with_workspace_root(Arc::clone(&workspace.0)),
+            state.path(),
+        )
+        .unwrap();
+        let source = super::super::model_selection::prepare_model_source(
+            Some("fixture-model".into()),
+            Some(ModelProvider::Ollama),
+            1,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 11435)),
+        )
+        .unwrap()
+        .unwrap();
+        chat.verify_connection(&source).unwrap();
+        let (task, turn) = chat.begin_submission("historical private message").unwrap();
+        chat.session_mut()
+            .complete_turn(
+                task,
+                turn,
+                TurnOutcome::Success {
+                    result: "private result".into(),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        chat.save().unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let cancellation = LocalReadCancellation::default();
+        let access = TuiTurnAccess {
+            mode: TuiWorkMode::Plan,
+            build_scope: TuiSandboxScope::ReadOnly,
+            build_network: TuiNetworkScope::Restricted,
+            build_approval: TuiApprovalMode::OnRequest,
+        };
+        let error = run_retained_tui_streaming_message_events(
+            &workspace,
+            &mut chat,
+            &route,
+            "do not transfer prior context",
+            access,
+            super::super::TuiReasoningState::default().snapshot(&route),
+            &cancellation,
+            None,
+            None,
+            &mut |_| panic!("changed connection must not admit"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!cancellation.task_was_bound());
+        assert_eq!(chat.session().list_tasks().len(), 1);
+        assert_eq!(
+            chat.session().list_tasks()[0].description(),
+            "historical private message"
+        );
+    }
+
+    #[test]
+    fn retained_chat_access_rejects_missing_approval_and_unconfirmed_full_access() {
+        use crate::frontend::session_model::SessionModelRoute;
+
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-app-server-access-");
+        let mut chat = super::super::ChatSession::new(dir.path()).unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+            connection_binding: None,
+        };
+        let mut events = |_event| Ok(());
+        let cancellation = LocalReadCancellation::default();
+        let mut mode = TuiWorkModeState::default();
+        mode.select(TuiWorkMode::Build, true).unwrap();
+
+        assert_eq!(
+            run_chat_session_access_message_events(
+                &mut chat,
+                &route,
+                "run a command",
+                mode.snapshot(),
+                &cancellation,
+                None,
+                &mut events,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Unsupported,
+        );
+
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        let mut deny = |_task, _turn, _action: &crate::agent_loop::WorkspaceAction| Ok(false);
+        assert_eq!(
+            run_chat_session_access_message_events(
+                &mut chat,
+                &route,
+                "run a command",
+                mode.snapshot(),
+                &cancellation,
+                Some(&mut deny),
+                &mut events,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn full_access_session_requires_explicit_scope_selection_and_cannot_leak_or_survive_revocation()
+    {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-session-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
@@ -1387,22 +2202,26 @@ mod tests {
         let mut mode = TuiWorkModeState::default();
         let plan = mode.snapshot();
         mode.select(TuiWorkMode::Build, true).unwrap();
-        mode.select_build_approval(TuiWorkspacePermission::FullAccess, true)
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
             .unwrap();
         let access = mode.snapshot();
         let mut grant = TuiFullAccessSession::default();
-        assert!(grant.confirm(&workspace, &route, plan).is_err());
-        assert!(grant.confirm(&workspace, &other_route, plan).is_err());
+        assert!(grant.authorize_selection(&workspace, &route, plan).is_err());
+        assert!(grant
+            .authorize_selection(&workspace, &other_route, plan)
+            .is_err());
         assert!(grant
             .prepare_turn(&workspace, &route, "first", access)
             .is_err());
-        grant.confirm(&workspace, &route, access).unwrap();
+        grant
+            .authorize_selection(&workspace, &route, access)
+            .unwrap();
 
         for goal in ["first", "follow-up"] {
             let proof = grant
                 .prepare_turn(&workspace, &route, goal, access)
                 .unwrap();
-            check_full_access_confirmation(
+            check_full_access_authorization(
                 &workspace,
                 &route,
                 goal,
@@ -1431,7 +2250,7 @@ mod tests {
         assert!(grant
             .prepare_turn(&workspace, &route, "queued", access)
             .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             "queued",
@@ -1443,8 +2262,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn native_full_access_confirmation_is_local_exact_and_expires() {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn native_full_access_authorization_is_route_bound_and_expires() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-access-proof-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
@@ -1465,31 +2284,32 @@ mod tests {
             connection_binding: None,
         };
         let mut mode = TuiWorkModeState::default();
-        assert_eq!(mode.build_approval(), TuiWorkspacePermission::Ask);
+        assert_eq!(mode.build_approval(), TuiApprovalMode::OnRequest);
         let goal = "print a harmless line";
         let cancel = LocalReadCancellation::default();
         assert!(tui_full_access_supported(&route));
-        assert!(!tui_full_access_supported(&hosted));
-        mode.select_build_approval(TuiWorkspacePermission::FullAccess, true)
+        assert!(tui_full_access_supported(&hosted));
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
             .unwrap();
         let plan = mode.snapshot();
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &route, goal, plan, "yes").is_err()
+            prepare_tui_full_access_authorization(&workspace, &route, goal, plan, "yes").is_err()
         );
         mode.select(TuiWorkMode::Build, true).unwrap();
         let full = mode.snapshot();
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &route, goal, full, "Yes").is_err()
+            prepare_tui_full_access_authorization(&workspace, &route, goal, full, "Yes").is_err()
         );
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &hosted, goal, full, "yes").is_err()
+            prepare_tui_full_access_authorization(&workspace, &hosted, goal, full, "yes").is_ok()
         );
-        let proof =
-            || prepare_tui_full_access_confirmation(&workspace, &route, goal, full, "yes").unwrap();
+        let proof = || {
+            prepare_tui_full_access_authorization(&workspace, &route, goal, full, "yes").unwrap()
+        };
         assert!(
-            check_full_access_confirmation(&workspace, &route, goal, full, &cancel, None).is_err()
+            check_full_access_authorization(&workspace, &route, goal, full, &cancel, None).is_err()
         );
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1498,7 +2318,7 @@ mod tests {
             Some(proof())
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &distinct_capture,
             &route,
             goal,
@@ -1507,7 +2327,7 @@ mod tests {
             Some(proof())
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &other_route,
             goal,
@@ -1516,7 +2336,7 @@ mod tests {
             Some(proof())
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             "changed goal",
@@ -1527,7 +2347,7 @@ mod tests {
         .is_err());
         let mut expired = proof();
         expired.expires_at = std::time::Instant::now();
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1536,7 +2356,7 @@ mod tests {
             Some(expired)
         )
         .is_err());
-        assert!(check_full_access_confirmation(
+        assert!(check_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1545,12 +2365,13 @@ mod tests {
             Some(proof())
         )
         .is_ok());
-        mode.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        mode.select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
         assert_eq!(
-            mode.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            mode.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
         );
-        assert!(prepare_tui_full_access_confirmation(
+        assert!(prepare_tui_full_access_authorization(
             &workspace,
             &route,
             goal,
@@ -1560,7 +2381,7 @@ mod tests {
         .is_err());
         cancel.request();
         assert_eq!(
-            check_full_access_confirmation(&workspace, &route, goal, full, &cancel, Some(proof()))
+            check_full_access_authorization(&workspace, &route, goal, full, &cancel, Some(proof()))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted
@@ -1568,7 +2389,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "interactive-host", target_os = "linux"))]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     fn full_access_without_token_stops_before_provider_and_task() {
         let dir = crate::test_support::TempDir::with_prefix("rejentt-no-full-proof-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
@@ -1578,7 +2402,7 @@ mod tests {
             connection_binding: None,
         };
         let mut mode = TuiWorkModeState::default();
-        mode.select_build_approval(TuiWorkspacePermission::FullAccess, true)
+        mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess)
             .unwrap();
         mode.select(TuiWorkMode::Build, true).unwrap();
         let cancel = LocalReadCancellation::default();
@@ -1599,103 +2423,305 @@ mod tests {
     #[test]
     fn native_permission_is_bounded_by_plan_and_frozen_for_the_turn() {
         let mut state = TuiWorkModeState::default();
-        assert_eq!(state.build_permission(), TuiWorkspacePermission::Ask);
+        assert_eq!(state.build_sandbox(), TuiSandboxScope::Workspace);
+        assert_eq!(state.build_approval(), TuiApprovalMode::OnRequest);
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
         );
         assert!(state.select(TuiWorkMode::Build, false).is_err());
         state.select(TuiWorkMode::Build, true).unwrap();
         let turn = state.snapshot();
         state
-            .select_build_permission(TuiWorkspacePermission::ReadOnly, true)
+            .select_build_sandbox(TuiSandboxScope::ReadOnly)
             .unwrap();
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
         );
-        assert_eq!(turn.effective_permission(), TuiWorkspacePermission::Ask);
+        assert_eq!(turn.effective_approval(), TuiApprovalMode::OnRequest);
         assert!(state
-            .select_build_permission(TuiWorkspacePermission::Ask, false)
+            .select_build_approval(TuiApprovalMode::Untrusted, false)
             .is_err());
         state.select(TuiWorkMode::Plan, false).unwrap();
         state
-            .select_build_permission(TuiWorkspacePermission::Ask, true)
+            .select_build_approval(TuiApprovalMode::Untrusted, true)
             .unwrap();
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
+        assert_eq!(
+            state.snapshot().effective_approval(),
+            TuiApprovalMode::Untrusted
         );
         state.select(TuiWorkMode::Build, true).unwrap();
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::Ask
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
         );
+        assert_eq!(
+            state.snapshot().effective_approval(),
+            TuiApprovalMode::Untrusted
+        );
+    }
+
+    #[test]
+    fn tui_granular_categories_round_trip_without_collapsing_to_all_enabled() {
+        let approval = TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+            sandbox_approval: false,
+            rules: true,
+            skill_approval: false,
+            request_permissions: true,
+            mcp_elicitations: false,
+        });
+        assert!(TuiWorkModeState::default()
+            .select_build_approval(approval, false)
+            .is_err());
+        assert_eq!(
+            approval.setting_value(),
+            "granular:request_permissions,rules"
+        );
+
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        let args = session_turn_arguments_with_policy(
+            &route,
+            "Fixture goal",
+            approval,
+            TuiSandboxScope::Workspace,
+            TuiNetworkScope::Default,
+        );
+        let index = args
+            .iter()
+            .position(|argument| argument == "--approval-policy")
+            .unwrap();
+        assert_eq!(args[index + 1], "granular:request_permissions,rules");
+    }
+
+    #[test]
+    fn enabled_granular_categories_keep_an_approval_channel_available() {
+        for approvals in [
+            TuiGranularApprovals {
+                sandbox_approval: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                rules: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                skill_approval: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                request_permissions: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                mcp_elicitations: true,
+                ..TuiGranularApprovals::default()
+            },
+        ] {
+            assert!(TuiApprovalMode::GranularCategories(approvals).needs_approval_channel());
+        }
+        assert!(
+            !TuiApprovalMode::GranularCategories(TuiGranularApprovals::default())
+                .needs_approval_channel()
+        );
+        assert!(!TuiApprovalMode::Never.needs_approval_channel());
     }
 
     #[test]
     fn independent_sandbox_and_approval_combine_without_widening_read_only() {
         let mut state = TuiWorkModeState::default();
         assert_eq!(state.build_sandbox(), TuiSandboxScope::Workspace);
-        assert_eq!(state.build_approval(), TuiWorkspacePermission::Ask);
+        assert_eq!(state.build_approval(), TuiApprovalMode::OnRequest);
         state.select(TuiWorkMode::Build, true).unwrap();
-        state.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        state
+            .select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
         let readonly = state.snapshot();
         state
-            .select_build_approval(TuiWorkspacePermission::Auto, false)
+            .select_build_approval(TuiApprovalMode::Never, false)
             .unwrap();
         assert_eq!(state.build_sandbox(), TuiSandboxScope::ReadOnly);
-        assert_eq!(state.build_approval(), TuiWorkspacePermission::Auto);
+        assert_eq!(state.build_approval(), TuiApprovalMode::Never);
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
         );
-        assert!(state
-            .select_build_approval(TuiWorkspacePermission::ReadOnly, true)
-            .is_err());
-        state.select_build_sandbox(TuiSandboxScope::Workspace);
+        state
+            .select_build_sandbox(TuiSandboxScope::Workspace)
+            .unwrap();
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::Auto
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::Workspace
         );
-        assert_eq!(
-            readonly.effective_permission(),
-            TuiWorkspacePermission::ReadOnly
-        );
+        assert_eq!(readonly.effective_sandbox(), TuiSandboxScope::ReadOnly);
+        assert_eq!(readonly.effective_approval(), TuiApprovalMode::OnRequest);
         state.select(TuiWorkMode::Plan, true).unwrap();
         assert_eq!(
             state.snapshot().effective_sandbox(),
             TuiSandboxScope::ReadOnly
         );
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_approval(),
+            TuiApprovalMode::Never
         );
     }
 
     #[test]
-    fn auto_is_explicit_and_plan_never_inherits_build_mutation_authority() {
+    fn network_selection_is_independent_and_full_access_rejects_unenforceable_restriction() {
         let mut state = TuiWorkModeState::default();
-        let plan = state.snapshot();
+        state.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(state.build_network(), TuiNetworkScope::Default);
         assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Restricted
+        );
+
+        state
+            .select_build_network(TuiNetworkScope::Enabled)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        state
+            .select_build_sandbox(TuiSandboxScope::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+
+        state
+            .select_build_network(TuiNetworkScope::Restricted)
+            .unwrap();
+        assert!(state
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .is_err());
+        assert_eq!(state.build_sandbox(), TuiSandboxScope::ReadOnly);
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Restricted
+        );
+
+        state
+            .select_build_network(TuiNetworkScope::Default)
+            .unwrap();
+        state
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+        assert!(state
+            .select_build_network(TuiNetworkScope::Restricted)
+            .is_err());
+        assert_eq!(state.build_network(), TuiNetworkScope::Default);
+
+        let mut planned = TuiWorkModeState::default();
+        planned
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        assert!(planned
+            .select_build_network(TuiNetworkScope::Restricted)
+            .is_err());
+        planned
+            .select_build_network(TuiNetworkScope::Enabled)
+            .unwrap();
+        planned.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(
+            planned.snapshot().effective_network(),
+            TuiNetworkScope::Enabled
+        );
+    }
+
+    #[test]
+    fn explicit_network_policy_reaches_every_enforceable_sandbox_scope() {
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        for sandbox in [
+            TuiSandboxScope::ReadOnly,
+            TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
+        ] {
+            for (network, expected) in [
+                (TuiNetworkScope::Restricted, "restricted"),
+                (TuiNetworkScope::Enabled, "enabled"),
+            ] {
+                let args = session_turn_arguments_with_policy(
+                    &route,
+                    "Fixture goal",
+                    TuiApprovalMode::OnRequest,
+                    sandbox,
+                    network,
+                );
+                let index = args
+                    .iter()
+                    .position(|argument| argument == "--network-policy")
+                    .expect("network policy argument");
+                assert_eq!(args[index + 1], expected, "{sandbox:?} {network:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_codex_approval_modes_are_independent_from_sandbox_scope() {
+        let mut state = TuiWorkModeState::default();
+        let scopes = [
+            TuiSandboxScope::ReadOnly,
+            TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
+            TuiSandboxScope::DangerFullAccess,
+        ];
+        state.select(TuiWorkMode::Build, true).unwrap();
+        for approval in [
+            TuiApprovalMode::Untrusted,
+            TuiApprovalMode::OnRequest,
+            TuiApprovalMode::Granular,
+            TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+                sandbox_approval: false,
+                rules: true,
+                skill_approval: false,
+                request_permissions: true,
+                mcp_elicitations: false,
+            }),
+            TuiApprovalMode::Never,
+        ] {
             state
-                .select_build_permission(TuiWorkspacePermission::Auto, false)
-                .unwrap(),
-            TuiWorkspacePermission::ReadOnly
-        );
-        state.select(TuiWorkMode::Build, false).unwrap();
-        let build = state.snapshot();
-        assert_eq!(build.effective_permission(), TuiWorkspacePermission::Auto);
-        state.select(TuiWorkMode::Plan, false).unwrap();
+                .select_build_sandbox(TuiSandboxScope::Workspace)
+                .unwrap();
+            state.select_build_approval(approval, true).unwrap();
+            assert_eq!(state.snapshot().effective_approval(), approval);
+            for scope in scopes {
+                state.select_build_sandbox(scope).unwrap();
+                assert_eq!(state.snapshot().effective_sandbox(), scope);
+                assert_eq!(state.snapshot().effective_approval(), approval);
+            }
+        }
+        state.select(TuiWorkMode::Plan, true).unwrap();
         assert_eq!(
-            state.snapshot().effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
         );
         assert_eq!(
-            plan.effective_permission(),
-            TuiWorkspacePermission::ReadOnly
+            state.snapshot().effective_approval(),
+            TuiApprovalMode::Never
         );
-        assert_eq!(build.effective_permission(), TuiWorkspacePermission::Auto);
     }
 
     #[test]
@@ -1887,8 +2913,99 @@ mod tests {
             assert!(!args.iter().any(|arg| arg == "--stream-text-jsonl"));
             assert!(args.iter().any(|arg| arg == "--task-outcome-events"));
             assert!(args.iter().any(|arg| arg == "--task-history-events"));
-            assert_eq!(args[3], provider);
-            assert_eq!(args[7], "Fixture goal");
+            assert!(args.iter().any(|arg| arg == "--approval-policy"));
+            assert!(args.iter().any(|arg| arg == "on-request"));
+            assert!(args.iter().any(|arg| arg == "--sandbox-mode"));
+            assert!(args.iter().any(|arg| arg == "read-only"));
+            assert!(args.iter().any(|arg| arg == "--network-policy"));
+            assert!(args.iter().any(|arg| arg == "restricted"));
+            assert_eq!(args[7], provider);
+            assert_eq!(args[11], "Fixture goal");
+        }
+    }
+
+    #[test]
+    fn tui_full_access_translates_to_codex_sandbox_mode_without_changing_approval() {
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        let args = session_turn_arguments_with_policy(
+            &route,
+            "Fixture goal",
+            TuiApprovalMode::Never,
+            TuiSandboxScope::DangerFullAccess,
+            TuiNetworkScope::Default,
+        );
+
+        let value_after = |flag: &str| {
+            let index = args.iter().position(|arg| arg == flag).expect("flag");
+            args[index + 1].to_str().expect("UTF-8 value")
+        };
+        assert_eq!(value_after("--approval-policy"), "never");
+        assert_eq!(value_after("--sandbox-mode"), "danger-full-access");
+        assert_eq!(value_after("--network-policy"), "enabled");
+    }
+
+    #[test]
+    fn every_approval_mode_combines_independently_with_each_sandbox_scope() {
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        let approval_modes = [
+            TuiApprovalMode::Untrusted,
+            TuiApprovalMode::OnRequest,
+            TuiApprovalMode::Granular,
+            TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+                sandbox_approval: false,
+                rules: true,
+                skill_approval: false,
+                request_permissions: true,
+                mcp_elicitations: false,
+            }),
+            TuiApprovalMode::Never,
+        ];
+        let sandbox_scopes = [
+            TuiSandboxScope::ReadOnly,
+            TuiSandboxScope::Workspace,
+            TuiSandboxScope::ExternalSandbox,
+            TuiSandboxScope::DangerFullAccess,
+        ];
+        for approval in approval_modes {
+            for scope in sandbox_scopes {
+                let args = session_turn_arguments_with_policy(
+                    &route,
+                    "Fixture goal",
+                    approval,
+                    scope,
+                    TuiNetworkScope::Default,
+                );
+                let value_after = |flag: &str| {
+                    let index = args.iter().position(|arg| arg == flag).expect("flag");
+                    args[index + 1].to_str().expect("UTF-8 value")
+                };
+                assert_eq!(value_after("--approval-policy"), approval.setting_value());
+                assert_eq!(
+                    value_after("--sandbox-mode"),
+                    match scope {
+                        TuiSandboxScope::ReadOnly => "read-only",
+                        TuiSandboxScope::Workspace => "workspace-write",
+                        TuiSandboxScope::ExternalSandbox => "external-sandbox",
+                        TuiSandboxScope::DangerFullAccess => "danger-full-access",
+                    }
+                );
+                assert_eq!(
+                    value_after("--network-policy"),
+                    if scope == TuiSandboxScope::DangerFullAccess {
+                        "enabled"
+                    } else {
+                        "restricted"
+                    }
+                );
+            }
         }
     }
 

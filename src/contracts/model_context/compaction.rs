@@ -368,10 +368,13 @@ mod tests {
     fn observation_compaction_preserves_newer_text_and_structured_process_outcomes() {
         let mut process = crate::ProcessResult {
             run_id: uuid::Uuid::nil(),
+            session_id: None,
+            stdin_write_queued: None,
             outcome: crate::ProcessOutcome::Exited(0),
             profile: crate::ProcessExecutionProfile::OfflineCargoTest,
             stdout: String::new(),
             stderr: String::new(),
+            combined_output: None,
             truncated: false,
             diagnostic: None,
             cleanup_confirmed: true,

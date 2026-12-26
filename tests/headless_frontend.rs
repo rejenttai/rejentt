@@ -1,7 +1,8 @@
 use rejentt::frontend::{
     FrontendHistoryError, FrontendInitError, FrontendProtocol, FrontendSavedTaskError,
     FrontendSnapshotError, FrontendTerminalOutcomeError, FRONTEND_PROTOCOL_VERSION,
-    TASK_HISTORY_CAPABILITY, TASK_SNAPSHOT_CAPABILITY, TASK_TERMINAL_OUTCOME_CAPABILITY,
+    TASK_EXECUTION_CAPABILITY, TASK_HISTORY_CAPABILITY, TASK_SNAPSHOT_CAPABILITY,
+    TASK_TERMINAL_OUTCOME_CAPABILITY,
 };
 use rejentt::harness::execution::{self, WorkspaceAction, WorkspaceObservation};
 use rejentt::streaming::{
@@ -44,6 +45,21 @@ fn version_and_required_capabilities_are_explicit() {
             .unwrap();
     assert_eq!(protocol.version(), FRONTEND_PROTOCOL_VERSION);
     assert!(protocol.supports_task_history());
+}
+
+#[test]
+fn task_execution_is_a_host_selected_frontend_capability() {
+    let minimal = FrontendProtocol::negotiate(FRONTEND_PROTOCOL_VERSION, &[], &[]).unwrap();
+    let requested =
+        FrontendProtocol::negotiate(FRONTEND_PROTOCOL_VERSION, &[], &[TASK_EXECUTION_CAPABILITY])
+            .unwrap();
+    let required =
+        FrontendProtocol::negotiate(FRONTEND_PROTOCOL_VERSION, &[TASK_EXECUTION_CAPABILITY], &[])
+            .unwrap();
+
+    assert!(!minimal.supports_task_execution());
+    assert!(requested.supports_task_execution());
+    assert!(required.supports_task_execution());
 }
 
 #[test]

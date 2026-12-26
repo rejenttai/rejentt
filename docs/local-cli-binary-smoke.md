@@ -3,12 +3,22 @@
 This dry run builds from one committed source revision and packages the CLI,
 TUI, and sandbox helper. The standalone version checks and CLI task run from
 the extracted bundle with a fresh home and an empty directory as PATH. A
-Linux pseudo-terminal (PTY) exercises the installed OpenTUI companion,
-including chat startup, scripted preview, local read and event delivery.
-The normal Linux x86-64 bundle uses a SHA-256-pinned static OpenTUI native
-library and carries its third-party notices. The build also needs curl, unzip,
-and shasum. This does not publish a release or establish compatibility across
-Linux distributions.
+Linux pseudo-terminal (PTY) then exercises the packaged OpenTUI companion and local CLI
+event delivery using the existing fixture. The build host needs Bash, Git,
+Rust 1.94.1 or later, Python 3.12 or later, curl, unzip, and standard Linux tools including gzip, GNU tar,
+chmod, and sha256sum. The bundle retains the project's Apache-2.0 license, the
+Codex attribution in `NOTICE`, and the
+MIT notice for the embedded models.dev catalog and the complete target-specific OpenTUI native notices, along with
+recorded provenance for the catalog. The Bubblewrap helper source is distributed with its standalone workspace
+version and dependency lock pruned from the committed product lock. The smoke
+rebuilds it offline from the extracted source and verifies its version; this
+is not a claim of byte-identical rebuilds. The build host requires libcap
+headers and pkg-config, not the installed user's environment. The lock-based
+Rust notice collector requires Python 3.11 or later on the packaging host
+(CI selects Python 3.12); this does not raise the Python requirement for
+existing archive verifiers or the installed Rejentt executables. This is not an
+installer, a signed artifact, or proof the binaries run on another Linux
+distribution.
 
 From a trusted Rejentt checkout, run this block as a unit. Set
 `CARGO_NET_OFFLINE=true` before running it if the locked dependencies are
@@ -17,12 +27,16 @@ already cached.
 ```sh
 (
   set -eu
-  for tool in bash git cargo python3 gzip tar chmod sha256sum; do
+  for tool in bash git cargo python3 curl unzip gzip tar chmod sha256sum; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       printf 'Missing build host tool: %s\n' "$tool" >&2
       exit 1
     fi
   done
+  python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' || {
+    printf '%s\n' 'Select Python 3.12 or newer on PATH for this build.' >&2
+    exit 1
+  }
   checkout="$PWD"
   revision="$(git rev-parse --verify HEAD)"
   work="$(mktemp -d)"
@@ -31,7 +45,8 @@ already cached.
   env -u TAR_OPTIONS -u GZIP tar -xzf "$work/source.tar.gz" -C "$work"
   cd "$work/rejentt-$revision"
   CARGO_TARGET_DIR="$work/build" bash scripts/build-opentui-bundle.sh "$work/bin" release
-  GITHUB_SHA="$revision" bash "$checkout/scripts/smoke-linux-binary-bundle.sh" "$work/bin"
+  REJENTT_BWRAP_SHA256="$(sha256sum "$work/bin/rejentt-bwrap" | cut -d' ' -f1)" \
+    GITHUB_SHA="$revision" bash "$checkout/scripts/smoke-linux-binary-bundle.sh" "$work/bin"
 )
 ```
 
@@ -48,7 +63,7 @@ header are normalized. This does not demonstrate reproducible binary builds.
 
 The build and the packaging helper report separate temporary directories and
 retain them for inspection. The [helper](../scripts/smoke-linux-binary-bundle.sh)
-can also take three already-built trusted binaries in a single directory.
+can also take four already-built trusted binaries in a single directory.
 Use binaries built from that checkout; the recorded checkout is not a proof
 of binary origin. Bundled license and catalog notices come from that commit; native notices
 come from the verified OpenTUI archive. Verification checks both version
@@ -56,7 +71,7 @@ outputs and then starts the installed binaries in a PTY. No provider account
 or model is required. Older verified archives with Crossterm notices continue
 to install without rewriting or mixing their format.
 On x86_64 and aarch64 build hosts, the helper reads the ELF headers of all
-three binaries before packaging and again after extraction. A wrong
+four binaries before packaging and again after extraction. A wrong
 architecture is rejected without first executing the supplied binaries.
 This check does not prove origin, libc compatibility, or support for another
 distribution; the executable smoke tests still run separately.
@@ -159,8 +174,8 @@ python3 scripts/portable_zip_verifier.py ./rejentt-cli-tui-smoke.zip \
   --expected-sha256 "$EXPECTED_SHA256" --target macos
 ```
 
-The check verifies the digest, exact bundle members, source revision and
-version format, and member CRCs. It only accepts the stored ZIP format used
+The check verifies the digest, exact bundle members including `NOTICE`, source
+revision and version format, and member CRCs. It only accepts the stored ZIP format used
 by the CI rehearsal. It neither extracts nor executes files. The target
 option selects the expected layout, not a CPU or runtime compatibility check.
 The digest does not authenticate the publisher, and no download or installer

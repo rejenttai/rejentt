@@ -8,12 +8,15 @@ decision-source boundary in `src/brain/` is implemented; broader **Core** and
 **Brain** layout remains proposed.
 
 Process access is enforced by registered Tools and TaskSession profiles. The
-Linux CLI also supports a separately confirmed Full Access direct-argv action,
-which runs with the host user's environment, filesystem and network, without a
-Rejentt sandbox, workspace boundary or egress restriction. Rejentt does not
-implicitly invoke a shell or parse a shell command string. A shell can still
-be selected explicitly in this host-confirmed mode; direct argv is not a
-restriction on the capabilities of the approved process. See the
+Linux, macOS, and Windows CLI also support Full Access direct-argv and `exec_command`
+shell actions after trusted task confirmation. They run with the host user's
+environment, filesystem and network, without a Rejentt sandbox, workspace
+boundary or egress restriction. Direct argv remains literal; shell parsing is
+explicitly selected through the shell-command action. The optional `tty`
+argument captures output through a private PTY on Unix or through ConPTY
+under the native Windows sandbox. `exec_command` can yield a task-bound process session and `write_stdin` continues it through the shared Runtime. Native session, terminal, cancellation, and cleanup parity remain under exact-head platform verification.
+Sandboxed general `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
+and the native Windows sandbox when its required setup is available. See the
 [process-execution safety record](docs/process-execution-safety.md) and
 [profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
 
@@ -23,25 +26,34 @@ Linux and macOS have supported workspace-containment backends in
 `src/tools/workspace_safety/platform/`. The Unix syscall boundary owns native
 descriptors, metadata structures, modes, path encoding, and durability calls;
 callers above it use `DirHandle`, `FileIdentity`, `FileKind`, `CreateMode`, and
-portable path components. Linux also provides the verified bwrap/cgroup Cargo
-sandbox. macOS keeps that capability unavailable and returns
-`ProcessOutcome::SandboxUnavailable`; MCP stdio remains available through its
-POSIX process-group and nonblocking-pipe implementation.
+portable path components. Linux also provides the bwrap/cgroup Cargo sandbox.
+The separate Linux and macOS general `exec_command` sandboxes use Bubblewrap and
+Seatbelt. macOS does not provide the Linux-only Cargo sandbox and returns
+`ProcessOutcome::SandboxUnavailable` for that profile; MCP stdio remains
+available through its POSIX process-group and nonblocking-pipe implementation.
 
-Windows workspace operations remain unavailable: its workspace backend is a
-typed stub, `TaskSession::new_in_workspace` reports
-`TaskSessionWorkspaceErrorKind::PlatformUnavailable`, and MCP stdio returns
-`McpLifecycleError::PlatformUnavailable` before creating a child process. The
-Linux process sandbox and supervisor are not compiled there. Do not replace
-these outcomes with an unconfined implementation; native containment and
-process supervision require a separate reviewed port.
+Windows captures workspace directory identity for task binding and native
+sandboxed process execution. The descriptor-relative workspace file tools
+and MCP stdio still return typed unavailable outcomes on Windows. The native
+Windows sandbox has separate provisioning and teardown requirements from the
+Linux sandbox. See the [parity matrix](docs/codex-parity-matrix.md) for observed
+runner results and remaining coverage.
 
 The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native
-tests remain intact but current native verification is NOT_RUN unless a
-manual Verify run explicitly requests `full_platforms: true`. Restore the
-full three-platform matrix for PRs and main pushes through the reviewed
-workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
+tests remain intact. At exact PR head
+`bea75104ea69a89504c91810554ad4cdad0ddd33`, full-platform run
+[`50746850868`](https://github.com/rejenttai/rejentt/actions/runs/50746850868)
+passed Linux, macOS and Windows native jobs after its first Windows attempt
+failed and the failed job was rerun on the same head. The Linux and macOS jobs
+both built the pinned Codex source and passed the installed native
+filesystem/network effects comparison. Windows native filesystem, network,
+session, cancellation, controller-crash, cleanup-retry and host-state checks
+passed on the rerun. The earlier failure still leaves Windows crash-cleanup
+repeatability open. The MSRV all-target run also passed after its failed test
+job was rerun at the same head.
+Restore the full three-platform matrix for PRs and main pushes through the
+reviewed workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
 Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,
 and exercises the TUI in a native pseudoconsole plus an extracted CLI/TUI
 bundle. It does not run the full all-target test suite, Clippy, or documentation
@@ -49,6 +61,10 @@ tests on Windows. The MSRV workflow runs all-target tests and documentation
 examples on Ubuntu. The user-facing [platform support table](README.md#platform-support)
 and [local bundle guide](docs/local-cli-binary-smoke.md) describe their separate
 runtime and installation limits.
+Binary bundle packaging uses Python 3.11 or later for the standard-library
+locked dependency notice collector; platform CI selects Python 3.12 explicitly.
+This is a build-time requirement, not an installed runtime dependency. Follow
+the local bundle guide for any additional platform-specific build tools.
 
 ## Rust toolchain
 

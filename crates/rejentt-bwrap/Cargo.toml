@@ -1,0 +1,20 @@
+# Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
+[package]
+name = "rejentt-bwrap"
+version.workspace = true
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0 AND LGPL-2.0-or-later"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "rejentt-bwrap"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

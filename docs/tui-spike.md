@@ -13,7 +13,7 @@ without taking over the terminal.
 | What you want to do | Mode | Availability and limits |
 | --- | --- | --- |
 | Try the interface | `--take-terminal` | Linux, macOS, Windows. Scripted replies only; no model or workspace tool. |
-| Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux and macOS. Uses the saved manual built-in model; Enter submits in Ask mode with workspace reads only. |
+| Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux, macOS, and Windows. Uses the saved manual built-in model; Enter submits with the `on-request` approval policy and workspace reads only through the shared task host. |
 | Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
 | Read a saved CLI event stream | `--take-terminal --view-events-fd FD` | Linux and macOS. Uses a caller-supplied read-only descriptor for a regular file. |
 | Follow a running CLI task | `--take-terminal --follow-events-fd FD` | Linux and macOS. Read-only; uses a caller-supplied nonblocking pipe. Exiting the viewer sends no cancellation request to the CLI task. |
@@ -22,7 +22,7 @@ without taking over the terminal.
 The standalone picker lists known, configured built-in routes without contacting a provider or modifying settings. It returns an identity for a caller to use separately; it does not set the default model, grant entitlement, or start a task. Widen a narrow terminal if the selected identity would be clipped.
 
 The scripted preview and read-only viewers do not connect to a model. The native
-chat pilot uses the existing task host instead. Open
+chat uses the existing task host and sandbox path on Linux, macOS, and Windows. Open
 `rejentt-tui --take-terminal --chat WORKSPACE` with an absolute workspace path.
 If no model is selected, use `/connect` as described below or run `rejentt setup`
 in a separate terminal, then restart chat. With a model selected, type a
@@ -30,11 +30,11 @@ message and press Enter to submit it. Opening the terminal or
 editing a draft does not contact the provider. Before sending, check the model
 and provider shown in the terminal. Enter sends the draft to that provider; a
 hosted provider can also receive the contents of any permitted workspace
-reads the model requests. Ask mode and read-only tools do not keep those
+reads the model requests. The `on-request` approval policy and read-only tools do not keep those
 contents local. Choose a workspace whose readable contents you can share with
 the selected provider. Cancelling cannot retract data already sent.
 
-The footer below the draft shows the active provider, model and Ask mode
+The footer below the draft shows the active provider, model and `on-request` approval policy
 after each turn. Widen the terminal if the full identity does not fit.
 To switch models in this chat, enter `/model` or choose **Models** in the
 [command palette](#command-palette). The picker groups configured built-in models
@@ -417,7 +417,7 @@ mean the task did not run.
 The helper waits up to five seconds for a compatible viewer to draw its first
 frame. If the viewer fails to initialize or does not confirm readiness, the CLI
 task does not start. Once ready, the helper starts a normal model-backed CLI
-task in its existing Ask permission mode. It does not feed interactive
+task in its existing `on-request` approval policy. It does not feed interactive
 approvals, grant extra permissions, accept manual input or add credentials. The viewer is read-only; the CLI task is not.
 Escape or Ctrl+C in the viewer restores the terminal and detaches the display.
 A terminal hangup sent to the launcher instead stops its child processes.
@@ -683,11 +683,11 @@ workspace without loading user configuration or selecting a model:
   test -n "$pilot"
   cd "$pilot"
   printf '%s\n' 'read sample.txt' 'continue' |
-    "$bin_dir/rejentt" task --no-config --permission-mode ask \
+    "$bin_dir/rejentt" task --no-config --approval-policy on-request \
       --goal 'Verify a saved local turn' --max-actions 3 --checkpoint-out saved.json
   "$bin_dir/rejentt-tui" --inspect-checkpoint saved.json
   printf '%s\n' 'complete' |
-    "$bin_dir/rejentt" task --no-config --permission-mode ask \
+    "$bin_dir/rejentt" task --no-config --approval-policy on-request \
       --resume saved.json --max-actions 2
 )
 ```

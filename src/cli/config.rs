@@ -1,23 +1,24 @@
 //! Optional user-level defaults for `rejentt task`.
 //!
-//! The file accepts top-level string assignments and TOML comments. Credentials
-//! are kept in a separate per-user credential store; environment variables
-//! override the stored values.
+//! The file contains optional model defaults and Codex-compatible Windows
+//! backend preferences. Credentials are kept in a separate per-user credential
+//! store; environment variables override the stored values.
 //!
 //! Rejentt reads the file only from the user's own configuration location, never
 //! from a task workspace, so repository contents cannot change which service
 //! receives task data.
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+pub(super) use crate::tools::owner_settings::ordinary_config_path;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-const MAX_CONFIG_BYTES: u64 = 16 * 1024;
-const CONFIG_DIRECTORY: &str = "rejentt";
-const CONFIG_FILE: &str = "config.toml";
+pub(crate) use crate::owner_config::RoutingMode;
+pub(super) use crate::owner_config::{
+    parse_config, validate_route_settings, ConfigValidationError, MAX_CONFIG_BYTES,
+    MAX_FALLBACK_BUDGET_MICRO_USD,
+};
 
 /// Configuration failures retain I/O causes, but never retain TOML input or values.
 #[derive(Debug)]
@@ -80,49 +81,6 @@ impl std::error::Error for ConfigLoadError {
     }
 }
 
-/// Safe parse and validation details. Keys preserve existing diagnostics; values
-/// and the upstream TOML error (which can include input excerpts) are discarded.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ConfigValidationError {
-    TablesUnsupported,
-    ExpectedAssignment,
-    DuplicateKey(String),
-    ExpectedQuotedString,
-    InvalidToml,
-    EmptyValue(String),
-    ControlCharacters(String),
-    UnknownKey,
-    InvalidRoutingMode,
-    InvalidCrossProviderTransfer,
-    InvalidFallbackBudget,
-    ProviderRequiresModel,
-    RoutingRequiresModel,
-    AutomaticRoutingRequired,
-}
-
-impl std::fmt::Display for ConfigValidationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TablesUnsupported => f.write_str("tables are not supported"),
-            Self::ExpectedAssignment => f.write_str("expected key = \"value\""),
-            Self::DuplicateKey(key) => write!(f, "duplicate key '{key}'"),
-            Self::ExpectedQuotedString => f.write_str("values must be single-line, double-quoted or single-quoted strings"),
-            Self::InvalidToml => f.write_str("invalid TOML syntax; values must be quoted strings"),
-            Self::EmptyValue(key) => write!(f, "{key} must not be empty"),
-            Self::ControlCharacters(key) => write!(f, "{key} must not contain control characters"),
-            Self::UnknownKey => f.write_str("unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd)"),
-            Self::InvalidRoutingMode => f.write_str("routing_mode must be manual or automatic"),
-            Self::InvalidCrossProviderTransfer => f.write_str("allow_cross_provider_data_transfer must be true or false"),
-            Self::InvalidFallbackBudget => write!(f, "fallback budget must be between 1 and {MAX_FALLBACK_BUDGET_MICRO_USD} micro-USD"),
-            Self::ProviderRequiresModel => f.write_str("provider requires model"),
-            Self::RoutingRequiresModel => f.write_str("routing settings require a model default"),
-            Self::AutomaticRoutingRequired => f.write_str("cross-provider routing and fallback require automatic routing"),
-        }
-    }
-}
-
-impl std::error::Error for ConfigValidationError {}
-
 /// Model selection defaults loaded from a configuration file.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ModelDefaults {
@@ -135,43 +93,12 @@ pub(crate) struct ModelDefaults {
     pub(crate) path: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum RoutingMode {
-    #[default]
-    Manual,
-    Automatic,
-}
-
-impl RoutingMode {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Manual => "manual",
-            Self::Automatic => "automatic",
-        }
-    }
-}
-
-pub(super) fn validate_route_settings(
-    routing_mode: RoutingMode,
-    allow_cross_provider_data_transfer: bool,
-    fallback_budget_micro_usd: Option<u64>,
-) -> Result<(), &'static str> {
-    if routing_mode == RoutingMode::Manual
-        && (allow_cross_provider_data_transfer || fallback_budget_micro_usd.is_some())
-    {
-        Err("cross-provider routing and fallback require automatic routing")
-    } else {
-        Ok(())
-    }
-}
-
+/// Windows backend defaults from the trusted user configuration file.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct ParsedConfig {
-    provider: Option<String>,
-    model: Option<String>,
-    routing_mode: Option<RoutingMode>,
-    allow_cross_provider_data_transfer: Option<bool>,
-    fallback_budget_micro_usd: Option<u64>,
+#[cfg(any(windows, test))]
+pub(crate) struct WindowsSandboxDefaults {
+    pub(crate) sandbox: Option<String>,
+    pub(crate) allow_mxc: Option<bool>,
 }
 
 /// Chooses the configuration file location.
@@ -196,27 +123,6 @@ pub(super) fn config_path(
     Ok(ordinary_config_path(xdg_config_home, home))
 }
 
-pub(super) fn ordinary_config_path(
-    xdg_config_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
-    if let Some(base) = absolute_directory(xdg_config_home) {
-        return Some(base.join(CONFIG_DIRECTORY).join(CONFIG_FILE));
-    }
-    absolute_directory(home).map(|base| {
-        base.join(".config")
-            .join(CONFIG_DIRECTORY)
-            .join(CONFIG_FILE)
-    })
-}
-
-fn absolute_directory(value: Option<OsString>) -> Option<PathBuf> {
-    value
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
 /// Loads model defaults from `path`.
 ///
 /// Returns `Ok(None)` when the file does not exist or sets neither key. Any
@@ -226,7 +132,21 @@ pub(super) fn load_model_defaults(path: &Path) -> Result<Option<ModelDefaults>, 
     let Some(text) = read_config_text(path)? else {
         return Ok(None);
     };
-    let parsed = parse_config(&text).map_err(|problem| ConfigLoadError::Invalid {
+    let parsed = parse_config(&text);
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    let parsed = parsed.or_else(|problem| {
+        use crate::tools::owner_settings::{
+            authority::read_owner_config_text, current_ordinary_config_path,
+        };
+        if current_ordinary_config_path().as_deref() == Some(path)
+            && read_owner_config_text(path).ok().flatten().as_deref() == Some(text.as_str())
+        {
+            crate::owner_config::parse_qualified_network_controller(&text).map(|(parsed, _)| parsed)
+        } else {
+            Err(problem)
+        }
+    });
+    let parsed = parsed.map_err(|problem| ConfigLoadError::Invalid {
         path: path.to_path_buf(),
         problem,
     })?;
@@ -248,7 +168,7 @@ pub(super) fn load_model_defaults(path: &Path) -> Result<Option<ModelDefaults>, 
         }
         return Ok(None);
     };
-    let routing_mode = parsed.routing_mode.unwrap_or_default();
+    let routing_mode = parsed.routing_mode.unwrap_or(RoutingMode::Manual);
     let allow_cross_provider_data_transfer =
         parsed.allow_cross_provider_data_transfer.unwrap_or(false);
     let fallback_budget_micro_usd = parsed.fallback_budget_micro_usd;
@@ -268,6 +188,31 @@ pub(super) fn load_model_defaults(path: &Path) -> Result<Option<ModelDefaults>, 
         allow_cross_provider_data_transfer,
         fallback_budget_micro_usd,
         path: path.to_path_buf(),
+    }))
+}
+
+/// Loads Codex-compatible `[windows]` backend selection defaults.
+///
+/// Callers choose a host-owned configuration path. This function only parses
+/// the same strict file format used for model defaults and never reads project
+/// configuration on its own.
+#[cfg(any(windows, test))]
+pub(super) fn load_windows_sandbox_defaults(
+    path: &Path,
+) -> Result<Option<WindowsSandboxDefaults>, ConfigLoadError> {
+    let Some(text) = read_config_text(path)? else {
+        return Ok(None);
+    };
+    let parsed = parse_config(&text).map_err(|problem| ConfigLoadError::Invalid {
+        path: path.to_path_buf(),
+        problem,
+    })?;
+    if parsed.windows_sandbox.is_none() && parsed.windows_allow_mxc.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(WindowsSandboxDefaults {
+        sandbox: parsed.windows_sandbox,
+        allow_mxc: parsed.windows_allow_mxc,
     }))
 }
 
@@ -303,106 +248,6 @@ fn read_config_text(path: &Path) -> Result<Option<String>, ConfigLoadError> {
         })
 }
 
-fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
-    let mut seen = BTreeSet::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            return Err(ConfigValidationError::TablesUnsupported);
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(ConfigValidationError::ExpectedAssignment);
-        };
-        let key = key.trim();
-        if !seen.insert(key) {
-            return Err(ConfigValidationError::DuplicateKey(key.to_owned()));
-        }
-        if !is_single_line_quoted_string(value) {
-            return Err(ConfigValidationError::ExpectedQuotedString);
-        }
-    }
-    let values = toml::from_str::<BTreeMap<String, String>>(text)
-        .map_err(|_| ConfigValidationError::InvalidToml)?;
-    let mut parsed = ParsedConfig::default();
-    for (key, value) in values {
-        if value.is_empty() {
-            return Err(ConfigValidationError::EmptyValue(key));
-        }
-        if value.chars().any(char::is_control) {
-            return Err(ConfigValidationError::ControlCharacters(key));
-        }
-        match key.as_str() {
-            "provider" => parsed.provider = Some(value),
-            "model" => parsed.model = Some(value),
-            "routing_mode" => {
-                let mode = match value.as_str() {
-                    "manual" => RoutingMode::Manual,
-                    "automatic" => RoutingMode::Automatic,
-                    _ => return Err(ConfigValidationError::InvalidRoutingMode),
-                };
-                parsed.routing_mode = Some(mode);
-            }
-            "allow_cross_provider_data_transfer" => {
-                let enabled = match value.as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err(ConfigValidationError::InvalidCrossProviderTransfer),
-                };
-                parsed.allow_cross_provider_data_transfer = Some(enabled);
-            }
-            "fallback_budget_micro_usd" => {
-                let budget = value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|budget| *budget > 0 && *budget <= MAX_FALLBACK_BUDGET_MICRO_USD)
-                    .ok_or(ConfigValidationError::InvalidFallbackBudget)?;
-                parsed.fallback_budget_micro_usd = Some(budget);
-            }
-            _ => {
-                return Err(ConfigValidationError::UnknownKey);
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-fn is_single_line_quoted_string(value: &str) -> bool {
-    let value = value.trim_start();
-    let Some(quote) = value
-        .chars()
-        .next()
-        .filter(|quote| matches!(quote, '"' | '\''))
-    else {
-        return false;
-    };
-    if value.starts_with(&quote.to_string().repeat(3)) {
-        return false;
-    }
-
-    let mut escaped = false;
-    let mut closing_quote = None;
-    for (index, character) in value[1..].char_indices() {
-        if quote == '"' && escaped {
-            escaped = false;
-        } else if quote == '"' && character == '\\' {
-            escaped = true;
-        } else if character == quote {
-            closing_quote = Some(index);
-            break;
-        }
-    }
-    let Some(closing_quote) = closing_quote else {
-        return false;
-    };
-    let trailing = value[closing_quote + 2..].trim();
-    trailing.is_empty() || trailing.starts_with('#')
-}
-
-pub(super) const MAX_FALLBACK_BUDGET_MICRO_USD: u64 = 1_000_000_000;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,12 +268,14 @@ mod tests {
             (r#"model = "bad\q""#, InvalidToml, "invalid TOML syntax; values must be quoted strings"),
             ("model = ''", EmptyValue("model".into()), "model must not be empty"),
             (r#"model = "a\nb""#, ControlCharacters("model".into()), "model must not contain control characters"),
-            ("unsupported = 'value'", UnknownKey, "unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd)"),
+            ("unsupported = 'value'", UnknownKey, "unknown key (supported keys: provider, model, routing_mode, allow_cross_provider_data_transfer, fallback_budget_micro_usd, project_root_markers, windows.sandbox, windows.allow_mxc, projects.<path>.trust_level)"),
             ("routing_mode = 'other'", InvalidRoutingMode, "routing_mode must be manual or automatic"),
             ("allow_cross_provider_data_transfer = 'other'", InvalidCrossProviderTransfer, "allow_cross_provider_data_transfer must be true or false"),
             ("fallback_budget_micro_usd = '0'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
             ("fallback_budget_micro_usd = '1000000001'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
             ("fallback_budget_micro_usd = 'invalid'", InvalidFallbackBudget, "fallback budget must be between 1 and 1000000000 micro-USD"),
+            ("[windows]\nsandbox = 'automatic'", InvalidWindowsSandbox, "windows.sandbox must be elevated, unelevated, or mxc"),
+            ("[windows]\nallow_mxc = 'false'", InvalidWindowsMxcAllowed, "windows.allow_mxc must be true or false"),
         ] {
             let actual = parse_config(text).unwrap_err();
             assert_eq!(actual, expected);
@@ -617,6 +464,88 @@ mod tests {
         let parsed = parse_config("model = 'qwen3'\n").unwrap();
 
         assert_eq!(parsed.model.as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn parses_codex_windows_sandbox_settings_in_table_and_dotted_forms() {
+        for text in [
+            "[windows]\nsandbox = 'mxc'\nallow_mxc = false\n",
+            "windows.sandbox = 'mxc'\nwindows.allow_mxc = false\n",
+        ] {
+            let parsed = parse_config(text).unwrap();
+            assert_eq!(parsed.windows_sandbox.as_deref(), Some("mxc"));
+            assert_eq!(parsed.windows_allow_mxc, Some(false));
+        }
+    }
+
+    #[test]
+    fn parses_only_explicit_native_project_trust_levels() {
+        let trusted = std::env::temp_dir().join("rejentt-trusted-project");
+        let untrusted = std::env::temp_dir().join("rejentt-untrusted-project");
+        let unknown = std::env::temp_dir().join("rejentt-unknown-project");
+        let key =
+            |path: &Path| toml::Value::String(path.to_string_lossy().into_owned()).to_string();
+        let text = format!(
+            "[projects.{}]\ntrust_level = 'trusted'\n[projects.{}]\ntrust_level = \"untrusted\"\n[projects.{}]\n",
+            key(&trusted),
+            key(&untrusted),
+            key(&unknown)
+        );
+        let parsed = parse_config(&text).unwrap();
+        assert_eq!(parsed.project_trust.get(&trusted), Some(&Some(true)));
+        assert_eq!(parsed.project_trust.get(&untrusted), Some(&Some(false)));
+        assert_eq!(parsed.project_trust.get(&unknown), Some(&None));
+    }
+
+    #[test]
+    fn rejects_relative_or_unknown_project_trust_settings() {
+        for text in [
+            "[projects.\"relative\"]\ntrust_level = \"trusted\"\n",
+            "[projects.\"/work/project\"]\ntrust_level = \"maybe\"\n",
+            "[projects.\"/work/project\"]\nmodel = \"untrusted-value\"\n",
+        ] {
+            assert!(parse_config(text).is_err(), "accepted {text:?}");
+        }
+    }
+
+    #[test]
+    fn parses_codex_project_root_markers_including_disabled_detection() {
+        assert_eq!(
+            parse_config("project_root_markers = [\".git\", \".hg\"]\n")
+                .unwrap()
+                .project_root_markers,
+            Some(vec![".git".to_owned(), ".hg".to_owned()])
+        );
+        assert_eq!(
+            parse_config("project_root_markers = []\n")
+                .unwrap()
+                .project_root_markers,
+            Some(Vec::new())
+        );
+        assert!(parse_config("project_root_markers = [\".git\", 3]\n").is_err());
+        assert_eq!(
+            parse_config(
+                "project_root_markers = [\n  \".git\", # repository root\n  \".hg\",\n]\n"
+            )
+            .unwrap()
+            .project_root_markers,
+            Some(vec![".git".to_owned(), ".hg".to_owned()])
+        );
+    }
+
+    #[test]
+    fn windows_settings_can_share_the_user_model_config_without_changing_model_defaults() {
+        let directory = TempDir::new();
+        let path = directory.write_file(
+            "config.toml",
+            b"model = 'qwen3'\n[windows]\nsandbox = 'unelevated'\nallow_mxc = false\n",
+        );
+
+        let model = load_model_defaults(&path).unwrap().unwrap();
+        assert_eq!(model.model, "qwen3");
+        let windows = load_windows_sandbox_defaults(&path).unwrap().unwrap();
+        assert_eq!(windows.sandbox.as_deref(), Some("unelevated"));
+        assert_eq!(windows.allow_mxc, Some(false));
     }
 
     #[test]

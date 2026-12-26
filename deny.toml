@@ -29,7 +29,62 @@ allow = [
     "Unlicense",
 ]
 
+# Starlark command-policy and tree-sitter build dependencies also require
+# the previously approved exact foldhash package, after renderer removal.
+[[licenses.exceptions]]
+name = "foldhash"
+version = "=0.2.0"
+allow = ["Zlib"]
+
+# Required by the pinned managed proxy Rama HTTP dependency graph. These
+# source archives and their original Zlib notices were independently reviewed;
+# only the exact approved packages/versions are covered.
+[[licenses.exceptions]]
+name = "const_format"
+version = "=0.2.35"
+allow = ["Zlib"]
+
+[[licenses.exceptions]]
+name = "const_format_proc_macros"
+version = "=0.2.34"
+allow = ["Zlib"]
+
+# Codex-derived Linux Bubblewrap helper; the full upstream source and license are retained.
+[[licenses.exceptions]]
+name = "rejentt-bwrap"
+version = "=0.0.0-dev.1"
+allow = ["Apache-2.0", "LGPL-2.0-or-later"]
+
+# Codex-derived utility dependencies; these exceptions apply to the pinned packages only.
+[[licenses.exceptions]]
+name = "arrayref"
+version = "=0.3.9"
+allow = ["BSD-2-Clause"]
+
+[[licenses.exceptions]]
+name = "option-ext"
+version = "=0.2.0"
+allow = ["MPL-2.0"]
+
+# Codex-compatible command rule parser dependencies; licenses are allowlisted
+# only for the exact packages and versions locked by this change.
+[[licenses.exceptions]]
+name = "Inflector"
+version = "=0.11.4"
+allow = ["BSD-2-Clause"]
+
+[[licenses.exceptions]]
+name = "clipboard-win"
+version = "=5.5.0"
+allow = ["BSL-1.0"]
+
+[[licenses.exceptions]]
+name = "error-code"
+version = "=3.4.0"
+allow = ["BSL-1.0"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/microsoft/mxc"]

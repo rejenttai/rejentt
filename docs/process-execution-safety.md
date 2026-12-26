@@ -1,8 +1,8 @@
 # Proposed Process-Execution Safety Boundary
 
-> **Historical design proposal (#176).** The observations below describe the inspected base revision, not current capabilities. Issues #178 and #78 implement the [fixed offline Cargo profile and bounded direct-argv profile](offline-cargo-profile.md); that document describes their actual authorization, host requirements, confinement, limits and verification. The broader contracts here remain a requirements reference, not a claim that every proposed feature is implemented.
+> **Historical design proposal.** The observations below describe the inspected base revision, not current capabilities. The [fixed offline Cargo profile and bounded direct-argv profile](offline-cargo-profile.md) describe their actual authorization, host requirements, confinement, limits and verification. The broader contracts here remain a requirements reference, not a claim that every proposed feature is implemented.
 >
-> See [the historical Cargo implementation snapshot](#current-state-at-dcd22b53b176668ae4b5f134d98b21b84ce55f40), the [C3 direct-argv update](#c3-direct-argv-update), and the [Linux Full Access host-process update](#linux-full-access-host-process-update) for implemented behavior. The remaining sections are retained as the original requirements and threat model.
+> See [the historical Cargo implementation snapshot](#current-state-at-dcd22b53b176668ae4b5f134d98b21b84ce55f40), the [C3 direct-argv update](#c3-direct-argv-update), and the [Danger Full Access command execution update](#danger-full-access-command-execution) for implemented behavior. The remaining sections are retained as the original requirements and threat model.
 
 ## Current state at dcd22b53b176668ae4b5f134d98b21b84ce55f40
 
@@ -65,7 +65,15 @@ Requested requirements are distinct from `SandboxIsolationEvidence`, which remai
 
 ### Current unknowns
 
-Supported OS set remains Linux-only in code; Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. macOS and Windows behavior is unknown. A broader profile or dispatch path requires separate design, tests and review.
+General sandboxed `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
+and temporary sandbox identities, filesystem ACLs and network filters on
+Windows. The macOS launcher clears the inherited environment and supplies
+private per-run `HOME` and `TMPDIR` paths. The
+[native sandbox parity matrix](codex-parity-matrix.md) records the observed
+runner results, their exact revisions, and the outstanding coverage.
+Process output uses bounded per-run sequence identifiers through the opt-in
+TaskSession observer described in [`offline-cargo-profile.md`](offline-cargo-profile.md).
+Durable history and checkpoints exclude process output.
 
 ## C3 direct-argv update
 
@@ -109,7 +117,7 @@ unless documented separately.
 
 ## Request, evidence, and acceptance
 
-This note responds to Issue [#176](https://github.com/rejenttai/rejentt/issues/176), “Define process-execution safety boundary before implementation.” Its structured request is:
+This proposal defines the process-execution safety boundary. Its structured request is:
 
 - **Objective:** define safe boundaries for a possible future process-execution capability before implementing an executor.
 - **Scope:** inspect product code and tests at the task base revision; separate observed behavior, proposals, and unresolved assumptions; define boundaries and contracts for command input and authorization, workspace and cwd, environment and secrets, sandbox readiness, approval, resources and output, identity and lifecycle, streaming, cancellation, signals and exit status, and errors/unknown outcomes; analyze path, symlink, injection, hostile-output and interruption risks; give concrete allowed/denied cases and focused tests; compare approaches, dependencies, platform assumptions, open questions, and a revisit trigger.
@@ -168,7 +176,7 @@ flowchart LR
 ## Proposed request and authorization contract
 
 The profile constraints in this section apply to sandboxed process profiles. The
-explicit Linux Full Access exception is documented later: it permits a
+explicit Unix Full Access exception is documented later: it permits a
 user-confirmed direct-argv host process without Rejentt sandboxing.
 
 Do not add an unrestricted `shell(command: string)` interface. A future registered Tool should accept a closed, versioned schema with a policy-owned **profile ID**, a bounded list of validated argument values, and a workspace-relative cwd. For example, a profile may define a fixed executable and permitted argument grammar while the request supplies only a test selection. Unknown fields, arbitrary executable paths, shell fragments, environment edits, sandbox flags, resource-limit increases, host paths, and user-selected output destinations are rejected.
@@ -198,7 +206,7 @@ The proposed default sandbox has no network access. A future profile requiring n
 
 Before starting any child, the host must establish all required isolation and resource controls for the selected platform: private filesystem view, workspace-only write access, non-privileged identity, process-tree containment, network policy, and hard resource ceilings. Verify setup results, not just the presence/version of a sandbox executable. If a required namespace, mount, policy, limit, or containment primitive is unavailable or cannot be verified, return `sandbox_unavailable`/`sandbox_setup_failed` and start no child. Never fall back to direct `Command::spawn`, a shell, a weaker profile, or “best effort” confinement.
 
-For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. General process execution and macOS/Windows sandbox equivalents remain unspecified; Linux architectures outside the fixed profile fail closed.
+For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. Linux architectures outside this fixed profile fail closed. General sandboxed execution uses a separate policy within the same process boundary.
 
 ## Bounds, output, lifecycle, and outcomes
 
@@ -275,29 +283,88 @@ Compatibility with other coding agents is a measurement question, not evidence o
 
 Revisit this note before implementation if the supported OS set changes, a new command profile needs network or credentials, the sandbox backend cannot meet a contract, process output becomes a structured tool protocol, or observed development workloads require changing limits. Any contract relaxation requires a new threat review and explicit policy decision.
 
-## Linux Full Access host-process update
+## Danger Full Access command execution
 
-The CLI supports a separate Linux-only `full_access_host_process` action when the
-task has Full Access mode and the user confirms that mode through the controlling
-terminal before provider startup. A saved preference or `--permission-mode`
-selection does not authorize a task. Missing terminal access and declined
-confirmation stop before the provider request.
+`exec_command` is the single provider operation for general command execution and
+carries Codex-compatible `cmd`, `shell`, `login`, `workdir`, and `timeout_ms`
+fields through the existing Brain → Harness → TaskSession path. An explicit
+`timeout_ms` is enforced by the process supervisor; an omitted timeout adds no
+Rejentt wall-clock limit, matching the interactive command model's lack of a
+default process timeout. Calls use the shared task-bound process-session
+transport: a bounded yield returns a resumable session ID, and `write_stdin`
+continues that session through the same TaskSession authorization path. It
+selects a supported shell kind
+from model input, then resolves the executable from the user shell or host paths;
+shell input is not executed as a path. Login shell behavior defaults to enabled.
+An omitted or empty `workdir` uses the captured task workspace; a relative path
+is resolved from that root.
 
-The action accepts one executable, a bounded argv array, and a host working
-directory. It does not parse shell text or accept model-selected environment,
-sandbox, or resource settings. It executes with the current OS user's inherited
-environment, filesystem, and network access. It has no Rejentt process sandbox,
-workspace fence, or egress restriction; outer OS/container policy still applies.
-This mode does not grant root or authorize unknown actions, extension tools, the
-fixed offline Cargo profile, or the bounded offline read-only profile.
+The provider-visible `full_access_host_process` direct-argv action was removed;
+its direct-argv form now shares the single `exec_command` action and task
+policy with shell commands. This avoids a second process permission channel and gives both forms
+one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Sandbox menu. Approval policy and a human response cannot change task-wide sandbox mode. Separately, a trusted user execpolicy `allow` rule may authorize one exact `exec_command` request through the host process path when every lowered segment matches an explicit allow rule. The rule does not alter policy for other actions or later requests. This matches the pinned command-rule behavior while keeping the grant bound to the task, turn, request, workspace identity and revision and rechecking it at spawn. The command then runs as the current OS user with host filesystem
+and network access, without Rejentt managed confinement; explicit resource policy still applies through the host runner. A caller-owned outer `external-sandbox` remains in force. CLI and the opt-in TUI route
+reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The persistent stdio App Server negotiates task execution and uses the same retained chat, TaskSession, permission, and native process route. Its host process selects sandbox, network, and approval policy before serving requests; the wire protocol cannot change them or provide Full Access authorization.
 
-The Linux runner uses a dedicated process group, a five-minute wall limit, a
-one-MiB combined output cap, and bounded cleanup polling. Cancellation, timeout,
-output overflow, or unconfirmed process-group/pipe cleanup cannot be reported as
-successful. The cleanup flag covers only the launched process group and captured
-pipe EOF; a child that calls `setsid` or otherwise escapes the group can survive
-undetected, so the flag is not a tree-wide cleanup guarantee. Mode snapshots and
-confirmation are task-local and absent after checkpoint restore.
+The Unix supervisor uses a dedicated process group, no implicit wall timeout
+for `exec_command`, a fixed one-MiB combined output capture cap, and bounded
+cleanup polling. A caller-supplied `timeout_ms` is the wall limit; omitted means
+no additional Rejentt wall-clock limit. Output beyond the capture cap is drained
+and marked truncated while preserving the process exit status. Windows uses a
+Job Object to terminate the process tree and applies the caller-supplied timeout
+through the same bounded-output supervisor. `write_stdin` reports whether bytes
+were queued; backpressure leaves the session available and rejects that input
+without blocking the yield or implying delivery. The fixed byte capture and
+subsequent token budget remain distinct from Codex's output behavior, and
+platform process-tree cleanup has the limits described below.
+Cancellation, explicit timeout, or unconfirmed cleanup cannot be reported as
+successful. On Unix, the cleanup flag covers only the launched
+process group and captured pipe EOF; a child that calls `setsid` or otherwise
+escapes the group can survive undetected, so the flag is not a tree-wide cleanup
+guarantee. Mode snapshots and confirmation are task-local and absent after
+checkpoint restore. Native CLI/TUI and process-lifecycle verification is tracked
+by the exact-head platform workflows; it does not establish sandbox boundary
+parity.
+
+On Linux, read-only and workspace-write `exec_command` requests now enter the
+general Bubblewrap wrapper through the same TaskSession authorization,
+supervision, output and cancellation path. The wrapper selects a trusted system
+helper only when its `--as-pid-1`, namespace, seccomp and descriptor-mount
+capabilities match the pinned launcher. It pins the workspace and cwd handles,
+applies the selected filesystem/network profile, and uses the Codex-derived
+general syscall filter. Existing nested `.git`, `.agents`, `.codex` and `.aws`
+paths are mounted read-only. Workspace Write also pins read-only any existing
+workspace hardlink aliases to outside inodes and denies `link`/`linkat` to stop
+new hardlink aliases bypassing those mounts. Missing protected metadata names
+and complete symlink/path-alias equivalence remain open. These extra hardlink
+controls are a Rejentt privacy safeguard beyond the pinned Codex syscall policy.
+The descriptor-relative scan verifies each entry after pinning its inode and
+rejects existing descendant mount IDs because the workspace bind is recursive.
+It does not close the race with a concurrent host mutation after the scan or
+while Bubblewrap is setting up.
+This implementation reports controls as requested; it does not claim they
+were applied before the child actually starts.
+
+On the local development host, strict Linux fixtures with
+`REJENTT_REAL_SANDBOX=1` reached Bubblewrap but namespace setup failed at uid-map
+configuration (`Permission denied`) or loopback setup (`RTM_NEWADDR: Operation
+not permitted`). Bubblewrap reported a startup child but no command exit status,
+so those local outcomes were `OutcomeUnknown`, not passes. On exact head
+`1aca2f3198fd156e0ad4c363c6147aedebbf36d6`, the strict filesystem/workspace,
+restricted-network, and public-HTTPS-after-confirmation fixtures each executed
+and passed on the GitHub Ubuntu runner in [full-platform run 50445321950](https://github.com/rejenttai/rejentt/actions/runs/50445321950).
+The strict Seatbelt fixture also executed and passed on macOS 15 in that run,
+including actual payload start, filesystem/network assertions, cleanup,
+sibling-temp read denial and parent-environment exclusion. No Host security
+settings were changed and no automatic unconfined fallback is provided when a
+sandboxed request is unavailable.
+
+The [parity matrix](codex-parity-matrix.md) tracks the remaining path policy,
+scoped permission, interactive PTY, `write_stdin`, yield and background session
+coverage. It also distinguishes native runner evidence from comparisons
+against the pinned Codex source. The Linux App Server exercise covers native
+Bubblewrap, explicit host approval, yielded process sessions, stdin resume and
+cleanup. Matching App Server runs on macOS and Windows remain required.
 
 ## Disposable bounded-workspace update
 

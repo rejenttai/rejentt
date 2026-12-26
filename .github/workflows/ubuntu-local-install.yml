@@ -2,10 +2,19 @@ name: Ubuntu local install rehearsal
 
 on:
   workflow_dispatch:
+    inputs:
+      compare_stock_renderer:
+        description: 'Measure pinned stock and candidate release renderers on the same runner'
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
       - .github/workflows/ubuntu-local-install.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/rejentt-bwrap/**
+      - crates/rejentt-sandbox/src/bubblewrap_runtime.rs
       - scripts/install-local-linux.sh
       - scripts/build-opentui-bundle.sh
       - scripts/qualify-opentui-no-video.py
@@ -15,11 +24,13 @@ on:
       - vendor/opentui-no-video-0.9.19/**
       - scripts/smoke-opentui-entrypoint.py
       - scripts/benchmark-opentui-bundle.py
+      - scripts/compare-cargo-inventory.py
+      - scripts/tests/test_bundle_comparison.py
       - examples/opentui-shell/**
       - src/main.rs
-      - Cargo.toml
-      - Cargo.lock
       - scripts/smoke-linux-binary-bundle.sh
+      - scripts/bundle-rust-notices.py
+      - scripts/prepare-bubblewrap-source.py
       - scripts/smoke-installed-prefix.py
       - scripts/verify-local-linux-bundle.py
       - src/cli/task_history.rs
@@ -34,7 +45,7 @@ concurrency:
 jobs:
   rehearse-local-install:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -51,6 +62,10 @@ jobs:
           grep -E '^(ID|VERSION_ID)=' /etc/os-release
           uname -m
           getconf GNU_LIBC_VERSION
+      - name: Install bundled Bubblewrap build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev
       - name: Build canonical release-profile binaries
         env:
           REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -61,18 +76,22 @@ jobs:
         env:
           REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
           REJENTT_SMOKE_INSTALL_LOCAL_PREFIX: '1'
-        run: GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-bundle"
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          bundle="$RUNNER_TEMP/opentui-bundle"
+          export REJENTT_BWRAP_SHA256="$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)"
+          GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$bundle"
       - name: Check out the pinned stock OpenTUI baseline
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: f8ee92f4712dc998aa552d45d8412830010099de
           path: opentui-stock-baseline
           persist-credentials: false
       - name: Compare stock and no-video release builds on the same runner
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
         env:
-          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha }}
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
           STOCK_SOURCE: f8ee92f4712dc998aa552d45d8412830010099de
         run: |
           set -euo pipefail
@@ -82,18 +101,7 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/opentui-stock-target" bash opentui-stock-baseline/scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-stock-bundle" release
           python3 -u scripts/benchmark-opentui-bundle.py \
             "$RUNNER_TEMP/opentui-stock-bundle" "$RUNNER_TEMP/opentui-bundle" \
-            --stock-sha "$STOCK_SOURCE" --candidate-sha "$REHEARSAL_SOURCE"
-          inventory() {
-            cargo tree --locked --offline --manifest-path "$1/examples/opentui-shell/Cargo.toml" \
-              --target x86_64-unknown-linux-gnu --no-default-features --features runtime-host \
-              --edges normal,build --prefix none --format '{p}' \
-              | sed -E 's/ \(\*\)$//; s/ \([^)]*\)$//' | LC_ALL=C sort -u
-          }
-          inventory opentui-stock-baseline > "$RUNNER_TEMP/opentui-stock-deps"
-          inventory . > "$RUNNER_TEMP/opentui-no-video-deps"
-          echo 'Resolved normal/build package counts before and after'
-          wc -l "$RUNNER_TEMP/opentui-stock-deps" "$RUNNER_TEMP/opentui-no-video-deps"
-          echo 'Stock-only packages:'
-          LC_ALL=C comm -23 "$RUNNER_TEMP/opentui-stock-deps" "$RUNNER_TEMP/opentui-no-video-deps"
-          echo 'No-video-only packages:'
-          LC_ALL=C comm -13 "$RUNNER_TEMP/opentui-stock-deps" "$RUNNER_TEMP/opentui-no-video-deps"
+            --stock-sha "$STOCK_SOURCE" --candidate-sha "$REHEARSAL_SOURCE" --samples 50 --memory
+          python3 -m unittest discover -s scripts/tests -p test_bundle_comparison.py
+          python3 -u scripts/compare-cargo-inventory.py opentui-stock-baseline . \
+            --target x86_64-unknown-linux-gnu
