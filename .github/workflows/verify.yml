@@ -481,91 +481,6 @@ jobs:
           bundle="$RUNNER_TEMP/opentui-release-bundle"
           cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
-# Run native MXC qualification before optional OpenTUI/package smoke can fail the matrix job.
-      - name: Record native qualification start time
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
-      - name: Install x64 Rust target for native Windows MXC qualification
-        if: runner.os == 'Windows'
-        run: rustup target add x86_64-pc-windows-msvc
-      - name: Build the CLI MXC wrapper and integrated x64 native fixture
-        if: runner.os == 'Windows'
-        timeout-minutes: 100
-        shell: pwsh
-        run: |
-          cargo build --locked --target x86_64-pc-windows-msvc --bin rejentt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --target x86_64-pc-windows-msvc --lib --no-run
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testHarnessDirectories = @(
-            Get-ChildItem -LiteralPath 'target\x86_64-pc-windows-msvc\debug\build\rejentt' -Filter 'rejentt-*.exe' -File -Recurse |
-              ForEach-Object { $_.DirectoryName } |
-              Select-Object -Unique
-          )
-          if ($testHarnessDirectories.Count -ne 1) {
-            throw "Expected one integrated test-harness directory, found $($testHarnessDirectories.Count)."
-          }
-          $cli = 'target\x86_64-pc-windows-msvc\debug\rejentt.exe'
-          $harnessWrapper = Join-Path $testHarnessDirectories[0] 'rejentt.exe'
-          Copy-Item -LiteralPath $cli -Destination $harnessWrapper
-          if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $harnessWrapper).Hash) {
-            throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
-          }
-      - name: Capture Windows host security state before native sandbox tests
-        if: runner.os == 'Windows'
-        id: host-state
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # The host-state step is successful only if the exact pre-effect
-          # state still matches. Failed admission cannot schedule native cleanup.
-          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action VerifyPreEffect
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify native MXC through the integrated x64 exec path
-        if: runner.os == 'Windows'
-        id: native-mxc
-        timeout-minutes: 100
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS: '1'
-        shell: pwsh
-        run: |
-          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Native Windows MXC fixture did not run exactly once and pass.'
-          }
-      - name: Observe WFP state after integrated native execution
-        if: runner.os == 'Windows' && always() && steps.host-state.outcome == 'success'
-        # Diagnostic only; the original host-state Verify remains mandatory.
-        continue-on-error: true
-        timeout-minutes: 3
-        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterIntegrated
-      - name: Clean exact temporary native Windows sandbox state
-        id: native-cleanup
-        if: runner.os == 'Windows' && always() && steps.host-state.outcome == 'success'
-        timeout-minutes: 20
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-        shell: pwsh
-        run: |
-          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::clean_up_native_windows_sandbox_test_state -- --ignored --exact --show-output
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) {
-            throw 'Temporary native Windows sandbox cleanup did not run exactly once and pass.'
-          }
-      - name: Verify native MXC cleanup and unchanged host state
-        id: host-state-verify
-        if: runner.os == 'Windows' && always() && steps.host-state.outcome == 'success'
-        timeout-minutes: 20
-        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
       - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         if: runner.os == 'Windows'
         timeout-minutes: 50
@@ -628,6 +543,105 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+  verify-windows-native-mxc:
+    # Windows Server 2025 x64 does not expose the PSEC API used by the pinned
+    # MXC ProcessContainer backend. Keep actual native qualification on the
+    # supported Windows 11 ARM64 runner with x64 emulation; never count a
+    # preflight-unavailable result as a pass.
+    needs: plan-platforms
+    if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-docs' && needs.plan-platforms.outputs.scope != 'draft-linux'
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Record native qualification start time
+        shell: pwsh
+        run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+      - name: Install x64 Rust target for native Windows MXC qualification
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Build the CLI MXC wrapper and integrated x64 native fixture
+        timeout-minutes: 100
+        shell: pwsh
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc --bin rejentt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc --lib --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testHarnessDirectories = @(
+            Get-ChildItem -LiteralPath 'target\x86_64-pc-windows-msvc\debug\build\rejentt' -Filter 'rejentt-*.exe' -File -Recurse |
+              ForEach-Object { $_.DirectoryName } |
+              Select-Object -Unique
+          )
+          if ($testHarnessDirectories.Count -ne 1) {
+            throw "Expected one integrated test-harness directory, found $($testHarnessDirectories.Count)."
+          }
+          $cli = 'target\x86_64-pc-windows-msvc\debug\rejentt.exe'
+          $harnessWrapper = Join-Path $testHarnessDirectories[0] 'rejentt.exe'
+          Copy-Item -LiteralPath $cli -Destination $harnessWrapper
+          if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $harnessWrapper).Hash) {
+            throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
+          }
+      - name: Capture Windows host security state before native sandbox tests
+        id: host-state
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action VerifyPreEffect
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native MXC through the integrated x64 exec path
+        id: native-mxc
+        timeout-minutes: 100
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Native Windows MXC fixture did not run exactly once and pass.'
+          }
+      - name: Observe WFP state after integrated native execution
+        if: always() && steps.host-state.outcome == 'success'
+        # Diagnostic only; the original host-state Verify remains mandatory.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterIntegrated
+      - name: Clean exact temporary native Windows sandbox state
+        id: native-cleanup
+        if: always() && steps.host-state.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::clean_up_native_windows_sandbox_test_state -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Temporary native Windows sandbox cleanup did not run exactly once and pass.'
+          }
+      - name: Verify native MXC cleanup and unchanged host state
+        id: host-state-verify
+        if: always() && steps.host-state.outcome == 'success'
+        timeout-minutes: 20
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
+  verify:
+    # Manual and focused draft runs do not publish the PR's required check.
+    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (startsWith(needs.plan-platforms.outputs.scope, 'draft-') && 'verify-draft' || 'verify') }}
+    if: always()
+    needs: [plan-platforms, verify-platforms, verify-windows-native-mxc]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
@@ -635,27 +649,30 @@ jobs:
           DRAFT_INCREMENTAL: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft && 'true' || 'false' }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
+          NATIVE_WINDOWS_RESULT: ${{ needs.verify-windows-native-mxc.result }}
         run: |
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
+          printf '### Windows native MXC verification: %s\n' "$NATIVE_WINDOWS_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
+            echo 'macOS: NOT_RUN. This check is not full three-platform qualification.' >> "$GITHUB_STEP_SUMMARY"
+          fi
           case "$PLATFORM_SCOPE" in
             draft-docs|draft-linux|draft-windows)
-              echo 'Draft advisory checks only; unselected native checks: NOT_RUN. Required verify is not issued.' >> "$GITHUB_STEP_SUMMARY"
+              echo 'Draft advisory checks only; unselected native checks: NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
               if [ "$PLAN_RESULT" != success ] || [ "$RUN_EVENT" != pull_request ] || [ "${DRAFT_INCREMENTAL:-false}" != true ]; then
                 echo "::error::Invalid focused draft admission"
                 exit 1
               fi
-              case "$PLATFORM_SCOPE:$PLATFORM_RESULT" in
-                draft-docs:skipped|draft-linux:success|draft-windows:success) exit 0 ;;
+              case "$PLATFORM_SCOPE:$PLATFORM_RESULT:$NATIVE_WINDOWS_RESULT" in
+                draft-docs:skipped:skipped|draft-linux:success:skipped|draft-windows:success:success) exit 0 ;;
                 *) echo "::error::Selected draft checks did not succeed"; exit 1 ;;
               esac ;;
           esac
-          if [ "$PLATFORM_SCOPE" = "full" ] || [ "$RUN_EVENT" = "pull_request" ]; then
-            echo 'Windows native MXC verification runs in the selected native Windows platform job.' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PLAN_RESULT" != success ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
+            echo "::error::Selected platform checks did not all succeed (platform=$PLATFORM_RESULT, plan=$PLAN_RESULT)."
+            exit 1
           fi
-          if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
-            echo 'macOS: NOT_RUN. This gate certifies only Linux and Windows, not full platform readiness.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
-            echo "::error::Selected platform checks did not all succeed ($PLATFORM_RESULT). Inspect individual jobs for test failures, cancellations, or runner provisioning problems. Rerun affected jobs only when appropriate."
+          if [ "$NATIVE_WINDOWS_RESULT" != "success" ]; then
+            echo "::error::Native Windows MXC qualification did not pass ($NATIVE_WINDOWS_RESULT)."
             exit 1
           fi
