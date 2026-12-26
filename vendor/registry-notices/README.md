@@ -18,14 +18,21 @@ license/copyright file or additional source copyright notice. The open
 [fxhash license request](https://github.com/cbreeden/fxhash/issues/9) and
 [debugserver-types license request](https://github.com/Marwes/debugserver-types/issues/5)
 contained no authenticated rights-holder clarification at that time.
-The policy parser depends on `starlark` 0.14.2. Its public debug adapter uses
-`debugserver-types` unconditionally, with no upstream feature to exclude it;
-Rejentt does not invoke the adapter. `starlark_map` 0.14.2 actively uses
-`FxHasher64`; the upstream maintainer [distinguishes fixed-width hashers](https://github.com/cbreeden/fxhash/issues/10#issuecomment-536387102).
-Neither a drop-in replacement nor omission is demonstrated equivalent to the
-pinned policy dependency. Existing related notices are retained without
-inventing a holder identity or changing the license metadata. Distribution
-clearance remains pending authenticated clarification or separately reviewed,
-behavior-preserving dependency changes.
+The original inventory below preserves records from an earlier migration
+dependency review. The current product `Cargo.lock` and normal/build graphs do
+not contain `starlark`, `starlark_map`, `debugserver-types`, or `fxhash`, and
+the product has no active Starlark policy parser or Codex execution-policy
+dependency. `bundle-rust-notices.py` only emits supplemental records that match
+the exact current package graph, so these historical records are not included
+in current product package notices. Their original source and notice evidence
+remain here for provenance; the old unresolved license questions do not
+describe an active product dependency.
+
+Windows does retain the pinned MXC SDK's mandatory `native-tls` provider and
+its `ureq` native-TLS feature. Rejentt's provider transport separately uses
+`rustls` with `ring` and WebPKI roots. Both are present in the Windows graph
+because the two consumers have distinct requirements; removing either would
+change a supported transport contract. Non-Windows builds do not include the
+Windows MXC SDK dependency.
 
 The inventory is limited to observed missing notice identities. It is not a complete legal assessment, a substitute for existing audit checks, or evidence for every linked symbol or source-header obligation. New or changed package identities require separate review; review release rights and notices before any distribution.
