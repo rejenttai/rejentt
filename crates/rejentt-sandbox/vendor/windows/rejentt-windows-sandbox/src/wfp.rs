@@ -84,6 +84,7 @@ const SUBLAYER_DESCRIPTION: &str = "Persistent WFP sublayer for Rejentt Windows 
 // namespace. Do not change them unless intentionally creating a new namespace.
 const PROVIDER_KEY: GUID = GUID::from_u128(0x38b3db00_6113_58e2_b9a3_8e8fdab10290);
 const SUBLAYER_KEY: GUID = GUID::from_u128(0xd038eaa4_02e0_5712_9919_e065604f99e2);
+const SUBLAYER_WEIGHT: u16 = 0x8000;
 
 /// Replace the whole policy atomically, including filters omitted when local binding is on.
 pub fn install_wfp_filters_for_account(
@@ -359,7 +360,7 @@ fn ensure_sublayer(engine: HANDLE) -> Result<()> {
         flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
         providerKey: &provider_key as *const _ as *mut _,
         providerData: empty_blob(),
-        weight: 0x8000,
+        weight: SUBLAYER_WEIGHT,
     };
 
     let result = unsafe { FwpmSubLayerAdd0(engine, &sublayer, null_mut()) };

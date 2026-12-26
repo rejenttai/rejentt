@@ -3,8 +3,8 @@
 // This verifies the owned committed filter objects, not arbitrary machine
 // firewall policy, and does not grant execution or prove a lifetime lease.
 use super::{
-    Engine, FilterSpec, PROVIDER_KEY, SUBLAYER_KEY, UserMatchCondition, build_conditions,
-    ensure_success, visit_filter_policy,
+    Engine, FilterSpec, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT, UserMatchCondition,
+    build_conditions, ensure_success, visit_filter_policy,
 };
 use anyhow::{Context, Result, ensure};
 use std::{io, ptr, slice};
@@ -97,7 +97,7 @@ fn verify_objects(engine: &Engine) -> Result<()> {
     let sublayer_provider_matches = same_provider(sublayer.providerKey, Some(&PROVIDER_KEY));
     let sublayer_flags_match = sublayer.flags == wfp::FWPM_SUBLAYER_FLAG_PERSISTENT;
     let sublayer_data_empty = sublayer.providerData.size == 0;
-    let sublayer_weight_matches = sublayer.weight == 0x8000;
+    let sublayer_weight_matches = sublayer_weight_satisfies_policy(sublayer.weight);
     ensure!(
         provider_key_matches
             && provider_flags_match
@@ -117,6 +117,15 @@ fn verify_objects(engine: &Engine) -> Result<()> {
         sublayer.weight
     );
     Ok(())
+}
+
+/// BFE may move a requested sublayer weight to the closest available value.
+/// See https://learn.microsoft.com/en-us/windows/win32/fwp/installing-a-provider.
+/// The request remains pinned to the Codex value; accept only a readback with
+/// equal or stronger precedence because every owned filter is an exact BLOCK
+/// rule scoped to the sandbox identity and its declared network conditions.
+fn sublayer_weight_satisfies_policy(actual: u16) -> bool {
+    actual >= SUBLAYER_WEIGHT
 }
 
 fn verify_filter(
@@ -295,6 +304,13 @@ fn descriptor_dacl(blob: &wfp::FWP_BYTE_BLOB) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bfe_sublayer_weight_must_meet_requested_minimum() {
+        assert!(sublayer_weight_satisfies_policy(SUBLAYER_WEIGHT));
+        assert!(sublayer_weight_satisfies_policy(SUBLAYER_WEIGHT + 3));
+        assert!(!sublayer_weight_satisfies_policy(SUBLAYER_WEIGHT - 1));
+    }
 
     #[test]
     fn readback_rejects_explicit_weight_even_with_other_matching_fields() {
