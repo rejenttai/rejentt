@@ -1,6 +1,7 @@
 // Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
 mod filter_specs;
 mod loopback;
+mod verify;
 
 use crate::to_wide;
 use anyhow::Result;
@@ -45,6 +46,7 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_PROVID
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SESSION0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_FLAG_PERSISTENT;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER0;
+use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_TXN_READ_ONLY;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmEngineClose0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmEngineOpen0;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterAdd0;
@@ -97,7 +99,7 @@ pub(crate) fn install_wfp_filters_for_account_with_scope(
     strict_managed_client: bool,
 ) -> Result<usize> {
     anyhow::ensure!(
-        !strict_managed_client || blocked_tcp.is_some(),
+        !strict_managed_client || blocked_tcp.is_some_and(|ranges| !ranges.is_empty()),
         "strict managed client requires port-restricted offline networking"
     );
     let engine = Engine::open(INFINITE)?;
@@ -107,23 +109,58 @@ pub(crate) fn install_wfp_filters_for_account_with_scope(
     delete_filters(engine.handle)?;
 
     let user = UserMatchCondition::for_account(account)?;
-    for spec in BASE_FILTERS {
-        add_filter(engine.handle, spec, &user, Some(&PROVIDER_KEY), &[])?;
-    }
-    let loopback_count =
-        loopback::install(engine.handle, &user, blocked_tcp, strict_managed_client)?;
-    let strict_count = if strict_managed_client {
-        for spec in STRICT_CLIENT {
-            // The account's authenticated outbound flow remains stateful; no
-            // general inbound grant, explicit allow filter or kernel driver.
-            add_filter(engine.handle, spec, &user, None, &[])?;
-        }
-        STRICT_CLIENT.len()
-    } else {
-        0
-    };
+    let installed_count = visit_filter_policy(
+        blocked_tcp,
+        strict_managed_client,
+        |spec, provider, extra| add_filter(engine.handle, spec, &user, provider, extra),
+    )?;
     transaction.commit()?;
-    Ok(BASE_FILTERS.len() + loopback_count + strict_count)
+    if strict_managed_client {
+        // The privileged setup caller holds the existing setup lock. Verify a
+        // coherent read-only snapshot of the *committed* filters before allowing
+        // it to publish a marker or re-enable a repaired account. Do not mistake
+        // the readback for a lease covering a later process lifetime.
+        let ranges = blocked_tcp.ok_or_else(|| anyhow::anyhow!("strict managed ranges missing"))?;
+        let readback = Engine::open(/*transaction_wait_timeout_ms*/ 1_000)?;
+        verify::strict_snapshot(&readback, &user, ranges)?;
+    }
+    Ok(installed_count)
+}
+
+/// Share the native filter definitions and range storage between installation
+/// and semantic readback so the verifier cannot silently drift from setup.
+fn visit_filter_policy(
+    blocked_tcp: Option<&[(u16, u16)]>,
+    strict_managed_client: bool,
+    mut visit: impl FnMut(&FilterSpec, Option<&GUID>, &[FWPM_FILTER_CONDITION0]) -> Result<()>,
+) -> Result<usize> {
+    let mut count = 0;
+    for spec in BASE_FILTERS {
+        visit(spec, Some(&PROVIDER_KEY), &[])?;
+        count += 1;
+    }
+    count += loopback::visit(blocked_tcp, strict_managed_client, |spec, extra| {
+        visit(spec, None, extra)
+    })?;
+    if strict_managed_client {
+        for spec in STRICT_CLIENT {
+            visit(spec, None, &[])?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// A read-only prelaunch witness for the disposable qualification fixture.
+/// Production admission remains disabled pending process-lifetime exclusion.
+#[cfg(feature = "managed-proxy-host-fixture")]
+pub(crate) fn verify_strict_managed_client_filters_for_account(
+    account: &str,
+    blocked_tcp: &[(u16, u16)],
+) -> Result<()> {
+    let engine = Engine::open(1_000)?;
+    let user = UserMatchCondition::for_account(account)?;
+    verify::strict_snapshot(&engine, &user, blocked_tcp)
 }
 
 fn delete_filters(engine: HANDLE) -> Result<()> {
@@ -182,7 +219,15 @@ impl Engine {
     }
 
     fn begin_transaction(&self) -> Result<Transaction<'_>> {
-        let result = unsafe { FwpmTransactionBegin0(self.handle, 0) };
+        self.begin_transaction_with_flags(0)
+    }
+
+    fn begin_read_transaction(&self) -> Result<Transaction<'_>> {
+        self.begin_transaction_with_flags(FWPM_TXN_READ_ONLY)
+    }
+
+    fn begin_transaction_with_flags(&self, flags: u32) -> Result<Transaction<'_>> {
+        let result = unsafe { FwpmTransactionBegin0(self.handle, flags) };
         ensure_success(result, "FwpmTransactionBegin0")?;
         Ok(Transaction {
             engine: self,

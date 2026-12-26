@@ -843,6 +843,16 @@ fn provision_sandbox(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> 
     Ok(())
 }
 
+/// Read-only, exact fixture policy witness. No setup, repair, rule changes or
+/// production grant can enter through this adapter.
+#[cfg(feature = "managed-proxy-host-fixture")]
+pub(crate) fn verify_managed_fixture_live_wfp(account: &str, proxy_ports: &[u16]) -> Result<()> {
+    crate::wfp::verify_strict_managed_client_filters_for_account(
+        account,
+        &firewall::blocked_loopback_tcp_ranges(proxy_ports),
+    )
+}
+
 fn configure_offline_sandbox_network(
     payload: &Payload,
     offline_sid_str: &str,

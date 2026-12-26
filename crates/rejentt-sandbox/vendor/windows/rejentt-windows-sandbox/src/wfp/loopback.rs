@@ -1,19 +1,16 @@
 //! Offline loopback blocks in the Codex sublayer, independent of Defender's permits.
 // Modified by Rejentt: explicit client scope applies the port complement at all connect destinations.
 
-use super::UserMatchCondition;
-use super::add_filter;
+use super::FilterSpec;
 use super::filter_specs::LOOPBACK_TCP;
 use super::filter_specs::LOOPBACK_UDP;
 use anyhow::Result;
-use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform as wfp;
 
-pub(super) fn install(
-    engine: HANDLE,
-    user: &UserMatchCondition,
+pub(super) fn visit(
     blocked_tcp: Option<&[(u16, u16)]>,
     strict_managed_client: bool,
+    mut visit_filter: impl FnMut(&FilterSpec, &[wfp::FWPM_FILTER_CONDITION0]) -> Result<()>,
 ) -> Result<usize> {
     let Some(blocked_tcp) = blocked_tcp else {
         return Ok(0);
@@ -56,13 +53,13 @@ pub(super) fn install(
     // The sandbox provider has no auto-start service. Leave these filters unowned
     // so the Base Filtering Engine keeps enforcing them across restarts.
     for spec in LOOPBACK_UDP {
-        add_filter(engine, spec, user, /*provider*/ None, &[loopback])?;
+        visit_filter(spec, &[loopback])?;
     }
     if ranges.is_empty() {
         return Ok(LOOPBACK_UDP.len());
     }
     for spec in LOOPBACK_TCP {
-        add_filter(engine, spec, user, /*provider*/ None, &tcp_scope)?;
+        visit_filter(spec, &tcp_scope)?;
     }
     Ok(LOOPBACK_UDP.len() + LOOPBACK_TCP.len())
 }

@@ -332,7 +332,27 @@ pub fn provision_managed_proxy_host_fixture(
             proxy_enforced: true,
         },
         &expected,
-    )
+    )?;
+    // Native proof: read the committed BFE policy, not just its setup marker.
+    // The exact owned policy must pass; different account or port intent must
+    // fail for the semantic mismatch without any write or cleanup side effect.
+    let verify = crate::setup_provisioning::verify_managed_fixture_live_wfp;
+    verify(crate::OFFLINE_USERNAME, &expected.proxy_ports)?;
+    for result in [
+        verify(crate::ONLINE_USERNAME, &expected.proxy_ports),
+        verify(crate::OFFLINE_USERNAME, &[]),
+    ] {
+        let error = result.expect_err("live WFP readback accepted the wrong fixture policy");
+        anyhow::ensure!(
+            error.to_string().contains("live WFP conditions differ"),
+            "wrong fixture policy did not reach semantic WFP mismatch: {error}"
+        );
+    }
+    verify(crate::OFFLINE_USERNAME, &expected.proxy_ports)?;
+    println!(
+        "Committed WFP readback: 19 expected filter objects matched; wrong account and port complement denied."
+    );
+    Ok(())
 }
 
 /// Launch the qualification payload with the existing elevated runner but no
@@ -371,6 +391,12 @@ pub async fn spawn_preprovisioned_managed_proxy_host_fixture(
             && probe.is_file(),
         "qualification runner accepts only its exact offline probe payload"
     );
+    // Revalidate the live filters before each actual fixture launch. This is
+    // an evidence snapshot, not a production lease across process lifetime.
+    crate::setup_provisioning::verify_managed_fixture_live_wfp(
+        crate::OFFLINE_USERNAME,
+        &expected.proxy_ports,
+    )?;
     // Validate the SID independently of the runner's own parsing. The fixture
     // needs deliberately unregistered SIDs for negative attribution probes.
     crate::LocalSid::from_string(route_sid)?;
