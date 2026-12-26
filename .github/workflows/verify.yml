@@ -381,7 +381,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
-          cargo build --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
+          cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
           cargo run --locked --no-default-features --features app-server --example app_server_probe
       - name: Test the renderer-independent interactive host
         shell: bash
