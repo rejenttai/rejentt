@@ -17,10 +17,6 @@ mod permission;
 pub(crate) use self::permission::{
     ActionPermissionGate, PermissionPrompt, ProcessInterruptRegistrar,
 };
-#[cfg(all(target_os = "linux", feature = "linked-managed-runtime-qualification"))]
-pub(crate) use permission::{
-    run_native_managed_tasksession_approval_denials, run_native_managed_tasksession_route,
-};
 
 #[path = "turn/bounded_loop.rs"]
 mod bounded_loop;
@@ -74,14 +70,6 @@ fn execute_with_extensions(
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
 ) -> Result<ActionExecution, GoalTurnError> {
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    if matches!(action, super::WorkspaceAction::Extension { .. })
-        && session.task_qualified_managed_network_active(task_id)
-    {
-        return Err(GoalTurnError::PermissionUnavailable {
-            action: "registered extension",
-        });
-    }
     if let (super::WorkspaceAction::Extension { name, arguments }, Some(extensions)) =
         (action, extensions)
     {

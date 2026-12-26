@@ -13,7 +13,7 @@ The Linux helper `crates/rejentt-bwrap` adapts OpenAI Codex's `codex-rs/bwrap` p
 
 The Windows source under `crates/rejentt-sandbox/vendor/windows` adapts the pinned Codex `windows-sandbox-rs`, `mxc-sandbox`, and required path, PTY, and permission utility crates. Upstream Codex source is Apache-2.0. The separately pinned Microsoft MXC SDK is MIT-licensed; its license is kept with the adapter. Component provenance and local adaptations are recorded in [`vendor/windows/UPSTREAM.md`](../crates/rejentt-sandbox/vendor/windows/UPSTREAM.md). Seatbelt policy source and other adapted Codex sandbox files retain the same pinned source attribution in [`NOTICE`](../NOTICE).
 
-Codex is a source reference for this migration. Rejentt builds, installs, and runs its own sandbox without a Codex CLI, Core library, API, or synchronization step. The Rama vendor tree, managed-proxy package, Starlark crate, and execution-policy crates are removed from the active workspace and dependency graph. Inactive source fragments guarded by legacy cfg values remain to be deleted before this migration is accepted.
+Codex is a source reference for this migration. Rejentt builds, installs, and runs its own sandbox without a Codex CLI, Core library, API, or synchronization step. The Rama vendor tree, managed-proxy package, Starlark crate, and execution-policy crates are removed from the active workspace and dependency graph. The inactive source fragments guarded by the retired feature cfg values are removed; dependency, notice, and native qualification remain subject to final-head verification.
 
 ## Rust dependencies
 

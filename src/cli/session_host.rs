@@ -1183,8 +1183,6 @@ pub fn run_chat_session_message_events(
         },
         true,
         None,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        None,
         false,
         false,
         None,
@@ -1216,8 +1214,6 @@ pub fn run_chat_session_access_message_events<'approval>(
         approval,
         deliver,
         false,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        None,
     )
 }
 
@@ -1241,48 +1237,6 @@ pub fn run_chat_session_background_message_events<'approval>(
         approval,
         deliver,
         true,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        None,
-    )
-}
-
-/// Qualification-only host adapter; no network policy or managed route
-/// capability activated. The ordinary retained runtime and approval paths
-/// remain in control. The typed handler receives only the existing held request.
-#[doc(hidden)]
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-#[allow(clippy::too_many_arguments)]
-pub fn run_chat_session_with_network_owner(
-    chat: &mut super::ChatSession,
-    route: &crate::frontend::session_model::SessionModelRoute,
-    goal: &str,
-    access: TuiTurnAccess,
-    cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiActionApproval<'_>>,
-    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-    allow_background: bool,
-    network: &mut dyn FnMut(
-        crate::frontend::network_approval::PendingNetworkApproval,
-        &std::sync::atomic::AtomicBool,
-    ) -> io::Result<()>,
-) -> io::Result<ChatMessageTurn> {
-    let mut approval = approval;
-    let has_approval = approval.is_some();
-    let mut action_relay = |task, turn, action: &crate::harness::execution::WorkspaceAction| {
-        approval.as_deref_mut().ok_or(())?(task, turn, action)
-    };
-    let mut network_relay =
-        |_, pending, cancelled: &std::sync::atomic::AtomicBool| network(pending, cancelled);
-    run_chat_session_access_internal(
-        chat,
-        route,
-        goal,
-        access,
-        cancellation,
-        has_approval.then_some(&mut action_relay),
-        deliver,
-        allow_background,
-        Some(&mut network_relay),
     )
 }
 
@@ -1296,9 +1250,6 @@ fn run_chat_session_access_internal<'approval>(
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     allow_background: bool,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
-        &'approval mut super::task::NetworkOwnerHandler<'approval>,
-    >,
 ) -> io::Result<ChatMessageTurn> {
     if access.effective_sandbox() == TuiSandboxScope::DangerFullAccess {
         return Err(io::Error::new(
@@ -1322,8 +1273,6 @@ fn run_chat_session_access_internal<'approval>(
         access,
         workspace_reads_only,
         approval,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        network_owner,
         false,
         false,
         None,
@@ -1362,53 +1311,6 @@ pub fn run_retained_tui_streaming_message_events<'approval>(
         approval,
         authorization,
         deliver,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        None,
-    )
-}
-
-#[doc(hidden)]
-#[cfg(all(
-    target_os = "linux",
-    feature = "interactive-host",
-    feature = "managed-network-runtime"
-))]
-#[allow(clippy::too_many_arguments)]
-pub fn run_retained_tui_with_network_owner(
-    workspace: &LocalReadWorkspace,
-    chat: &mut super::ChatSession,
-    route: &crate::frontend::session_model::SessionModelRoute,
-    goal: &str,
-    access: TuiTurnAccess,
-    reasoning: super::TuiReasoningTurn,
-    cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiActionApproval<'_>>,
-    authorization: Option<TuiFullAccessAuthorization>,
-    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-    network: &mut dyn FnMut(
-        crate::frontend::network_approval::PendingNetworkApproval,
-        &std::sync::atomic::AtomicBool,
-    ) -> io::Result<()>,
-) -> io::Result<ChatMessageTurn> {
-    let mut approval = approval;
-    let has_approval = approval.is_some();
-    let mut action_relay = |task, turn, action: &crate::harness::execution::WorkspaceAction| {
-        approval.as_deref_mut().ok_or(())?(task, turn, action)
-    };
-    let mut network_relay =
-        |_, pending, cancelled: &std::sync::atomic::AtomicBool| network(pending, cancelled);
-    run_retained_tui_streaming_internal(
-        workspace,
-        chat,
-        route,
-        goal,
-        access,
-        reasoning,
-        cancellation,
-        has_approval.then_some(&mut action_relay),
-        authorization,
-        deliver,
-        Some(&mut network_relay),
     )
 }
 
@@ -1425,9 +1327,6 @@ fn run_retained_tui_streaming_internal<'approval>(
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
-        &'approval mut super::task::NetworkOwnerHandler<'approval>,
-    >,
 ) -> io::Result<ChatMessageTurn> {
     // Compare live capabilities, not paths. A newly captured/replaced directory
     // or resumed chat cannot reuse an earlier native Full Access proof.
@@ -1481,8 +1380,6 @@ fn run_retained_tui_streaming_internal<'approval>(
         access,
         access.effective_sandbox() == TuiSandboxScope::ReadOnly,
         approval,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        network_owner,
         true,
         true,
         reasoning,
@@ -1501,9 +1398,6 @@ fn run_chat_session_message_events_internal<'approval>(
     access: TuiTurnAccess,
     workspace_reads_only: bool,
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
-        &'approval mut super::task::NetworkOwnerHandler<'approval>,
-    >,
     allow_catalog: bool,
     stream_answers: bool,
     reasoning: Option<bool>,
@@ -1584,8 +1478,6 @@ fn run_chat_session_message_events_internal<'approval>(
         },
         workspace_reads_only,
         approval,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        network_owner,
         profile_source,
         reasoning,
         frontend_answers,
@@ -1846,8 +1738,6 @@ fn run_session_message_turn_with_mode(
             reasoning,
             workspace_reads_only: sandbox_scope == TuiSandboxScope::ReadOnly,
             workspace_build_prompt: has_approval.then_some(&mut relay),
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            network_owner: None,
         },
     );
     complete_frontend_result(execution, answer.into_inner())

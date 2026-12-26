@@ -905,52 +905,14 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         cancelled,
         spawn_gate,
         observer,
-        LinuxSandboxLaunch {
-            session,
-            #[cfg(feature = "managed-network-runtime")]
-            managed: None,
-            #[cfg(feature = "managed-network-runtime")]
-            approval: None,
-        },
+        LinuxSandboxLaunch { session },
     )
 }
 
-/// Host-owned launch context; qualification supplies a capability, never a request field.
+/// Host-owned process session launch context.
 #[cfg(target_os = "linux")]
 struct LinuxSandboxLaunch<'a, 'hook> {
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
-    #[cfg(feature = "managed-network-runtime")]
-    managed: Option<ManagedPolicySnapshot>,
-    #[cfg(feature = "managed-network-runtime")]
-    approval: Option<ManagedApprovalFactory>,
-}
-
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_qualified_managed_exec_command_with_session(
-    request: &HostProcessRequest,
-    workspace: &crate::tools::WorkspaceRoot,
-    policy: crate::tools::permission_policy::TaskExecutionPolicy,
-    cancelled: Arc<AtomicBool>,
-    spawn_gate: SpawnAuthorizationGate,
-    observer: &mut dyn ProcessOutputObserver,
-    session: ProcessSessionLaunch<'_, '_>,
-    managed: ManagedPolicySnapshot,
-    approval: Option<ManagedApprovalFactory>,
-) -> ProcessResult {
-    run_linux_sandboxed_exec_command(
-        request,
-        workspace,
-        policy,
-        cancelled,
-        spawn_gate,
-        observer,
-        LinuxSandboxLaunch {
-            session: Some(session),
-            managed: Some(managed),
-            approval,
-        },
-    )
 }
 
 #[cfg(target_os = "linux")]
@@ -965,13 +927,7 @@ fn run_linux_sandboxed_exec_command(
 ) -> ProcessResult {
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
-    let LinuxSandboxLaunch {
-        session,
-        #[cfg(feature = "managed-network-runtime")]
-        managed,
-        #[cfg(feature = "managed-network-runtime")]
-        approval,
-    } = launch;
+    let LinuxSandboxLaunch { session } = launch;
 
     let empty_sandbox_result = |outcome| {
         ProcessResult::empty_for_profile(
@@ -1130,49 +1086,10 @@ fn run_linux_sandboxed_exec_command(
         network,
     };
     let run_id = uuid::Uuid::new_v4();
-    #[cfg(feature = "managed-network-runtime")]
-    let mut route = match managed {
-        Some(snapshot) if network == LinuxExecNetworkAccess::Restricted => {
-            match managed_proxy::ManagedRoute::start(
-                snapshot,
-                managed_proxy::ManagedScope::from_launch(session.as_ref(), run_id),
-                Arc::clone(&cancelled),
-                wall_limit.and_then(|duration| Instant::now().checked_add(duration)),
-                approval,
-            ) {
-                Ok(route) => Some(route),
-                Err(failure) => {
-                    let mut result = if cancelled.load(Ordering::SeqCst) {
-                        empty_sandbox_result(ProcessOutcome::Cancelled)
-                    } else {
-                        setup_failed(failure.error.to_string())
-                    };
-                    result.cleanup_confirmed = failure.cleanup_confirmed;
-                    result.recovery_hold = !failure.cleanup_confirmed;
-                    return finish_metadata(result, true);
-                }
-            }
-        }
-        Some(_) => return finish_metadata(empty_sandbox_result(ProcessOutcome::Denied), true),
-        None => None,
-    };
-    #[cfg(feature = "managed-network-runtime")]
-    let built = match route.as_mut() {
-        Some(route) => route.build(spec),
-        None => rejentt_sandbox::build_linux_exec_command(spec),
-    };
-    #[cfg(not(all(feature = "managed-network-runtime")))]
     let built = rejentt_sandbox::build_linux_exec_command(spec);
     let command = match built {
         Ok(command) => command,
         Err(error) => {
-            #[cfg(feature = "managed-network-runtime")]
-            if let Some(route) = route.as_ref() {
-                let mut result = setup_failed(error.to_string());
-                result.cleanup_confirmed = route.control.wait_cleanup();
-                result.recovery_hold = !result.cleanup_confirmed;
-                return finish_metadata(result, true);
-            }
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::Unsupported
@@ -1189,15 +1106,6 @@ fn run_linux_sandboxed_exec_command(
         Err(error) => {
             drop(command);
             let result = setup_failed(error.to_string());
-            #[cfg(feature = "managed-network-runtime")]
-            let result = if let Some(route) = route.as_ref() {
-                let mut result = result;
-                result.cleanup_confirmed = route.control.wait_cleanup();
-                result.recovery_hold = !result.cleanup_confirmed;
-                result
-            } else {
-                result
-            };
             return finish_metadata(result, true);
         }
     };
@@ -1219,20 +1127,9 @@ fn run_linux_sandboxed_exec_command(
         Err(error) => {
             drop(command);
             let result = setup_failed(error.to_string());
-            #[cfg(feature = "managed-network-runtime")]
-            let result = if let Some(route) = route.as_ref() {
-                let mut result = result;
-                result.cleanup_confirmed = route.control.wait_cleanup();
-                result.recovery_hold = !result.cleanup_confirmed;
-                result
-            } else {
-                result
-            };
             return finish_metadata(result, true);
         }
     };
-    #[cfg(feature = "managed-network-runtime")]
-    let route_control = route.as_ref().map(|route| Arc::clone(&route.control));
     let mut regular_status_monitor = Some(status_monitor);
     let session = match session {
         Some(mut launch) => {
@@ -1264,23 +1161,6 @@ fn run_linux_sandboxed_exec_command(
                     apply_bubblewrap_startup_diagnostic(result, status);
                 }
             }));
-            #[cfg(feature = "managed-network-runtime")]
-            if let Some(route) = route.take() {
-                let control = Arc::clone(&route.control);
-                let existing = launch.cleanup_barrier.take();
-                launch.cleanup_barrier = Some(Arc::new(move || {
-                    control.stop_and_confirm() && existing.as_ref().is_none_or(|barrier| barrier())
-                }));
-                let control = Arc::clone(&route.control);
-                let existing = launch.finalizer.take();
-                launch.finalizer = Some(Arc::new(move |result| {
-                    if let Some(finalizer) = &existing {
-                        finalizer(result);
-                    }
-                    control.classify_terminal_result(result);
-                }));
-                launch.guard = Some(Box::new((launch.guard.take(), route)));
-            }
             launch.guard = Some(Box::new((launch.guard.take(), status_monitor)));
             Some(launch)
         }
@@ -1300,8 +1180,6 @@ fn run_linux_sandboxed_exec_command(
         started,
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        managed_stop: route_control.clone(),
         nested_process_group: Some(nested_process_group),
         metadata_guard: metadata_guard.clone(),
         session,
@@ -1318,18 +1196,6 @@ fn run_linux_sandboxed_exec_command(
         apply_bubblewrap_startup_diagnostic(&mut result, status);
     }
     let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
-    #[cfg(feature = "managed-network-runtime")]
-    if let Some(control) = route_control {
-        if result.outcome != ProcessOutcome::Running {
-            if !control.wait_cleanup() {
-                result.cleanup_confirmed = false;
-                result.recovery_hold = true;
-                result.outcome = ProcessOutcome::OutcomeUnknown;
-            } else {
-                control.classify_terminal_result(&mut result);
-            }
-        }
-    }
     finish_metadata(result, process_cleaned)
 }
 
@@ -1869,8 +1735,6 @@ fn run_sandboxed_exec_command_with_session_hook(
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: None,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        managed_stop: None,
         session,
     });
     drop(status_writer);
@@ -2292,8 +2156,6 @@ fn run_with_profile_and_observer(
         nested_process_group: None,
         #[cfg(target_os = "linux")]
         metadata_guard: None,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        managed_stop: None,
         session,
     })
 }
@@ -2313,8 +2175,6 @@ struct PreparedHostProcess<'a, 'hook> {
     nested_process_group: Option<NestedProcessGroup>,
     #[cfg(target_os = "linux")]
     metadata_guard: Option<Arc<rejentt_sandbox::LinuxMetadataGuard>>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    managed_stop: Option<Arc<managed_proxy::RouteControl>>,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
 
@@ -2397,8 +2257,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         run_id,
         profile,
         nested_process_group,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        managed_stop,
         #[cfg(target_os = "linux")]
         metadata_guard,
         session,
@@ -2517,13 +2375,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     }
     if let Some(session) = session {
         let nested_for_termination = nested_process_group.clone();
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        let managed_for_termination = managed_stop.clone();
         let terminator = Box::new(move || {
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            if let Some(control) = &managed_for_termination {
-                control.stop();
-            }
             let _ = signal_process_group(process_group, libc::SIGKILL);
             if let Some(nested_process_group) = &nested_for_termination {
                 nested_process_group.terminate();
@@ -2537,10 +2389,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         let spawned = match spawn_result {
             Ok(spawned) => spawned,
             Err(error) => {
-                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                if let Some(control) = &managed_stop {
-                    control.stop();
-                }
                 return host_result_for_profile(
                     HostResultDetails {
                         outcome: ProcessOutcome::OutcomeUnknown,
@@ -2678,10 +2526,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     let (mut stdout, mut stderr) = match take_native_output(&mut child, terminal) {
         Ok(output) => output,
         Err(error) => {
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            if let Some(control) = &managed_stop {
-                control.stop();
-            }
             return finish_without_readers(
                 &mut child,
                 process_group,
@@ -2710,10 +2554,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     ) {
         Ok(watchdog) => watchdog,
         Err(_) => {
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            if let Some(control) = &managed_stop {
-                control.stop();
-            }
             return finish_without_readers(
                 &mut child,
                 process_group,
@@ -2808,10 +2648,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     let watchdog_outcome = watchdog.stop();
     if terminal_outcome.is_none() {
         terminal_outcome = watchdog_outcome;
-    }
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    if let Some(control) = &managed_stop {
-        control.stop();
     }
     let (status, process_group_cleaned) = terminate_process_group(
         process_group,
@@ -3430,8 +3266,6 @@ mod tests {
                 profile,
                 nested_process_group: None,
                 metadata_guard: None,
-                #[cfg(feature = "managed-network-runtime")]
-                managed_stop: None,
                 session: Some(super::ProcessSessionLaunch {
                     owner_wait: None,
                     registry: &test_registry,
@@ -5022,305 +4856,6 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside).unwrap(),
             "outside remains private"
-        );
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    #[ignore = "requires native rootless Bubblewrap namespaces; unavailable hosts must fail when explicitly run"]
-    fn real_linux_managed_shared_host_route_uses_authorized_spawn_and_cleanup() {
-        use crate::tools::capture_workspace_root_at;
-        use crate::tools::permission_policy::{
-            NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
-        };
-        use std::sync::{atomic::AtomicBool, Arc};
-        let temporary = crate::test_support::TempDir::with_prefix("rejentt-managed-shared-host-");
-        let workspace = capture_workspace_root_at(temporary.path()).unwrap();
-        use std::io::{Read, Write};
-        use std::net::{Ipv4Addr, TcpListener};
-        use std::time::{Duration, Instant};
-        let allowed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let allowed_port = allowed.local_addr().unwrap().port();
-        let denied = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
-        let denied_port = denied.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || -> std::io::Result<()> {
-            allowed.set_nonblocking(true)?;
-            let accept = || {
-                let deadline = Instant::now() + Duration::from_secs(8);
-                loop {
-                    match allowed.accept() {
-                        Ok((stream, _)) => {
-                            stream.set_nonblocking(false)?;
-                            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-                            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-                            return Ok(stream);
-                        }
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(Duration::from_millis(10))
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            };
-            let mut http = accept()?;
-            let mut header = Vec::new();
-            while !header.ends_with(b"\r\n\r\n") {
-                if header.len() >= 8192 {
-                    return Err(std::io::Error::other("bounded fixture HTTP header"));
-                }
-                let mut byte = [0];
-                http.read_exact(&mut byte)?;
-                header.push(byte[0]);
-            }
-            assert!(header.starts_with(b"GET /"));
-            http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
-            http.flush()?;
-            http.shutdown(std::net::Shutdown::Write)?;
-            drop(http);
-            let mut socks = accept()?;
-            let mut bytes = [0; 4];
-            socks.read_exact(&mut bytes)?;
-            assert_eq!(&bytes, b"ping");
-            socks.write_all(b"pong")?;
-            socks.flush()?;
-            socks.shutdown(std::net::Shutdown::Write)?;
-            Ok(())
-        });
-        let payload = r#"
-import os,socket,struct,urllib.parse,sys
-ap,dp=map(int,sys.argv[1:])
-h=urllib.parse.urlparse(os.environ["HTTP_PROXY"])
-s=urllib.parse.urlparse(os.environ["ALL_PROXY"])
-assert h.scheme=="http" and s.scheme=="socks5h"
-assert not any("attribution" in k.lower() for k in os.environ)
-def exact(c,n):
-    b=b""
-    while len(b)<n:
-        d=c.recv(n-len(b)); assert d; b+=d
-    return b
-def http(ip,p):
-    with socket.create_connection((h.hostname,h.port),timeout=3) as c:
-        c.sendall(f"GET http://{ip}:{p}/ HTTP/1.1\r\nHost: {ip}:{p}\r\nConnection: close\r\n\r\n".encode())
-        b=b""
-        while True:
-            d=c.recv(4096)
-            if not d: break
-            b+=d
-        return b
-assert http("127.0.0.1",ap).endswith(b"ok")
-assert http("127.0.0.2",dp).split()[1]==b"403"
-def socks(ip,p,allow):
-    with socket.create_connection((s.hostname,s.port),timeout=3) as c:
-        c.sendall(bytes([5,1,0])); assert exact(c,2)==bytes([5,0])
-        c.sendall(bytes([5,1,0,1])+socket.inet_aton(ip)+struct.pack("!H",p))
-        r=exact(c,4)
-        if not allow:
-            assert r[1]!=0; return
-        assert r[1]==0
-        exact(c,{1:4,4:16}[r[3]]+2)
-        c.sendall(b"ping"); assert exact(c,4)==b"pong"
-socks("127.0.0.1",ap,True)
-socks("127.0.0.2",dp,False)
-print("MANAGED_SHARED_HOST_OK")
-"#;
-        // The existing direct-argv request prohibits literal control characters.
-        // Python's string literal unescapes the fixed qualification source.
-        let request = HostProcessRequest::new(
-            "/usr/bin/python3".into(),
-            vec![
-                "-c".into(),
-                format!("exec({payload:?})"),
-                allowed_port.to_string(),
-                denied_port.to_string(),
-            ],
-            temporary.path().display().to_string(),
-        )
-        .unwrap();
-        let result = super::run_linux_sandboxed_exec_command(
-            &request,
-            &workspace,
-            TaskExecutionPolicy {
-                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
-                sandbox: SandboxMode::ReadOnly,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            },
-            Arc::new(AtomicBool::new(false)),
-            unrestricted_test_gate(),
-            &mut crate::tools::process::discard_process_output,
-            super::LinuxSandboxLaunch {
-                session: None,
-                managed: Some(super::managed_proxy::tests::snapshot()),
-                approval: None,
-            },
-        );
-        let server_result = server.join().unwrap();
-        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
-        server_result.expect("actual managed HTTP/SOCKS allowed bytes");
-        denied.set_nonblocking(true).unwrap();
-        assert_eq!(
-            denied.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
-            "denied host origin got a connection"
-        );
-
-        assert!(
-            result.cleanup_confirmed && !result.recovery_hold,
-            "{result:?}"
-        );
-        assert_eq!(result.stdout.trim(), "MANAGED_SHARED_HOST_OK");
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    #[ignore = "requires the native helper installation but never launches a child"]
-    fn real_linux_managed_shared_rejecting_spawn_gate_revokes_route() {
-        use crate::tools::capture_workspace_root_at;
-        use crate::tools::permission_policy::{
-            NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
-        };
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        let temporary = crate::test_support::TempDir::with_prefix("rejentt-managed-gate-denial-");
-        let workspace = capture_workspace_root_at(temporary.path()).unwrap();
-        let request = HostProcessRequest::new(
-            "/usr/bin/echo".into(),
-            vec!["INVALID_MANAGED_PAYLOAD".into()],
-            temporary.path().display().to_string(),
-        )
-        .unwrap();
-        let reached = Arc::new(AtomicBool::new(false));
-        let reached_at_gate = Arc::clone(&reached);
-        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(move |_command, _spawn| {
-            reached_at_gate.store(true, Ordering::SeqCst);
-            Err(rejentt_sandbox::SpawnGateError::Denied)
-        });
-        let result = super::run_linux_sandboxed_exec_command(
-            &request,
-            &workspace,
-            TaskExecutionPolicy {
-                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
-                sandbox: SandboxMode::ReadOnly,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            },
-            Arc::new(AtomicBool::new(false)),
-            gate,
-            &mut crate::tools::process::discard_process_output,
-            super::LinuxSandboxLaunch {
-                session: None,
-                managed: Some(super::managed_proxy::tests::snapshot()),
-                approval: None,
-            },
-        );
-        assert!(
-            reached.load(Ordering::SeqCst),
-            "authorization gate never reached: {result:?}"
-        );
-        assert_eq!(result.outcome, ProcessOutcome::Denied, "{result:?}");
-        assert!(
-            result.stdout.is_empty() && result.cleanup_confirmed && !result.recovery_hold,
-            "{result:?}"
-        );
-    }
-
-    #[cfg(all(target_os = "linux", feature = "explicit-proxy-host-fixture"))]
-    #[test]
-    #[ignore = "requires native rootless Bubblewrap namespaces; unavailable hosts must fail when explicitly run"]
-    fn real_linux_managed_shared_session_retains_route_through_yield_and_drains() {
-        use crate::tools::capture_workspace_root_at;
-        use crate::tools::permission_policy::{
-            NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
-        };
-        use crate::tools::process::{
-            discard_process_output, ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
-        };
-        use std::sync::{atomic::AtomicBool, Arc};
-        use std::time::Duration;
-        use uuid::Uuid;
-        let temporary =
-            crate::test_support::TempDir::with_prefix("rejentt-managed-shared-session-");
-        let workspace = capture_workspace_root_at(temporary.path()).unwrap();
-        let request = HostProcessRequest::new(
-            "/usr/bin/python3".into(),
-            vec!["-c".into(), "import os; assert os.environ['HTTP_PROXY'].startswith('http://127.0.0.1:'); assert os.environ['ALL_PROXY'].startswith('socks5h://127.0.0.1:'); assert not any('attribution' in k.lower() for k in os.environ); print('MANAGED_SESSION:' + input(), flush=True)".into()],
-            temporary.path().display().to_string(),
-        ).unwrap().with_yield_time_ms(250);
-        let owner = ProcessSessionOwner {
-            task_id: Uuid::new_v4(),
-            turn_id: Uuid::new_v4(),
-            generation: 1,
-        };
-        let registry = ProcessSessionRegistry::default();
-        let launch = super::ProcessSessionLaunch {
-            owner_wait: None,
-            registry: &registry,
-            owner,
-            yield_time: Duration::from_millis(250),
-            max_output_tokens: None,
-            cleanup_barrier: None,
-            finalizer: None,
-            sandbox_evidence: None,
-            guard: None,
-        };
-        let result = super::run_linux_sandboxed_exec_command(
-            &request,
-            &workspace,
-            TaskExecutionPolicy {
-                approval: crate::tools::permission_policy::ApprovalPolicy::OnRequest,
-                sandbox: SandboxMode::ReadOnly,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            },
-            Arc::new(AtomicBool::new(false)),
-            unrestricted_test_gate(),
-            &mut discard_process_output,
-            super::LinuxSandboxLaunch {
-                session: Some(launch),
-                managed: Some(super::managed_proxy::tests::snapshot()),
-                approval: None,
-            },
-        );
-        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
-        let process_id = result.session_id.expect("native managed process session");
-        let completed = registry
-            .poll(
-                ProcessSessionPoll {
-                    process_id,
-                    owner,
-                    input: Some(b"resume\n"),
-                    close_stdin: false,
-                    yield_time: Some(Duration::from_secs(5)),
-                    max_output_tokens: None,
-                    initial_exec: false,
-                    empty_poll: false,
-                },
-                &mut discard_process_output,
-            )
-            .expect("resume native managed session");
-        assert_eq!(
-            completed.outcome,
-            ProcessOutcome::Exited(0),
-            "{completed:?}"
-        );
-        assert!(
-            completed.cleanup_confirmed && !completed.recovery_hold,
-            "{completed:?}"
-        );
-        assert!(
-            completed.stdout.contains("MANAGED_SESSION:resume"),
-            "{completed:?}"
         );
     }
 

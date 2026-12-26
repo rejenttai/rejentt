@@ -51,11 +51,6 @@ pub struct TaskSession {
     pub(super) recovered_process_cleanup_pending: bool,
     /// Host-selected live session background policy, never serialized.
     pub(super) background_policy: Option<crate::tools::permission_policy::TaskExecutionPolicy>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(super) background_managed_network:
-        Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(super) network_approval_turn: network_approval::CurrentApprovalTurn,
     pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
@@ -81,7 +76,7 @@ impl From<&'static str> for TaskPolicyInstallError {
 }
 
 impl TaskPolicyInstallError {
-    #[cfg(any(test, all(target_os = "linux", feature = "managed-network-runtime")))]
+    #[cfg(test)]
     fn message(self) -> &'static str {
         match self {
             Self::Other(message) | Self::AuthorityDenied(message) => message,
@@ -101,8 +96,6 @@ impl TaskPolicyInstallError {
 #[derive(Debug)]
 pub(super) struct TaskPermissionSnapshot {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
     generation: u64,
     task_cancellation: Arc<AtomicBool>,
     exec_command_grant: Option<ExecCommandGrant>,
@@ -121,29 +114,6 @@ struct ExecCommandGrant {
     consumed: bool,
 }
 
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-#[derive(Clone, Debug)]
-pub(crate) struct QualifiedExecAuthority {
-    session_id: Uuid,
-    task_id: Uuid,
-    turn_id: Uuid,
-    generation: u64,
-    managed_network: Arc<crate::tools::process::ManagedPolicySnapshot>,
-}
-
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-impl PartialEq for QualifiedExecAuthority {
-    fn eq(&self, other: &Self) -> bool {
-        self.session_id == other.session_id
-            && self.task_id == other.task_id
-            && self.turn_id == other.turn_id
-            && self.generation == other.generation
-            && Arc::ptr_eq(&self.managed_network, &other.managed_network)
-    }
-}
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-impl Eq for QualifiedExecAuthority {}
-
 impl TaskPermissionSnapshot {
     /// A revoked in-flight host operation remains unsettled even during the
     /// interval between the final spawn gate and registry insertion.
@@ -160,8 +130,6 @@ struct ConsumedExecAuthorization {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
     cancellation: Arc<AtomicBool>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 }
 
 struct ProcessGrantSpec {
@@ -188,10 +156,6 @@ impl TaskSession {
             close_processes_on_turn_end: false,
             recovered_process_cleanup_pending: false,
             background_policy: None,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            background_managed_network: None,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            network_approval_turn: Default::default(),
             background_interaction: Mutex::new(None),
             #[cfg(test)]
             test_process_results: Default::default(),
@@ -357,13 +321,8 @@ impl TaskSession {
         task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
     ) -> Result<(), &'static str> {
-        self.install_task_execution_policy(
-            task_id,
-            policy,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            None,
-        )
-        .map_err(TaskPolicyInstallError::message)
+        self.install_task_execution_policy(task_id, policy)
+            .map_err(TaskPolicyInstallError::message)
     }
 
     /// Host admission preserves explicit authority refusal as a typed I/O error.
@@ -372,279 +331,14 @@ impl TaskSession {
         task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
     ) -> std::io::Result<()> {
-        self.install_task_execution_policy(
-            task_id,
-            policy,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            None,
-        )
-        .map_err(TaskPolicyInstallError::into_host_error)
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        feature = "managed-network-runtime",
-        any(test, feature = "explicit-proxy-host-fixture")
-    ))]
-    pub(crate) fn set_task_qualified_network_policy_from_owner_settings(
-        &self,
-        task_id: Uuid,
-        policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &std::path::Path,
-    ) -> Result<rejentt_execpolicy::Policy, &'static str> {
-        let result = (|| {
-            policy.validate()?;
-            let workspace = self
-                .task_workspace_root(task_id)
-                .map_err(|_| "task workspace unavailable")?;
-            let (rules, snapshot) =
-                Self::load_owner_policy(workspace.path(), policy, config_path, true)
-                    .map_err(|_| "qualified network controller unavailable")?;
-            self.install_owner_snapshot(task_id, policy, rules, snapshot)
-                .map_err(TaskPolicyInstallError::message)
-        })();
-        if result.is_err() {
-            self.invalidate_owner_transition(task_id)?;
-        }
-        result
-    }
-
-    /// The ordinary host path uses the same evaluator and per-task snapshot
-    /// as qualification. Only the owner-resolved settings path supplies it.
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(crate) fn set_task_owner_execution_policy_for_host(
-        &self,
-        task_id: Uuid,
-        policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &Path,
-    ) -> std::io::Result<rejentt_execpolicy::Policy> {
-        use crate::tools::owner_settings::authority::managed_network_admission_refused;
-        let result = (|| {
-            policy.validate().map_err(std::io::Error::other)?;
-            let workspace = self
-                .task_workspace_root(task_id)
-                .map_err(std::io::Error::other)?;
-            let (rules, snapshot) =
-                Self::load_owner_policy(workspace.path(), policy, config_path, false)?;
-            let managed_transition =
-                snapshot.is_some() || self.background_managed_network.is_some();
-            self.install_owner_snapshot(task_id, policy, rules, snapshot)
-                .map_err(|cause| {
-                    if managed_transition {
-                        managed_network_admission_refused(cause.message())
-                    } else {
-                        cause.into_host_error()
-                    }
-                })
-        })();
-        if result.is_err() {
-            self.invalidate_owner_transition(task_id)
-                .map_err(std::io::Error::other)?;
-        }
-        result.map_err(|cause| {
-            if self.background_managed_network.is_some()
-                && !crate::tools::owner_settings::authority::is_unqualified_network_controller(
-                    &cause,
-                )
-            {
-                managed_network_admission_refused(
-                    "retained managed network owner policy changed or became unavailable",
-                )
-            } else {
-                cause
-            }
-        })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    fn install_owner_snapshot(
-        &self,
-        task_id: Uuid,
-        policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        rules: rejentt_execpolicy::Policy,
-        mut snapshot: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
-    ) -> Result<rejentt_execpolicy::Policy, TaskPolicyInstallError> {
-        if self.background_policy.is_some() {
-            if self.background_managed_network != snapshot {
-                return Err(
-                    "prepare the retained background controller before selecting another task"
-                        .into(),
-                );
-            }
-            // Reuse the exact live session identity after semantic equality.
-            snapshot = self.background_managed_network.clone();
-        } else if !self.retained_background_entries()?.is_empty() {
-            return Err("close incompatible retained background processes before setting a managed controller".into());
-        }
-        self.install_task_execution_policy(task_id, policy, Some(snapshot))?;
-        Ok(rules)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    fn invalidate_owner_transition(&self, task_id: Uuid) -> Result<(), &'static str> {
-        self.invalidate_qualified_network_authority(task_id)?;
-        // A config change between background admission preflight and task
-        // installation must not leave the old route running. The retained
-        // registry preserves terminal effects until the host settles them.
-        if self.background_managed_network.is_some() {
-            for entry in self.retained_background_entries()? {
-                if entry.owner.task_id != task_id {
-                    self.invalidate_qualified_network_authority(entry.owner.task_id)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    fn load_owner_policy(
-        workspace_path: &Path,
-        policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &Path,
-        strict_fixture: bool,
-    ) -> std::io::Result<(
-        rejentt_execpolicy::Policy,
-        Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
-    )> {
-        use crate::tools::owner_settings::{
-            authority::managed_network_admission_refused,
-            exec_policy::{load_host_network_policy, load_qualified_network_policy},
-        };
-        policy.validate().map_err(std::io::Error::other)?;
-        let (rules, controller) = if strict_fixture {
-            load_qualified_network_policy(
-                config_path,
-                Some(workspace_path),
-                policy,
-                rejentt_network_proxy::Platform::native(),
-            )?
-        } else {
-            load_host_network_policy(config_path, workspace_path, policy)?
-        };
-        let snapshot = controller
-            .map(|config| {
-                crate::tools::process::ManagedPolicySnapshot::compile(
-                    &rules,
-                    config,
-                    rejentt_network_proxy::NetworkProxyConstraints::default(),
-                )
-            })
-            .transpose()
-            .map_err(|_| {
-                managed_network_admission_refused("qualified managed network snapshot unavailable")
-            })?
-            .map(Arc::new);
-        Ok((rules, snapshot))
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        feature = "managed-network-runtime",
-        any(test, feature = "explicit-proxy-host-fixture")
-    ))]
-    pub(crate) fn load_qualified_background_controller(
-        &self,
-        policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &Path,
-    ) -> Result<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>, &'static str> {
-        let workspace = self
-            .workspace_root
-            .as_ref()
-            .ok_or("session workspace unavailable")?;
-        Self::load_owner_policy(workspace.path(), policy, config_path, true)
-            .map(|(_, snapshot)| snapshot)
-            .map_err(|_| "qualified network controller unavailable")
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(crate) fn load_owner_background_controller(
-        &self,
-        policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        config_path: &Path,
-    ) -> std::io::Result<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>> {
-        let workspace = self
-            .workspace_root
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("session workspace unavailable"))?;
-        Self::load_owner_policy(workspace.path(), policy, config_path, false)
-            .map(|(_, snapshot)| snapshot)
-            .map_err(|cause| {
-                if self.background_managed_network.is_some()
-                    && !crate::tools::owner_settings::authority::is_unqualified_network_controller(
-                        &cause,
-                    )
-                {
-                    crate::tools::owner_settings::authority::managed_network_admission_refused(
-                        "retained managed network owner policy changed or became unavailable",
-                    )
-                } else {
-                    cause
-                }
-            })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    fn invalidate_qualified_network_authority(&self, task_id: Uuid) -> Result<(), &'static str> {
-        let mut snapshots = self
-            .permission_modes
-            .lock()
-            .map_err(|_| "task permission state unavailable")?;
-        let active = snapshots.get_mut(&task_id).is_some_and(|snapshot| {
-            if snapshot.managed_network.is_none() {
-                return false;
-            }
-            snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
-            snapshot.exec_command_grant = None;
-            snapshot.task_cancellation.store(true, Ordering::SeqCst);
-            if let Some(flag) = &snapshot.active_host_cancellation {
-                flag.store(true, Ordering::SeqCst);
-            }
-            true
-        });
-        drop(snapshots);
-        if active {
-            self.process_sessions
-                .cancel_task_preserving_results(task_id)?;
-            self.revoke_offline_cargo_tests(task_id)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(crate) fn task_qualified_managed_network_active(&self, task_id: Uuid) -> bool {
-        self.permission_modes.lock().map_or(true, |snapshots| {
-            snapshots
-                .get(&task_id)
-                .is_some_and(|snapshot| snapshot.managed_network.is_some())
-        })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(crate) fn task_qualified_network_rules(
-        &self,
-        task_id: Uuid,
-        turn_id: Uuid,
-    ) -> Option<(QualifiedExecAuthority, rejentt_execpolicy::Policy)> {
-        self.running_workspace_task(task_id, turn_id).ok()?;
-        let snapshots = self.permission_modes.lock().ok()?;
-        let snapshot = snapshots.get(&task_id)?;
-        let managed = snapshot.managed_network.as_ref()?;
-        let authority = QualifiedExecAuthority {
-            session_id: self.id,
-            task_id,
-            turn_id,
-            generation: snapshot.generation,
-            managed_network: Arc::clone(managed),
-        };
-        Some((authority, managed.command_rules().clone()))
+        self.install_task_execution_policy(task_id, policy)
+            .map_err(TaskPolicyInstallError::into_host_error)
     }
 
     fn install_task_execution_policy(
         &self,
         task_id: Uuid,
         policy: crate::tools::permission_policy::TaskExecutionPolicy,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        managed_update: Option<Option<Arc<crate::tools::process::ManagedPolicySnapshot>>>,
     ) -> Result<(), TaskPolicyInstallError> {
         if self.get_task(task_id).is_none() {
             return Err("task not found".into());
@@ -687,48 +381,9 @@ impl TaskSession {
         {
             return Err("previous retained process cleanup is pending".into());
         }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        let managed_network = managed_update.unwrap_or_else(|| {
-            snapshots
-                .get(&task_id)
-                .and_then(|snapshot| snapshot.managed_network.clone())
-        });
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if self.background_policy.is_some() && self.background_managed_network != managed_network {
-            return Err("managed background controller differs from current task".into());
-        }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if (self.recovered_process_cleanup_pending
-            || snapshots
-                .values()
-                .any(|snapshot| snapshot.host_process_recovery_hold))
-            && (self.background_managed_network.is_some()
-                || managed_network.is_some()
-                || snapshots.values().any(|snapshot| {
-                    snapshot.managed_network.is_some() && snapshot.host_process_recovery_hold
-                }))
-        {
-            return Err("managed background cleanup is unconfirmed".into());
-        }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if managed_network.is_some()
-            && (policy.network != crate::tools::permission_policy::NetworkPolicy::Restricted
-                || !matches!(
-                    policy.sandbox,
-                    crate::tools::permission_policy::SandboxMode::ReadOnly
-                        | crate::tools::permission_policy::SandboxMode::WorkspaceWrite
-                ))
-        {
-            return Err("managed network policy requires restricted native sandbox".into());
-        }
         let changed = snapshots
             .get(&task_id)
             .is_none_or(|snapshot| snapshot.policy != policy);
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        let changed = changed
-            || snapshots
-                .get(&task_id)
-                .is_some_and(|snapshot| snapshot.managed_network != managed_network);
         if changed {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
                 snapshot.task_cancellation.store(true, Ordering::SeqCst);
@@ -737,10 +392,6 @@ impl TaskSession {
                 }
                 snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
                 snapshot.policy = policy;
-                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                {
-                    snapshot.managed_network = managed_network;
-                }
                 snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
                 snapshot.exec_command_grant = None;
             } else {
@@ -748,8 +399,6 @@ impl TaskSession {
                     task_id,
                     TaskPermissionSnapshot {
                         policy,
-                        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                        managed_network,
                         generation: 1,
                         task_cancellation: Arc::new(AtomicBool::new(false)),
                         exec_command_grant: None,
@@ -868,26 +517,7 @@ impl TaskSession {
         request: crate::tools::process::HostProcessRequest,
         lifetime: Duration,
     ) -> Result<(), &'static str> {
-        self.authorize_exec_command_once_inner(
-            task_id,
-            turn_id,
-            request,
-            lifetime,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            None,
-        )
-    }
-
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    pub(crate) fn authorize_qualified_exec_command_once(
-        &self,
-        task_id: Uuid,
-        turn_id: Uuid,
-        request: crate::tools::process::HostProcessRequest,
-        lifetime: Duration,
-        authority: &QualifiedExecAuthority,
-    ) -> Result<(), &'static str> {
-        self.authorize_exec_command_once_inner(task_id, turn_id, request, lifetime, Some(authority))
+        self.authorize_exec_command_once_inner(task_id, turn_id, request, lifetime)
     }
 
     fn authorize_exec_command_once_inner(
@@ -896,8 +526,6 @@ impl TaskSession {
         turn_id: Uuid,
         request: crate::tools::process::HostProcessRequest,
         lifetime: Duration,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        qualified_authority: Option<&QualifiedExecAuthority>,
     ) -> Result<(), &'static str> {
         if lifetime.is_zero() || lifetime > Duration::from_secs(60) {
             return Err("exec command grant lifetime is outside the supported range");
@@ -935,19 +563,6 @@ impl TaskSession {
             || snapshot.host_process_recovery_hold
         {
             return Err("exec command authorization is unavailable for this task state");
-        }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        match (&snapshot.managed_network, qualified_authority) {
-            (Some(managed), Some(authority))
-                if authority.session_id == self.id
-                    && authority.task_id == task_id
-                    && authority.turn_id == turn_id
-                    && authority.generation == snapshot.generation
-                    && Arc::ptr_eq(managed, &authority.managed_network) => {}
-            (None, None) => {}
-            _ => {
-                return Err("managed network authorization is stale, missing, or attempts a bypass")
-            }
         }
         snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
@@ -1053,8 +668,6 @@ impl TaskSession {
             policy: snapshot.policy,
             generation,
             cancellation,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            managed_network: snapshot.managed_network.clone(),
         })
     }
 
@@ -1173,8 +786,6 @@ impl TaskSession {
         self.get_task_mut(task_id)
             .ok_or(TurnCompletionError::TaskNotFound { task_id })?
             .complete_turn_with_correlated_activity(turn_id, outcome, activity)?;
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        self.close_qualified_network_approval(task_id, turn_id);
         Ok(())
     }
 
@@ -1253,8 +864,6 @@ impl TaskSession {
         }
         task.record_activity(turn_index, activity);
         task.cancel().map_err(TurnCompletionError::TaskTransition)?;
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        self.close_qualified_network_approval(task_id, turn_id);
         Ok(())
     }
 
@@ -1665,15 +1274,6 @@ impl TaskSession {
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let requirements = request.requirements();
         let profile = crate::contracts::process_execution::direct_exec_profile(&requirements);
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if requirements.network() == rejentt_sandbox::NetworkRequirement::RestrictedEgress
-            && self.task_qualified_managed_network_active(task_id)
-        {
-            return Ok(crate::ProcessResult::empty_for_profile(
-                crate::ProcessOutcome::Denied,
-                profile,
-            ));
-        }
         let denied =
             || crate::ProcessResult::empty_for_profile(crate::ProcessOutcome::Denied, profile);
         let task = self.running_workspace_task(task_id, turn_id)?;
@@ -1965,8 +1565,6 @@ impl TaskSession {
             policy,
             generation,
             cancellation,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            managed_network,
         } = match self.consume_exec_command_authorization(
             task_id,
             turn_id,
@@ -1983,8 +1581,6 @@ impl TaskSession {
             turn_id,
             generation,
             expected_policy: policy,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            managed_network: managed_network.clone(),
             request: request.clone(),
             workspace_identity,
             workspace_revision,
@@ -2036,40 +1632,6 @@ impl TaskSession {
                 )
             } else {
                 let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
-                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                if let Some(managed) = managed_network {
-                    crate::tools::process::run_qualified_managed_exec_command_with_session(
-                        &resolved_request,
-                        root,
-                        policy,
-                        Arc::clone(&cancellation),
-                        spawn_gate,
-                        observer,
-                        process_session,
-                        (*managed).clone(),
-                        Some(self.qualified_network_approval_factory(
-                            QualifiedExecAuthority {
-                                session_id: self.id,
-                                task_id,
-                                turn_id,
-                                generation,
-                                managed_network: Arc::clone(&managed),
-                            },
-                            policy,
-                        )),
-                    )
-                } else {
-                    crate::tools::process::run_sandboxed_exec_command_with_session(
-                        &resolved_request,
-                        root,
-                        policy,
-                        Arc::clone(&cancellation),
-                        spawn_gate,
-                        observer,
-                        Some(process_session),
-                    )
-                }
-                #[cfg(not(all(target_os = "linux", feature = "managed-network-runtime")))]
                 crate::tools::process::run_sandboxed_exec_command_with_session(
                     &resolved_request,
                     root,
@@ -2560,8 +2122,6 @@ struct ExecCommandSpawnGateContext {
     turn_id: Uuid,
     generation: u64,
     expected_policy: crate::tools::permission_policy::TaskExecutionPolicy,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    managed_network: Option<Arc<crate::tools::process::ManagedPolicySnapshot>>,
 
     request: crate::tools::process::HostProcessRequest,
     workspace_identity: crate::tools::FileIdentity,
@@ -2578,8 +2138,6 @@ fn exec_command_spawn_gate<T: 'static>(
         turn_id,
         generation,
         expected_policy,
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        managed_network,
 
         request,
         workspace_identity,
@@ -2591,19 +2149,6 @@ fn exec_command_spawn_gate<T: 'static>(
             return Err(SpawnGateError::Denied);
         };
         let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            if snapshot.managed_network != managed_network
-                || (snapshot.managed_network.is_some()
-                    && (expected_policy.network
-                        != crate::tools::permission_policy::NetworkPolicy::Restricted
-                        || !matches!(
-                            expected_policy.sandbox,
-                            crate::tools::permission_policy::SandboxMode::ReadOnly
-                                | crate::tools::permission_policy::SandboxMode::WorkspaceWrite
-                        )))
-            {
-                return false;
-            }
             snapshot.generation == generation
                 && snapshot.policy == expected_policy
                 && snapshot.policy.sandbox

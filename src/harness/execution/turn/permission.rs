@@ -32,8 +32,6 @@ pub(crate) type ProcessInterruptRegistrar<'a> =
 /// authority for each process request.
 pub(crate) struct ActionPermissionGate<'a> {
     policy: TaskExecutionPolicy,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    qualified_authority: Option<crate::task_lifecycle::QualifiedExecAuthority>,
     /// Compatibility coverage for the superseded Rejentt approval presets.
     #[cfg(test)]
     legacy_mode: Option<PermissionMode>,
@@ -73,8 +71,6 @@ impl<'a> ActionPermissionGate<'a> {
     ) -> Self {
         Self {
             policy,
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            qualified_authority: None,
             #[cfg(test)]
             legacy_mode: None,
             offline_process_available,
@@ -91,7 +87,7 @@ impl<'a> ActionPermissionGate<'a> {
 
     /// Qualification-only host callback; not a model-supplied action field.
     /// Remains borrowed by this turn and is never retained with a yielded process.
-    #[cfg(any(test, feature = "managed-network-runtime"))]
+    #[cfg(test)]
     pub(crate) fn with_owner_wait(
         mut self,
         hook: &'a mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'a),
@@ -257,29 +253,6 @@ impl<'a> ActionPermissionGate<'a> {
                 action: workspace_action_name(action),
             });
         }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if session.task_qualified_managed_network_active(task_id)
-            && matches!(action, WorkspaceAction::Extension { .. })
-        {
-            return Err(GoalTurnError::PermissionUnavailable {
-                action: workspace_action_name(action),
-            });
-        }
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        if session
-            .task_qualified_network_rules(task_id, turn_id)
-            .map(|(authority, _)| authority)
-            .as_ref()
-            != self.qualified_authority.as_ref()
-            && matches!(
-                action,
-                WorkspaceAction::ExecCommand { .. } | WorkspaceAction::WriteStdin { .. }
-            )
-        {
-            return Err(GoalTurnError::PermissionUnavailable {
-                action: workspace_action_name(action),
-            });
-        }
         if let WorkspaceAction::ExecCommand { request } = action {
             if session.task_sandbox_mode(task_id)
                 == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess)
@@ -290,19 +263,6 @@ impl<'a> ActionPermissionGate<'a> {
             }
             let operation = workspace_action_name(action);
             self.authorize_decision(task_id, turn_id, action)?;
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            if let Some(authority) = self.qualified_authority.as_ref() {
-                session
-                    .authorize_qualified_exec_command_once(
-                        task_id,
-                        turn_id,
-                        request.clone(),
-                        OFFLINE_PROCESS_APPROVAL_LIFETIME,
-                        authority,
-                    )
-                    .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
-                return self.register_interrupt_for_exec_command_grant(session, task_id, operation);
-            }
             session
                 .authorize_exec_command_once(
                     task_id,
@@ -364,21 +324,6 @@ impl<'a> ActionPermissionGate<'a> {
                         }
                     }
                 }
-            }
-            #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-            if let Some(authority) = self.qualified_authority.as_ref() {
-                session
-                    .authorize_qualified_background_interaction_once(
-                        task_id,
-                        turn_id,
-                        *session_id,
-                        chars,
-                        *yield_time_ms,
-                        *max_output_tokens,
-                        authority,
-                    )
-                    .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
-                return Ok(None);
             }
             session
                 .authorize_background_interaction_once(

@@ -59,14 +59,6 @@ interactive-host = []
 opentui-launcher = []
 bounded-workspace-host-fixture = ["rejentt-sandbox/bounded-workspace-host-fixture"]
 
-[lints.rust]
-# These feature cfgs remain in guarded source while the network-proxy and
-# execution-policy migration code is being retired. They are intentionally
-# not Cargo features, so normal builds cannot activate those code paths.
-unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("managed-network-runtime", "linked-managed-runtime-qualification", "explicit-proxy-host-fixture"))',
-] }
-
 [dependencies]
 # cargo-deny requires an explicit constraint; the version test checks it against workspace.package.
 rejentt-sandbox = { version = "=0.0.0-dev.1", path = "crates/rejentt-sandbox" }

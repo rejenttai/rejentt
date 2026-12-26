@@ -78,9 +78,6 @@ pub(super) fn run_task_turns(
     permission_gate: &mut ActionPermissionGate<'_>,
     options: TaskTurnOptions<'_>,
     sources: TaskTurnSources<'_>,
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))] network_owner: Option<
-        &super::permissions::NetworkApprovalOwnerPump<'_>,
-    >,
 ) -> io::Result<TaskTurnRun> {
     let TaskTurnOptions {
         task_id,
@@ -188,30 +185,6 @@ pub(super) fn run_task_turns(
         None
     };
     loop {
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        let _network_owner_turn = if session.task_qualified_managed_network_active(task_id) {
-            if verified {
-                return Err(io::Error::other(
-                    "managed network is not qualified for verified multi-turn control",
-                ));
-            }
-            permission_gate
-                .bind_qualified_exec_policy(session, task_id, turn_id)
-                .map_err(io::Error::other)?;
-            match network_owner {
-                Some(owner)
-                    if session.task_execution_policy(task_id).is_some_and(|p| {
-                        p.approval != crate::tools::permission_policy::ApprovalPolicy::Never
-                    }) =>
-                {
-                    Some(owner.begin_turn(session, task_id, turn_id)?)
-                }
-                // No owner response channel must not imply a grant.
-                _ => None,
-            }
-        } else {
-            None
-        };
         let mut displayed_observations = 0;
         let mut preceding_turns = Vec::new();
         let (result, stop_reason, reconcile_after_run, iteration_actions) = if verified {
@@ -1351,8 +1324,6 @@ mod text_stream_tests {
                     task_cancellation: None,
                     initial_selection: None,
                 },
-                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                None,
             )
             .unwrap();
             let turn_result = &run.turn_results[0];
@@ -1655,8 +1626,6 @@ mod text_stream_tests {
                     task_cancellation: outputs.cancellation,
                     initial_selection: None,
                 },
-                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                None,
             )
         };
 
@@ -2376,8 +2345,6 @@ mod text_stream_tests {
                     task_cancellation: Some(flag.as_ref()),
                     initial_selection: None,
                 },
-                #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-                None,
             )
             .expect("an admitted native Build turn must end in a report");
             assert_eq!(prompts, 1);

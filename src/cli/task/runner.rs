@@ -545,56 +545,6 @@ User request:
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let cli_network_owner = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Separate exclusive, idle canonical controlling-terminal description.
-        // No change to user terminal settings. Failure closes/denies the route.
-        let mut terminal = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open("/dev/tty")?;
-        permission_prompter
-            .try_borrow_mut()
-            .map_err(|_| io::Error::other("terminal approval already active"))?
-            .confirm_qualified_network_with_terminal(&mut terminal, context, pending, cancelled)
-            .map(|_| ())
-    };
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let mut frontend_network_owner = host.network_owner;
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let has_network_owner = !pinned_frontend || frontend_network_owner.is_some();
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let mut local_owner_handler = |context, pending, cancelled: &std::sync::atomic::AtomicBool| {
-        if pinned_frontend {
-            frontend_network_owner
-                .as_deref_mut()
-                .ok_or_else(|| io::Error::other("network owner channel unavailable"))?(
-                context, pending, cancelled,
-            )
-        } else {
-            cli_network_owner(context, pending, cancelled)
-        }
-    };
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let network_owner =
-        if session.task_qualified_managed_network_active(task_id) && has_network_owner {
-            Some(super::permissions::NetworkApprovalOwnerPump::new(
-                &mut local_owner_handler,
-            ))
-        } else {
-            None
-        };
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    let mut network_owner_wait = || match network_owner.as_ref() {
-        Some(owner) => owner.poll(),
-        None => std::ops::ControlFlow::Continue(()),
-    };
-    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-    if network_owner.is_some() {
-        permission_gate = permission_gate.with_owner_wait(&mut network_owner_wait);
-    }
 
     if host.workspace_reads_only {
         permission_gate = if host.auto_workspace_build {
@@ -697,8 +647,6 @@ User request:
                 .as_ref()
                 .map(|resolution| resolution.selection.clone()),
         },
-        #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-        network_owner.as_ref(),
     );
     if let Some(lifetime) = standalone_lifetime {
         lifetime.settle(session)?;
