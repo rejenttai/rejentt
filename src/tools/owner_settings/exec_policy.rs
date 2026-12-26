@@ -2,10 +2,6 @@
 
 use super::private_files::ensure_private_permissions_with_source;
 #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-use super::private_files::open_private_file;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
-use crate::owner_config::MAX_CONFIG_BYTES;
-#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
 use crate::tools::owner_settings::authority::verify_trusted_roots_for_writable_workspace;
 use crate::tools::owner_settings::authority::{
     open_authority_file, read_unqualified_command_config, same_native_path,
@@ -31,6 +27,14 @@ pub(crate) fn load_exec_policy_rules_for_workspace(
     workspace_path: Option<&Path>,
 ) -> io::Result<Policy> {
     let parsed = read_unqualified_command_config(config_path)?;
+    load_unqualified_policy(config_path, workspace_path, parsed)
+}
+
+fn load_unqualified_policy(
+    config_path: &Path,
+    workspace_path: Option<&Path>,
+    parsed: Option<crate::owner_config::ParsedConfig>,
+) -> io::Result<Policy> {
     let policy = load_policy(config_path, workspace_path, |_, workspace| match parsed {
         Some(parsed) => trusted_project_root_from_config(parsed, workspace),
         None => Ok(None),
@@ -77,7 +81,7 @@ pub(crate) fn load_qualified_network_policy(
     execution: crate::tools::permission_policy::TaskExecutionPolicy,
     platform: rejentt_network_proxy::Platform,
 ) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
-    load_qualified_network_policy_inner(config_path, workspace_path, execution, platform, false)
+    load_qualified_network_policy_inner(config_path, workspace_path, execution, platform, None)
 }
 
 #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
@@ -86,8 +90,17 @@ pub(crate) fn load_host_network_policy(
     workspace_path: &Path,
     execution: crate::tools::permission_policy::TaskExecutionPolicy,
 ) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
-    use super::authority::{is_unqualified_network_controller, managed_network_admission_refused};
-    match load_exec_policy_rules_for_workspace(config_path, Some(workspace_path)) {
+    use super::authority::{
+        is_unqualified_network_controller, managed_network_admission_refused,
+        parse_unqualified_command_config, read_candidate_owner_config_text,
+    };
+    // Use one validated owner snapshot for ordinary selection; a successful
+    // safety preflight followed by a second lenient read could lose the distinction
+    // between a declared controller and an unsafe authority file.
+    let text = read_candidate_owner_config_text(config_path)?;
+    match parse_unqualified_command_config(text.as_deref())
+        .and_then(|parsed| load_unqualified_policy(config_path, Some(workspace_path), parsed))
+    {
         Ok(rules) => Ok((rules, None)),
         Err(cause) if is_unqualified_network_controller(&cause) => {
             load_qualified_network_policy_inner(
@@ -95,7 +108,9 @@ pub(crate) fn load_host_network_policy(
                 Some(workspace_path),
                 execution,
                 rejentt_network_proxy::Platform::native(),
-                true,
+                Some(text.as_deref().ok_or_else(|| {
+                    managed_network_admission_refused("owner controller changed before admission")
+                })?),
             )
             .map_err(|_| {
                 managed_network_admission_refused(
@@ -113,7 +128,7 @@ fn load_qualified_network_policy_inner(
     workspace_path: Option<&Path>,
     execution: crate::tools::permission_policy::TaskExecutionPolicy,
     platform: rejentt_network_proxy::Platform,
-    require_declared: bool,
+    expected_controller_text: Option<&str>,
 ) -> io::Result<(Policy, Option<rejentt_network_proxy::NetworkProxyConfig>)> {
     use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
     use rejentt_network_proxy::{compile_saved_domain_policy, NetworkProxyConstraints, Platform};
@@ -149,33 +164,21 @@ fn load_qualified_network_policy_inner(
                 io::Error::other("network controller settings root overlaps the task workspace")
             })?;
     }
-    // Same ordinary owner settings path and permissions as the existing trust
-    // source. No project or REJENTT_CONFIG override supplies controller authority.
-    let (parsed, controller) = match open_private_file(config_path) {
-        Ok(file) => {
-            let metadata = file.metadata()?;
-            use std::os::unix::fs::MetadataExt;
-            if !metadata.is_file() || metadata.nlink() != 1 {
-                return Err(io::Error::other(
-                    "network controller is not an unaliased regular file",
-                ));
-            }
-            ensure_private_permissions_with_source(config_path, &metadata, "user config")
-                .map_err(|_| io::Error::other("unsafe network controller config"))?;
-            let mut bytes = Vec::new();
-            file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_CONFIG_BYTES {
-                return Err(io::Error::other("network controller config too large"));
-            }
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| io::Error::other("invalid network controller config"))?;
-            crate::owner_config::parse_qualified_network_controller(text)
-                .map_err(|_| io::Error::other("invalid or unsupported network controller config"))?
-        }
-        Err(cause) if cause.kind() == io::ErrorKind::NotFound => (Default::default(), None),
-        Err(cause) => return Err(cause),
+    // The qualified path uses the same anchored owner source. If initial
+    // admission saw a declaration, require that exact snapshot at recheck:
+    // changing enabled to disabled is not permission to fall back midway.
+    let text = super::authority::read_candidate_owner_config_text(config_path)?;
+    if expected_controller_text.is_some_and(|expected| text.as_deref() != Some(expected)) {
+        return Err(io::Error::other(
+            "owner controller changed before admission",
+        ));
+    }
+    let (parsed, controller) = match text.as_deref() {
+        Some(text) => crate::owner_config::parse_qualified_network_controller(text)
+            .map_err(|_| io::Error::other("invalid or unsupported network controller config"))?,
+        None => (Default::default(), None),
     };
-    if require_declared && controller.is_none() {
+    if expected_controller_text.is_some() && controller.is_none() {
         return Err(io::Error::other(
             "owner controller changed before admission",
         ));
@@ -495,6 +498,137 @@ mod tests {
         .is_err());
         write_private_config(&config, "[features.network_proxy]\nenabled = [\n");
         assert!(load(policy).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[test]
+    fn managed_candidate_never_treats_unsafe_existing_owner_config_as_absent() {
+        use crate::tools::owner_settings::authority::is_unqualified_network_controller;
+        use crate::tools::permission_policy::{NetworkPolicy, TaskExecutionPolicy};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = private_tempdir();
+        let workspace = private_tempdir();
+        let config = root.path().join("config.toml");
+        let alias = root.path().join("alias.toml");
+        let controller = "[features.network_proxy]\nenabled = true\n";
+        let restricted = TaskExecutionPolicy::default();
+        let enabled = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..restricted
+        };
+        let load = |policy| super::load_host_network_policy(&config, workspace.path(), policy);
+        let assert_refused = || {
+            for policy in [restricted, enabled] {
+                let error = load(policy).unwrap_err();
+                assert!(is_unqualified_network_controller(&error), "{error}");
+            }
+        };
+
+        // Actual absence and unrelated malformed private settings preserve
+        // ordinary selection; an explicitly enabled controller cannot fall
+        // through to unrestricted network even when no .rules file exists.
+        assert!(load(enabled).unwrap().1.is_none());
+        write_private_config(&config, "broken = [\n");
+        assert!(load(enabled).unwrap().1.is_none());
+        write_private_config(&config, controller);
+        assert!(load(restricted).unwrap().1.is_some());
+        assert!(load(enabled).is_err());
+
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused();
+        // Stock trust handling remains deliberately non-authorizing.
+        assert!(load_exec_policy_rules_for_workspace(&config, Some(workspace.path())).is_ok());
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::hard_link(&config, &alias).unwrap();
+        assert_refused();
+        fs::remove_file(&alias).unwrap();
+        fs::rename(&config, &alias).unwrap();
+        symlink(&alias, &config).unwrap();
+        assert_refused();
+        fs::remove_file(&alias).unwrap();
+        assert_refused(); // dangling symlink is not an absent owner config
+        fs::remove_file(&config).unwrap();
+
+        fs::create_dir(&config).unwrap();
+        assert_refused();
+        fs::remove_dir(&config).unwrap();
+        write_private_config(&config, controller);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_len(crate::owner_config::MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        assert_refused();
+        fs::write(&config, [0xff]).unwrap();
+        assert_refused();
+        fs::remove_file(&config).unwrap();
+        assert!(load(enabled).unwrap().1.is_none());
+
+        // A dangling or non-leaf alias must never be read as absence. Leaf
+        // O_NOFOLLOW alone is insufficient because open can return ENOENT
+        // through an alias to a directory that lacks the file.
+        let parent = root.path().join("owner");
+        let outside = root.path().join("outside");
+        let nested_config = parent.join("nested/config.toml");
+        let load_nested =
+            || super::load_host_network_policy(&nested_config, workspace.path(), enabled);
+        assert!(load_nested().unwrap().1.is_none());
+        symlink(&outside, &parent).unwrap();
+        assert!(is_unqualified_network_controller(
+            &load_nested().unwrap_err()
+        ));
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        assert!(is_unqualified_network_controller(
+            &load_nested().unwrap_err()
+        ));
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        symlink(outside.join("nested"), parent.join("nested")).unwrap();
+        assert!(is_unqualified_network_controller(
+            &load_nested().unwrap_err()
+        ));
+        fs::remove_file(parent.join("nested")).unwrap();
+        fs::create_dir(parent.join("nested")).unwrap();
+        fs::set_permissions(parent.join("nested"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(load_nested().unwrap().1.is_none());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+    #[test]
+    fn candidate_rejects_changed_controller_during_qualified_recheck() {
+        use crate::tools::permission_policy::{NetworkPolicy, TaskExecutionPolicy};
+        let root = private_tempdir();
+        let workspace = private_tempdir();
+        let config = root.path().join("config.toml");
+        let enabled_controller = "[features.network_proxy]\nenabled = true\n";
+        let disabled_controller = "[features.network_proxy]\nenabled = false\n";
+        let execution = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..TaskExecutionPolicy::default()
+        };
+        write_private_config(&config, enabled_controller);
+        let expected = super::super::authority::read_candidate_owner_config_text(&config)
+            .unwrap()
+            .unwrap();
+        write_private_config(&config, disabled_controller);
+        let result = super::load_qualified_network_policy_inner(
+            &config,
+            Some(workspace.path()),
+            execution,
+            rejentt_network_proxy::Platform::native(),
+            Some(&expected),
+        );
+        assert!(result.is_err());
+        // The same disabled controller at initial selection is legitimate.
+        assert!(
+            super::load_host_network_policy(&config, workspace.path(), execution)
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
 
     #[test]

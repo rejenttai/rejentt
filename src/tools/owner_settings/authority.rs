@@ -24,6 +24,10 @@ pub(crate) fn open_authority_file(path: &Path) -> io::Result<fs::File> {
     };
     #[cfg(not(windows))]
     let file = open_private_file(path)?;
+    validate_open_authority_file(file)
+}
+
+fn validate_open_authority_file(file: fs::File) -> io::Result<fs::File> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || is_link(&metadata) {
         return Err(io::Error::other(
@@ -82,18 +86,113 @@ pub(crate) fn read_owner_config_text(config_path: &Path) -> io::Result<Option<St
     if ensure_private_permissions_with_source(config_path, &metadata, "user config").is_err() {
         return Ok(None);
     }
+    Ok(read_verified_config_text(file).ok())
+}
+
+fn read_verified_config_text(file: fs::File) -> io::Result<String> {
     let mut bytes = Vec::new();
-    if file
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Ok(None);
-    }
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Ok(None);
+        return Err(io::Error::other(
+            "owner config exceeds the authority read limit",
+        ));
     }
-    Ok(String::from_utf8(bytes).ok())
+    String::from_utf8(bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
+}
+
+/// Managed admission cannot infer the absence of a controller from an
+/// unsafe authority source. Resolve every component through owned directory
+/// descriptors, and inspect the exact opened parent and leaf rather than
+/// following an ancestor alias or reopening a mutable pathname.
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+pub(crate) fn read_candidate_owner_config_text(config_path: &Path) -> io::Result<Option<String>> {
+    open_candidate_owner_config(config_path)
+        .and_then(|file| file.map(read_verified_config_text).transpose())
+        .map_err(|_| {
+            managed_network_admission_refused(
+                "managed network owner settings are invalid or unsafe",
+            )
+        })
+}
+
+#[cfg(all(target_os = "linux", feature = "managed-network-runtime"))]
+fn open_candidate_owner_config(config_path: &Path) -> io::Result<Option<fs::File>> {
+    use super::private_files::{current_user_id, ensure_private_metadata_for_user};
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    fn open_at(
+        parent: &fs::File,
+        name: &OsStr,
+        flags: libc::c_int,
+    ) -> io::Result<Option<fs::File>> {
+        let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: parent owns a live directory FD, name is NUL-terminated,
+        // flags neither create nor replace files. A nonnegative result is owned.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let cause = io::Error::last_os_error();
+            // With one direct component and an anchored parent, ENOENT is
+            // actual absence, not an unresolved symlink ancestor or leaf.
+            if cause.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(cause);
+        }
+        // SAFETY: openat returned an owned FD, transferred exactly once.
+        Ok(Some(unsafe { fs::File::from_raw_fd(fd) }))
+    }
+
+    let mut components = config_path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(io::Error::other("owner config path is not absolute"));
+    }
+    let parts = components
+        .map(|part| match part {
+            Component::Normal(name) => Ok(name),
+            _ => Err(io::Error::other("owner config path is not direct")),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let (leaf, ancestors) = parts
+        .split_last()
+        .ok_or_else(|| io::Error::other("owner config has no filename"))?;
+    let mut directory = fs::File::open("/")?;
+    for name in ancestors {
+        let Some(next) = open_at(
+            &directory,
+            name,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?
+        else {
+            return Ok(None);
+        };
+        directory = next;
+    }
+    let parent_path = config_path
+        .parent()
+        .ok_or_else(|| io::Error::other("owner config has no parent"))?;
+    let uid = current_user_id();
+    ensure_private_metadata_for_user(
+        parent_path,
+        &directory.metadata()?,
+        uid,
+        "user config directory",
+    )
+    .map_err(io::Error::other)?;
+    let Some(file) = open_at(
+        &directory,
+        leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )?
+    else {
+        return Ok(None);
+    };
+    let file = validate_open_authority_file(file)?;
+    ensure_private_metadata_for_user(config_path, &file.metadata()?, uid, "user config")
+        .map_err(io::Error::other)?;
+    Ok(Some(file))
 }
 
 // Ordinary task selection must not silently ignore a private owner controller
@@ -242,12 +341,18 @@ pub(crate) fn is_unqualified_network_controller(cause: &io::Error) -> bool {
 pub(crate) fn read_unqualified_command_config(
     config_path: &Path,
 ) -> io::Result<Option<ParsedConfig>> {
-    let Some(text) = read_owner_config_text(config_path)? else {
+    parse_unqualified_command_config(read_owner_config_text(config_path)?.as_deref())
+}
+
+pub(crate) fn parse_unqualified_command_config(
+    text: Option<&str>,
+) -> io::Result<Option<ParsedConfig>> {
+    let Some(text) = text else {
         return Ok(None);
     };
-    match parse_config(&text) {
+    match parse_config(text) {
         Ok(parsed) => Ok(Some(parsed)),
-        Err(_) if declares_network_controller(&text) => Err(io::Error::new(
+        Err(_) if declares_network_controller(text) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             UnqualifiedNetworkController,
         )),
