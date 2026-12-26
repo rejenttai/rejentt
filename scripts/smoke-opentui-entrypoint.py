@@ -546,8 +546,167 @@ def smoke_background_lifetime(binary, workspace, env):
     print("PASS: actual retained native background list, fresh approval, Collect/Stop remaining output, Plan cleanup, durable marker and terminal restoration")
 
 
+
+def validate_managed_observation(request_index, request):
+    """Never complete a test turn without its actual successful native effect."""
+    if request_index == 0:
+        return
+    if request_index != 1:
+        raise ValueError("unexpected managed fixture turn")
+    marker = "Prior workspace observations (JSON):\n"
+    prompts = [
+        item.get("content") or "" for item in request["messages"]
+        if marker in (item.get("content") or "")
+    ]
+    if len(prompts) != 1:
+        raise ValueError("missing exact native observation prompt")
+    observations = json.loads(prompts[0].split(marker, 1)[1].splitlines()[0])
+    if len(observations) != 1:
+        raise ValueError("expected exactly one executed action")
+    result = observations[0]["result"]
+    if (result.get("profile") != "sandboxed_exec_command_v1"
+            or result.get("outcome") != {"exited": 0}
+            or result.get("cleanup_confirmed") is not True
+            or "MANAGED_RENDERER_OWNER_DENIED" not in json.dumps(result)):
+        raise ValueError("native managed owner denial/cleanup not established")
+
+
+def smoke_managed_owner_denial(binary, helper_mode):
+    """Run the actual release candidate launcher and renderer in a native PTY."""
+    assert sys.platform.startswith("linux") and helper_mode in ("bundled", "system")
+    with (tempfile.TemporaryDirectory(prefix="rejentt-managed-pty-") as work,
+          tempfile.TemporaryDirectory(prefix="rejentt-managed-owner-") as home):
+        work = Path(work)
+        home = Path(home)
+        owner = home / "config/rejentt"
+        owner.mkdir(mode=0o700, parents=True)
+        owner.parent.chmod(0o700)
+        rules = owner / "rules"
+        rules.mkdir(mode=0o700)
+        settings = owner / "config.toml"
+        settings.write_text(
+            'provider = "ollama"\nmodel = "fixture-model"\n'
+            '[features.network_proxy]\nenabled = true\n', encoding="utf-8",
+        )
+        settings.chmod(0o600)
+        rule = rules / "owner.rules"
+        rule.write_text(
+            'prefix_rule(pattern = ["/usr/bin/python3"], decision = "allow")\n'
+            'network_rule(host = "127.0.0.1", protocol = "http", decision = "allow")\n',
+            encoding="utf-8",
+        )
+        rule.chmod(0o600)
+        (work / "managed-probe.py").write_text(
+            r'''import os, socket, urllib.parse
+proxy = urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+with socket.create_connection((proxy.hostname, proxy.port), timeout=20) as conn:
+    conn.sendall(b"CONNECT owner-review.invalid:443 HTTP/1.1\r\nHost: owner-review.invalid:443\r\nConnection: close\r\n\r\n")
+    data = b""
+    while not data.endswith(b"\r\n\r\n") and len(data) < 8192:
+        byte = conn.recv(1)
+        if not byte:
+            break
+        data += byte
+    assert data.split()[1] == b"403", data
+with open("managed-proof.txt", "x") as proof:
+    proof.write("denied")
+print("MANAGED_RENDERER_OWNER_DENIED")
+''', encoding="utf-8",
+        )
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "LANG": "C.UTF-8",
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(owner.parent),
+        }
+        if helper_mode == "bundled":
+            env["REJENTT_FORCE_BUNDLED_BWRAP"] = "1"
+        complete = "Managed native result checked"
+        replies = [
+            ("exec_command", {
+                "executable": "/usr/bin/python3",
+                "argv": ["managed-probe.py"],
+                "workdir": str(work),
+            }),
+            ("complete_task", {"result": complete}),
+        ]
+        with OllamaFixture(replies, port=11434,
+                           validate_task_request=validate_managed_observation) as provider:
+            with native_terminal(binary, [], str(work), env, (provider.fileno(),)) as fd:
+                data = bytearray()
+                read_until(fd, data, b"fixture-model")
+
+                def menu(command, prompt):
+                    data.clear()
+                    os.write(fd, command + b"\r")
+                    read_until(fd, data, prompt)
+
+                # The existing menus own mode selection. At launch Plan is
+                # selected; Build is preceding. Build defaults are Workspace
+                # and On request. Select the Restricted network row explicitly.
+                menu(b"/mode", b"Search modes")
+                os.write(fd, b"\x1b[A")
+                time.sleep(0.15)
+                os.write(fd, b"\r")
+                time.sleep(0.2)
+                menu(b"/network", b"Search network policies")
+                os.write(fd, b"\x1b[B")
+                time.sleep(0.15)
+                os.write(fd, b"\r")
+                time.sleep(0.2)
+                goal = "Verify release managed renderer"
+                provider.literal_goal = goal
+                data.clear()
+                os.write(fd, goal.encode() + b"\r")
+                provider.step(1)
+                # Observe the actual dialog and its complete destination/request
+                # identity, rather than assuming a command has reached the owner.
+                data.clear()
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if select.select([fd], [], [], 0.1)[0]:
+                        data.extend(os.read(fd, 65536))
+                    assert len(data) <= 2 * 1024 * 1024, "unexpected PTY output"
+                    plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
+                    if (b"Approve one network attempt?" in plain
+                            and b"HTTPS CONNECT owner-review.invalid:443" in plain
+                            and re.search(rb"Request:\s*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", plain)
+                            and b"One attempt only; policy unchanged." in plain):
+                        break
+                else:
+                    raise AssertionError(f"missing exact typed network review: {bytes(data[-1500:])!r}")
+                assert not (work / "managed-proof.txt").exists(), "effect preceded owner response"
+                assert not select.select([provider.socket], [], [], 0.1)[0], "task advanced without reply"
+                os.write(fd, b"\x1b")  # Existing typed menu dismissal denies exactly one attempt.
+                provider.step(2)
+                data.clear()
+                read_until(fd, data, complete.encode())
+                assert (work / "managed-proof.txt").read_text(encoding="utf-8") == "denied"
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    checkpoints = list(home.glob("**/sessions/*.json"))
+                    if len(checkpoints) == 1 and complete in checkpoints[0].read_text(encoding="utf-8"):
+                        marker = checkpoints[0].with_suffix(".process-lifetime")
+                        if marker.is_file() and "CLEAR_V1" in marker.read_text(encoding="utf-8"):
+                            break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("native renderer task result/cleanup was not durably committed")
+                assert provider.request_count == 2
+                os.write(fd, b"\x03")
+                read_until(fd, data, b"\x1b[?1049l")
+    print(f"PASS: actual release managed OpenTUI ({helper_mode}) exact owner denial, cleanup and terminal restoration")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
+    if len(sys.argv) == 4 and sys.argv[2] == "--managed-only":
+        smoke_managed_owner_denial(binary, sys.argv[3])
+        return
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: smoke-opentui-entrypoint.py BINARY [--managed-only bundled|system]")
     # Local reads use the shared task host, whose durable admission state
     # must remain outside the workspace even for read-only invocations.
     with (tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace,

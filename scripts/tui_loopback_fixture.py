@@ -21,6 +21,7 @@ class OllamaFixture(HTTPServer):
         expected_messages=None,
         timing_events=None,
         before_reply=None,
+        validate_task_request=None,
     ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
         self.terminal_usage = terminal_usage
@@ -33,6 +34,7 @@ class OllamaFixture(HTTPServer):
         self.request_rejection = None
         self.timing_events = timing_events
         self.before_reply = before_reply
+        self.validate_task_request = validate_task_request
         self.cancel_before_reply = None
 
     @property
@@ -138,6 +140,9 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                     for token in expected
                 ):
                     raise ValueError("unexpected conversation history")
+                if self.server.validate_task_request is not None:
+                    stage = "fixture native observation"
+                    self.server.validate_task_request(self.server.request_count, request)
                 stage = "fixture reply count"
                 reply = next(self.server.replies)
         except (ValueError, KeyError, TypeError, StopIteration, TimeoutError):

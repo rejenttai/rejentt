@@ -178,7 +178,7 @@ jobs:
     # Linux qualification failure, not a skip of the other platform tests.
     if: always() && !cancelled() && needs.plan-platforms.result == 'success'
     # Full macOS now collects both independent ordinary and strict managed evidence.
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os != 'windows-latest' && 120) || 65 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -895,6 +895,16 @@ jobs:
           rustup toolchain install 1.94.1 --profile minimal
           CARGO_TARGET_DIR="$RUNNER_TEMP/managed-release-target" \
             bash scripts/verify-installed-managed-runtime.sh target/release/rejentt-bwrap
+      - name: Qualify release-profile managed OpenTUI through an installed native PTY
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 45
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/managed-release-target" \
+            bash scripts/verify-managed-opentui-release.sh
       # Managed qualification remains a required gate, but its failure must
       # not suppress independent ordinary macOS package, frontend, reference
       # and performance evidence. Run the managed checks even after a prior
