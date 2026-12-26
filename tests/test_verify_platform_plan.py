@@ -117,6 +117,7 @@ class AggregateGateTests(unittest.TestCase):
         platform="success",
         event="workflow_dispatch",
         windows11="success",
+        draft="false",
     ):
         shell = workflow_run("Require all selected platform checks to pass")
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,6 +126,7 @@ class AggregateGateTests(unittest.TestCase):
                 **os.environ,
                 "PLAN_RESULT": plan,
                 "RUN_EVENT": event,
+                "DRAFT_INCREMENTAL": draft,
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
                 "WINDOWS11_NATIVE_SANDBOX_RESULT": windows11,
@@ -173,7 +175,24 @@ class AggregateGateTests(unittest.TestCase):
 
     def test_manual_aggregate_is_not_the_pr_check(self):
         source = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}", source)
+        self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (startsWith(needs.plan-platforms.outputs.scope, 'draft-') && 'verify-draft' || 'verify') }}", source)
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
+
+    def test_focused_draft_gate_is_advisory_and_requires_actual_selected_results(self):
+        cases = (("draft-docs", "skipped", "skipped"),
+                 ("draft-linux", "success", "skipped"),
+                 ("draft-windows", "success", "success"))
+        for scope, platform, windows11 in cases:
+            args = dict(scope=scope, platform=platform, windows11=windows11, event="pull_request")
+            with self.subTest(scope=scope):
+                code, summary = self.gate(**args, draft="true")
+                self.assertEqual(code, 0)
+                self.assertIn("NOT_RUN", summary)
+                self.assertNotEqual(self.gate(**args)[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "event": "workflow_dispatch"}, draft="true")[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "platform": "failure"}, draft="true")[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "windows11": "cancelled"}, draft="true")[0], 0)
+                self.assertNotEqual(self.gate(**args, draft="true", plan="failure")[0], 0)
 
 
 if __name__ == "__main__":
