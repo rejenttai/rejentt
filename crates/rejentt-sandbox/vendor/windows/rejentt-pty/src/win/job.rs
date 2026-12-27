@@ -290,36 +290,62 @@ impl JobObject {
         Ok(child)
     }
 
-    /// A root may exit while another member still holds its pipes or console.
-    /// Keep the original wall deadline armed across that final I/O drain.
-    /// The clock worker is stopped and joined before normal detach is possible.
-    pub fn drain_with_deadline<T>(
+    /// Keep the original wall deadline armed while inherited output drains.
+    /// The caller retains job ownership: a stalled reader, failed revocation or
+    /// thread-creation error is never an acknowledgement of normal completion.
+    pub fn drain_with_deadline<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
         &self,
         remaining: Option<Duration>,
-        drain: impl FnOnce() -> T,
-    ) -> (T, bool) {
+        drain: F,
+    ) -> io::Result<(T, bool)> {
         let Some(remaining) = remaining else {
-            return (drain(), false);
+            return Ok((drain(), false));
         };
-        std::thread::scope(|scope| {
-            let (done, drained) = std::sync::mpsc::channel::<()>();
-            let timer = scope.spawn(move || {
-                if matches!(
-                    drained.recv_timeout(remaining),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    if let Err(error) = self.terminate() {
-                        log::warn!("Could not terminate job at output drain deadline: {error}");
-                    }
-                    true
-                } else {
-                    false
+        let start = Instant::now();
+        let (finished, result) = std::sync::mpsc::channel();
+        let (submit, work) = std::sync::mpsc::channel::<F>();
+        let fail_closed = |error: io::Error| -> io::Error {
+            match self.terminate() {
+                Ok(()) => error,
+                Err(stop) => io::Error::other(format!("{error}; could not revoke job: {stop}")),
+            }
+        };
+        std::thread::Builder::new()
+            .name("windows-session-drain".into())
+            .spawn(move || {
+                if let Ok(drain) = work.recv() {
+                    let _ = finished.send(drain());
                 }
-            });
-            let result = drain();
-            drop(done);
-            (result, timer.join().expect("job deadline worker panicked"))
-        })
+            })
+            .map_err(fail_closed)?;
+        // Transfer the pipe/ConPTY owners *after* the worker exists. Spawning a
+        // closure that already owns them could block closing ConPTY before the
+        // error path had a chance to revoke the job.
+        if let Err(unsent) = submit.send(drain) {
+            let error = fail_closed(io::Error::other("native output worker unavailable"));
+            drop(unsent);
+            return Err(error);
+        }
+        use std::sync::mpsc::RecvTimeoutError;
+        match result.recv_timeout(remaining.saturating_sub(start.elapsed())) {
+            Ok(value) => Ok((value, false)),
+            Err(RecvTimeoutError::Disconnected) => Err(fail_closed(io::Error::other(
+                "native output worker exited without acknowledgement",
+            ))),
+            Err(RecvTimeoutError::Timeout) => {
+                self.terminate()?;
+                // A pipe or transport need not make progress merely because termination
+                // was requested. No unbounded join and no detach on missing evidence.
+                result
+                    .recv_timeout(Duration::from_secs(5))
+                    .map(|value| (value, true))
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "native output did not settle after deadline: {error}"
+                        ))
+                    })
+            }
+        }
     }
 
     /// Allows contained descendants to keep running after the root exits normally.

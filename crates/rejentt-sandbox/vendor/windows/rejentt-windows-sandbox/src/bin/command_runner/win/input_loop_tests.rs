@@ -140,6 +140,8 @@ async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::
                     },
                 )?;
                 pipe.rewind()?;
+                let input_job = Arc::clone(&job_for_drain);
+                let request_for_input = Arc::clone(&requested);
                 Ok(super::finish_runner_output(
                     &job_for_drain,
                     false,
@@ -147,16 +149,16 @@ async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::
                     (!cancel).then_some(Duration::from_millis(100)),
                     &requested,
                     None,
-                    |may_join| {
+                    move |may_join| {
                         assert!(may_join);
                         if cancel {
                             spawn_input_loop(
                                 pipe,
                                 None,
                                 Arc::new(Mutex::new(None)),
-                                Arc::clone(&job_for_drain),
+                                input_job,
                                 NonOwningProcessHandle(root_handle.as_raw_handle().cast()),
-                                Arc::clone(&requested),
+                                request_for_input,
                                 None,
                             )
                             .join()
@@ -171,7 +173,7 @@ async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::
                             .is_ok_and(|r| r.is_ok())
                         })
                     },
-                ))
+                )?)
             })
             .await??;
         assert_eq!((timed_out, cancelled, empty), (!cancel, cancel, true));

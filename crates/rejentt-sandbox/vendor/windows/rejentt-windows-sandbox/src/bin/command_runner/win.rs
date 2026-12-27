@@ -484,14 +484,19 @@ fn finish_runner_output(
     remaining: Option<std::time::Duration>,
     termination_requested: &AtomicBool,
     log_dir: Option<&Path>,
-    drain: impl FnOnce(bool) -> bool,
-) -> (bool, bool, bool) {
+    drain: impl FnOnce(bool) -> bool + Send + 'static,
+) -> std::io::Result<(bool, bool, bool)> {
     let initially_stopped = initial_cleanup && terminate_job_and_confirm_empty(job, log_dir);
     let should_join = child_stopped && (!initial_cleanup || initially_stopped);
-    let (readers_stopped, drain_timed_out) = job.drain_with_deadline(
-        remaining.filter(|_| child_stopped && !initial_cleanup),
-        || drain(should_join),
-    );
+    let remaining = if initial_cleanup || !child_stopped {
+        Some(std::time::Duration::from_millis(u64::from(
+            TERMINATION_WAIT_MS,
+        )))
+    } else {
+        remaining
+    };
+    let (readers_stopped, drain_timed_out) =
+        job.drain_with_deadline(remaining, move || drain(should_join))?;
     let cancelled = termination_requested.load(Ordering::SeqCst);
     let process_tree_stopped = if initial_cleanup {
         child_stopped && initially_stopped
@@ -507,11 +512,11 @@ fn finish_runner_output(
         false
     };
 
-    (
+    Ok((
         drain_timed_out,
         cancelled,
         process_tree_stopped && readers_stopped,
-    )
+    ))
 }
 
 /// Read stdin/terminate frames and forward to the child process.
@@ -774,14 +779,15 @@ pub fn main() -> Result<()> {
     let remaining = (timeout != INFINITE && !initial_cleanup && child_stopped).then(|| {
         std::time::Duration::from_millis(u64::from(timeout)).saturating_sub(started.elapsed())
     });
-    let (drain_timed_out, cancelled, process_tree_stopped) = finish_runner_output(
+    let output_log = log_dir.map(Path::to_owned);
+    let output = finish_runner_output(
         &job,
         initial_cleanup,
         child_stopped,
         remaining,
         &termination_requested,
         log_dir,
-        |should_join| {
+        move |should_join| {
             if let Ok(mut guard) = hpc_handle.lock() {
                 let _ = guard.take();
             }
@@ -792,11 +798,29 @@ pub fn main() -> Result<()> {
             let stdout_stopped = out_thread.join().is_ok();
             let stderr_stopped = err_thread.is_none_or(|thread| thread.join().is_ok());
             if !(stdout_stopped && stderr_stopped) {
-                log_note("runner output reader thread panicked", log_dir);
+                log_note(
+                    "runner output reader thread panicked",
+                    output_log.as_deref(),
+                );
             }
             stdout_stopped && stderr_stopped
         },
     );
+    let (drain_timed_out, cancelled, process_tree_stopped, drain_failed) = match output {
+        Ok((timeout, cancelled, stopped)) => (timeout, cancelled, stopped, false),
+        Err(error) => {
+            log_note(
+                &format!("runner output drain unconfirmed: {error}"),
+                log_dir,
+            );
+            (
+                false,
+                termination_requested.load(Ordering::SeqCst),
+                false,
+                true,
+            )
+        }
+    };
     let timed_out = timed_out || drain_timed_out;
 
     let exit_code: i32;
@@ -806,7 +830,7 @@ pub fn main() -> Result<()> {
         } else {
             let mut raw_exit: u32 = 1;
             GetExitCodeProcess(pi.hProcess, &mut raw_exit);
-            exit_code = if cancelled && raw_exit == 0 {
+            exit_code = if (cancelled || drain_failed) && raw_exit == 0 {
                 1
             } else {
                 raw_exit as i32

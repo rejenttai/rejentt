@@ -274,9 +274,14 @@ fn finalize_exit(
         if let Ok(guard) = process_handle.lock()
             && let Some(handle) = guard.as_ref()
         {
-            unsafe {
-                WaitForSingleObject(handle.raw(), INFINITE);
-                GetExitCodeProcess(handle.raw(), &mut raw_exit);
+            // On a failed revocation the root is not known to have terminated.
+            // Do not publish its exit code or wait without a bound.
+            if unsafe { WaitForSingleObject(handle.raw(), 5_000) }
+                == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+            {
+                unsafe {
+                    GetExitCodeProcess(handle.raw(), &mut raw_exit);
+                }
             }
         }
         raw_exit as i32
@@ -471,18 +476,32 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
         if !root_exited {
             terminate_job_or_process(&job_for_wait, &wait_handle, wait_logs_base_dir.as_deref());
         }
-        let remaining = timeout.filter(|_| root_exited).map(|ms| {
-            std::time::Duration::from_millis(u64::from(ms)).saturating_sub(started.elapsed())
-        });
-        let (readers_ok, drain_timed_out) = job_for_wait.drain_with_deadline(remaining, || {
-            if let Some(hpc) = hpc_for_wait
-                && let Ok(mut guard) = hpc.lock()
-            {
-                let _ = guard.take();
-            }
-            drop(conpty_owner.take());
-            output_join.join().is_ok()
-        });
+        let remaining = if root_exited {
+            timeout.map(|ms| {
+                std::time::Duration::from_millis(u64::from(ms)).saturating_sub(started.elapsed())
+            })
+        } else {
+            Some(std::time::Duration::from_secs(5))
+        };
+        let (readers_ok, drain_timed_out) =
+            match job_for_wait.drain_with_deadline(remaining, move || {
+                if let Some(hpc) = hpc_for_wait
+                    && let Ok(mut guard) = hpc.lock()
+                {
+                    let _ = guard.take();
+                }
+                drop(conpty_owner.take());
+                output_join.join().is_ok()
+            }) {
+                Ok(result) => result,
+                Err(error) => {
+                    log_note(
+                        &format!("legacy output drain unconfirmed: {error}"),
+                        wait_logs_base_dir.as_deref(),
+                    );
+                    (false, false)
+                }
+            };
         let stopped = !root_exited
             || !readers_ok
             || drain_timed_out
