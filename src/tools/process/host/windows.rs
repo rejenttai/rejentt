@@ -1101,30 +1101,53 @@ fn windows_rejentt_secret_paths(
         }
         let root = canonical_policy_path(home)?;
         if protect_entire_root {
-            paths.insert(root);
-            return Ok(());
+            paths.insert(root.clone());
         }
-        // Native setup shares this directory with ordinary settings on many hosts.
-        // The runner needs its helper/log directories. Protect all other children
-        // as units (including provider directories, transaction files and scratch
-        // files); do not maintain a second list of credential file names here.
-        for entry in std::fs::read_dir(root)? {
-            let entry = entry?;
-            let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if crate::tools::owner_settings::is_link(&metadata) {
-                return Err(io::Error::other("owner-private entry is not direct"));
+        // A protected child DACL need not inherit its parent's deny ACE. Cover
+        // stored leaves explicitly as well as directories; never follow a reparse
+        // point when constructing an elevated ACL operation.
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if crate::tools::owner_settings::is_link(&metadata) {
+                    return Err(io::Error::other("owner-private entry is not direct"));
+                }
+                if !protect_entire_root && dir == root {
+                    // The command runner reads its staged binary and uses its log
+                    // directory. Setup already implements the native ACL for them.
+                    // Old setup versions stored an account record under .sandbox.
+                    let name = entry.file_name();
+                    if metadata.is_dir() && name.eq_ignore_ascii_case(".sandbox") {
+                        let legacy = path.join("sandbox_users.json");
+                        match std::fs::symlink_metadata(&legacy) {
+                            Ok(m) if m.is_file() && !crate::tools::owner_settings::is_link(&m) => {
+                                paths.insert(canonical_policy_path(&legacy)?);
+                            }
+                            Ok(_) => {
+                                return Err(io::Error::other(
+                                    "legacy owner-private entry is not direct",
+                                ))
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
+                    if (metadata.is_dir() && name.eq_ignore_ascii_case(".sandbox-bin"))
+                        || (metadata.is_file() && name.eq_ignore_ascii_case("cap_sid"))
+                    {
+                        continue;
+                    }
+                }
+                let path = canonical_policy_path(&path)?;
+                if metadata.is_dir() {
+                    dirs.push(path.clone());
+                }
+                paths.insert(path);
             }
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|n| {
-                (metadata.is_dir()
-                    && (n.eq_ignore_ascii_case(".sandbox")
-                        || n.eq_ignore_ascii_case(".sandbox-bin")))
-                    || (metadata.is_file() && n.eq_ignore_ascii_case("cap_sid"))
-            }) {
-                continue;
-            }
-            paths.insert(canonical_policy_path(&path)?);
         }
         Ok(())
     };
@@ -3346,14 +3369,14 @@ foreach ($label in @('TEMP','TMP')) {
         let native = super::resolve_rejentt_sandbox_home().unwrap();
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("credentials.json"), b"synthetic fixture").unwrap();
-        let covers = |path: &std::path::Path| {
+        let exact_deny = |path: &std::path::Path| {
             let path = super::normalize_windows_process_path(&std::fs::canonicalize(path).unwrap());
             super::windows_rejentt_secret_paths(&native)
                 .unwrap()
                 .iter()
-                .any(|deny| super::path_within_windows_root(&path, deny.as_path()))
+                .any(|deny| deny.as_path() == path)
         };
-        assert!(covers(&nested.join("credentials.json")));
+        assert!(exact_deny(&nested.join("credentials.json")));
         let _same = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", native.parent().unwrap());
         let provider = native.join("nvidia-nim");
         std::fs::create_dir_all(&provider).unwrap();
@@ -3362,7 +3385,7 @@ foreach ($label in @('TEMP','TMP')) {
             b"synthetic transaction",
         )
         .unwrap();
-        assert!(covers(&provider.join("credentials.json.pending")));
+        assert!(exact_deny(&provider.join("credentials.json.pending")));
         let bad_config = fixture.path().join("not-a-directory");
         std::fs::write(&bad_config, b"fixture").unwrap();
         let _bad = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &bad_config);
