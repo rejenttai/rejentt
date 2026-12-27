@@ -44,9 +44,9 @@ fn git_status_fails_closed_without_task_permission_state_and_observes_cancellati
     assert!(denied.stdout.is_empty());
 
     session
-        .set_task_permission_mode(
+        .set_task_execution_policy(
             task_id,
-            crate::tools::permission_policy::PermissionMode::Ask,
+            crate::tools::permission_policy::TaskExecutionPolicy::default(),
         )
         .unwrap();
     // Existing host recovery authority applies even to this fixed read-only action.
