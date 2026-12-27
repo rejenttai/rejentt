@@ -259,6 +259,9 @@ impl Supervisor {
                 "required hard resource controls unavailable",
             ));
         }
+        // CPUQuota limits the rate, not the aggregate CPU budget. Verify the accounting
+        // source used by the budget supervisor before any authorized payload can run.
+        cpu_usage_usec(&self.group)?;
         // Both attach and whole-tree kill must be delegated before launch.
         OpenOptions::new()
             .write(true)
@@ -503,6 +506,7 @@ mod readback_tests {
             ("memory.swap.max", "0".into()),
             ("pids.max", limits.processes.to_string()),
             ("cpu.max", "100000 100000".into()),
+            ("cpu.stat", "usage_usec 0\n".into()),
             ("cgroup.procs", "".into()),
             ("cgroup.kill", "".into()),
         ] {
@@ -515,6 +519,18 @@ mod readback_tests {
             assert!(supervisor.verify().is_err(), "{name} must fail closed");
             std::fs::write(path.join(name), original).unwrap();
         }
+        // A valid CPU quota alone does not establish a readable aggregate CPU counter.
+        std::fs::remove_file(path.join("cpu.stat")).unwrap();
+        assert!(supervisor.verify().is_err());
+        for malformed in ["system_usec 0\n", "usage_usec invalid\n"] {
+            std::fs::write(path.join("cpu.stat"), malformed).unwrap();
+            assert!(
+                supervisor.verify().is_err(),
+                "invalid CPU accounting must fail closed"
+            );
+        }
+        std::fs::write(path.join("cpu.stat"), "usage_usec 42\n").unwrap();
+        assert!(supervisor.verify().is_ok());
         std::fs::remove_dir_all(path).unwrap();
     }
 }
