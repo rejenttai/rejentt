@@ -216,6 +216,11 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         {
             "isolated_loopback_read_only_exec"
         }
+        WorkspaceAction::OfflineReadOnlyExec { request }
+            if request.network() == rejentt_sandbox::NetworkRequirement::RestrictedEgress =>
+        {
+            "managed_connect_read_only_exec"
+        }
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
         WorkspaceAction::ExecCommand { .. } => "exec_command",
@@ -652,7 +657,9 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
             if result.profile
                 == crate::contracts::process_execution::ProcessExecutionProfile::OfflineReadOnlyExecV1
                 || result.profile
-                    == crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1 =>
+                    == crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
+                || result.profile
+                    == crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 =>
         {
             TurnActivitySummary::OfflineReadOnlyExecFinished {
                 succeeded: result.succeeded(),

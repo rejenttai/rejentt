@@ -27,6 +27,7 @@ pub(super) struct PayloadResult {
     memory_event_evidence: CgroupMemoryEventEvidence,
     diagnostic: Option<String>,
     test_evidence_available: bool,
+    managed_connect_broker_failed: bool,
 }
 
 pub(super) struct PayloadInputs<'a> {
@@ -37,12 +38,14 @@ pub(super) struct PayloadInputs<'a> {
     pub(super) cancelled: &'a AtomicBool,
     pub(super) started: Instant,
     pub(super) test_evidence_available: bool,
+    pub(super) broker_child: Option<&'a mut ManagedChild>,
     pub(super) run_id: uuid::Uuid,
     pub(super) output_observer: Option<&'a mut dyn ProcessOutputObserver>,
 }
 
 impl PayloadResult {
-    pub(super) fn apply_to(self, result: &mut SandboxRunResult) {
+    pub(super) fn apply_to(self, result: &mut SandboxRunResult) -> bool {
+        let managed_connect_broker_failed = self.managed_connect_broker_failed;
         result.outcome = self.outcome;
         result.cleanup_confirmed = self.cleanup_confirmed;
         result.truncated = self.truncated;
@@ -55,6 +58,7 @@ impl PayloadResult {
         if self.diagnostic.is_some() {
             result.diagnostic = self.diagnostic;
         }
+        managed_connect_broker_failed
     }
 }
 
@@ -71,6 +75,7 @@ pub(super) fn supervise(
         cancelled,
         started,
         test_evidence_available,
+        mut broker_child,
         run_id,
         output_observer,
     } = inputs;
@@ -88,6 +93,7 @@ pub(super) fn supervise(
     let mut output_drain_confirmed = true;
     let mut truncated = false;
     let mut diagnostic: Option<String> = None;
+    let mut managed_connect_broker_failed = false;
     let mut output_observer_stopped = false;
     let mut output_observer_panicked = false;
     let mut output_delivery = ProcessOutputDelivery::new(run_id, output_observer);
@@ -202,6 +208,15 @@ pub(super) fn supervise(
                 }
             };
         }
+        if let Some(broker) = broker_child.as_deref_mut() {
+            if broker.child_mut()?.try_wait()?.is_some() {
+                managed_connect_broker_failed = true;
+                diagnostic = Some(
+                    "managed network broker exited while the sandbox payload was running".into(),
+                );
+                break StopReason::BrokerFailed;
+            }
+        }
         if started.elapsed() >= wall {
             break StopReason::WallTimeout;
         }
@@ -264,6 +279,11 @@ pub(super) fn supervise(
     if !reap(child.child_mut()?) {
         cleanup_confirmed = false;
     }
+    if let Some(broker) = broker_child {
+        if !reap(broker.child_mut()?) {
+            cleanup_confirmed = false;
+        }
+    }
     let outcome = resolve_outcome(outcome_stop, &events, cleanup_confirmed);
     Ok(PayloadResult {
         outcome,
@@ -277,6 +297,7 @@ pub(super) fn supervise(
             .unwrap_or_else(CgroupMemoryEventEvidence::unavailable),
         diagnostic,
         test_evidence_available,
+        managed_connect_broker_failed,
     })
 }
 
@@ -474,6 +495,7 @@ mod tests {
                 cancelled: &cancelled,
                 started: Instant::now(),
                 test_evidence_available: true,
+                broker_child: None,
                 run_id: Uuid::new_v4(),
                 output_observer: None,
             },
@@ -545,6 +567,7 @@ mod tests {
                 cancelled: &cancelled,
                 started: Instant::now(),
                 test_evidence_available: true,
+                broker_child: None,
                 run_id,
                 output_observer: Some(observer),
             },
@@ -892,6 +915,65 @@ mod tests {
     }
 
     #[test]
+    fn broker_exit_during_payload_marks_the_result_unknown_and_reports_failure() {
+        let group = std::env::temp_dir().join(format!("rejentt-supervision-{}", Uuid::new_v4()));
+        fs::create_dir(&group).unwrap();
+        fs::write(group.join("cpu.stat"), "usage_usec 0\n").unwrap();
+        fs::write(group.join("pids.events"), "max 0\n").unwrap();
+        let limits = RunLimits::offline_cargo_test();
+        let mut supervisor = Supervisor::test_fixture(group.clone(), limits);
+
+        let mut payload_command = Command::new("/bin/sh");
+        // Keep the payload running until test cleanup releases its stdin.
+        // A timed payload can exit first when the test runner is descheduled.
+        payload_command
+            .args(["-c", "IFS= read -r line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut payload_child = ManagedChild::new(payload_command.spawn().unwrap());
+        let (out, err) = {
+            let child = payload_child.child_mut().unwrap();
+            supervisor.hold_test_payload_stdin(child.stdin.take().unwrap());
+            (child.stdout.take().unwrap(), child.stderr.take().unwrap())
+        };
+        let mut broker_child = ManagedChild::new(Command::new("/bin/true").spawn().unwrap());
+        assert!(super::reap(broker_child.child_mut().unwrap()));
+        assert!(payload_child
+            .child_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        let cancelled = AtomicBool::new(false);
+        let payload = supervise(
+            PayloadInputs {
+                child: &mut payload_child,
+                supervisor: &mut supervisor,
+                limits,
+                output_limit: 1024,
+                cancelled: &cancelled,
+                started: Instant::now(),
+                test_evidence_available: false,
+                broker_child: Some(&mut broker_child),
+                run_id: Uuid::new_v4(),
+                output_observer: None,
+            },
+            out,
+            err,
+        )
+        .unwrap();
+        let mut result =
+            SandboxRunResult::empty(Uuid::new_v4(), SandboxOutcome::SandboxUnavailable, 1024);
+        assert!(payload.apply_to(&mut result));
+        assert_eq!(result.outcome, SandboxOutcome::OutcomeUnknown);
+        assert!(result.cleanup_confirmed);
+        drop(payload_child);
+        drop(broker_child);
+        fs::remove_dir_all(group).unwrap();
+    }
+
+    #[test]
     fn inherited_pipe_deadline_makes_payload_result_unknown() {
         struct ProcessGroup(libc::pid_t);
         impl Drop for ProcessGroup {
@@ -930,6 +1012,7 @@ mod tests {
                 cancelled: &cancelled,
                 started: Instant::now(),
                 test_evidence_available: true,
+                broker_child: None,
                 run_id: Uuid::new_v4(),
                 output_observer: None,
             },

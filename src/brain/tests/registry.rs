@@ -81,6 +81,11 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
                 "parameters":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":32},"executable":{"type":"string","enum":["cargo","rustc"]},"working_directory":{"type":"string","minLength":1,"maxLength":4096}},"required":["argv","executable","working_directory"],"additionalProperties":false}
             },
             {
+                "name":"managed_connect_read_only_exec",
+                "description":"Run bounded direct argv through the host-pinned Cargo or Rustc executable with one exact DNS hostname and TCP port routed through a host-managed HTTP CONNECT bridge; direct egress, other hosts and other ports are denied.",
+                "parameters":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":32},"executable":{"type":"string","enum":["cargo","rustc"]},"hostname":{"type":"string","minLength":1,"maxLength":253},"port":{"type":"integer","minimum":1,"maximum":65535},"working_directory":{"type":"string","minLength":1,"maxLength":4096}},"required":["argv","executable","hostname","port","working_directory"],"additionalProperties":false}
+            },
+            {
                 "name":"exec_command",
                 "description":"Run exactly one of a shell command (cmd) or a direct executable with literal argv. Do not combine the forms; shell and login apply only to cmd. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. yield_time_ms controls how long this call waits before returning a resumable process session; use write_stdin with its session_id to send input or collect more output. max_output_tokens bounds the combined model-facing output, defaulting to 10000. Set tty to request a terminal. Runtime applies the task's host-selected sandbox and network policy. Without that rule, read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available. external-sandbox delegates confinement to the caller's already-established outer sandbox and is never a fallback. danger-full-access runs without Rejentt confinement only when explicitly selected by the trusted host; approval policy remains separate.",
                 "parameters":{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}},"cmd":{"type":"string"},"executable":{"type":"string","minLength":1},"login":{"type":"boolean"},"max_output_tokens":{"type":"integer","minimum":0},"shell":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0},"yield_time_ms":{"type":"integer","minimum":0},"tty":{"type":"boolean"},"workdir":{"type":"string"}},"required":[],"additionalProperties":false}
@@ -159,6 +164,7 @@ fn provider_request_builders_keep_their_formats_with_registry_tools() {
             "offline_cargo_test",
             "offline_read_only_exec",
             "isolated_loopback_read_only_exec",
+            "managed_connect_read_only_exec",
             "exec_command",
             "write_stdin",
             "complete_task"

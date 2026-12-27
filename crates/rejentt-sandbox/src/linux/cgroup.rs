@@ -174,6 +174,8 @@ pub(super) struct Supervisor {
     cleaned: bool,
     limits: RunLimits,
     memory_event_baseline: MemoryEventSnapshot,
+    #[cfg(test)]
+    test_payload_stdin: Option<std::process::ChildStdin>,
 }
 impl Supervisor {
     pub(super) fn create(
@@ -205,6 +207,8 @@ impl Supervisor {
             cleaned: false,
             limits,
             memory_event_baseline: MemoryEventSnapshot::unavailable(),
+            #[cfg(test)]
+            test_payload_stdin: None,
         };
         creation?;
         let group = bounded_host(host_command("/usr/bin/systemctl").args([
@@ -267,6 +271,7 @@ impl Supervisor {
     pub(super) fn clean(&mut self) -> bool {
         // A fixture can hold its child alive until supervision reaches cleanup.
         #[cfg(test)]
+        drop(self.test_payload_stdin.take());
         if self.cleaned {
             return true;
         }
@@ -335,7 +340,13 @@ impl Supervisor {
             cleaned: true,
             limits,
             memory_event_baseline,
+            test_payload_stdin: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_test_payload_stdin(&mut self, stdin: std::process::ChildStdin) {
+        self.test_payload_stdin = Some(stdin);
     }
 }
 
@@ -484,6 +495,7 @@ mod readback_tests {
             cleaned: true,
             limits,
             memory_event_baseline: MemoryEventSnapshot::unavailable(),
+            test_payload_stdin: None,
         });
         assert!(supervisor.verify().is_err());
         for (name, value) in [

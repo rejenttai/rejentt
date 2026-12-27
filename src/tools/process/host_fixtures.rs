@@ -28,6 +28,7 @@ mod environment;
 mod isolated_loopback;
 mod landlock;
 mod limits;
+mod managed_connect;
 mod read_only_exec;
 mod recovery;
 mod syscalls;

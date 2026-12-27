@@ -33,6 +33,9 @@ fn process_result_summary(result: &crate::ProcessResult) -> String {
         crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1 => {
             format!("isolated-loopback read-only process {:?}", result.outcome)
         }
+        crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 => {
+            format!("managed CONNECT read-only process {:?}", result.outcome)
+        }
         crate::contracts::process_execution::ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1 => {
             format!("offline temporary-workspace process {:?}", result.outcome)
         }

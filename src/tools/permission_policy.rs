@@ -549,7 +549,8 @@ pub(crate) fn classify_registered_operation(name: &str) -> EffectClass {
         Some(RegisteredEffect::FixedSandboxedOfflineCargoTest) => EffectClass::FixedOfflineProcess,
         Some(
             RegisteredEffect::SandboxedOfflineReadOnlyExec
-            | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec,
+            | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec
+            | RegisteredEffect::SandboxedManagedConnectReadOnlyExec,
         ) => EffectClass::SandboxedOfflineProcess,
         Some(RegisteredEffect::ExecCommand) => EffectClass::ProcessExecution,
         None => EffectClass::ExternalOrUnclassified,
@@ -1122,7 +1123,11 @@ mod tests {
 
     #[test]
     fn registered_offline_process_tools_require_sandbox_approval_only() {
-        for name in ["offline_read_only_exec", "isolated_loopback_read_only_exec"] {
+        for name in [
+            "offline_read_only_exec",
+            "isolated_loopback_read_only_exec",
+            "managed_connect_read_only_exec",
+        ] {
             let effect = classify_registered_operation(name);
             assert_eq!(effect, EffectClass::SandboxedOfflineProcess, "{name}");
 
