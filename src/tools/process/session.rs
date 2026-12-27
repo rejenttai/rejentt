@@ -97,6 +97,8 @@ pub(crate) struct ProcessSessionRegistry {
     // Reservation admission and conversion into a registered session are
     // serialized by the sessions mutex; dropping a reservation releases its slot.
     reserved: AtomicUsize,
+    #[cfg(test)]
+    registration_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A host-owned slot obtained immediately before the final spawn gate. It
@@ -133,6 +135,26 @@ impl std::fmt::Debug for ProcessSessionRegistry {
 }
 
 impl ProcessSessionRegistry {
+    #[cfg(test)]
+    pub(crate) fn fail_next_worker_start(&self, before_failure: impl FnOnce() + Send + 'static) {
+        *self.registration_failure.lock().unwrap() = Some(Box::new(before_failure));
+    }
+
+    fn spawn_worker(
+        &self,
+        name: String,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if let Some(before_failure) = self.registration_failure.lock().unwrap().take() {
+            before_failure();
+            return Err(std::io::Error::other(
+                "injected session worker start failure",
+            ));
+        }
+        thread::Builder::new().name(name).spawn(run)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.sessions
             .lock()
@@ -212,7 +234,6 @@ impl ProcessSessionRegistry {
                     Arc::clone(&handle),
                     cleanup_probe,
                     guard,
-                    ProcessOutcome::OutcomeUnknown,
                 ));
             }
         };
@@ -229,7 +250,6 @@ impl ProcessSessionRegistry {
                 Arc::clone(&handle),
                 cleanup_probe,
                 guard,
-                ProcessOutcome::HostExecutionUnavailable,
             ));
         }
         let process_id = loop {
@@ -264,38 +284,32 @@ impl ProcessSessionRegistry {
             changed: Condvar::new(),
         });
         let output = Arc::clone(&process);
-        if thread::Builder::new()
-            .name(format!("rejentt-exec-{process_id}-stdout"))
-            .spawn(move || collect_output(spawned.stdout_rx, ProcessOutputStream::Stdout, output))
+        if self
+            .spawn_worker(format!("rejentt-exec-{process_id}-stdout"), move || {
+                collect_output(spawned.stdout_rx, ProcessOutputStream::Stdout, output)
+            })
             .is_err()
         {
-            return Err(terminate_managed_process(
-                &process,
-                ProcessOutcome::HostExecutionUnavailable,
-            ));
+            return Err(terminate_managed_process(&process));
         }
         let output = Arc::clone(&process);
-        if thread::Builder::new()
-            .name(format!("rejentt-exec-{process_id}-stderr"))
-            .spawn(move || collect_output(spawned.stderr_rx, ProcessOutputStream::Stderr, output))
+        if self
+            .spawn_worker(format!("rejentt-exec-{process_id}-stderr"), move || {
+                collect_output(spawned.stderr_rx, ProcessOutputStream::Stderr, output)
+            })
             .is_err()
         {
-            return Err(terminate_managed_process(
-                &process,
-                ProcessOutcome::HostExecutionUnavailable,
-            ));
+            return Err(terminate_managed_process(&process));
         }
 
         let watched = Arc::clone(&process);
-        if thread::Builder::new()
-            .name(format!("rejentt-exec-{process_id}-watch"))
-            .spawn(move || watch_process(watched))
+        if self
+            .spawn_worker(format!("rejentt-exec-{process_id}-watch"), move || {
+                watch_process(watched)
+            })
             .is_err()
         {
-            return Err(terminate_managed_process(
-                &process,
-                ProcessOutcome::HostExecutionUnavailable,
-            ));
+            return Err(terminate_managed_process(&process));
         }
         sessions.insert(process_id, process);
         // Convert the reservation while admission is still locked. Other
@@ -789,17 +803,13 @@ impl Drop for ProcessSessionRegistry {
     }
 }
 
-fn terminate_managed_process(
-    process: &Arc<ManagedProcess>,
-    outcome: ProcessOutcome,
-) -> ProcessSessionInsertError {
-    process.request_termination(outcome);
+fn terminate_managed_process(process: &Arc<ManagedProcess>) -> ProcessSessionInsertError {
+    process.request_termination(ProcessOutcome::OutcomeUnknown);
     let guard = process.take_guard();
     terminate_unregistered_process(
         Arc::clone(&process.handle),
         Arc::clone(&process.cleanup_probe),
         guard,
-        outcome,
     )
 }
 
@@ -807,7 +817,6 @@ fn terminate_unregistered_process(
     handle: Arc<ProcessHandle>,
     cleanup_probe: ProcessSessionCleanupProbe,
     guard: Option<Box<dyn Send>>,
-    outcome: ProcessOutcome,
 ) -> ProcessSessionInsertError {
     handle.request_terminate();
     let deadline = Instant::now() + SESSION_SETUP_CLEANUP_TIMEOUT;
@@ -830,7 +839,9 @@ fn terminate_unregistered_process(
         }
     }
     ProcessSessionInsertError {
-        outcome,
+        // Registration receives an already-launched process. Even proven
+        // teardown cannot undo workspace effects that preceded registration.
+        outcome: ProcessOutcome::OutcomeUnknown,
         cleanup_confirmed,
     }
 }
@@ -2229,7 +2240,7 @@ mod tests {
             matches!(
                 result,
                 Err(error)
-                    if error.outcome == ProcessOutcome::HostExecutionUnavailable
+                    if error.outcome == ProcessOutcome::OutcomeUnknown
                         && error.cleanup_confirmed
             ),
             "{result:?}"
@@ -2735,7 +2746,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(rejected, Err(error) if error.outcome == ProcessOutcome::HostExecutionUnavailable && error.cleanup_confirmed),
+            matches!(rejected, Err(error) if error.outcome == ProcessOutcome::OutcomeUnknown && error.cleanup_confirmed),
             "an unread completed result still consumes its session slot: {rejected:?}"
         );
 

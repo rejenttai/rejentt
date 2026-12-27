@@ -1565,6 +1565,72 @@ fn external_sandbox_uses_the_task_policy_and_exact_one_shot_grant() {
     assert!(!result.recovery_hold);
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_session_worker_after_launch_records_the_possible_workspace_effect() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
+    let workspace = TempDir::with_prefix("process-registration-effect-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("test host process").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            TaskExecutionPolicy {
+                approval: ApprovalPolicy::OnRequest,
+                sandbox: SandboxMode::ExternalSandbox,
+                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+                windows_mxc_allowed: true,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            },
+        )
+        .unwrap();
+    let request = crate::tools::process::HostProcessRequest::new(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "printf done > effect; IFS= read -r line".into(),
+        ],
+        workspace.path().display().to_string(),
+    )
+    .unwrap();
+    let revision = Arc::clone(&session.get_task(task_id).unwrap().workspace_revision);
+    let before = revision.current_revision();
+    let marker = workspace.path().join("effect");
+    session.process_sessions.fail_next_worker_start(move || {
+        // Wait for an observable effect of our real harmless child, not a
+        // scheduler-dependent guess about whether it got to run.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::read(&marker).as_deref().ok() != Some(b"done")
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    session
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(10))
+        .unwrap();
+    let result = session
+        .run_exec_command(task_id, turn_id, &request)
+        .unwrap();
+    assert_eq!(fs::read(workspace.path().join("effect")).unwrap(), b"done");
+    assert_eq!(
+        result.outcome,
+        crate::ProcessOutcome::OutcomeUnknown,
+        "{result:?}"
+    );
+    assert!(
+        result.cleanup_confirmed && !result.recovery_hold,
+        "{result:?}"
+    );
+    assert_eq!(revision.current_revision(), before + 1);
+    assert_eq!(session.process_sessions.len(), 0);
+}
+
 #[test]
 fn yielded_process_session_blocks_revision_changes_until_cleanup_releases_lease() {
     let fence = Arc::new(WorkspaceRevisionFence::default());
