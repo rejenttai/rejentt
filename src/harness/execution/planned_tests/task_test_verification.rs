@@ -252,3 +252,48 @@ fn failed_test_action_keeps_full_suite_requirement_after_filter_summary() {
         ProcessTestVerificationStatus::Passed
     );
 }
+
+#[test]
+fn git_status_does_not_create_or_invalidate_cargo_evidence() {
+    use crate::contracts::goal_turn::{summarize_observation_activity, WorkspaceObservation};
+    use crate::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+
+    for outcome in [ProcessOutcome::Exited(0), ProcessOutcome::OutcomeUnknown] {
+        let mut status = ProcessResult::empty(outcome);
+        status.profile = ProcessExecutionProfile::GitStatusV1;
+        status.stdout = "metadata".to_owned();
+        let succeeded = status.succeeded();
+        let activity = summarize_observation_activity(&WorkspaceObservation::ProcessFinished {
+            result: status,
+        });
+        assert_eq!(verification_status(&activity), None);
+
+        let mut passing_history = Vec::new();
+        record_test(&mut passing_history, Some([4; 32]), true, false);
+        passing_history.extend(activity.iter().cloned());
+        assert_eq!(
+            verification_for(&passing_history),
+            ProcessTestVerificationStatus::Passed
+        );
+        assert_eq!(
+            activity,
+            vec![TurnActivitySummary::OfflineReadOnlyExecFinished {
+                succeeded,
+                output_bytes: 8,
+            }]
+        );
+    }
+}
+
+#[test]
+fn denied_git_status_does_not_invalidate_cargo_evidence() {
+    let mut activity = Vec::new();
+    record_test(&mut activity, Some([4; 32]), true, false);
+    activity.push(TurnActivitySummary::ActionFailed {
+        action: TurnActivityAction::GitStatus,
+    });
+    assert_eq!(
+        verification_for(&activity),
+        ProcessTestVerificationStatus::Passed
+    );
+}

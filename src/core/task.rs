@@ -221,6 +221,8 @@ impl TurnOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TurnActivityAction {
+    /// The fixed read-only Git status inspection failed.
+    GitStatus,
     /// The fixed offline Cargo profile failed.
     OfflineCargoTest,
     /// A bounded direct-argv offline/read-only process profile failed.

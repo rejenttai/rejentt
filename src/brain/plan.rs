@@ -106,7 +106,8 @@ impl WorkspacePlan {
 fn is_workspace_operation(action: &WorkspaceAction) -> bool {
     matches!(
         action,
-        WorkspaceAction::OfflineCargoTest { .. }
+        WorkspaceAction::GitStatus
+            | WorkspaceAction::OfflineCargoTest { .. }
             | WorkspaceAction::ReadFile { .. }
             | WorkspaceAction::ReadRange { .. }
             | WorkspaceAction::ListDirectory { .. }

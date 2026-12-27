@@ -66,7 +66,9 @@ fn xai_responses_request_uses_fixed_endpoint_auth_and_shared_contract() {
     assert!(body["tools"].as_array().is_some_and(|tools| {
         !tools.is_empty() && tools.iter().all(|tool| tool["type"] == "function")
     }));
-    assert_eq!(body["tools"][0]["name"], "read_file");
+    assert!(body["tools"]
+        .as_array()
+        .is_some_and(|tools| { tools.iter().any(|tool| tool["name"] == "read_file") }));
     assert!(!body.to_string().contains(api_key));
     assert_eq!(
         action,

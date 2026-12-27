@@ -89,6 +89,9 @@ pub(crate) fn task_test_verification(
             TurnActivitySummary::ActionFailed {
                 action: TurnActivityAction::OfflineReadOnlyExec,
             }
+            | TurnActivitySummary::ActionFailed {
+                action: TurnActivityAction::GitStatus,
+            }
             | TurnActivitySummary::OfflineReadOnlyExecFinished { .. } => {}
             TurnActivitySummary::DirectoryCreated
             | TurnActivitySummary::FileCreated { .. }

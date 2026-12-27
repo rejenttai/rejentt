@@ -1011,6 +1011,11 @@ containment, symlink, UTF-8, size, lifecycle, and action-budget checks; model ou
 cannot request arbitrary shell or process execution. Host-registered extensions are
 trusted host handlers rechecked against their grant, schema and active turn at
 dispatch; they do not add a model-controlled path to the Tools registry.
+The built-in `git_status` action accepts no arguments and reports the current
+branch with staged, unstaged, unmerged, and untracked paths. It uses a fixed
+read-only Git operation in the Linux sandbox; it does not expose Git argv,
+diffs, history, ignored paths, or submodule changes. Repositories with Git
+metadata outside the selected workspace may not be inspectable.
 See [extension bridge safety](extension-bridge-safety.md) for the threat-model
 and backward-compatibility notes.
 The registered `offline_cargo_test` and `offline_read_only_exec` profiles are

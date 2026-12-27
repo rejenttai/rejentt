@@ -14,6 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod optional;
+pub(super) use optional::OptionalCgroupControls;
+use optional::OptionalSupervisor;
+
 pub(super) fn record_cgroup_limit_events(group: &Path, events: &mut Vec<SandboxResource>) {
     if fs::read_to_string(group.join("pids.events"))
         .is_ok_and(|contents| event_count(&contents, "max").is_some_and(|n| n > 0))
@@ -172,7 +176,8 @@ pub(super) struct Supervisor {
     unit: String,
     group: PathBuf,
     cleaned: bool,
-    limits: RunLimits,
+    limits: Option<RunLimits>,
+    optional: Option<OptionalSupervisor>,
     memory_event_baseline: MemoryEventSnapshot,
     #[cfg(test)]
     test_payload_stdin: Option<std::process::ChildStdin>,
@@ -205,7 +210,8 @@ impl Supervisor {
             unit,
             group: PathBuf::new(),
             cleaned: false,
-            limits,
+            limits: Some(limits),
+            optional: None,
             memory_event_baseline: MemoryEventSnapshot::unavailable(),
             #[cfg(test)]
             test_payload_stdin: None,
@@ -241,7 +247,50 @@ impl Supervisor {
             })?;
         Ok(supervisor)
     }
+    pub(super) fn create_optional(
+        unit: &str,
+        controls: OptionalCgroupControls,
+    ) -> io::Result<Self> {
+        // The existing per-run lease owns the canonical manager identity. Never infer
+        // a different unit or permit cleanup of a caller-selected systemd name.
+        let canonical = unit
+            .strip_prefix("rejentt-exec-")
+            .and_then(|name| name.strip_suffix(".service"))
+            .is_some_and(|name| {
+                Uuid::parse_str(name).is_ok_and(|id| id.simple().to_string() == name)
+            });
+        if !canonical {
+            return Err(io::Error::other("invalid native execution unit identity"));
+        }
+        let mut supervisor = Self {
+            unit: unit.to_owned(),
+            group: PathBuf::new(),
+            cleaned: false,
+            limits: None,
+            optional: Some(OptionalSupervisor::new(controls)?),
+            memory_event_baseline: MemoryEventSnapshot::unavailable(),
+            #[cfg(test)]
+            test_payload_stdin: None,
+        };
+        supervisor.group = supervisor
+            .optional
+            .as_mut()
+            .expect("optional supervisor")
+            .start(&supervisor.unit)?;
+        Ok(supervisor)
+    }
+
+    pub(super) fn service_group(&self) -> &Path {
+        self.optional
+            .as_ref()
+            .map_or(self.group.as_path(), |state| state.service_group.as_path())
+    }
+
     pub(super) fn verify(&self) -> io::Result<()> {
+        if let Some(optional) = &self.optional {
+            return optional.verify(&self.unit, &self.group);
+        }
+        let limits = self.limits.expect("fixed supervisor limits");
         let read = |name| fs::read_to_string(self.group.join(name));
         let memory = read("memory.max")?.trim().parse::<u64>().ok();
         let tasks = read("pids.max")?.trim().parse::<u64>().ok();
@@ -250,8 +299,8 @@ impl Supervisor {
             .split_whitespace()
             .map(str::parse::<u64>)
             .collect::<Result<Vec<_>, _>>();
-        if memory != Some(self.limits.memory_bytes)
-            || tasks != Some(self.limits.processes)
+        if memory != Some(limits.memory_bytes)
+            || tasks != Some(limits.processes)
             || read("memory.swap.max")?.trim() != "0"
             || !matches!(fields, Ok(ref v) if v.len() == 2 && v[0] > 0 && v[1] > 0 && v[0] <= v[1])
         {
@@ -259,6 +308,9 @@ impl Supervisor {
                 "required hard resource controls unavailable",
             ));
         }
+        // CPUQuota limits the rate, not the aggregate CPU budget. Verify the accounting
+        // source used by the budget supervisor before any authorized payload can run.
+        cpu_usage_usec(&self.group)?;
         // Both attach and whole-tree kill must be delegated before launch.
         OpenOptions::new()
             .write(true)
@@ -274,6 +326,10 @@ impl Supervisor {
         drop(self.test_payload_stdin.take());
         if self.cleaned {
             return true;
+        }
+        if let Some(optional) = &mut self.optional {
+            self.cleaned = optional.clean(&self.unit);
+            return self.cleaned;
         }
         if !self.group.as_os_str().is_empty() && self.group.exists() {
             // The manager can still terminate the unit when the caller's cgroup mount is
@@ -338,7 +394,8 @@ impl Supervisor {
             unit: "unused".into(),
             group,
             cleaned: true,
-            limits,
+            limits: Some(limits),
+            optional: None,
             memory_event_baseline,
             test_payload_stdin: None,
         }
@@ -493,7 +550,8 @@ mod readback_tests {
             unit: "unused".into(),
             group: path.clone(),
             cleaned: true,
-            limits,
+            limits: Some(limits),
+            optional: None,
             memory_event_baseline: MemoryEventSnapshot::unavailable(),
             test_payload_stdin: None,
         });
@@ -503,6 +561,7 @@ mod readback_tests {
             ("memory.swap.max", "0".into()),
             ("pids.max", limits.processes.to_string()),
             ("cpu.max", "100000 100000".into()),
+            ("cpu.stat", "usage_usec 0\n".into()),
             ("cgroup.procs", "".into()),
             ("cgroup.kill", "".into()),
         ] {
@@ -515,6 +574,18 @@ mod readback_tests {
             assert!(supervisor.verify().is_err(), "{name} must fail closed");
             std::fs::write(path.join(name), original).unwrap();
         }
+        // A valid CPU quota alone does not establish a readable aggregate CPU counter.
+        std::fs::remove_file(path.join("cpu.stat")).unwrap();
+        assert!(supervisor.verify().is_err());
+        for malformed in ["system_usec 0\n", "usage_usec invalid\n"] {
+            std::fs::write(path.join("cpu.stat"), malformed).unwrap();
+            assert!(
+                supervisor.verify().is_err(),
+                "invalid CPU accounting must fail closed"
+            );
+        }
+        std::fs::write(path.join("cpu.stat"), "usage_usec 42\n").unwrap();
+        assert!(supervisor.verify().is_ok());
         std::fs::remove_dir_all(path).unwrap();
     }
 }
@@ -729,7 +800,7 @@ mod resource_event_tests {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        if !self.clean() {
+        if !self.clean() && self.optional.is_none() {
             mark_cleanup_uncertain();
         }
     }

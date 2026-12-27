@@ -311,14 +311,22 @@ pub(super) fn sandbox(
         SandboxControl::TemporaryFilesystems,
         &["--size", "1073741824", "--tmpfs", "/tmp"],
     );
-    command.args([
-        "--dir",
-        crate::runner_contract::OFFLINE_CARGO_HOME,
-        "--dir",
-        crate::runner_contract::OFFLINE_CARGO_TARGET_DIR,
-        "--dir",
-        crate::runner_contract::OFFLINE_CARGO_TMPDIR,
-    ]);
+    let temp_directories: &[&str] =
+        if requirements.profile_id() == crate::runner_contract::GIT_STATUS_PROFILE_ID {
+            &[
+                crate::runner_contract::OFFLINE_CARGO_HOME,
+                crate::runner_contract::OFFLINE_CARGO_TMPDIR,
+            ]
+        } else {
+            &[
+                crate::runner_contract::OFFLINE_CARGO_HOME,
+                crate::runner_contract::OFFLINE_CARGO_TARGET_DIR,
+                crate::runner_contract::OFFLINE_CARGO_TMPDIR,
+            ]
+        };
+    for path in temp_directories {
+        command.args(["--dir", path]);
+    }
     let working_directory = if bounded_copy
         || crate::runner_contract::is_read_only_exec_profile_id(requirements.profile_id())
     {
@@ -359,7 +367,7 @@ pub(super) fn sandbox(
         );
     }
     let mut environment_args = vec!["--clearenv"];
-    for (name, value) in crate::OFFLINE_CARGO_TEST_ENVIRONMENT {
+    for (name, value) in profile_environment(requirements) {
         if *name != "PWD" {
             environment_args.extend(["--setenv", name, value]);
         }
@@ -521,6 +529,16 @@ fn cpu_rlimit(cpu_budget_usec: u64, inherited: libc::rlimit) -> io::Result<libc:
         rlim_cur: soft,
         rlim_max: hard,
     })
+}
+
+fn profile_environment(
+    requirements: &crate::ValidatedExecutionRequirements,
+) -> &'static [(&'static str, &'static str)] {
+    if requirements.profile_id() == crate::runner_contract::GIT_STATUS_PROFILE_ID {
+        crate::GIT_STATUS_ENVIRONMENT
+    } else {
+        crate::OFFLINE_CARGO_TEST_ENVIRONMENT
+    }
 }
 
 fn push_control_args(
@@ -764,6 +782,58 @@ mod tests {
             .iter()
             .any(|record| record.status == SandboxEvidenceStatus::Observed));
         assert_eq!(evidence.controls().len(), 19);
+        drop(command);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_status_sandbox_uses_only_its_fixed_environment_and_scratch_paths() {
+        let root = std::env::temp_dir().join(format!("rejentt-git-sandbox-{}", Uuid::new_v4()));
+        for directory in ["workspace", "toolchain", "registry", "cgroup"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let group = root.join("cgroup");
+        fs::write(group.join("cgroup.procs"), b"").unwrap();
+        let directories = DirectoryDescriptors::new(
+            File::open(root.join("workspace")).unwrap(),
+            File::open(root.join("toolchain")).unwrap(),
+            File::open(root.join("registry")).unwrap(),
+        );
+        let requirements = ValidatedExecutionRequirements::git_status_v1();
+        let mut evidence = SandboxIsolationEvidence::new(Some(SandboxBackend::Bubblewrap));
+        let command = sandbox(
+            &directories,
+            &requirements,
+            SandboxLaunch {
+                bubblewrap_executable: std::path::Path::new("/usr/bin/bwrap"),
+                group: &group,
+                cpu_budget_usec: requirements.profile_limits().cpu_ms * 1_000,
+                filter: &[0x06, 0, 0, 0, 0, 0, 0, 0],
+                runner: None,
+                handshake: None,
+                network_handoff: None,
+            },
+            &mut evidence,
+        )
+        .unwrap();
+        let args = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for (name, value) in crate::GIT_STATUS_ENVIRONMENT {
+            assert!(args.windows(3).any(|window| {
+                window[0] == "--setenv" && window[1] == *name && window[2] == *value
+            }));
+        }
+        assert!(args.windows(4).any(|window| {
+            window[0] == "--size"
+                && window[1] == "1073741824"
+                && window[2] == "--tmpfs"
+                && window[3] == "/tmp"
+        }));
+        assert!(!args
+            .iter()
+            .any(|argument| { argument == crate::runner_contract::OFFLINE_CARGO_TARGET_DIR }));
         drop(command);
         fs::remove_dir_all(root).unwrap();
     }

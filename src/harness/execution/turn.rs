@@ -24,6 +24,9 @@ use self::bounded_loop::run_goal_turn_with_budget_and_gate;
 
 fn process_result_summary(result: &crate::ProcessResult) -> String {
     match result.profile {
+        crate::contracts::process_execution::ProcessExecutionProfile::GitStatusV1 => {
+            format!("Git status {:?}", result.outcome)
+        }
         crate::contracts::process_execution::ProcessExecutionProfile::OfflineCargoTest => {
             format!("offline Cargo {:?}", result.outcome)
         }

@@ -36,6 +36,7 @@ fn encode_plan_for_impact_review(plan: &WorkspacePlan) -> Result<String, Workspa
                     .ok_or(WorkspacePlanError::UnsupportedOperation)
             };
             let (name, arguments) = match action {
+                WorkspaceAction::GitStatus => ("git_status", serde_json::json!({})),
                 WorkspaceAction::OfflineCargoTest { test_filter } => (
                     "offline_cargo_test",
                     serde_json::json!({ "test_filter": test_filter }),

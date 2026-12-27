@@ -21,6 +21,11 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
         Value::Array(actual),
         json!([
             {
+                "name":"git_status",
+                "description":"Inspect the current repository branch and staged, unstaged, unmerged, and untracked paths using the fixed read-only Git status operation.",
+                "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}
+            },
+            {
                 "name":"read_file",
                 "description":"Read one safe UTF-8 workspace file.",
                 "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}
@@ -152,6 +157,7 @@ fn provider_request_builders_keep_their_formats_with_registry_tools() {
     assert_eq!(
         names,
         [
+            "git_status",
             "read_file",
             "read_range",
             "list_directory",
@@ -180,10 +186,13 @@ fn provider_request_builders_keep_their_formats_with_registry_tools() {
     assert_eq!(compatible["tools"], function_tools);
     assert_eq!(responses["tools"][0]["type"], "function");
     assert_eq!(anthropic["tools"][0]["strict"], Value::Bool(true));
-    assert_eq!(
-        gemini["tools"][0]["functionDeclarations"][0]["name"],
-        "read_file"
-    );
+    let gemini_read_file = gemini["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("Gemini declarations")
+        .iter()
+        .find(|declaration| declaration["name"] == "read_file")
+        .expect("Gemini read_file declaration");
+    assert_eq!(gemini_read_file["name"], "read_file");
 
     assert_provider_operation_metadata(
         &ollama["tools"],
@@ -345,6 +354,25 @@ fn offline_profile_accepts_only_an_optional_literal_filter() {
             action_from_call("offline_cargo_test", &arguments, &all_advertised_tools()).is_err()
         );
     }
+}
+
+#[test]
+fn git_status_action_has_no_model_selected_arguments() {
+    assert_eq!(
+        action_from_call("git_status", &json!({}), &all_advertised_tools()).unwrap(),
+        WorkspaceAction::GitStatus
+    );
+    for arguments in [json!({"argv":["status"]}), json!({"path":"."}), json!([])] {
+        assert!(action_from_call("git_status", &arguments, &all_advertised_tools()).is_err());
+    }
+    let operation = crate::tools::registry::workspace_operations()
+        .iter()
+        .find(|operation| operation.name() == "git_status")
+        .expect("Git status is registered");
+    assert_eq!(
+        operation.parameters(),
+        json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
+    );
 }
 
 #[test]

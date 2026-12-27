@@ -2,6 +2,30 @@
 
 pub const FIXED_CARGO_ARGUMENTS: &[&str] = &["test", "--offline", "--locked", "--all-targets"];
 pub const READ_ONLY_EXEC_PROFILE_ID: &str = "offline_read_only_exec_v1";
+pub const GIT_STATUS_PROFILE_ID: &str = "git_status_v1";
+pub const GIT_STATUS_ARGUMENTS: &[&str] = &[
+    "--no-pager",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "core.bare=false",
+    "-c",
+    "core.worktree=/workspace",
+    "-c",
+    "maintenance.auto=false",
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--untracked-files=all",
+    "--no-renames",
+    "--ignore-submodules=all",
+    "-z",
+];
 /// Distinct offline profile; reserved until the bounded-copy backend enforces it.
 pub const BOUNDED_COPY_EXEC_PROFILE_ID: &str = "offline_bounded_copy_exec_v1";
 pub const ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID: &str = "isolated_loopback_read_only_exec_v1";
@@ -37,6 +61,7 @@ pub fn is_read_only_exec_profile_id(profile_id: &str) -> bool {
     matches!(
         profile_id,
         READ_ONLY_EXEC_PROFILE_ID
+            | GIT_STATUS_PROFILE_ID
             | ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID
             | RESTRICTED_EGRESS_READ_ONLY_EXEC_PROFILE_ID
     )
@@ -105,6 +130,13 @@ pub fn is_valid_read_only_exec_arguments(arguments: &[String]) -> bool {
         })
         && arguments.iter().map(String::len).sum::<usize>()
             <= MAX_READ_ONLY_EXEC_ARGUMENT_TOTAL_BYTES
+}
+
+pub fn is_valid_git_status_arguments(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .map(String::as_str)
+        .eq(GIT_STATUS_ARGUMENTS.iter().copied())
 }
 
 #[cfg(test)]

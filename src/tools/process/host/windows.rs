@@ -7,9 +7,13 @@
 //! ProcessContainer backend; External Sandbox relies on the caller's outer boundary.
 
 use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
+
+#[path = "windows/job_limits.rs"]
+mod job_limits;
 use super::{host_result_for_profile, HostProcessRequest, HostResultDetails, ProcessSessionLaunch};
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
+pub(super) use job_limits::{host_command_limits, JobLimits};
 use rejentt_sandbox::{
     ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream, SpawnAction,
     SpawnAuthorizationGate, SpawnGateError,
@@ -1435,9 +1439,11 @@ pub(super) fn run_with_limits_and_observer(
         observer,
         crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
         None,
+        JobLimits::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_profile_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
@@ -1447,6 +1453,7 @@ pub(super) fn run_with_profile_and_observer(
     observer: &mut dyn ProcessOutputObserver,
     profile: crate::ProcessExecutionProfile,
     session: Option<ProcessSessionLaunch<'_, '_>>,
+    job_limits: JobLimits,
 ) -> ProcessResult {
     let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
@@ -1507,6 +1514,18 @@ pub(super) fn run_with_profile_and_observer(
             )
         }
     };
+    if let Err(error) = job_limits.configure(&job) {
+        return host_result(
+            HostResultDetails::empty(
+                ProcessOutcome::HostExecutionUnavailable,
+                output_limit,
+                started.elapsed().as_millis() as u64,
+            )
+            .with_diagnostic(format!(
+                "could not establish required Job Object limits: {error}"
+            )),
+        );
+    }
     let reservation = match session.as_ref() {
         Some(launch) => match launch.registry.try_reserve(launch.owner) {
             Some(slot) => Some(slot),
@@ -4736,6 +4755,277 @@ foreach ($label in @('TEMP','TMP')) {
         assert!(result.stdout.contains("rejentt-win32"), "{result:?}");
         assert!(result.cleanup_confirmed, "{result:?}");
         assert!(result.succeeded(), "{result:?}");
+    }
+
+    fn run_job_fixture(
+        profile: crate::ProcessExecutionProfile,
+        payload: &str,
+        resources: crate::tools::permission_policy::ProcessResourcePolicy,
+    ) -> crate::contracts::process_execution::ProcessResult {
+        let executable = std::env::current_exe().expect("test executable");
+        let request = HostProcessRequest::new(
+            executable.to_str().expect("UTF-8 test executable").into(),
+            vec![
+                "--ignored".into(),
+                "--exact".into(),
+                job_probe_test_name(payload),
+                "--nocapture".into(),
+                "--test-threads=1".into(),
+            ],
+            std::env::temp_dir().display().to_string(),
+        )
+        .expect("bounded Windows job fixture request");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match profile {
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1 => {
+                super::super::run_observed(
+                    &request,
+                    resources,
+                    cancelled,
+                    allow_spawn(),
+                    &mut crate::tools::process::discard_process_output,
+                )
+            }
+            crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1 => {
+                super::super::run_external_sandbox_exec_command_observed(
+                    &request,
+                    resources,
+                    cancelled,
+                    allow_spawn(),
+                    &mut crate::tools::process::discard_process_output,
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    #[ignore = "child payload invoked only by the Windows active-process host fixture"]
+    fn windows_job_process_count_child_payload() {
+        println!("JOB_COUNT_CHILD_RAN");
+    }
+
+    #[test]
+    #[ignore = "parent payload invoked only by the Windows active-process host fixture"]
+    fn windows_job_process_count_parent_payload() {
+        println!("JOB_COUNT_PARENT_RAN");
+        // Direct argv on the same test executable: no shell quoting, external tool or
+        // executable search assumptions can account for an apparent denial.
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                &job_probe_test_name("windows_job_process_count_child_payload"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output();
+        match child {
+            Ok(output) => {
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+                if !output.status.success() {
+                    println!("JOB_COUNT_CHILD_NOT_ADMITTED");
+                }
+            }
+            Err(_) => println!("JOB_COUNT_CHILD_NOT_ADMITTED"),
+        }
+    }
+
+    #[test]
+    fn windows_host_required_resource_limits_control_harmless_child_execution() {
+        use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+        use crate::ProcessExecutionProfile;
+
+        // A neutral workload demonstrates actual process-count enforcement rather than
+        // just the presence of a Job Object or success from SetInformationJobObject.
+        for profile in [
+            ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            ProcessExecutionProfile::ExternalSandboxExecCommandV1,
+        ] {
+            for count in [2, 1] {
+                let resources = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                    memory_bytes: Some(512 * 1024 * 1024),
+                    process_count: Some(count),
+                    timeout_ms: Some(30_000),
+                    ..Default::default()
+                });
+                let result = run_job_fixture(
+                    profile,
+                    "windows_job_process_count_parent_payload",
+                    resources,
+                );
+                assert_eq!(result.profile, profile, "{result:?}");
+                assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+                assert!(result.cleanup_confirmed, "{result:?}");
+                assert!(!result.recovery_hold, "{result:?}");
+                assert!(result.stdout.contains("JOB_COUNT_PARENT_RAN"), "{result:?}");
+                assert_eq!(
+                    result.stdout.contains("JOB_COUNT_CHILD_RAN"),
+                    count == 2,
+                    "{result:?}"
+                );
+                assert_eq!(
+                    result.stdout.contains("JOB_COUNT_CHILD_NOT_ADMITTED"),
+                    count == 1,
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    const JOB_MEMORY_PROBE_BYTES: usize = 96 * 1024 * 1024;
+    const JOB_MEMORY_LOW_CAP: u64 = 160 * 1024 * 1024;
+    const JOB_MEMORY_HIGH_CAP: u64 = 512 * 1024 * 1024;
+
+    fn job_probe_test_name(name: &str) -> String {
+        // libtest uses the module path without the crate name.
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        format!("{module}::{name}")
+    }
+
+    fn commit_job_memory_for_fixture() -> Option<Vec<u8>> {
+        let mut memory = Vec::new();
+        // Windows' process heap charges committed memory. A fallible reservation keeps the
+        // fixture safe when the Job Object denies additional allocation. Initialize the
+        // entire retained allocation rather than relying on virtual address reservation.
+        if memory.try_reserve_exact(JOB_MEMORY_PROBE_BYTES).is_err() {
+            return None;
+        }
+        memory.resize(JOB_MEMORY_PROBE_BYTES, 0x5a);
+        std::hint::black_box(memory.as_slice());
+        Some(memory)
+    }
+
+    #[test]
+    #[ignore = "child payload invoked only by the Windows committed-memory host fixture"]
+    fn windows_job_memory_child_payload() {
+        use std::io::Write;
+        println!("JOB_MEMORY_CHILD_STARTED");
+        std::io::stdout().flush().expect("flush child probe marker");
+        match commit_job_memory_for_fixture() {
+            Some(memory) => {
+                println!("JOB_MEMORY_CHILD_COMMITTED");
+                std::hint::black_box(memory.as_slice());
+            }
+            None => println!("JOB_MEMORY_CHILD_DENIED"),
+        }
+    }
+
+    #[test]
+    #[ignore = "parent payload invoked only by the Windows committed-memory host fixture"]
+    fn windows_job_memory_parent_payload() {
+        // Hold the parent's successful allocation while its child attempts the same
+        // reservation. That distinguishes an aggregate Job memory cap from a per-process
+        // cap. The host's wall limit and non-breakaway Job own the entire process tree.
+        let parent_memory = commit_job_memory_for_fixture().expect("parent allocation must fit");
+        println!("JOB_MEMORY_PARENT_COMMITTED");
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                &job_probe_test_name("windows_job_memory_child_payload"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("start memory child fixture");
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        std::hint::black_box(parent_memory.as_slice());
+        assert!(
+            output.status.success(),
+            "memory child fixture did not complete: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn windows_host_required_job_memory_limit_enforces_aggregate_commit() {
+        use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+        use crate::ProcessExecutionProfile;
+
+        // Every case must execute its actual payload and clean up. A startup/timeout
+        // failure, ignored-test result, or unverified cleanup is not a passing denial.
+        //
+        // Each allocation is 96 MiB. A single allocation must succeed with 160 MiB of
+        // job commit; two simultaneous allocations must succeed with 512 MiB but the
+        // second must be denied with 160 MiB.
+        for profile in [
+            ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            ProcessExecutionProfile::ExternalSandboxExecCommandV1,
+        ] {
+            for (payload, cap, expect_parent, expect_child_denied) in [
+                (
+                    "windows_job_memory_child_payload",
+                    JOB_MEMORY_LOW_CAP,
+                    false,
+                    false,
+                ),
+                (
+                    "windows_job_memory_parent_payload",
+                    JOB_MEMORY_HIGH_CAP,
+                    true,
+                    false,
+                ),
+                (
+                    "windows_job_memory_parent_payload",
+                    JOB_MEMORY_LOW_CAP,
+                    true,
+                    true,
+                ),
+            ] {
+                let resources = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                    memory_bytes: Some(cap),
+                    process_count: Some(2),
+                    timeout_ms: Some(30_000),
+                    ..Default::default()
+                });
+                let result = run_job_fixture(profile, payload, resources);
+                assert_eq!(result.profile, profile, "{result:?}");
+                assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+                assert!(result.cleanup_confirmed, "{result:?}");
+                assert!(!result.recovery_hold, "{result:?}");
+                assert!(
+                    result.stdout.contains("JOB_MEMORY_CHILD_STARTED"),
+                    "{result:?}"
+                );
+                assert_eq!(
+                    result.stdout.contains("JOB_MEMORY_PARENT_COMMITTED"),
+                    expect_parent,
+                    "{result:?}"
+                );
+                assert_eq!(
+                    result.stdout.contains("JOB_MEMORY_CHILD_DENIED"),
+                    expect_child_denied,
+                    "{result:?}"
+                );
+                assert_eq!(
+                    result.stdout.contains("JOB_MEMORY_CHILD_COMMITTED"),
+                    !expect_child_denied,
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_host_invalid_required_job_limits_do_not_reach_authorized_spawn() {
+        use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+
+        let request = cmd_request(vec!["/d".into(), "/c".into(), "echo marker".into()]);
+        let resources = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            process_count: Some(u64::from(u32::MAX) + 1),
+            ..Default::default()
+        });
+        let result = super::super::run_observed(
+            &request,
+            resources,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|_, _| panic!("invalid required job limit reached spawn")),
+            &mut crate::tools::process::discard_process_output,
+        );
+        assert_eq!(result.outcome, ProcessOutcome::HostExecutionUnavailable);
+        assert!(result.stdout.is_empty());
+        assert!(result.cleanup_confirmed);
     }
 
     #[test]

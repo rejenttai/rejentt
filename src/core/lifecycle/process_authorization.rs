@@ -734,6 +734,7 @@ fn executable_tag(executable: SandboxExecutable) -> u8 {
     match executable {
         SandboxExecutable::Cargo => 1,
         SandboxExecutable::Rustc => 2,
+        SandboxExecutable::Git => 3,
     }
 }
 
@@ -753,6 +754,7 @@ fn syscall_tag(syscall: SyscallRequirement) -> u8 {
         SyscallRequirement::OfflineReadOnlyExecV1 => 2,
         SyscallRequirement::IsolatedLoopbackReadOnlyExecV1 => 3,
         SyscallRequirement::ManagedConnectReadOnlyExecV1 => 4,
+        SyscallRequirement::GitStatusV1 => 5,
     }
 }
 

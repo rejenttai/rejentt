@@ -142,6 +142,7 @@ fn mocked_model_performs_multiple_actions_and_completes_the_task() {
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect::<Vec<_>>(),
         [
+            "git_status",
             "read_file",
             "read_range",
             "list_directory",

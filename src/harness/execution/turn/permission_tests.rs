@@ -16,7 +16,10 @@ use crate::tools::permission_policy::{
     ApprovalPolicy, PermissionMode, SandboxMode, TaskExecutionPolicy,
 };
 use serde_json::{json, Value};
+use std::any::Any;
 use std::cell::Cell;
+use std::io;
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn running_turn() -> (TaskSession, crate::test_support::TempDir, Uuid, Uuid) {
     let workspace = crate::test_support::TempDir::with_prefix("rejentt-permission-gate-");
@@ -124,6 +127,84 @@ fn risk_based_allows_task_control_without_a_prompt() {
     .expect("bounded task control is allowed");
 
     assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+}
+
+#[test]
+fn git_status_interrupt_uses_task_cancellation_and_is_scoped() {
+    use std::sync::atomic::Ordering;
+
+    struct Registration(Arc<AtomicBool>);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (session, _workspace, task_id, turn_id) = running_turn();
+    let policy = TaskExecutionPolicy::default();
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let task_cancel = session.task_cancellation_flag(task_id).unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let registered = Cell::new(0);
+    let mut registrar = |cancellation: Arc<AtomicBool>| {
+        assert!(Arc::ptr_eq(&task_cancel, &cancellation));
+        registered.set(registered.get() + 1);
+        cancellation.store(true, Ordering::SeqCst);
+        Ok(Box::new(Registration(Arc::clone(&released))) as Box<dyn Any>)
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
+        .with_process_interrupt_registrar(&mut registrar);
+    let registration = gate
+        .authorize_for_dispatch(
+            &session,
+            task_id,
+            turn_id,
+            &WorkspaceAction::GitStatus,
+            None,
+        )
+        .expect("registered read-only Git action")
+        .expect("scoped interrupt registration");
+    assert_eq!(registered.get(), 1);
+    assert!(!released.load(Ordering::SeqCst));
+    assert!(session.task_cancellation_requested(task_id));
+    // Cancellation before dispatch must not consume a grant or start Git.
+    let result = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(result.outcome, crate::ProcessOutcome::Cancelled);
+    assert!(session.exec_command_grant_cancellation(task_id).is_none());
+    drop(registration);
+    assert!(released.load(Ordering::SeqCst));
+}
+
+#[test]
+fn failed_git_status_interrupt_registration_prevents_dispatch() {
+    let (mut session, _workspace, task_id, turn_id) = running_turn();
+    let policy = TaskExecutionPolicy::default();
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let registered = Cell::new(0);
+    let mut registrar = |_: Arc<AtomicBool>| {
+        registered.set(registered.get() + 1);
+        Err(io::Error::other("fixture registration failed"))
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
+        .with_process_interrupt_registrar(&mut registrar);
+    let mut decide = |_: &str, _: &[WorkspaceObservation]| WorkspaceAction::GitStatus;
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "Inspect Git status",
+        1,
+        &mut decide,
+        &mut gate,
+    );
+    assert!(matches!(
+        result,
+        Err(GoalTurnError::PermissionUnavailable {
+            action: "git_status"
+        })
+    ));
+    assert_eq!(registered.get(), 1);
+    assert!(session.exec_command_grant_cancellation(task_id).is_none());
 }
 
 #[test]

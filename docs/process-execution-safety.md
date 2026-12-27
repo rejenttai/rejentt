@@ -6,7 +6,7 @@
 
 ## Current state at dcd22b53b176668ae4b5f134d98b21b84ce55f40
 
-This section describes the process path in the current `main` revision. It separates runtime authority from descriptive metadata and does not claim host-level confinement from ordinary CI alone.
+This section describes the historical process path at the revision in the heading. It separates runtime authority from descriptive metadata and does not claim host-level confinement from ordinary CI alone.
 
 ### Implemented authority path
 
@@ -42,6 +42,60 @@ The sandbox crate is a private Cargo workspace member. It accepts only captured 
 - **Readiness:** a non-root Linux gate, exclusive host lease, transient cgroup with finite control readbacks and a `/usr/bin/true` probe through the exact Bubblewrap command precede workspace code. Missing primitives deny the run.
 - **Limits and output:** fixed public limits are 180 wall seconds, 120 aggregate CPU seconds, 3 GiB memory, 128 processes, 256 descriptors, 64 MiB per file, 256 KiB combined raw stdout/stderr and a transient-unit bound 15 seconds above the wall limit. The per-process CPU soft limit follows the profile ceiling, with a one-second hard-limit grace when the inherited host limit permits it; stricter inherited CPU limits remain in force. Output retains stream identity, is lossily decoded and is marked truncated when the cap is reached. Aggregate CPU accounting is poll-based and can overshoot slightly.
 - **Outcomes and cleanup:** typed results distinguish denial, sandbox/setup failure, spawn failure, signals, timeouts, cancellation, resource/output limits, zero matches and unknown outcomes. Results also carry bounded audit metadata (elapsed milliseconds, retained raw pipe bytes and enforced output byte count, ordered kernel limit events and a recovery-hold flag) in the existing process observation. Outcome selection is deterministic: unconfirmed cleanup outranks known kernel limit events, which outrank the observed stop condition. Linux memory OOM kill counters cannot identify whether the sandbox memory limit caused a kill. The ambiguity is retained as a diagnostic; when it is the only possible explanation for the stop, the result is unknown rather than a memory-limit failure, while an independently confirmed stop or resource event remains the outcome. Cleanup uses whole-cgroup termination plus direct-child reaping; uncertain cleanup latches further runs, marks results with the recovery hold and preserves the lease. The versioned approval digest is an internal consistency binding, not an authenticated token. The C3 direct-argv profile below adds the request and workspace-revision binding for its exact one-shot grant.
+
+### Fixed read-only Git status
+
+The `git_status` workspace action has no model-selected executable, argv,
+working directory, environment, or limits. `TaskSession::run_git_status`
+constructs one fixed direct-argv request, mints and consumes its exact one-shot
+grant, and dispatches through the shared `run_exec_command` authorization and
+spawn-gate path. The grant remains bound to the task, turn, workspace identity,
+workspace revision and policy generation. The request narrows managed
+workspace-write and network-enabled task policies to read-only and restricted
+network. External-sandbox and Full Access task modes are denied; there is no
+unrestricted fallback. The application host must install the task permission
+snapshot, so a standalone embedding cannot grant this authority through the
+public API.
+
+The Linux native runner retains the bounded Git contract. Adding aggregate
+resource controls to general execution does not on its own establish equivalent
+write restrictions, executable restrictions, or host evidence for Git. It uses 5 wall seconds, 3 aggregate CPU seconds, 512 MiB
+memory, 16 processes and 128 KiB output; tighter selected host limits are
+honored. Other platforms return an unavailable result rather than running Git
+outside the native sandbox.
+
+The request disables pager, fsmonitor, hooks, optional locks and automatic
+maintenance, and supplies a cleared Git configuration environment that ignores
+system and global config. The Git-specific seccomp filter denies socket creation
+and socket-specific I/O in addition to the baseline syscall restrictions; it
+does not blanket-deny `execve` or `execveat`. Required Landlock rules constrain executable
+access to the trusted Git binary and its ELF interpreter and narrow write
+access to the permitted scratch paths and `/dev/null`. The separately confined
+host-side managed CONNECT broker has its own seccomp policy, including denial
+of `execve` and `execveat` after setup; that broker policy is not the Git policy.
+Two ignored Git host fixtures are required for native qualification. The
+ordinary status/fsmonitor case requires actual successful status, no fsmonitor
+workspace marker, applied filesystem, network and resource controls, and
+confirmed cleanup. The required clean-filter case first establishes that
+ordinary Git invokes the configured conversion, then requires an actual
+nonzero native exit, no conversion marker or partial status output, unchanged
+tracked content and index, applied controls, and confirmed cleanup. The
+ordinary positive control and generic fail-closed regression do not establish
+native confinement. Run both strict tests:
+
+- `tools::process::tests::real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration`
+- `tools::process::tests::real_git_status_required_clean_filter_fails_closed_and_confirms_cleanup`
+
+Use `REJENTT_REAL_SANDBOX=1` through `scripts/verify-native-test.sh` on a
+compatible provisioned Linux host. Only executed and passing strict tests
+qualify their tested Linux host and revision; compilation, a skipped test, or
+an unavailable setup is not a pass. Git output is parsed from
+NUL-delimited porcelain v2 records before it is returned as JSON. Failed or
+incomplete runs discard raw output and return a typed non-success result, as do
+paths that cannot be represented exactly as UTF-8. A version 3 checkpoint
+containing the new failed `git_status` activity is not readable by older binaries
+that do not know that action. Keep an earlier compatible checkpoint if rollback
+is needed.
 
 Sandbox leases and recovery belong to the effective Linux user and its runtime
 state, not to the binary's install directory. First-time sandbox use requires
@@ -304,6 +358,37 @@ its direct-argv form now shares the single `exec_command` action and task
 policy with shell commands. This avoids a second process permission channel and gives both forms
 one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Permissions menu. Approval policy and a human response cannot change task-wide sandbox mode. The selected sandbox profile remains in force for every command request. Only an explicit trusted-host `danger-full-access` selection uses the host process path; approval alone cannot change that selection. A caller-owned outer `external-sandbox` remains in force. CLI and the opt-in TUI route
 reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The opt-in [stdio App Server](app-server-foundation.md) is a one-shot handshake probe. It accepts only `initialize`, advertises no task capabilities, and exits after its reply. Clients cannot start a task or authorize a process through this transport.
+
+### How execution resources are selected
+
+A normal CLI or TUI user selects the existing permission mode, not a CPU,
+memory, process-count, or program profile. For a general command the Runtime
+uses the installed host policy; the model cannot raise its limits or select
+another authority. A supplied command timeout can only shorten an existing
+host timeout. The output capture ceiling is independent of the response's
+token budget. Unselected hard controls do not require extra kernel facilities.
+
+| Execution path | Additional host-selected hard controls |
+| --- | --- |
+| Windows host or explicitly selected external sandbox | The existing Job Object installs and reads back aggregate committed-memory and active-process limits **before** child creation. An unsupported total CPU budget blocks launch. This path does not add filesystem or network confinement; native Windows validation of these resource effects is required. |
+| Managed Linux Bubblewrap | Only selected CPU, memory or process-count controls use a per-run delegated cgroup. Memory and process limits are set before spawn; CPU uses aggregate CPU accounting and periodic termination, not a throughput quota or a real-time cutoff. Unsupported controls fail closed. Native effects require exact-revision host qualification; compiling the ignored fixtures is not evidence. |
+| Native macOS/Windows sandbox; Unix host/external process supervisor | Wall and output bounds are supported. A required aggregate CPU, memory or process-count limit that this path cannot enforce blocks launch rather than silently becoming advisory. |
+| Bounded Linux Git status | Its exact host-owned operation narrows the consumed grant to read-only filesystem and restricted network. The fixed native runner remains in use for its additional controls. It is not the general command backend and is not evidence of arbitrary commands running with these limits. |
+
+For optional Linux aggregate limits, the host needs cgroup v2 delegation, a
+user systemd manager supporting `DelegateSubgroup=` (v254+) and access to the
+relevant controllers. The trusted service keeper is outside the payload group;
+session resume, cancellation and cleanup retain the same lease. A crash or
+unconfirmed cleanup retains a recovery record. Ordinary unconstrained commands
+do not need this service. Run the opt-in `tools::process::host::linux_resource_tests`
+group on a provisioned Linux host to qualify CPU, memory, child admission, and
+session cleanup. No host security settings should be changed to pass the tests.
+
+The ordinary Git parser fixture uses real Git output, including a linked
+worktree and a merge conflict. It does **not** prove that an isolated Git
+process can open a linked worktree whose metadata resides outside its
+captured workspace. Failure to access that metadata is not a clean status,
+and is not authority to mount its parent directory.
 
 The Unix supervisor uses a dedicated process group, no implicit wall timeout
 for `exec_command`, a fixed one-MiB combined output capture cap, and bounded

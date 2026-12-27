@@ -152,7 +152,7 @@ fn ollama_plan_request_exposes_only_registered_workspace_tools() {
     let request: Value = serde_json::from_slice(&request).expect("decode plan request");
     let tools = request["tools"].as_array().expect("workspace tool list");
 
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert!(tools.iter().all(|tool| {
         tool["function"]["name"]
             .as_str()
@@ -208,7 +208,7 @@ fn ollama_plan_source_uses_a_local_fixture_and_keeps_control_on_the_existing_pat
     let plan_request = request_json(&requests[0]);
     assert_eq!(
         plan_request["tools"].as_array().expect("plan tools").len(),
-        10
+        11
     );
     assert!(plan_request["messages"][0]["content"]
         .as_str()
@@ -220,8 +220,11 @@ fn ollama_plan_source_uses_a_local_fixture_and_keeps_control_on_the_existing_pat
         .contains("at most 3 ordered workspace operations"));
     let task_request = request_json(&requests[1]);
     let tools = task_request["tools"].as_array().expect("runtime tools");
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     assert!(tools
         .iter()
         .any(|tool| tool["function"]["name"] == "managed_connect_read_only_exec"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "git_status"));
 }

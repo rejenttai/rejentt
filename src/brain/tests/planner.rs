@@ -65,7 +65,7 @@ fn harness_planner_uses_only_root_guidance_and_preserves_plan_context() {
     assert!(system.contains("action/resource budgets"));
     assert!(system.contains("cannot establish task success"));
     let tools = request["tools"].as_array().expect("registered plan tools");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert!(tools.iter().all(|tool| {
         tool["function"]["name"]
             .as_str()
@@ -208,7 +208,7 @@ fn hostile_root_guidance_cannot_expand_registered_tools_or_plan_budget() {
         assert!(prompt.contains("One action-budget slot is reserved for task control"));
         assert!(prompt.contains(hostile_guidance));
         let tools = request["tools"].as_array().expect("registered plan tools");
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         assert!(tools.iter().all(|tool| {
             tool["function"]["name"]
                 .as_str()

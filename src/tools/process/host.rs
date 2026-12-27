@@ -1,10 +1,14 @@
-//! Direct host execution for explicitly host-selected Full Access and External Sandbox modes.
+//! Process request validation and operating-system execution adapters for TaskSession.
 //!
-//! This module does not create a filesystem, network, syscall, or credential sandbox. Direct argv
-//! remains literal. Shell text is accepted only through the separate Codex-compatible command
-//! request and reaches the host only through TaskSession's task-bound process authorization.
+//! TaskSession owns authorization and selects managed native sandbox, an explicitly selected
+//! caller-owned external sandbox, or Full Access host execution. Native isolation is assembled by
+//! the platform adapters and `rejentt-sandbox`; this module does not independently grant it.
+//! Direct argv remains literal. Shell text is accepted only through the separate shell request
+//! and reaches any selected executor only through TaskSession's task-bound authorization.
 
 mod command_safety;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_resource_tests;
 #[cfg(target_os = "linux")]
 mod linux_spawn_parent;
 mod shell;
@@ -66,6 +70,8 @@ pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
 }
 
 struct ProcessExecutionLaunch<'a, 'hook> {
+    #[cfg(windows)]
+    job_limits: windows::JobLimits,
     profile: crate::ProcessExecutionProfile,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
@@ -112,6 +118,15 @@ pub struct HostProcessRequest {
     yield_time_ms: u64,
     max_output_tokens: Option<usize>,
     tty: bool,
+    contract: HostProcessContract,
+}
+
+/// A host-owned execution contract layered over the shared process request and authorization
+/// path. Model-created requests always use the general contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostProcessContract {
+    General,
+    BoundedGitStatusV1,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,6 +173,7 @@ impl HostProcessRequest {
             yield_time_ms: 10_000,
             max_output_tokens: None,
             tty: false,
+            contract: HostProcessContract::General,
         })
     }
 
@@ -194,6 +210,7 @@ impl HostProcessRequest {
             yield_time_ms: 10_000,
             max_output_tokens: None,
             tty: false,
+            contract: HostProcessContract::General,
         })
     }
 
@@ -227,7 +244,33 @@ impl HostProcessRequest {
             yield_time_ms: 10_000,
             max_output_tokens: None,
             tty: false,
+            contract: HostProcessContract::General,
         })
+    }
+
+    /// Build the fixed, host-owned Git status request. This request is still authorized and
+    /// supervised by TaskSession's shared process path; its native contract remains explicit
+    /// while generic exec backends lack equivalent CPU, memory, and process-count enforcement.
+    pub(crate) fn bounded_git_status() -> Self {
+        Self {
+            invocation: HostProcessInvocation::DirectArgv {
+                executable: "/usr/bin/git".into(),
+                arguments: rejentt_sandbox::runner_contract::GIT_STATUS_ARGUMENTS
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+            },
+            working_directory: Some(PathBuf::from(".")),
+            timeout_ms: Some(5_000),
+            yield_time_ms: 10_000,
+            max_output_tokens: None,
+            tty: false,
+            contract: HostProcessContract::BoundedGitStatusV1,
+        }
+    }
+
+    pub(crate) fn is_bounded_git_status(&self) -> bool {
+        self.contract == HostProcessContract::BoundedGitStatusV1
     }
 
     /// Select a Codex-compatible per-command wall timeout. `None` leaves the caller's
@@ -757,6 +800,22 @@ pub(crate) fn run_observed_with_session(
     observer: &mut dyn ProcessOutputObserver,
     session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
+    #[cfg(windows)]
+    let (wall_limit, output_limit, job_limits) =
+        match windows::host_command_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return host_result(
+                    HostResultDetails::empty(
+                        ProcessOutcome::HostExecutionUnavailable,
+                        HOST_EXEC_OUTPUT_LIMIT,
+                        0,
+                    )
+                    .with_diagnostic(error),
+                );
+            }
+        };
+    #[cfg(not(windows))]
     let (wall_limit, output_limit) =
         match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
             Ok(limits) => limits,
@@ -796,6 +855,7 @@ pub(crate) fn run_observed_with_session(
             output_limit,
             observer,
             ProcessExecutionLaunch {
+                job_limits,
                 profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
                 session,
             },
@@ -848,6 +908,18 @@ pub(crate) fn run_external_sandbox_exec_command_with_session(
     if cancelled.load(Ordering::SeqCst) {
         return result_with_diagnostic(ProcessOutcome::Cancelled, None);
     }
+    #[cfg(windows)]
+    let (wall_limit, output_limit, job_limits) =
+        match windows::host_command_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return result_with_diagnostic(
+                    ProcessOutcome::HostExecutionUnavailable,
+                    Some(error.into()),
+                );
+            }
+        };
+    #[cfg(not(windows))]
     let (wall_limit, output_limit) =
         match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
             Ok(limits) => limits,
@@ -866,6 +938,8 @@ pub(crate) fn run_external_sandbox_exec_command_with_session(
         output_limit,
         observer,
         ProcessExecutionLaunch {
+            #[cfg(windows)]
+            job_limits,
             profile: ExternalSandboxExecCommandV1,
             session,
         },
@@ -943,8 +1017,9 @@ fn run_linux_sandboxed_exec_command(
     if cancelled.load(Ordering::SeqCst) {
         return empty_sandbox_result(ProcessOutcome::Cancelled);
     }
+    let (soft_resources, hard_resources) = linux_native_resource_axes(policy.resources);
     let (wall_limit, output_limit) =
-        match command_resource_limits(request, policy.resources, HOST_EXEC_OUTPUT_LIMIT) {
+        match command_resource_limits(request, soft_resources, HOST_EXEC_OUTPUT_LIMIT) {
             Ok(limits) => limits,
             Err(error) => return setup_failed(error.into()),
         };
@@ -1074,6 +1149,36 @@ fn run_linux_sandboxed_exec_command(
         .get_args()
         .map(OsStr::to_os_string)
         .collect::<Vec<_>>();
+    let resource_workspace = if hard_resources.is_some() {
+        // A recursively bound workspace or cwd can expose a host control mount
+        // through a nested bind even when its presentation path is disjoint.
+        let runtime = PathBuf::from(format!("/run/user/{}", super::effective_uid()));
+        for directory in std::iter::once(&workspace_descriptor).chain(cwd_descriptor.as_ref()) {
+            let captured =
+                match std::fs::canonicalize(format!("/proc/self/fd/{}", directory.as_raw_fd())) {
+                    Ok(path) => path,
+                    Err(error) => return finish_metadata(setup_failed(error.to_string()), true),
+                };
+            for control_root in [runtime.as_path(), std::path::Path::new("/sys/fs/cgroup")] {
+                match super::paths_overlap_with_mounts(&captured, control_root) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return finish_metadata(
+                            setup_failed("workspace overlaps a host resource-control mount".into()),
+                            true,
+                        )
+                    }
+                    Err(reason) => return finish_metadata(setup_failed(reason.into()), true),
+                }
+            }
+        }
+        match workspace_descriptor.try_clone() {
+            Ok(file) => Some(file),
+            Err(error) => return finish_metadata(setup_failed(error.to_string()), true),
+        }
+    } else {
+        None
+    };
     let spec = rejentt_sandbox::LinuxExecCommandSpec {
         executable: inner_command.get_program().to_os_string(),
         arguments,
@@ -1130,6 +1235,26 @@ fn run_linux_sandboxed_exec_command(
             return finish_metadata(result, true);
         }
     };
+    // Optional controllers are provisioned only for explicit host limits. The
+    // ordinary Bubblewrap path must not acquire a systemd/cgroup dependency.
+    let resource_guard = match hard_resources.zip(resource_workspace.as_ref()) {
+        Some((limits, pinned_workspace)) => match rejentt_sandbox::LinuxExecResourceGuard::prepare(
+            run_id,
+            limits,
+            pinned_workspace,
+            &mut command,
+        ) {
+            Ok(guard) => Some(Arc::new(guard)),
+            Err(error) => {
+                drop(command);
+                let mut result = setup_failed(error.error.to_string());
+                result.cleanup_confirmed = !error.recovery_hold;
+                result.recovery_hold = error.recovery_hold;
+                return finish_metadata(result, true);
+            }
+        },
+        None => None,
+    };
     let mut regular_status_monitor = Some(status_monitor);
     let session = match session {
         Some(mut launch) => {
@@ -1143,14 +1268,25 @@ fn run_linux_sandboxed_exec_command(
                     protects_workspace_metadata,
                 ),
             );
+            if let (Some(guard), Some(evidence)) =
+                (&resource_guard, launch.sandbox_evidence.as_mut())
+            {
+                guard.record_evidence(evidence);
+            }
+            let resource_for_barrier = resource_guard.clone();
             let status_for_barrier = Arc::clone(&status_handle);
             let existing_barrier = launch.cleanup_barrier.take();
             launch.cleanup_barrier = Some(Arc::new(move || {
-                existing_barrier.as_ref().is_none_or(|barrier| barrier())
+                let native_ready = existing_barrier.as_ref().is_none_or(|barrier| barrier())
                     && status_for_barrier
                         .lock()
-                        .is_ok_and(|status| status.is_some())
+                        .is_ok_and(|status| status.is_some());
+                native_ready
+                    && resource_for_barrier
+                        .as_ref()
+                        .is_none_or(|guard| guard.finish())
             }));
+            let resource_for_finalizer = resource_guard.clone();
             let status_for_finalizer = Arc::clone(&status_handle);
             let existing_finalizer = launch.finalizer.take();
             launch.finalizer = Some(Arc::new(move |result| {
@@ -1159,6 +1295,9 @@ fn run_linux_sandboxed_exec_command(
                 }
                 if let Some(status) = status_for_finalizer.lock().ok().and_then(|status| *status) {
                     apply_bubblewrap_startup_diagnostic(result, status);
+                }
+                if let Some(guard) = &resource_for_finalizer {
+                    apply_linux_exec_resource_outcome(result, guard);
                 }
             }));
             launch.guard = Some(Box::new((launch.guard.take(), status_monitor)));
@@ -1182,6 +1321,16 @@ fn run_linux_sandboxed_exec_command(
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: Some(nested_process_group),
         metadata_guard: metadata_guard.clone(),
+        result_observer: resource_guard.clone().map(|guard| {
+            let observe: super::ProcessSessionFinalizer = Arc::new(move |result| {
+                if result.outcome == ProcessOutcome::Running {
+                    if let Some(evidence) = &mut result.sandbox_evidence {
+                        guard.record_live_evidence(evidence);
+                    }
+                }
+            });
+            observe
+        }),
         session,
     });
     let bubblewrap_status = regular_status_monitor.map(BubblewrapStatusMonitor::finish);
@@ -1195,8 +1344,92 @@ fn run_linux_sandboxed_exec_command(
     if let Some(status) = bubblewrap_status {
         apply_bubblewrap_startup_diagnostic(&mut result, status);
     }
+    if let Some(guard) = &resource_guard {
+        if result.outcome != ProcessOutcome::Running && !guard.finish() {
+            result.cleanup_confirmed = false;
+            result.recovery_hold = true;
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.diagnostic = Some("native resource cleanup could not be confirmed".into());
+        }
+        apply_linux_exec_resource_outcome(&mut result, guard);
+    }
     let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
     finish_metadata(result, process_cleaned)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_native_resource_axes(
+    resources: ProcessResourcePolicy,
+) -> (
+    ProcessResourcePolicy,
+    Option<rejentt_sandbox::LinuxExecResourceLimits>,
+) {
+    let ProcessResourcePolicy::HostSelected(mut limits) = resources else {
+        return (resources, None);
+    };
+    let hard = rejentt_sandbox::LinuxExecResourceLimits {
+        cpu_ms: limits.cpu_ms.take(),
+        memory_bytes: limits.memory_bytes.take(),
+        process_count: limits.process_count.take(),
+    };
+    (
+        ProcessResourcePolicy::HostSelected(limits),
+        (hard != Default::default()).then_some(hard),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_exec_resource_outcome(
+    result: &mut ProcessResult,
+    guard: &rejentt_sandbox::LinuxExecResourceGuard,
+) {
+    if result.outcome == ProcessOutcome::Running {
+        if let Some(evidence) = &mut result.sandbox_evidence {
+            guard.record_live_evidence(evidence);
+        }
+        return;
+    }
+    if let Some(evidence) = &mut result.sandbox_evidence {
+        guard.record_evidence(evidence);
+    }
+    let Some(state) = guard.outcome() else {
+        return;
+    };
+    result.memory_event_evidence = state.memory;
+    if state.process_limit_observed
+        && !result
+            .resource_events
+            .contains(&crate::ProcessResource::Processes)
+    {
+        result
+            .resource_events
+            .push(crate::ProcessResource::Processes);
+    }
+    if state.cpu_exceeded
+        && !result
+            .resource_events
+            .contains(&crate::ProcessResource::Cpu)
+    {
+        result.resource_events.push(crate::ProcessResource::Cpu);
+    }
+    // Keep explicit owner cancellation and wall timeout, and never convert an
+    // unconfirmed cleanup or missing accounting evidence into success.
+    if !result.cleanup_confirmed {
+        return;
+    }
+    if state.accounting_failed {
+        result.outcome = ProcessOutcome::OutcomeUnknown;
+        result.diagnostic = Some("aggregate CPU accounting could not be confirmed".into());
+    } else if state.cpu_exceeded
+        && matches!(
+            result.outcome,
+            ProcessOutcome::Exited(_) | ProcessOutcome::Signaled(_)
+        )
+    {
+        result.outcome = ProcessOutcome::ResourceLimitExceeded {
+            resource: crate::ProcessResource::Cpu,
+        };
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2243,6 +2476,8 @@ fn run_with_profile_and_observer(
         nested_process_group: None,
         #[cfg(target_os = "linux")]
         metadata_guard: None,
+        #[cfg(target_os = "linux")]
+        result_observer: None,
         session,
     })
 }
@@ -2262,6 +2497,8 @@ struct PreparedHostProcess<'a, 'hook> {
     nested_process_group: Option<NestedProcessGroup>,
     #[cfg(target_os = "linux")]
     metadata_guard: Option<Arc<rejentt_sandbox::LinuxMetadataGuard>>,
+    #[cfg(target_os = "linux")]
+    result_observer: Option<super::ProcessSessionFinalizer>,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
 
@@ -2346,12 +2583,21 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         nested_process_group,
         #[cfg(target_os = "linux")]
         metadata_guard,
+        #[cfg(target_os = "linux")]
+        result_observer,
         session,
     } = prepared;
 
     let reservation = match session.as_ref() {
         Some(launch) => match launch.registry.try_reserve(launch.owner) {
-            Some(slot) => Some(slot),
+            Some(slot) => {
+                #[cfg(target_os = "linux")]
+                let slot = match result_observer {
+                    Some(observer) => slot.observe_results(observer),
+                    None => slot,
+                };
+                Some(slot)
+            }
             None => {
                 return host_result_for_profile(
                     HostResultDetails::empty(
@@ -2893,6 +3139,7 @@ fn run_with_limits_and_observer(
         output_limit,
         observer,
         ProcessExecutionLaunch {
+            job_limits: windows::JobLimits::default(),
             profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
             session: None,
         },
@@ -2909,7 +3156,11 @@ fn run_with_profile_and_observer(
     observer: &mut dyn ProcessOutputObserver,
     launch: ProcessExecutionLaunch<'_, '_>,
 ) -> ProcessResult {
-    let ProcessExecutionLaunch { profile, session } = launch;
+    let ProcessExecutionLaunch {
+        profile,
+        session,
+        job_limits,
+    } = launch;
     if request.tty {
         return host_result_for_profile(
             HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
@@ -2926,6 +3177,7 @@ fn run_with_profile_and_observer(
         observer,
         profile,
         session,
+        job_limits,
     )
 }
 
@@ -3369,6 +3621,7 @@ mod tests {
                 profile,
                 nested_process_group: None,
                 metadata_guard: None,
+                result_observer: None,
                 session: Some(super::ProcessSessionLaunch {
                     owner_wait: None,
                     registry: &test_registry,
@@ -3769,7 +4022,7 @@ mod tests {
             );
         }
         let unsupported = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
-            process_count: Some(1),
+            cpu_ms: Some(1),
             ..ProcessResourceLimits::default()
         });
         let result = super::run_observed(
