@@ -343,6 +343,13 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
+    let mxc_receipt = (backend == SelectedWindowsSandboxBackend::Mxc).then(|| {
+        Arc::new(rejentt_windows_mxc_sandbox::MxcReceiptTracker::new(
+            run_id.as_u128(),
+            *uuid::Uuid::new_v4().as_bytes(),
+            *uuid::Uuid::new_v4().as_bytes(),
+        ))
+    });
     let tty = request.tty;
     let (spawn_command, spawn): (
         std::process::Command,
@@ -364,18 +371,24 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                     .map(|path| path.into_path_buf())
                     .collect(),
             };
-            let launcher = match rejentt_windows_mxc_sandbox::create_launcher_invocation(mxc_spec) {
-                Ok(launcher) => launcher,
-                Err(error) => {
-                    return windows_sandbox_empty_result(
-                        ProcessOutcome::SandboxSetupFailed,
-                        output_limit,
-                        started,
-                        Some(format!("prepare native MXC wrapper: {error:#}")),
-                        true,
-                    )
-                }
-            };
+            let tracker = Arc::clone(
+                mxc_receipt
+                    .as_ref()
+                    .expect("MXC backend has a private status channel"),
+            );
+            let launcher =
+                match rejentt_windows_mxc_sandbox::create_launcher_invocation(mxc_spec, &tracker) {
+                    Ok(launcher) => launcher,
+                    Err(error) => {
+                        return windows_sandbox_empty_result(
+                            ProcessOutcome::SandboxSetupFailed,
+                            output_limit,
+                            started,
+                            Some(format!("prepare native MXC wrapper: {error:#}")),
+                            true,
+                        )
+                    }
+                };
             let program = launcher.program.clone();
             let args = launcher.args.clone();
             let command_cwd = launcher.command_cwd.clone();
@@ -390,7 +403,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                 command,
                 Box::new(move |_command| {
                     let future = async move {
-                        if tty {
+                        let pipe = tracker.bind()?;
+                        let spawned = if tty {
                             rejentt_pty::spawn_pty_process(
                                 &program,
                                 &args,
@@ -412,6 +426,18 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                             )
                             .await
                         }
+                        .map_err(|error| io::Error::other(format!("{error:#}")))?;
+                        // No SDK call is possible until the wrapper receives the
+                        // host acknowledgement. Require the *existing* assigned Job
+                        // before sending it, on pipe and ConPTY alike.
+                        if let Some(job) = spawned
+                            .session
+                            .windows_job()
+                            .filter(|job| job.require_tree_cleanup().is_ok())
+                        {
+                            tracker.monitor(pipe, spawned.session.windows_process_id(), job);
+                        }
+                        Ok::<_, io::Error>(spawned)
                     };
                     run_windows_spawn_future(future).map_err(|error| {
                         io::Error::other(format!("start native MXC sandbox session: {error:#}"))
@@ -540,14 +566,34 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
     };
+    let mxc_job = mxc_receipt
+        .as_ref()
+        .and_then(|_| spawned.session.windows_job());
     let cleanup = spawned.session.cleanup_confirmation();
-    let mut sandbox_evidence = windows_sandbox_evidence(backend, policy);
-    session.sandbox_evidence = Some(sandbox_evidence);
+    session.sandbox_evidence = Some(windows_sandbox_evidence(backend, policy));
+    let reservation = if let Some(tracker) = mxc_receipt.as_ref().map(Arc::clone) {
+        reservation.observe_results(Arc::new(move |result| {
+            apply_mxc_receipt(result, tracker.current());
+        }))
+    } else {
+        reservation
+    };
     let caller_cleanup = session.cleanup_barrier.take();
     let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        cleanup
+        // Once admission is acknowledged, wrapper exit alone never proves
+        // worker/descendant cleanup. Query that exact non-breakaway Job.
+        mxc_receipt
             .as_ref()
-            .is_none_or(|state| state.load(Ordering::Acquire))
+            .is_none_or(|tracker| match tracker.current() {
+                rejentt_windows_mxc_sandbox::MxcReceipt::AwaitingWrapper => true,
+                rejentt_windows_mxc_sandbox::MxcReceipt::UnverifiedMembership => false,
+                _ => mxc_job
+                    .as_ref()
+                    .is_some_and(|job| matches!(job.active_process_count(), Ok(0))),
+            })
+            && cleanup
+                .as_ref()
+                .is_none_or(|state| state.load(Ordering::Acquire))
             && caller_cleanup.as_ref().is_none_or(|confirm| confirm())
     });
     let process_id = match reservation.insert(
@@ -662,7 +708,6 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         result.output_bytes = output_bytes;
         result.truncated = truncated;
     }
-    result.sandbox_evidence = Some(windows_sandbox_evidence(backend, policy));
     result.run_id = run_id;
     result
 }
@@ -762,14 +807,11 @@ fn windows_sandbox_evidence(
     let network_restricted = policy.network == NetworkPolicy::Restricted;
     match backend {
         SelectedWindowsSandboxBackend::Mxc => {
-            let mut evidence =
-                rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
-                    workspace_write,
-                    network_restricted,
-                    workspace_write,
-                );
-            evidence.mark_windows_mxc_exec_applied();
-            evidence
+            rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
+                workspace_write,
+                network_restricted,
+                workspace_write,
+            )
         }
         SelectedWindowsSandboxBackend::Elevated | SelectedWindowsSandboxBackend::Unelevated => {
             let backend = if backend == SelectedWindowsSandboxBackend::Elevated {
@@ -785,6 +827,31 @@ fn windows_sandbox_evidence(
                 );
             evidence.mark_windows_exec_applied();
             evidence
+        }
+    }
+}
+
+fn apply_mxc_receipt(result: &mut ProcessResult, receipt: rejentt_windows_mxc_sandbox::MxcReceipt) {
+    use rejentt_windows_mxc_sandbox::MxcReceipt::*;
+    if matches!(receipt, Started | Exited(_) | WaitFailed) {
+        if let Some(evidence) = result.sandbox_evidence.as_mut() {
+            evidence.mark_windows_mxc_exec_applied();
+        }
+    }
+    // Keep supervisor-owned cancellation, timeouts and cleanup holds. An exit
+    // code from the wrapper alone is never an exit code from the payload.
+    if let ProcessOutcome::Exited(_) = result.outcome {
+        match receipt {
+            Exited(code) => result.outcome = ProcessOutcome::Exited(code),
+            AwaitingWrapper | Rejected => {
+                result.outcome = ProcessOutcome::SandboxSetupFailed;
+                result.diagnostic = Some("Windows MXC did not start the native workload".into());
+            }
+            Preparing | Started | WaitFailed | UnverifiedMembership => {
+                result.outcome = ProcessOutcome::OutcomeUnknown;
+                result.diagnostic =
+                    Some("Windows MXC did not confirm native workload completion".into());
+            }
         }
     }
 }
@@ -3423,6 +3490,85 @@ foreach ($label in @('TEMP','TMP')) {
             .expect("actual unelevated native spawn gate denies without starting backend");
     }
 
+    fn has_mxc_controls(
+        result: &crate::ProcessResult,
+        status: rejentt_sandbox::SandboxEvidenceStatus,
+    ) -> bool {
+        result.sandbox_evidence.as_ref().is_some_and(|evidence| {
+            evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
+                && !evidence.controls().is_empty()
+                && evidence
+                    .controls()
+                    .iter()
+                    .all(|control| control.status == status)
+        })
+    }
+
+    #[test]
+    fn mxc_evidence_distinguishes_wrapper_failure_from_identical_payload_exit_and_preserves_cancellation(
+    ) {
+        use rejentt_sandbox::SandboxEvidenceStatus::{Applied, Requested};
+        use rejentt_windows_mxc_sandbox::MxcReceipt;
+        let wrapper_code = 1_000_004;
+        for (receipt, initial, expected, controls) in [
+            (
+                MxcReceipt::AwaitingWrapper,
+                ProcessOutcome::Running,
+                ProcessOutcome::Running,
+                Requested,
+            ),
+            (
+                MxcReceipt::Preparing,
+                ProcessOutcome::Cancelled,
+                ProcessOutcome::Cancelled,
+                Requested,
+            ),
+            (
+                MxcReceipt::Rejected,
+                ProcessOutcome::Exited(wrapper_code),
+                ProcessOutcome::SandboxSetupFailed,
+                Requested,
+            ),
+            (
+                MxcReceipt::UnverifiedMembership,
+                ProcessOutcome::Exited(1),
+                ProcessOutcome::OutcomeUnknown,
+                Requested,
+            ),
+            (
+                MxcReceipt::Started,
+                ProcessOutcome::Running,
+                ProcessOutcome::Running,
+                Applied,
+            ),
+            (
+                MxcReceipt::WaitFailed,
+                ProcessOutcome::Exited(1),
+                ProcessOutcome::OutcomeUnknown,
+                Applied,
+            ),
+            (
+                MxcReceipt::Exited(wrapper_code),
+                ProcessOutcome::Exited(wrapper_code),
+                ProcessOutcome::Exited(wrapper_code),
+                Applied,
+            ),
+        ] {
+            let mut result = crate::ProcessResult::empty_for_profile(
+                initial,
+                crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+            );
+            result.stdout = "ready".into();
+            result.sandbox_evidence = Some(super::windows_sandbox_evidence(
+                super::SelectedWindowsSandboxBackend::Mxc,
+                crate::tools::permission_policy::TaskExecutionPolicy::default(),
+            ));
+            super::apply_mxc_receipt(&mut result, receipt);
+            assert_eq!(result.outcome, expected);
+            assert!(has_mxc_controls(&result, controls));
+        }
+    }
+
     #[test]
     #[ignore = "requires native Windows ProcessContainer support and explicit CI authorization"]
     fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
@@ -3650,12 +3796,10 @@ foreach ($label in @('TEMP','TMP')) {
             );
             if read_result.outcome != ProcessOutcome::Exited(0)
                 || !read_result.stdout.contains("readable")
-                || !read_result
-                    .sandbox_evidence
-                    .as_ref()
-                    .is_some_and(|evidence| {
-                        evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
-                    })
+                || !has_mxc_controls(
+                    &read_result,
+                    rejentt_sandbox::SandboxEvidenceStatus::Applied,
+                )
             {
                 return Err(format!("read-only allowed effect failed: {read_result:?}"));
             }
@@ -3702,9 +3846,7 @@ foreach ($label in @('TEMP','TMP')) {
             );
             if denied.outcome != ProcessOutcome::Exited(23)
                 || denied.stdout.contains(content)
-                || !denied.sandbox_evidence.as_ref().is_some_and(|e| {
-                    e.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
-                })
+                || !has_mxc_controls(&denied, rejentt_sandbox::SandboxEvidenceStatus::Applied)
                 || std::fs::read_to_string(&private_file).map_err(|e| e.to_string())? != content
             {
                 return Err(format!(
@@ -3713,6 +3855,40 @@ foreach ($label in @('TEMP','TMP')) {
             }
             std::fs::remove_file(private_file).map_err(|e| e.to_string())?;
             std::fs::remove_file(public_file).map_err(|e| e.to_string())?;
+
+            // A real wrapper start is not an MXC workload start. Exercise SDK
+            // rejection on both transports; a zero/one convention or a wrapper
+            // exit code is not an acceptable substitute for a native receipt.
+            for tty in [false, true] {
+                let missing = HostProcessRequest::new(
+                    workspace_path
+                        .join("not-installed-mxc-fixture.exe")
+                        .display()
+                        .to_string(),
+                    vec![],
+                    cwd.clone(),
+                )
+                .map_err(str::to_owned)?
+                .with_tty(tty);
+                let failed = run_sandboxed_exec_command_observed(
+                    &missing,
+                    &workspace,
+                    TaskExecutionPolicy {
+                        windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Mxc,
+                        ..TaskExecutionPolicy::default()
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                    allow_sandbox_spawn(),
+                    &mut observer,
+                );
+                if failed.outcome != ProcessOutcome::SandboxSetupFailed
+                    || !failed.cleanup_confirmed
+                    || !has_mxc_controls(&failed, rejentt_sandbox::SandboxEvidenceStatus::Requested)
+                {
+                    return Err(format!("missing native MXC payload tty={tty} reported an invalid result: {failed:?}"));
+                }
+            }
+
             // This authorized native fixture has just executed a real MXC
             // read. Now require the explicitly selected MXC launcher to
             // reach the same final gate and be denied without a child effect.
@@ -3793,9 +3969,7 @@ foreach ($label in @('TEMP','TMP')) {
             if completed.outcome != ProcessOutcome::Exited(0)
                 || !completed.stdout.contains("received:native-resume")
                 || !completed.cleanup_confirmed
-                || !completed.sandbox_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
-                })
+                || !has_mxc_controls(&completed, rejentt_sandbox::SandboxEvidenceStatus::Applied)
             {
                 return Err(format!(
                     "native Windows session failed to resume or clean up: {completed:?}"

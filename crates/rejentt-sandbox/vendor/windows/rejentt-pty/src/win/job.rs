@@ -48,13 +48,20 @@ unsafe extern "system" {
     fn NtResumeProcess(process_handle: HANDLE) -> NTSTATUS;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExitPolicy {
+    Owned,
+    Preserved,
+    RequireEmpty,
+}
+
 /// Owns a Windows Job Object used to terminate a spawned process tree.
 #[derive(Debug)]
 pub struct JobObject {
     handle: OwnedHandle,
     // A mutex makes the state check, Job Object API call, and state update
     // atomic with respect to concurrent preserve and terminate requests.
-    preserve_descendants: Mutex<bool>,
+    preserve_descendants: Mutex<ExitPolicy>,
 }
 
 // A failed restart must still stop any remaining members.
@@ -86,7 +93,7 @@ impl JobObject {
 
         Ok(Self {
             handle,
-            preserve_descendants: Mutex::new(false),
+            preserve_descendants: Mutex::new(ExitPolicy::Owned),
         })
     }
 
@@ -360,6 +367,22 @@ impl JobObject {
             })
     }
 
+    /// The trusted wrapper has not yet been authorized to launch its child.
+    /// Require every descendant to remain in this existing Job until empty,
+    /// including on ordinary wrapper exit. Other process sessions retain their policy.
+    pub fn require_tree_cleanup(&self) -> io::Result<()> {
+        let mut policy = self
+            .preserve_descendants
+            .lock()
+            .map_err(|_| io::Error::other("job state lock poisoned"))?;
+        if *policy == ExitPolicy::Preserved {
+            return Err(io::Error::other("cannot claim a retired Windows job"));
+        }
+        Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+        *policy = ExitPolicy::RequireEmpty;
+        Ok(())
+    }
+
     /// Allows contained descendants to keep running after the root exits normally.
     ///
     /// This disables both explicit job termination and kill-on-close for this
@@ -371,12 +394,14 @@ impl JobObject {
             .preserve_descendants
             .lock()
             .map_err(|_| io::Error::other("job state lock poisoned"))?;
-        if *preserve_descendants {
-            return Ok(());
+        match *preserve_descendants {
+            ExitPolicy::Preserved => return Ok(()),
+            ExitPolicy::RequireEmpty => return self.terminate_members(),
+            ExitPolicy::Owned => {}
         }
 
         Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
-        *preserve_descendants = true;
+        *preserve_descendants = ExitPolicy::Preserved;
         Ok(())
     }
 
@@ -386,10 +411,14 @@ impl JobObject {
             .preserve_descendants
             .lock()
             .map_err(|_| io::Error::other("job state lock poisoned"))?;
-        if *preserve_descendants {
+        if *preserve_descendants == ExitPolicy::Preserved {
             return Ok(());
         }
 
+        self.terminate_members()
+    }
+
+    fn terminate_members(&self) -> io::Result<()> {
         let terminated = unsafe {
             TerminateJobObject(self.handle.as_raw_handle().cast(), /*uExitCode*/ 1)
         };
@@ -397,6 +426,26 @@ impl JobObject {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
+        }
+    }
+
+    /// Verify an SDK-owned native process against this exact Job. The caller
+    /// holds the native child object until acknowledgement, pinning its PID.
+    pub fn contains_process(&self, pid: u32) -> io::Result<bool> {
+        let process = Self::open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let mut member = 0;
+        // SAFETY: both handles are live; member points to writable BOOL storage.
+        if unsafe {
+            IsProcessInJob(
+                process.as_raw_handle().cast(),
+                self.handle.as_raw_handle().cast(),
+                &mut member,
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(member != 0)
         }
     }
 

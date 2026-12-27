@@ -5,6 +5,10 @@
 mod availability;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod receipt;
+#[cfg(windows)]
+pub use receipt::{MxcReceipt, MxcReceiptTracker};
 #[cfg(any(windows, test))]
 mod policy;
 #[cfg(windows)]
@@ -49,8 +53,7 @@ pub struct MxcSandboxSpec {
     pub deny_read_paths: Vec<PathBuf>,
 }
 
-/// Self-launch arguments for the Codex-style MXC wrapper process.
-#[derive(Debug)]
+/// Self-launch arguments for the MXC wrapper; its environment contains private launch metadata.
 pub struct MxcLauncherInvocation {
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -75,7 +78,10 @@ pub fn is_available() -> bool {
 /// The wrapper inherits Rejentt's normal pipes or ConPTY handles; it then asks
 /// MXC to spawn the workload with inherited stdio, matching the pinned source.
 #[cfg(windows)]
-pub fn create_launcher_invocation(spec: MxcSandboxSpec) -> Result<MxcLauncherInvocation> {
+pub fn create_launcher_invocation(
+    spec: MxcSandboxSpec,
+    tracker: &MxcReceiptTracker,
+) -> Result<MxcLauncherInvocation> {
     use anyhow::Context;
 
     let MxcSandboxSpec {
@@ -102,7 +108,7 @@ pub fn create_launcher_invocation(spec: MxcSandboxSpec) -> Result<MxcLauncherInv
         command,
         deny_read_paths,
     };
-    let payload = serde_json::to_string(&request)?;
+    let payload = serde_json::to_string(&(request, &tracker.endpoint))?;
     rejentt_windows_sandbox::environment_transport::encode(&payload, &mut environment)?;
     Ok(MxcLauncherInvocation {
         program: resolve_wrapper_executable()?,
@@ -141,29 +147,34 @@ fn resolve_wrapper_executable() -> Result<PathBuf> {
 /// Internal MXC command wrapper used by Rejentt's shared process session.
 #[cfg(windows)]
 pub fn run_main() -> ! {
-    let request = match prepare_native_request() {
-        Ok(request) => request,
-        Err(error) => exit_with_error(1_000_001, error),
-    };
-    let code = match native::launch(request) {
+    let mut environment = std::env::vars().collect::<HashMap<_, _>>();
+    let (command, endpoint): (MxcCommand, receipt::Endpoint) =
+        rejentt_windows_sandbox::environment_transport::decode_and_scrub(&mut environment)
+            .and_then(|payload| {
+                serde_json::from_str(&payload)
+                    .map_err(|_| anyhow::anyhow!("invalid native MXC launcher request"))
+            })
+            .unwrap_or_else(|error| exit_with_error(1_000_001, error));
+    let mut writer = receipt::Writer::connect(&endpoint)
+        .unwrap_or_else(|error| exit_with_error(1_000_001, error));
+    // Only the decoded workload environment reaches the SDK. The control
+    // endpoint and its non-inheritable handle are not part of the payload.
+    let request = (|| {
+        anyhow::ensure!(
+            is_available(),
+            "native MXC is unavailable on this Windows build"
+        );
+        windows::prepare_request(command, environment)
+    })()
+    .unwrap_or_else(|error| {
+        let _ = writer.rejected();
+        exit_with_error(1_000_001, error)
+    });
+    let code = match native::launch(request, &mut writer) {
         Ok(code) => code,
         Err(error) => exit_with_error(error.exit_code(), error),
     };
     std::process::exit(code)
-}
-
-#[cfg(windows)]
-fn prepare_native_request() -> Result<mxc_sdk::v1::ContainerRequest> {
-    let mut environment = std::env::vars().collect::<HashMap<_, _>>();
-    let payload =
-        rejentt_windows_sandbox::environment_transport::decode_and_scrub(&mut environment)?;
-    let request: MxcCommand = serde_json::from_str(&payload)
-        .map_err(|_| anyhow::anyhow!("invalid native MXC launcher request"))?;
-    anyhow::ensure!(
-        is_available(),
-        "native MXC is unavailable on this Windows build"
-    );
-    windows::prepare_request(request, environment)
 }
 
 #[cfg(windows)]

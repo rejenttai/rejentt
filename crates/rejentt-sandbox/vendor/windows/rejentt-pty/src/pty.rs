@@ -191,6 +191,12 @@ async fn spawn_process_portable(
     }
 
     let mut child = pair.slave.spawn_command(command_builder)?;
+    #[cfg(windows)]
+    let native_pid = child.process_id();
+    #[cfg(windows)]
+    let native_job = (child.as_ref() as &dyn portable_pty::Child)
+        .downcast_ref::<crate::win::WinChild>()
+        .map(crate::win::WinChild::job);
     let killer = child.clone_killer();
 
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>(128);
@@ -267,6 +273,13 @@ async fn spawn_process_portable(
         /*resizer*/ None,
     );
 
+    #[cfg(windows)]
+    let handle = {
+        let mut handle = handle;
+        handle.native_pid = native_pid;
+        handle.windows_job = native_job;
+        handle
+    };
     Ok(SpawnedProcess {
         session: handle,
         stdout_rx,

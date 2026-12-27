@@ -111,6 +111,10 @@ pub type ResizeFn = Box<dyn FnMut(TerminalSize) -> anyhow::Result<()> + Send>;
 
 /// Handle for driving an interactive process (PTY or pipe).
 pub struct ProcessHandle {
+    #[cfg(windows)]
+    pub(crate) native_pid: Option<u32>,
+    #[cfg(windows)]
+    pub(crate) windows_job: Option<Arc<crate::JobObject>>,
     writer_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     killer: StdMutex<Option<Box<dyn ChildTerminator>>>,
     graceful_termination: Semaphore,
@@ -159,7 +163,23 @@ impl ProcessHandle {
             _pty_handles: StdMutex::new(pty_handles),
             resizer: StdMutex::new(resizer),
             cleanup_confirmation: StdMutex::new(None),
+            #[cfg(windows)]
+            native_pid: None,
+            #[cfg(windows)]
+            windows_job: None,
         }
+    }
+
+    /// Kernel PID captured from the child object at spawn, not a workload-supplied identity.
+    #[cfg(windows)]
+    pub fn windows_process_id(&self) -> Option<u32> {
+        self.native_pid
+    }
+
+    /// The exact Job assigned during this direct pipe or ConPTY spawn.
+    #[cfg(windows)]
+    pub fn windows_job(&self) -> Option<Arc<crate::JobObject>> {
+        self.windows_job.clone()
     }
 
     /// Attach explicit native backend cleanup evidence to this process handle.

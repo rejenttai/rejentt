@@ -32,19 +32,36 @@ impl std::fmt::Display for LaunchError {
 /// Spawn the workload from the internal wrapper. The wrapper itself is already
 /// attached to the shared pipe or ConPTY session, so MXC inherits those handles
 /// instead of attempting a second nested PTY containment operation.
-pub(super) fn launch(request: v1::ContainerRequest) -> Result<i32, LaunchError> {
+pub(super) fn launch(
+    request: v1::ContainerRequest,
+    writer: &mut crate::receipt::Writer,
+) -> Result<i32, LaunchError> {
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
-    let mut child =
-        v1::spawn_with_extended_options(request, options).map_err(LaunchError::Spawn)?;
-    match child
-        .wait()
-        .context("waiting for the MXC workload")
-        .map_err(LaunchError::Wait)?
-    {
-        v1::WaitResult::Exited(code) => Ok(code),
-        v1::WaitResult::TimedOut => {
-            Err(LaunchError::Wait(anyhow::anyhow!("MXC workload timed out")))
+    let mut child = v1::spawn_with_extended_options(request, options).map_err(|error| {
+        let _ = writer.rejected();
+        LaunchError::Spawn(error)
+    })?;
+    if let Err(error) = writer.started(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(LaunchError::Wait(error.into()));
+    }
+    let result = match child.wait().context("waiting for the MXC workload") {
+        Ok(v1::WaitResult::Exited(code)) => Ok(code),
+        Ok(v1::WaitResult::TimedOut) => Err(anyhow::anyhow!("MXC workload timed out")),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(code) => {
+            writer
+                .finished(code)
+                .map_err(|e| LaunchError::Wait(e.into()))?;
+            Ok(code)
+        }
+        Err(error) => {
+            let _ = writer.wait_failed();
+            Err(LaunchError::Wait(error))
         }
     }
 }

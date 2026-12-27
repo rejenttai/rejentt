@@ -104,11 +104,20 @@ pub(crate) struct ProcessSessionRegistry {
 /// A host-owned slot obtained immediately before the final spawn gate. It
 /// carries no authority to spawn, and cannot outlive the registry or change owner.
 pub(crate) struct ProcessSessionReservation<'a> {
+    // Some native backends report readiness after the wrapper is registered.
+    // Observe every snapshot, including later polls of a yielded session.
+    result_observer: Option<ProcessSessionFinalizer>,
     registry: &'a ProcessSessionRegistry,
     owner: ProcessSessionOwner,
 }
 
 impl ProcessSessionReservation<'_> {
+    #[cfg(any(windows, test))]
+    pub(crate) fn observe_results(mut self, observer: ProcessSessionFinalizer) -> Self {
+        self.result_observer = Some(observer);
+        self
+    }
+
     pub(crate) fn insert(
         self,
         spawned: SpawnedProcess,
@@ -182,6 +191,7 @@ impl ProcessSessionRegistry {
         }
         self.reserved.fetch_add(1, Ordering::Relaxed);
         Some(ProcessSessionReservation {
+            result_observer: None,
             registry: self,
             owner,
         })
@@ -275,6 +285,9 @@ impl ProcessSessionRegistry {
             cleanup_probe,
             cleanup_confirmed: AtomicBool::new(false),
             finalizer,
+            result_observer: reservation
+                .as_ref()
+                .and_then(|slot| slot.result_observer.clone()),
             sandbox_evidence: Mutex::new(sandbox_evidence),
             handle,
             stdin_writer: Mutex::new(Some(stdin_writer)),
@@ -887,6 +900,7 @@ struct ManagedProcess {
     cleanup_probe: ProcessSessionCleanupProbe,
     cleanup_confirmed: AtomicBool,
     finalizer: Option<ProcessSessionFinalizer>,
+    result_observer: Option<ProcessSessionFinalizer>,
     sandbox_evidence: Mutex<Option<rejentt_sandbox::SandboxIsolationEvidence>>,
     handle: Arc<ProcessHandle>,
     stdin_writer: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
@@ -1312,6 +1326,9 @@ impl ManagedProcess {
             .ok()
             .and_then(|evidence| evidence.clone());
         result.diagnostic = state.diagnostic.clone();
+        if let Some(observe) = &self.result_observer {
+            observe(&mut result);
+        }
         if completed {
             if let Some(finalizer) = &self.finalizer {
                 finalizer(&mut result);
@@ -1691,7 +1708,16 @@ mod tests {
             turn_id: Uuid::from_u128(2),
             generation: 3,
         };
+        // Native backends may update their evidence between initial yield and
+        // resume. The same receipt observer must run on both snapshots.
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&observed);
         let process_id = registry
+            .try_reserve(owner)
+            .expect("session slot")
+            .observe_results(Arc::new(move |result| {
+                recorded.lock().unwrap().push(result.outcome);
+            }))
             .insert(
                 spawned,
                 ProcessSessionInsert {
@@ -1767,6 +1793,10 @@ mod tests {
             )
             .expect("write stdin and wait");
         assert_eq!(second.outcome, ProcessOutcome::Exited(0));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [ProcessOutcome::Running, ProcessOutcome::Exited(0)]
+        );
         assert_eq!(second.stdin_write_queued, Some(true));
         assert!(second.cleanup_confirmed);
         assert!(second.stdout.contains("resumed"));
@@ -2200,6 +2230,7 @@ mod tests {
             cleanup_probe: Arc::new(|| true),
             cleanup_confirmed: AtomicBool::new(false),
             finalizer: None,
+            result_observer: None,
             sandbox_evidence: Mutex::new(None),
             handle: Arc::clone(&resident_handle),
             stdin_writer: Mutex::new(Some(resident_handle.writer_sender())),
@@ -2594,6 +2625,7 @@ mod tests {
             cleanup_probe: Arc::new(move || probe.load(Ordering::SeqCst) == 0),
             cleanup_confirmed: AtomicBool::new(false),
             finalizer: None,
+            result_observer: None,
             sandbox_evidence: std::sync::Mutex::new(None),
             stdin_writer: std::sync::Mutex::new(Some(handle.writer_sender())),
             handle,

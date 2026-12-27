@@ -29,12 +29,13 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
 rejentt-pty = { version = "=0.0.0-dev.1", path = "../rejentt-pty" }
-tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 
 [dev-dependencies]
 pretty_assertions = "=1.4.1"

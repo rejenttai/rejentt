@@ -185,6 +185,8 @@ async fn spawn_process_with_stdin_mode(
     #[cfg(not(target_os = "linux"))]
     let mut child = command.spawn()?;
     #[cfg(windows)]
+    let native_pid = child.id();
+    #[cfg(windows)]
     let windows_terminator = {
         // Accept the small race: a descendant created between spawn and
         // assignment is not guaranteed to join the job and can escape termination.
@@ -255,6 +257,8 @@ async fn spawn_process_with_stdin_mode(
         WindowsChildTerminator::Job(job) => Some(Arc::clone(job)),
         WindowsChildTerminator::Process(_) => None,
     };
+    #[cfg(windows)]
+    let native_job = wait_job.clone();
     let wait_handle: JoinHandle<()> = tokio::spawn(async move {
         let code = match child.wait().await {
             Ok(status) => {
@@ -291,6 +295,13 @@ async fn spawn_process_with_stdin_mode(
         /*resizer*/ None,
     );
 
+    #[cfg(windows)]
+    let handle = {
+        let mut handle = handle;
+        handle.native_pid = native_pid;
+        handle.windows_job = native_job;
+        handle
+    };
     Ok(SpawnedProcess {
         session: handle,
         stdout_rx,

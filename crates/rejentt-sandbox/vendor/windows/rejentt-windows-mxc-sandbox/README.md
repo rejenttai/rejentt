@@ -4,9 +4,18 @@ This crate contains Rejentt's independently maintained adaptation of the
 Windows MXC policy adapter from the pinned Codex source. It translates
 Rejentt's canonical permission profile into Microsoft MXC ProcessContainer
 requests and adapts native pipe and PTY processes to Rejentt's shared process
-session contract. The host calls the backend in-process through its existing
-authorization gate. Permission data is not transported through workload
-arguments or environment variables.
+session contract. The existing host authorization gate launches the installed Rejentt CLI
+wrapper. Wrapper-only launch data is scrubbed before the SDK builds the
+workload environment. A local, single-instance control pipe binds the status
+exchange to that wrapper's kernel PID and a one-time per-launch credential.
+
+The wrapper cannot start SDK setup until its assigned Job is non-breakaway
+and the host acknowledges the connection. Controls remain Requested until
+the SDK returns its native child and the host verifies the child in that Job.
+Workload output is not evidence. A wrapper failure before native startup is
+not a payload exit, and cleanup of an admitted run requires kernel evidence
+that the Job is empty. A missing or conflicting terminal receipt is not
+treated as successful execution.
 
 The adapter rejects permission profiles that the native backend cannot
 represent. It maps Rejentt's current restricted network policy to deny-all and
