@@ -303,7 +303,7 @@ The provider-visible `full_access_host_process` direct-argv action was removed;
 its direct-argv form now shares the single `exec_command` action and task
 policy with shell commands. This avoids a second process permission channel and gives both forms
 one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Permissions menu. Approval policy and a human response cannot change task-wide sandbox mode. The selected sandbox profile remains in force for every command request. Only an explicit trusted-host `danger-full-access` selection uses the host process path; approval alone cannot change that selection. A caller-owned outer `external-sandbox` remains in force. CLI and the opt-in TUI route
-reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The persistent stdio App Server negotiates task execution and uses the same retained chat, TaskSession, permission, and native process route. Its host process selects sandbox, network, and approval policy before serving requests; the wire protocol cannot change them or provide Full Access authorization.
+reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The opt-in [stdio App Server](app-server-foundation.md) is a one-shot handshake probe. It accepts only `initialize`, advertises no task capabilities, and exits after its reply. Clients cannot start a task or authorize a process through this transport.
 
 The Unix supervisor uses a dedicated process group, no implicit wall timeout
 for `exec_command`, a fixed one-MiB combined output capture cap, and bounded
@@ -358,12 +358,10 @@ sibling-temp read denial and parent-environment exclusion. No Host security
 settings were changed and no automatic unconfined fallback is provided when a
 sandboxed request is unavailable.
 
-The [parity matrix](codex-parity-matrix.md) tracks the remaining path policy,
-scoped permission, interactive PTY, `write_stdin`, yield and background session
-coverage. It also distinguishes native runner evidence from comparisons
-against the pinned Codex source. The Linux App Server exercise covers native
-Bubblewrap, explicit host approval, yielded process sessions, stdin resume and
-cleanup. Matching App Server runs on macOS and Windows remain required.
+The [parity matrix](codex-parity-matrix.md) tracks supported native sandbox
+capabilities. Native runner and process-session results do not qualify an App
+Server execution path. The separate snapshot and history fixtures use synthetic
+tasks; neither adds task execution to the production stdio probe.
 
 ## Disposable bounded-workspace update
 

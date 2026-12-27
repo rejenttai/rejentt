@@ -10,7 +10,7 @@ exact-head native verification of the supported Rejentt sandbox contract.
 Targeted matched-host comparisons are appropriate to resolve material
 uncertainty, but repeated blanket 1:1 comparison is not a gate.
 
-| Capability | Pinned Codex reference | Rejentt implementation | Acceptance evidence |
+| Capability | Pinned Codex reference | Rejentt implementation | Historical evidence / required verification |
 | --- | --- | --- | --- |
 | Linux backend selection | System Bubblewrap and supported bundled helper selection | System-first and standalone bundled Bubblewrap selection in `rejentt-sandbox` | Three strict local worktree fixtures passed through the trusted system Bubblewrap 0.9.0 on `core-01`; the pinned bundled helper was denied user-namespace setup by this host; exact-head CI pending |
 | Linux filesystem | Read-only and workspace-write profiles with protected paths | Native Bubblewrap rules and workspace identity checks | Strict local worktree filesystem/workspace fixture passed on `core-01`; exact-head native CI pending; historical [Linux native job](https://github.com/rejenttai/rejentt/actions/runs/51969301525/job/160680499404) passed at `5fc178f6` |
@@ -23,6 +23,9 @@ uncertainty, but repeated blanket 1:1 comparison is not a gate.
 | Distribution | Codex reference includes its own runtime/package components | Rejentt package includes only Rejentt binaries, required sandbox helpers, source, and notices | Standalone packaging and dependency/license audit pending final cleanup |
 
 Rejentt intentionally preserves its own host authorization and Runtime
-architecture. A result marked pending is not verified acceptance evidence.
-See the [migration record](native-sandbox-migration.md) for the current
-qualification checklist and exact evidence status.
+architecture. The table preserves earlier observations and requirements, not
+live PR status. A result marked pending is not verified acceptance evidence.
+See the [migration record](native-sandbox-migration.md) for the dated evidence
+and qualification checklist and the [delivery record](https://github.com/rejenttai/rejentt/pull/1023)
+for the latest exact-head evidence and checks. The App Server initialization
+probe does not expose task execution.
