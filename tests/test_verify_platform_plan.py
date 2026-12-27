@@ -309,6 +309,7 @@ class AggregateGateTests(unittest.TestCase):
             release_qualification=False,
             outcomes={
                 "tui_interactive_host": "success",
+                "windows_bundle_build": "success",
                 "windows_tui_preview": "skipped",
                 "windows_release_bundle": "skipped",
             },
@@ -331,8 +332,8 @@ class AggregateGateTests(unittest.TestCase):
                 "linux_release_package_smoke",
             ]),
             ("Windows", False, False, False, {
-                "tui_interactive_host": "skipped", "windows_tui_preview": "skipped",
-                "windows_release_bundle": "success"
+                "tui_interactive_host": "skipped", "windows_bundle_build": "skipped",
+                "windows_tui_preview": "skipped", "windows_release_bundle": "success"
             }, ["windows_release_bundle"]),
             ("Linux", False, True, True, {
                 "tui_headless_cli_build": "skipped", "tui_interactive_host": "skipped",

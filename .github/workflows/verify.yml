@@ -612,20 +612,40 @@ jobs:
           bundle="$RUNNER_TEMP/opentui-release-bundle"
           cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
+      - name: Build selected Windows OpenTUI bundles from one qualified native source build
+        id: windows_bundle_build
+        if: runner.os == 'Windows' && (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true')
+        timeout-minutes: 60
+        env:
+          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
+          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
+        run: |
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $debug = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $release = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          if ($env:RUN_TUI -eq 'true' -and $env:RUN_RELEASE -eq 'true') {
+            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug -ReleaseOutputDirectory $release
+          } elseif ($env:RUN_TUI -eq 'true') {
+            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug
+          } elseif ($env:RUN_RELEASE -eq 'true') {
+            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $release -Profile release
+          } else {
+            throw 'No Windows bundle selected.'
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         id: windows_tui_preview
         if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true'
         timeout-minutes: 50
         run: |
-          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
           $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
           python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
+      - name: Smoke-test release-profile native Windows sandbox and OpenTUI bundle
         id: windows_release_bundle
         if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_release == 'true'
         timeout-minutes: 50
@@ -633,8 +653,6 @@ jobs:
           REJENTT_MEASURE_PACKAGE: '1'
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
           python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
@@ -695,6 +713,7 @@ jobs:
              "linux_release_native_network":"${{ steps.linux_release_native_network.outcome }}",
              "linux_release_package_smoke":"${{ steps.linux_release_package_smoke.outcome }}",
              "linux_system_bwrap":"${{ steps.linux_system_bwrap.outcome }}",
+             "windows_bundle_build":"${{ steps.windows_bundle_build.outcome }}",
              "windows_tui_preview":"${{ steps.windows_tui_preview.outcome }}",
              "windows_release_bundle":"${{ steps.windows_release_bundle.outcome }}",
              "macos_release_package_smoke":"${{ steps.macos_release_package_smoke.outcome }}",

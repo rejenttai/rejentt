@@ -22,6 +22,7 @@ def expected_steps(platform, *, run_tui, run_release, release_qualification):
     if platform == "Windows":
         return {
             "tui_interactive_host": run_tui,
+            "windows_bundle_build": run_tui or run_release,
             "windows_tui_preview": run_tui,
             "windows_release_bundle": run_release,
         }
