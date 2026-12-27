@@ -81,6 +81,11 @@ mod managed_connect;
 mod process_output;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub use linux::exec_resources::{
+    LinuxExecBudgetOutcome, LinuxExecResourceError, LinuxExecResourceGuard, LinuxExecResourceLimits,
+};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub use linux_exec::{
     build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
     LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,

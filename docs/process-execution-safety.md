@@ -57,19 +57,19 @@ unrestricted fallback. The application host must install the task permission
 snapshot, so a standalone embedding cannot grant this authority through the
 public API.
 
-The Linux native runner retains the fixed Git contract while generic
-`exec_command` does not yet enforce the same aggregate CPU, memory and
-process-count controls. This is a concrete remaining backend gap, so the
-Git-specific native profile stays until the common backend can provide those
-controls equivalently. It uses 5 wall seconds, 3 aggregate CPU seconds, 512 MiB
+The Linux native runner retains the bounded Git contract. Adding aggregate
+resource controls to general execution does not on its own establish equivalent
+write restrictions, executable restrictions, or host evidence for Git. It uses 5 wall seconds, 3 aggregate CPU seconds, 512 MiB
 memory, 16 processes and 128 KiB output; tighter selected host limits are
 honored. Other platforms return an unavailable result rather than running Git
 outside the native sandbox.
 
 The request disables pager, fsmonitor, hooks, optional locks and automatic
 maintenance, and supplies a cleared Git configuration environment that ignores
-system and global config. The Git profile's seccomp policy denies `execve` and
-`execveat` as defense in depth. Its ignored host fixture includes
+system and global config. The Git-specific seccomp filter restricts network operations. Required
+Landlock rules constrain executable access to the trusted executable and its
+ELF interpreter and narrow write access to the permitted scratch paths and
+`/dev/null`; seccomp does not deny the initial exec. Its ignored host fixture includes
 repository-configured fsmonitor and clean-filter commands that would write
 workspace markers if executed;
 it requires actual successful status, both marker files absent, all declared
@@ -361,8 +361,18 @@ token budget. Unselected hard controls do not require extra kernel facilities.
 | Execution path | Additional host-selected hard controls |
 | --- | --- |
 | Windows host or explicitly selected external sandbox | The existing Job Object installs and reads back aggregate committed-memory and active-process limits **before** child creation. An unsupported total CPU budget blocks launch. This path does not add filesystem or network confinement; native Windows validation of these resource effects is required. |
-| Generic native sandbox on Linux, macOS or Windows; Unix host/external process supervisor | Wall and output bounds are supported. A required aggregate CPU, memory or process-count limit that this path cannot enforce blocks launch rather than silently becoming advisory. |
+| Managed Linux Bubblewrap | Only selected CPU, memory or process-count controls use a per-run delegated cgroup. Memory and process limits are set before spawn; CPU uses aggregate CPU accounting and periodic termination, not a throughput quota or a real-time cutoff. Unsupported controls fail closed. Native effects require exact-revision host qualification; compiling the ignored fixtures is not evidence. |
+| Native macOS/Windows sandbox; Unix host/external process supervisor | Wall and output bounds are supported. A required aggregate CPU, memory or process-count limit that this path cannot enforce blocks launch rather than silently becoming advisory. |
 | Bounded Linux Git status | Its exact host-owned operation narrows the consumed grant to read-only filesystem and restricted network. The fixed native runner remains in use for its additional controls. It is not the general command backend and is not evidence of arbitrary commands running with these limits. |
+
+For optional Linux aggregate limits, the host needs cgroup v2 delegation, a
+user systemd manager supporting `DelegateSubgroup=` (v254+) and access to the
+relevant controllers. The trusted service keeper is outside the payload group;
+session resume, cancellation and cleanup retain the same lease. A crash or
+unconfirmed cleanup retains a recovery record. Ordinary unconstrained commands
+do not need this service. Run the opt-in `tools::process::host::linux_resource_tests`
+group on a provisioned Linux host to qualify CPU, memory, child admission, and
+session cleanup. No host security settings should be changed to pass the tests.
 
 The ordinary Git parser fixture uses real Git output, including a linked
 worktree and a merge conflict. It does **not** prove that an isolated Git

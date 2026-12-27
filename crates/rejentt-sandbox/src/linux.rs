@@ -11,6 +11,7 @@ use std::io;
 
 mod cgroup;
 mod contained_run;
+pub(crate) mod exec_resources;
 mod outcome;
 mod process;
 mod recovery;
