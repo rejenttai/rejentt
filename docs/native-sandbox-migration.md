@@ -29,11 +29,15 @@ falls back to unrestricted execution. Linux does not require systemd or
 cgroups for the native sandbox path. This migration does not change Host
 Security Policy.
 
-Only deny-all and namespace-local isolated-loopback network profiles are
-implemented in the native execution contract. Scoped LAN, restricted egress,
-and broad egress remain rejected before payload launch. This migration adds no
-managed proxy or credential brokerage. Approval, sandbox mode, network policy,
-and resource policy remain separate host-owned decisions.
+The general native command path does not provide a managed proxy. Rejentt's
+separate, first-party Linux `managed_connect_read_only_exec` fixed profile
+retains its original exact DNS-host-and-TCP-port approval, read-only sandbox,
+confined broker, and per-run cleanup through the same Runtime. No other fixed
+profile gains this route; scoped LAN, arbitrary restricted egress and broad
+egress on these profiles remain unsupported. The broker does not implement
+credential brokerage or saved network rules. Its extra host prerequisites and
+strict end-to-end fixture are documented in [the fixed-profile contract](offline-cargo-profile.md)
+and [the real-host fixture inventory](real-sandbox-fixtures.md).
 
 ## Source and dependency record
 

@@ -8,6 +8,7 @@ use crate::ProcessExecutionProfile;
 use rejentt_sandbox::{SandboxControl, SandboxEvidenceStatus};
 use std::fs;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
@@ -151,6 +152,7 @@ fn run_request(
     path: &Path,
     host: &RealHost,
     request: OfflineReadOnlyExecRequest,
+    observer: &mut dyn crate::ProcessOutputObserver,
 ) -> crate::ProcessResult {
     let mut session = TaskSession::new_in_workspace(path).expect("bind fixture workspace");
     let task_id = session
@@ -169,21 +171,36 @@ fn run_request(
         )
         .expect("install exact one-shot managed CONNECT approval");
     session
-        .run_offline_read_only_exec(task_id, turn_id, &request)
+        .run_offline_read_only_exec_with_output_observer(task_id, turn_id, &request, observer)
         .expect("dispatch approved managed CONNECT request")
 }
 
 #[test]
 #[ignore = "opt-in real-sandbox evidence: requires rootless namespaces and host IPv4/IPv6 egress"]
 fn real_managed_connect_routes_one_public_destination_and_blocks_bypass() {
-    let Some(host) = gate("real_managed_connect_routes_one_public_destination_and_blocks_bypass")
-    else {
-        return;
-    };
+    let host = gate("real_managed_connect_routes_one_public_destination_and_blocks_bypass")
+        .expect("a strict managed CONNECT qualification run requires REJENTT_REAL_SANDBOX=1");
     let (ipv4, ipv6) = reachable_public_addresses();
     let host_netns_inode = fs::metadata("/proc/self/ns/net").unwrap().ino();
     let path = workspace(&fixture_source(host_netns_inode, ipv4, ipv6));
-    let request = OfflineReadOnlyExecRequest::new_managed_connect(
+    let mut observer = |_, _, _, _: &[u8]| ControlFlow::Continue(());
+    let result = run_request(path.path(), &host, fixture_request(), &mut observer);
+
+    assert_eq!(
+        result.profile,
+        ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1
+    );
+    assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+    assert!(
+        result.cleanup_confirmed && !result.recovery_hold,
+        "{result:?}"
+    );
+    assert!(result.stdout.contains("1 passed"), "{}", result.stdout);
+    assert_broker_controls_applied(&result);
+}
+
+fn fixture_request() -> OfflineReadOnlyExecRequest {
+    OfflineReadOnlyExecRequest::new_managed_connect(
         SandboxExecutable::Cargo,
         vec![
             "test".into(),
@@ -197,23 +214,76 @@ fn real_managed_connect_routes_one_public_destination_and_blocks_bypass() {
         DESTINATION,
         DESTINATION_PORT,
     )
-    .expect("valid exact public test destination");
-    let result = run_request(path.path(), &host, request);
+    .expect("valid exact public test destination")
+}
 
-    assert_eq!(
-        result.profile,
-        ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1
+fn assert_broker_controls_applied(result: &crate::ProcessResult) {
+    let evidence = result
+        .sandbox_evidence
+        .as_ref()
+        .expect("actual native sandbox evidence");
+    for expected in [
+        SandboxControl::ManagedConnectProxy,
+        SandboxControl::ManagedBrokerSeccompFilter,
+        SandboxControl::ManagedBrokerNoFilesystemAccess,
+    ] {
+        assert!(
+            evidence.controls().iter().any(|record| {
+                record.control == expected && record.status == SandboxEvidenceStatus::Applied
+            }),
+            "missing {expected:?}: {evidence:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "opt-in real-sandbox evidence: requires a provisioned Linux host and public TCP egress"]
+fn real_managed_connect_cancels_an_active_tunnel_and_confirms_cleanup() {
+    let host = gate("real_managed_connect_cancels_an_active_tunnel_and_confirms_cleanup")
+        .expect("a strict managed CONNECT qualification run requires REJENTT_REAL_SANDBOX=1");
+    let path = workspace(
+        r#"
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+#[test]
+fn hold_authorized_tunnel() {
+    let url = std::env::var("HTTPS_PROXY").unwrap();
+    let mut tunnel = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+    tunnel.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    tunnel.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").unwrap();
+    let mut status = String::new();
+    BufReader::new(&tunnel).read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+    println!("REJENTT_TEST_TUNNEL_ESTABLISHED");
+    std::io::stdout().flush().unwrap();
+    // Keep the connection and payload alive until the supervisor cancels the run.
+    loop { std::thread::park(); }
+}
+"#,
     );
-    assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+    const MARKER: &[u8] = b"REJENTT_TEST_TUNNEL_ESTABLISHED";
+    let mut tail = Vec::new();
+    let mut observed_live_tunnel = false;
+    let mut observer = |_, _, stream, chunk: &[u8]| {
+        if stream == rejentt_sandbox::ProcessOutputStream::Stdout {
+            tail.extend_from_slice(chunk);
+            if tail.windows(MARKER.len()).any(|bytes| bytes == MARKER) {
+                observed_live_tunnel = true;
+                return ControlFlow::Break(());
+            }
+            tail.drain(..tail.len().saturating_sub(MARKER.len() - 1));
+        }
+        ControlFlow::Continue(())
+    };
+    let result = run_request(path.path(), &host, fixture_request(), &mut observer);
+    assert!(
+        observed_live_tunnel,
+        "did not reach the live tunnel: {result:?}"
+    );
+    assert_eq!(result.outcome, ProcessOutcome::Cancelled, "{result:?}");
     assert!(
         result.cleanup_confirmed && !result.recovery_hold,
         "{result:?}"
     );
-    assert!(result.stdout.contains("1 passed"), "{}", result.stdout);
-    assert!(result.sandbox_evidence.as_ref().is_some_and(|evidence| {
-        evidence.controls().iter().any(|control| {
-            control.control == SandboxControl::ManagedConnectProxy
-                && control.status == SandboxEvidenceStatus::Applied
-        })
-    }));
+    assert_broker_controls_applied(&result);
 }
