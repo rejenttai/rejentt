@@ -66,16 +66,17 @@ def _component(path: str) -> tuple[str, str | None] | None:
         and path != "docs/third-party-licenses.md"
     ):
         return "docs", None
-    if path.startswith("vendor/opentui-no-video-"):
-        return "tui", None
-    if path.startswith("examples/opentui-shell/"):
-        return "tui", None
     if (
         path == "docs/third-party-licenses.md"
         or path.startswith(DEPENDENCY_PATHS)
         or path.endswith("/Cargo.toml")
         or path.endswith("/Cargo.lock")
-        or path.endswith("/build.rs")
+        or PurePosixPath(path).name in {
+            "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain", "rust-toolchain.toml",
+            "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "COPYING", "NOTICE", "UPSTREAM.md",
+        }
+        or path.startswith(("schemas/", "schema/", ".cargo/"))
+        or path.endswith((".proto", ".jsonschema"))
     ):
         return "dependencies", None
     if path.startswith(".github/"):
@@ -118,6 +119,11 @@ def _component(path: str) -> tuple[str, str | None] | None:
         "snapshots/models-dev/"
     ):
         return "providers", None
+    if path.startswith(("src/cli/task/", "src/cli/permissions/")) or path in {
+        "src/cli/task.rs", "src/cli/permissions.rs", "src/main.rs", "src/cli.rs",
+        "tests/full_access_cli.rs", "tests/full_access_windows_cli.rs",
+    }:
+        return "sandbox", None
     if path.startswith("src/cli/") or path in {"src/main.rs", "src/cli.rs"} or path.startswith(
         "tests/cli"
     ) or path in {"tests/full_access_cli.rs", "tests/full_access_windows_cli.rs"}:
@@ -157,9 +163,12 @@ def _component(path: str) -> tuple[str, str | None] | None:
         return "tui", None
     if path.startswith("tests/") and path.endswith(".py"):
         return "ci", None
-    if path.startswith(("src/core/", "src/harness/", "src/brain/", "src/streaming/")):
-        return "runtime", None
-    if path.startswith("src/") or path.startswith("tests/"):
+    if path.startswith(("src/core/", "src/harness/", "src/contracts/", "src/brain/", "src/tools/")) or path in {
+        "src/core.rs", "src/harness.rs", "src/contracts.rs", "src/brain.rs",
+        "src/tools.rs", "src/lib.rs",
+    }:
+        return "sandbox", None
+    if path.startswith("src/streaming/") or path == "src/streaming.rs":
         return "runtime", None
     return None
 
@@ -199,7 +208,7 @@ def classify_paths(paths):
             scope = "full"
         selected_platforms = ["ubuntu-22.04", "windows-latest"]
 
-    windows_sandbox_affected = "sandbox" in components and (
+    windows_sandbox_affected = bool(components.intersection({"sandbox", "app-server"})) and (
         not platform_only or "windows" in platforms
     )
     native_mxc = bool(components.intersection({"dependencies", "ci"})) or windows_sandbox_affected
@@ -211,11 +220,12 @@ def classify_paths(paths):
         "providers",
         "cli",
         "runtime",
+        "app-server",
     })) or any(
         path in {"Cargo.toml", "Cargo.lock"} or path.startswith("vendor/")
         for path in paths
     )
-    run_release = bool(components.intersection({"sandbox", "dependencies", "tui", "ci"}))
+    run_release = bool(components.intersection({"sandbox", "app-server", "dependencies", "tui", "ci"}))
     if "macos" in platforms:
         selected_platforms = ["ubuntu-22.04", "windows-latest"]
 
@@ -277,7 +287,7 @@ def _git(repo_root: Path, *arguments: str) -> bytes:
 
 
 def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) -> dict:
-    """Classify exact base/head trees from a GitHub PR merge checkout."""
+    """Classify the actual tested merge tree against its exact base parent."""
     repo_root = Path(repo_root or Path.cwd())
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)) or base == head:
         return full_plan("invalid or empty pull-request revisions")
@@ -289,7 +299,7 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
             return full_plan("checkout is not the exact base/head pull-request merge")
         changed = _git(
             repo_root, "diff", "--name-status", "-z", "--find-renames",
-            base, head,
+            base, "HEAD",
         )
         paths = parse_name_status_z(changed)
     except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):

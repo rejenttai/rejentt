@@ -29,16 +29,14 @@ class PathPlanTests(unittest.TestCase):
             "TUI": ("examples/opentui-shell/src/main.rs", "tui", True, True),
             "TUI module root": ("src/frontend.rs", "tui", True, True),
             "TUI CLI bridge": ("src/cli/tui_reasoning.rs", "tui", True, True),
-            "CLI": ("src/cli/task.rs", "cli", True, False),
+            "CLI": ("src/cli/tui_reasoning.rs", "tui", True, True),
             "providers": ("src/brain/providers/openai.rs", "providers", True, False),
             "provider module root": ("src/brain/providers.rs", "providers", True, False),
             "provider bridge root": ("src/brain/provider_bridge.rs", "providers", True, False),
             "catalog module root": ("src/catalog_sources.rs", "providers", True, False),
             "routing module root": ("src/routing.rs", "providers", True, False),
             "provider tests": ("src/brain/tests/providers/openai.rs", "providers", True, False),
-            "App Server": ("src/bin/rejentt-app-server/main.rs", "app-server", False, False),
-            "App Server probe": ("examples/app_server_probe/client.rs", "app-server", False, False),
-            "Runtime": ("src/core/task.rs", "runtime", True, False),
+            "Streaming": ("src/streaming/event.rs", "runtime", True, False),
         }
 
         for label, (path, scope, run_tui, release) in cases.items():
@@ -73,7 +71,8 @@ class PathPlanTests(unittest.TestCase):
         self.assertTrue(root_dependencies["run_release"])
 
         tui_manifest = PLANNER.classify_paths(["examples/opentui-shell/Cargo.toml"])
-        self.assertEqual(tui_manifest["scope"], "tui")
+        self.assertEqual(tui_manifest["scope"], "full")
+        self.assertTrue(tui_manifest["native_mxc"])
         self.assertTrue(tui_manifest["run_tui"])
         self.assertTrue(tui_manifest["run_release"])
 
@@ -96,18 +95,31 @@ class PathPlanTests(unittest.TestCase):
         self.assertTrue(windows["run_release"])
 
     def test_mixed_and_unknown_paths_escalate_to_full(self):
-        mixed = PLANNER.classify_paths(["src/cli.rs", "docs/runtime-turn-control.md"])
+        mixed = PLANNER.classify_paths(["src/cli/tui_status.rs", "docs/runtime-turn-control.md"])
         self.assertEqual(mixed["scope"], "full")
         self.assertEqual(mixed["components"], ["cli", "docs"])
         self.assertEqual(mixed["platforms"], ["ubuntu-22.04", "windows-latest"])
         self.assertFalse(mixed["native_mxc"])
 
-        unknown = PLANNER.classify_paths(["unclassified/new-component/file.rs"])
+        unknown = PLANNER.classify_paths(["src/new_component/file.rs"])
         self.assertEqual(unknown["scope"], "full")
         self.assertTrue(unknown["fallback"])
         self.assertTrue(unknown["native_mxc"])
         self.assertTrue(unknown["run_tui"])
         self.assertTrue(unknown["run_release"])
+
+    def test_host_authority_and_shared_callers_select_native_checks(self):
+        for path in (
+            "src/core/lifecycle/process_authorization.rs", "src/tools/process.rs",
+            "src/tools/git_status.rs", "src/tools/workspace_safety.rs",
+            "src/harness/execution/turn/permission.rs", "src/contracts/process_execution.rs",
+            "src/cli/task/permissions.rs", "src/bin/rejentt-app-server/main.rs",
+            "vendor/opentui-no-video-0.9.19/crates/opentui-sys/Cargo.toml",
+        ):
+            with self.subTest(path=path):
+                plan = PLANNER.classify_paths([path])
+                self.assertTrue(plan["native_mxc"])
+                self.assertTrue(plan["run_release"])
 
     def test_rename_and_delete_records_include_every_changed_path(self):
         paths = PLANNER.parse_name_status_z(
@@ -179,7 +191,7 @@ class PathPlanTests(unittest.TestCase):
             plan = PLANNER.plan_pull_request(base, head, repo_root=repository)
 
         self.assertEqual(plan["scope"], "full")
-        self.assertEqual(plan["components"], ["cli", "docs"])
+        self.assertEqual(plan["components"], ["docs", "sandbox"])
         self.assertFalse(plan["fallback"])
 
     def test_pull_request_planner_rejects_invalid_or_unrelated_merge_head(self):
@@ -188,7 +200,7 @@ class PathPlanTests(unittest.TestCase):
         self.assertEqual(plan["scope"], "full")
         self.assertTrue(plan["fallback"])
 
-    def test_stale_pr_base_can_widen_selection_but_keeps_both_tree_deltas(self):
+    def test_stale_pr_base_uses_the_actual_tested_merge_delta(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary)
             self.git(repository, "init", "-q")
@@ -218,8 +230,8 @@ class PathPlanTests(unittest.TestCase):
 
         self.assertFalse(plan["fallback"])
         self.assertEqual(plan["scope"], "full")
-        self.assertEqual(plan["components"], ["cli", "providers"])
-        self.assertFalse(plan["run_release"])
+        self.assertEqual(plan["components"], ["sandbox"])
+        self.assertTrue(plan["run_release"])
 
     def test_draft_ready_push_and_manual_events_keep_distinct_evidence_scopes(self):
         draft = PLANNER.build_plan(event="pull_request", draft=True)
@@ -305,8 +317,8 @@ class PathPlanTests(unittest.TestCase):
                 event="pull_request", base=base, head=second_head, repo_root=repository
             )
 
-        self.assertEqual(ready["scope"], "cli")
-        self.assertEqual(subsequent["scope"], "cli")
+        self.assertEqual(ready["scope"], "full")
+        self.assertEqual(subsequent["scope"], "full")
         self.assertEqual(ready["matrix"], subsequent["matrix"])
 
     @classmethod
