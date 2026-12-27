@@ -2505,7 +2505,9 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
             Err(error) => {
                 // The transport requests tree termination and reaps the leader.
                 // Only the host can confirm descendants and backend cleanup.
-                let cleanup_confirmed = cleanup_probe();
+                let cleanup_confirmed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cleanup_probe()))
+                        .unwrap_or(false);
                 if !cleanup_confirmed {
                     std::mem::forget(session.guard);
                 }
@@ -3612,7 +3614,8 @@ mod tests {
         )
         .unwrap()
         .with_tty(true);
-        for barrier in [true, false] {
+        for proof in [Some(true), Some(false), None] {
+            let verified = proof == Some(true);
             let pid = Arc::new(AtomicU32::new(0));
             let captured = Arc::clone(&pid);
             let guard = Arc::new(());
@@ -3623,7 +3626,8 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 Box::new(move |mut command, spawn| {
                     // Simulate a malformed transport handoff after a real host spawn.
-                    command.stdout(std::process::Stdio::piped());
+                    // Leave stdout intact: it supplies the controlling terminal during spawn.
+                    command.stderr(std::process::Stdio::piped());
                     let child = spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)?;
                     captured.store(child.id(), Ordering::Release);
                     Ok(child)
@@ -3639,19 +3643,21 @@ mod tests {
                     },
                     yield_time: Duration::from_millis(250),
                     max_output_tokens: None,
-                    cleanup_barrier: Some(Arc::new(move || barrier)),
+                    cleanup_barrier: Some(Arc::new(move || {
+                        proof.expect("injected cleanup probe failure")
+                    })),
                     finalizer: None,
                     sandbox_evidence: None,
                     guard: Some(Box::new(Arc::clone(&guard))),
                 }),
             );
             let child = pid.load(Ordering::Acquire);
-            assert_ne!(child, 0);
+            assert_ne!(child, 0, "{result:?}");
             assert!(!super::signal_process_group(child, 0).unwrap());
             assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown, "{result:?}");
-            assert_eq!(result.cleanup_confirmed, barrier, "{result:?}");
-            assert_eq!(result.recovery_hold, !barrier, "{result:?}");
-            assert_eq!(Arc::strong_count(&guard), if barrier { 1 } else { 2 });
+            assert_eq!(result.cleanup_confirmed, verified, "{result:?}");
+            assert_eq!(result.recovery_hold, !verified, "{result:?}");
+            assert_eq!(Arc::strong_count(&guard), if verified { 1 } else { 2 });
             assert_eq!(registry.len(), 0);
         }
     }
