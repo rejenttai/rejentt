@@ -475,6 +475,45 @@ fn terminate_job_and_confirm_empty(job: &JobObject, log_dir: Option<&Path>) -> b
     }
 }
 
+/// Complete the elevated runner's existing tree contract, including cancellation
+/// received after leader exit. `drain` releases ConPTY and joins live streams.
+fn finish_runner_output(
+    job: &JobObject,
+    initial_cleanup: bool,
+    child_stopped: bool,
+    remaining: Option<std::time::Duration>,
+    termination_requested: &AtomicBool,
+    log_dir: Option<&Path>,
+    drain: impl FnOnce(bool) -> bool,
+) -> (bool, bool, bool) {
+    let initially_stopped = initial_cleanup && terminate_job_and_confirm_empty(job, log_dir);
+    let should_join = child_stopped && (!initial_cleanup || initially_stopped);
+    let (readers_stopped, drain_timed_out) = job.drain_with_deadline(
+        remaining.filter(|_| child_stopped && !initial_cleanup),
+        || drain(should_join),
+    );
+    let cancelled = termination_requested.load(Ordering::SeqCst);
+    let process_tree_stopped = if initial_cleanup {
+        child_stopped && initially_stopped
+    } else if drain_timed_out || cancelled || !readers_stopped {
+        terminate_job_and_confirm_empty(job, log_dir) && child_stopped
+    } else {
+        if let Err(err) = job.preserve_descendants() {
+            log_note(
+                &format!("runner failed to preserve descendants after session completion: {err}"),
+                log_dir,
+            );
+        }
+        false
+    };
+
+    (
+        drain_timed_out,
+        cancelled,
+        process_tree_stopped && readers_stopped,
+    )
+}
+
 /// Read stdin/terminate frames and forward to the child process.
 fn spawn_input_loop(
     mut reader: File,
@@ -732,40 +771,33 @@ pub fn main() -> Result<()> {
     let initial_cleanup = timed_out
         || req.terminate_descendants_on_exit
         || termination_requested.load(Ordering::SeqCst);
-    let initially_stopped = initial_cleanup && terminate_job_and_confirm_empty(&job, log_dir);
     let remaining = (timeout != INFINITE && !initial_cleanup && child_stopped).then(|| {
         std::time::Duration::from_millis(u64::from(timeout)).saturating_sub(started.elapsed())
     });
-    let (readers_stopped, drain_timed_out) = job.drain_with_deadline(remaining, || {
-        if let Ok(mut guard) = hpc_handle.lock() {
-            let _ = guard.take();
-        }
-        drop(conpty_owner.take());
-        if !child_stopped || (initial_cleanup && !initially_stopped) {
-            return false;
-        }
-        let stdout_stopped = out_thread.join().is_ok();
-        let stderr_stopped = err_thread.is_none_or(|thread| thread.join().is_ok());
-        if !(stdout_stopped && stderr_stopped) {
-            log_note("runner output reader thread panicked", log_dir);
-        }
-        stdout_stopped && stderr_stopped
-    });
+    let (drain_timed_out, cancelled, process_tree_stopped) = finish_runner_output(
+        &job,
+        initial_cleanup,
+        child_stopped,
+        remaining,
+        &termination_requested,
+        log_dir,
+        |should_join| {
+            if let Ok(mut guard) = hpc_handle.lock() {
+                let _ = guard.take();
+            }
+            drop(conpty_owner.take());
+            if !should_join {
+                return false;
+            }
+            let stdout_stopped = out_thread.join().is_ok();
+            let stderr_stopped = err_thread.is_none_or(|thread| thread.join().is_ok());
+            if !(stdout_stopped && stderr_stopped) {
+                log_note("runner output reader thread panicked", log_dir);
+            }
+            stdout_stopped && stderr_stopped
+        },
+    );
     let timed_out = timed_out || drain_timed_out;
-    let cancelled = termination_requested.load(Ordering::SeqCst);
-    let process_tree_stopped = if initial_cleanup {
-        child_stopped && initially_stopped
-    } else if timed_out || cancelled || !readers_stopped {
-        terminate_job_and_confirm_empty(&job, log_dir) && child_stopped
-    } else {
-        if let Err(err) = job.preserve_descendants() {
-            log_note(
-                &format!("runner failed to preserve descendants after session completion: {err}"),
-                log_dir,
-            );
-        }
-        false
-    };
 
     let exit_code: i32;
     unsafe {
@@ -793,7 +825,7 @@ pub fn main() -> Result<()> {
             payload: ExitPayload {
                 exit_code,
                 timed_out,
-                process_tree_stopped: process_tree_stopped && readers_stopped,
+                process_tree_stopped,
             },
         },
     };

@@ -378,13 +378,20 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: |
-          $fixture = 'unified_exec::tests::legacy_pipe_session_retains_job_after_root_exit_until_output_drains'
-          $output = cargo test --locked -p rejentt-windows-sandbox --lib $fixture -- --exact --show-output
-          $testExit = $LASTEXITCODE
-          $output
-          if ($testExit -ne 0) { exit $testExit }
-          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-            throw "Native Windows inherited-output cancellation and deadline test did not execute exactly once"
+          $cases = @(
+            @{ target = @('--lib'); name = 'unified_exec::tests::legacy_pipe_session_retains_job_after_root_exit_until_output_drains' },
+            @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_drain_revokes_live_descendants_after_leader_exit' }
+          )
+          foreach ($case in $cases) {
+            $target = $case.target
+            $fixture = $case.name
+            $output = cargo test --locked -p rejentt-windows-sandbox @target $fixture -- --exact --show-output
+            $testExit = $LASTEXITCODE
+            $output
+            if ($testExit -ne 0) { exit $testExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Native Windows inherited-output revocation fixture did not execute exactly once: $fixture"
+            }
           }
       - name: Verify complete native Windows write-denial ACL and inheritance
         if: runner.os == 'Windows'
