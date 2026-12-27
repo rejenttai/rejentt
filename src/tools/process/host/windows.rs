@@ -3571,6 +3571,125 @@ foreach ($label in @('TEMP','TMP')) {
         }
     }
 
+    // Test-only exact same host TCP/UDP positive control used by the
+    // integrated fixture and independent no-sandbox diagnostic runner.
+    fn host_loopback_network_control(after_tcp: impl FnOnce()) -> Result<(), String> {
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        let host_listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        let host_address = host_listener
+            .local_addr()
+            .map_err(|error| error.to_string())?;
+        let host_connection = TcpStream::connect_timeout(&host_address, Duration::from_secs(3))
+            .map_err(|error| format!("host loopback network control failed: {error}"))?;
+        let (host_accepted, _) = host_listener
+            .accept()
+            .map_err(|error| format!("host loopback listener failed: {error}"))?;
+        drop(host_connection);
+        drop(host_accepted);
+        after_tcp();
+        let host_udp = UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        host_udp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .map_err(|error| error.to_string())?;
+        let host_udp_address = host_udp.local_addr().map_err(|error| error.to_string())?;
+        host_udp
+            .send_to(b"host-udp-control", host_udp_address)
+            .map_err(|error| format!("host UDP loopback control send failed: {error}"))?;
+        let mut host_udp_control = [0_u8; 32];
+        let (host_udp_length, _) = host_udp
+            .recv_from(&mut host_udp_control)
+            .map_err(|error| format!("host UDP loopback control receive failed: {error}"))?;
+        if &host_udp_control[..host_udp_length] != b"host-udp-control" {
+            return Err("host UDP loopback control returned unexpected bytes".to_owned());
+        }
+        drop(host_udp);
+        drop(host_listener);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "diagnostic only; requires isolated Windows native CI runner"]
+    fn diagnostic_windows_wfp_host_control() {
+        use std::process::Stdio;
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_ne!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
+        let mode = std::env::var("REJENTT_WFP_CONTROL_MODE").expect("explicit diagnostic mode");
+        assert!(matches!(mode.as_str(), "idle" | "host-loopback"));
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts/check-windows-native-mxc-host-state.ps1");
+        let executable = std::env::var_os("ProgramFiles")
+            .map(std::path::PathBuf::from)
+            .expect("ProgramFiles")
+            .join("PowerShell\\7\\pwsh.exe");
+        assert!(executable.is_absolute() && executable.is_file() && script.is_file());
+
+        let checkpoint = |phase: &str| {
+            let mut child = Command::new(&executable)
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(&script)
+                .args([
+                    "-Action",
+                    "Checkpoint",
+                    "-Phase",
+                    phase,
+                    "-StrictDiagnostic",
+                ])
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("start read-only WFP diagnostic");
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        assert!(status.success(), "required diagnostic sample failed");
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let reap_deadline = Instant::now() + Duration::from_secs(5);
+                        while matches!(child.try_wait(), Ok(None))
+                            && Instant::now() < reap_deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        panic!("required diagnostic sample did not complete");
+                    }
+                }
+            }
+        };
+        // Same test binary, capture preflight, approximately twelve-minute
+        // native fixture observation window, same timed sampling in both arms.
+        // Actual sample times are logged; temporal overlap is not causation.
+        let start = Instant::now();
+        let wait_until = |seconds| {
+            if let Some(remaining) = Duration::from_secs(seconds).checked_sub(start.elapsed()) {
+                std::thread::sleep(remaining);
+            }
+        };
+        println!("WFP standalone control: {mode}; no native sandbox launch.");
+        checkpoint("ControlStart");
+        wait_until(90);
+        checkpoint("ControlBeforeTcp");
+        if mode == "host-loopback" {
+            host_loopback_network_control(|| checkpoint("ControlAfterTcp"))
+                .expect("real host TCP and UDP loopback positive control");
+        } else {
+            checkpoint("ControlAfterTcp");
+        }
+        checkpoint("ControlAfterUdp");
+        for seconds in [180, 270, 360, 450, 540, 630] {
+            wait_until(seconds);
+            checkpoint("ControlSample");
+        }
+        wait_until(720);
+        checkpoint("ControlEnd");
+        println!("WFP standalone control completed (diagnostic only; not native qualification).");
+    }
+
     #[test]
     #[ignore = "requires native Windows ProcessContainer support and explicit CI authorization"]
     fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
@@ -3580,7 +3699,7 @@ foreach ($label in @('TEMP','TMP')) {
             TaskExecutionPolicy,
         };
         use base64::Engine as _;
-        use std::net::{TcpListener, TcpStream, UdpSocket};
+        use std::net::UdpSocket;
         use std::ops::ControlFlow;
 
         if std::env::var("REJENTT_REAL_SANDBOX").as_deref() != Ok("1") {
@@ -4085,35 +4204,7 @@ foreach ($label in @('TEMP','TMP')) {
 
             wfp_checkpoint("AfterFilesystem");
 
-            let host_listener =
-                TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-            let host_address = host_listener
-                .local_addr()
-                .map_err(|error| error.to_string())?;
-            let host_connection = TcpStream::connect_timeout(&host_address, Duration::from_secs(3))
-                .map_err(|error| format!("host loopback network control failed: {error}"))?;
-            let (host_accepted, _) = host_listener
-                .accept()
-                .map_err(|error| format!("host loopback listener failed: {error}"))?;
-            drop(host_connection);
-            drop(host_accepted);
-            let host_udp = UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-            host_udp
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .map_err(|error| error.to_string())?;
-            let host_udp_address = host_udp.local_addr().map_err(|error| error.to_string())?;
-            host_udp
-                .send_to(b"host-udp-control", host_udp_address)
-                .map_err(|error| format!("host UDP loopback control send failed: {error}"))?;
-            let mut host_udp_control = [0_u8; 32];
-            let (host_udp_length, _) = host_udp
-                .recv_from(&mut host_udp_control)
-                .map_err(|error| format!("host UDP loopback control receive failed: {error}"))?;
-            if &host_udp_control[..host_udp_length] != b"host-udp-control" {
-                return Err("host UDP loopback control returned unexpected bytes".to_owned());
-            }
-            drop(host_udp);
-            drop(host_listener);
+            host_loopback_network_control(|| {})?;
             wfp_checkpoint("AfterHostNetworkControl");
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;

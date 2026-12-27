@@ -636,6 +636,12 @@ jobs:
     if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
     runs-on: windows-11-arm
     timeout-minutes: 180
+    # Standalone controls exist only on this temporary manually-dispatched
+    # diagnostic branch. Ordinary qualification remains the integrated job.
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diag/windows-mxc-wfp' && '["idle","host-loopback","integrated"]' || '["integrated"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -678,7 +684,23 @@ jobs:
         run: |
           pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Observe standalone WFP control without launching sandbox
+        if: matrix.case != 'integrated'
+        timeout-minutes: 30
+        env:
+          REJENTT_WFP_CONTROL_MODE: ${{ matrix.case }}
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::diagnostic_windows_wfp_host_control -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Standalone diagnostic control did not run exactly once.'
+          }
+          'Standalone control samples completed. This is not native qualification or a claim of WFP equality.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify native MXC through the integrated x64 exec path
+        if: matrix.case == 'integrated'
         id: native-mxc
         timeout-minutes: 100
         env:
@@ -694,14 +716,14 @@ jobs:
             throw 'Native Windows MXC fixture did not run exactly once and pass.'
           }
       - name: Observe WFP state after integrated native execution
-        if: always() && steps.host-state.outcome == 'success'
+        if: always() && matrix.case == 'integrated' && steps.host-state.outcome == 'success'
         # Diagnostic only; the original host-state Verify remains mandatory.
         continue-on-error: true
         timeout-minutes: 3
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterIntegrated
       - name: Clean exact temporary native Windows sandbox state
         id: native-cleanup
-        if: always() && steps.host-state.outcome == 'success'
+        if: always() && matrix.case == 'integrated' && steps.host-state.outcome == 'success'
         timeout-minutes: 20
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -716,9 +738,17 @@ jobs:
           }
       - name: Verify native MXC cleanup and unchanged host state
         id: host-state-verify
-        if: always() && steps.host-state.outcome == 'success'
+        if: always() && matrix.case == 'integrated' && steps.host-state.outcome == 'success'
         timeout-minutes: 20
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
+      - name: Remove standalone diagnostic snapshots from disposable runner
+        if: always() && matrix.case != 'integrated' && steps.host-state.outcome == 'success'
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
+          if (Test-Path -LiteralPath $path -PathType Container) {
+            Remove-Item -LiteralPath $path -Recurse -Force
+          }
   verify:
     # Manual and focused draft runs do not publish the PR's required check.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (github.event_name == 'pull_request' && github.event.pull_request.draft && 'verify-draft' || 'verify') }}
