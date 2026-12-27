@@ -32,6 +32,116 @@ fn running_turn(session: &mut TaskSession, task_id: Uuid) -> Uuid {
 }
 
 #[test]
+fn git_status_fails_closed_without_task_permission_state_and_observes_cancellation() {
+    let workspace = TempDir::with_prefix("git-status-task-authorization-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect repository status").id();
+    let turn_id = running_turn(&mut session, task_id);
+
+    let denied = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(denied.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    assert_eq!(denied.outcome, crate::ProcessOutcome::Denied);
+    assert!(denied.stdout.is_empty());
+
+    session
+        .set_task_execution_policy(
+            task_id,
+            crate::tools::permission_policy::TaskExecutionPolicy::default(),
+        )
+        .unwrap();
+    // Existing host recovery authority applies even to this fixed read-only action.
+    {
+        let mut snapshots = session.permission_modes.lock().unwrap();
+        snapshots
+            .get_mut(&task_id)
+            .unwrap()
+            .host_process_recovery_hold = true;
+    }
+    let held = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(held.outcome, crate::ProcessOutcome::Denied);
+    {
+        let mut snapshots = session.permission_modes.lock().unwrap();
+        snapshots
+            .get_mut(&task_id)
+            .unwrap()
+            .host_process_recovery_hold = false;
+    }
+    session
+        .task_cancellation_flag(task_id)
+        .expect("task permission state provides cancellation")
+        .store(true, Ordering::SeqCst);
+    let cancelled = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(cancelled.outcome, crate::ProcessOutcome::Cancelled);
+    assert!(cancelled.stdout.is_empty());
+}
+
+#[test]
+fn git_status_never_uses_the_unrestricted_full_access_executor() {
+    let workspace = TempDir::with_prefix("git-status-full-access-denied-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect repository status").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            crate::tools::permission_policy::TaskExecutionPolicy::danger_full_access(
+                crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+            ),
+        )
+        .unwrap();
+
+    let result = session.run_git_status(task_id, turn_id).unwrap();
+
+    assert_eq!(result.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    assert_eq!(result.outcome, crate::ProcessOutcome::Denied);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.is_empty());
+}
+
+#[test]
+fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
+    use crate::tools::permission_policy::{
+        NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
+        TaskExecutionPolicy,
+    };
+    use crate::tools::process::HostProcessRequest;
+
+    let workspace = TempDir::with_prefix("consumed-exec-policy-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect current policy").id();
+    let turn_id = running_turn(&mut session, task_id);
+    let policy = TaskExecutionPolicy {
+        sandbox: SandboxMode::WorkspaceWrite,
+        network: NetworkPolicy::Enabled,
+        resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            output_bytes: Some(2048),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let request = HostProcessRequest::bounded_git_status();
+    session
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, rev) = task.workspace_revision.begin_read().unwrap();
+    let grant = session
+        .consume_exec_command_authorization(task_id, turn_id, &request, identity, rev)
+        .unwrap();
+    assert_eq!(grant.policy, policy);
+    assert_eq!(
+        grant.effective_policy,
+        TaskExecutionPolicy {
+            sandbox: SandboxMode::ReadOnly,
+            network: NetworkPolicy::Restricted,
+            ..policy
+        }
+    );
+}
+
+#[test]
 fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     let workspace = TempDir::with_prefix("process-observer-authority-workspace-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();

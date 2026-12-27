@@ -1285,6 +1285,10 @@ mod tests {
             EffectClass::Workspace
         );
         assert_eq!(
+            classify_registered_operation("git_status"),
+            EffectClass::Workspace
+        );
+        assert_eq!(
             classify_registered_operation("apply_patch"),
             EffectClass::WorkspaceMutation
         );

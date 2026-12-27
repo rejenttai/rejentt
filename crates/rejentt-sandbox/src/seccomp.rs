@@ -132,8 +132,31 @@ fn compile_program(requirement: crate::SyscallRequirement) -> io::Result<BpfProg
         socket_rules.push(unix_socket_rule()?);
         socketpair_rules.extend(unix_connection_socket_deny_rules()?);
     }
-    rules.insert(libc::SYS_socket, socket_rules);
-    rules.insert(libc::SYS_socketpair, socketpair_rules);
+    if requirement == crate::SyscallRequirement::GitStatusV1 {
+        // The fixed status action communicates only through its inherited
+        // standard streams and runner handshake. It never needs a socket.
+        for syscall in [
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_accept,
+            libc::SYS_accept4,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_recvfrom,
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_shutdown,
+        ] {
+            rules.insert(syscall, Vec::new());
+        }
+    } else {
+        rules.insert(libc::SYS_socket, socket_rules);
+        rules.insert(libc::SYS_socketpair, socketpair_rules);
+    }
 
     #[cfg(target_arch = "x86_64")]
     let target_arch = TargetArch::x86_64;
@@ -195,6 +218,7 @@ fn serialize_program(program: &[sock_filter]) -> io::Result<Vec<u8>> {
 /// Compile the immutable syscall policy selected by one validated process profile.
 /// Every profile shares the baseline deny set; isolated loopback and managed CONNECT also deny
 /// `socket(AF_UNIX)` and every `AF_UNIX` socket pair that is not stream or seqpacket.
+/// The fixed Git status profile denies socket creation and socket I/O entirely.
 #[cfg(all(
     target_endian = "little",
     any(
@@ -207,6 +231,7 @@ pub(crate) fn compile_filter_for(requirement: crate::SyscallRequirement) -> io::
     match requirement {
         crate::SyscallRequirement::OfflineCargoTestV1
         | crate::SyscallRequirement::OfflineReadOnlyExecV1
+        | crate::SyscallRequirement::GitStatusV1
         | crate::SyscallRequirement::IsolatedLoopbackReadOnlyExecV1
         | crate::SyscallRequirement::ManagedConnectReadOnlyExecV1 => {
             serialize_program(&compile_program(requirement)?)
@@ -923,6 +948,33 @@ mod tests {
             ),
             denied(),
             "the x32 ABI must not bypass the filter"
+        );
+    }
+
+    #[test]
+    fn git_status_filter_denies_sockets_without_changing_offline_exec() {
+        let git = compile_program(SyscallRequirement::GitStatusV1).unwrap();
+        let offline = compile_program(SyscallRequirement::OfflineReadOnlyExecV1).unwrap();
+        for domain in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+            let args = [domain as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0];
+            for syscall in [libc::SYS_socket, libc::SYS_socketpair] {
+                assert_eq!(action(&git, syscall as u32, args), denied());
+            }
+        }
+        for syscall in [libc::SYS_connect, libc::SYS_sendmsg, libc::SYS_recvmsg] {
+            assert_eq!(action(&git, syscall as u32, [0; 6]), denied());
+        }
+        assert_eq!(
+            action(&git, libc::SYS_read as u32, [0; 6]),
+            libc::SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            action(
+                &offline,
+                libc::SYS_socket as u32,
+                [libc::AF_UNIX as u64, 0, 0, 0, 0, 0]
+            ),
+            libc::SECCOMP_RET_ALLOW
         );
     }
 

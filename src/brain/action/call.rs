@@ -16,6 +16,10 @@ pub(crate) fn action_from_call(
     }
 
     match name {
+        "git_status" => {
+            checked_arguments(arguments, &[], &[])?;
+            Ok(WorkspaceAction::GitStatus)
+        }
         "offline_cargo_test" => {
             let arguments = checked_arguments(arguments, &["test_filter"], &[])?;
             let test_filter = arguments

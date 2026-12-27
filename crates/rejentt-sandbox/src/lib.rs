@@ -81,6 +81,11 @@ mod managed_connect;
 mod process_output;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub use linux::exec_resources::{
+    LinuxExecBudgetOutcome, LinuxExecResourceError, LinuxExecResourceGuard, LinuxExecResourceLimits,
+};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub use linux_exec::{
     build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
     LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
@@ -125,6 +130,21 @@ pub fn apply_landlock_write_policy() -> io::Result<LandlockSetupStatus> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        Ok(LandlockSetupStatus::Unavailable { abi: None })
+    }
+}
+
+/// Apply the fixed Git status filesystem policy, allowing execution only for Git and its ELF
+/// interpreter while keeping writes in the private scratch directories.
+#[doc(hidden)]
+pub fn apply_landlock_git_status_policy(executable: &str) -> io::Result<LandlockSetupStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        landlock::apply_fixed_git_status_policy(executable)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = executable;
         Ok(LandlockSetupStatus::Unavailable { abi: None })
     }
 }
@@ -196,6 +216,19 @@ const FIXED_CARGO_ENVIRONMENT_NAMES: &[&str] = &[
     "LANG",
     "PWD",
 ];
+const GIT_STATUS_ENVIRONMENT_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_PAGER",
+    "GIT_NO_LAZY_FETCH",
+    "PWD",
+];
 /// The values actually installed by the fixed offline Cargo sandbox, in launch order.
 pub const OFFLINE_CARGO_TEST_ENVIRONMENT: &[(&str, &str)] = &[
     ("PATH", "/toolchain/bin:/usr/bin:/bin"),
@@ -215,6 +248,20 @@ pub const OFFLINE_CARGO_TEST_ENVIRONMENT: &[(&str, &str)] = &[
     // Bubblewrap sets PWD after applying --chdir, even after --clearenv.
     ("PWD", "/workspace"),
 ];
+/// The complete environment for the fixed, local Git status profile.
+pub const GIT_STATUS_ENVIRONMENT: &[(&str, &str)] = &[
+    ("PATH", "/usr/bin:/bin"),
+    ("HOME", "/tmp/home"),
+    ("TMPDIR", "/tmp/tmp"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_PAGER", "cat"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("PWD", "/workspace"),
+];
 const FIXED_CARGO_PROFILE_LIMITS: ProfileLimits = ProfileLimits {
     wall_secs: 180,
     cpu_ms: 120_000,
@@ -229,6 +276,13 @@ const READ_ONLY_EXEC_PROFILE_LIMITS: ProfileLimits = ProfileLimits {
     memory_bytes: 1536 * 1024 * 1024,
     output_bytes: 128 * 1024,
     processes: 64,
+};
+const GIT_STATUS_PROFILE_LIMITS: ProfileLimits = ProfileLimits {
+    wall_secs: 5,
+    cpu_ms: 3_000,
+    memory_bytes: 512 * 1024 * 1024,
+    output_bytes: 128 * 1024,
+    processes: 16,
 };
 
 /// Resource ceilings expressed as seconds, milliseconds, and bytes at profile-definition time.
@@ -270,6 +324,7 @@ impl ProfileLimits {
 pub enum SandboxExecutable {
     Cargo,
     Rustc,
+    Git,
 }
 
 impl SandboxExecutable {
@@ -278,6 +333,7 @@ impl SandboxExecutable {
         match self {
             Self::Cargo => "/toolchain/bin/cargo",
             Self::Rustc => "/toolchain/bin/rustc",
+            Self::Git => "/usr/bin/git",
         }
     }
 }
@@ -333,6 +389,7 @@ pub enum NetworkRequirement {
 pub enum SyscallRequirement {
     OfflineCargoTestV1,
     OfflineReadOnlyExecV1,
+    GitStatusV1,
     IsolatedLoopbackReadOnlyExecV1,
     ManagedConnectReadOnlyExecV1,
 }
@@ -446,6 +503,30 @@ impl ValidatedExecutionRequirements {
         .expect("fixed offline Cargo requirements are valid")
     }
 
+    /// The fixed read-only Git status operation. Callers cannot select Git arguments or settings.
+    pub fn git_status_v1() -> Self {
+        Self::new(
+            EXECUTION_REQUIREMENTS_VERSION,
+            runner_contract::GIT_STATUS_PROFILE_ID,
+            SandboxExecutable::Git,
+            runner_contract::GIT_STATUS_ARGUMENTS
+                .iter()
+                .map(|argument| (*argument).to_owned())
+                .collect(),
+            ".",
+            fixed_resource_requirements(),
+            GIT_STATUS_ENVIRONMENT_NAMES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            GIT_STATUS_PROFILE_LIMITS,
+            NetworkRequirement::DenyAll,
+            SyscallRequirement::GitStatusV1,
+            ProcessTreeRequirement::EphemeralTree,
+        )
+        .expect("fixed Git status requirements are valid")
+    }
+
     /// Build the bounded direct-argv profile for the pinned Cargo or rustc executable.
     ///
     /// This profile accepts model-selected arguments only as a direct argv vector. It never
@@ -456,6 +537,9 @@ impl ValidatedExecutionRequirements {
         arguments: Vec<String>,
         working_directory: impl Into<String>,
     ) -> Result<Self, ExecutionRequirementsError> {
+        if executable == SandboxExecutable::Git {
+            return Err(ExecutionRequirementsError::InvalidProfileId);
+        }
         Self::new(
             EXECUTION_REQUIREMENTS_VERSION,
             READ_ONLY_EXEC_PROFILE_ID,
@@ -554,7 +638,19 @@ impl ValidatedExecutionRequirements {
         {
             return Err(ExecutionRequirementsError::InvalidProfileId);
         }
-        let arguments_valid = if self.is_read_only_exec_v1() {
+        if self.executable == SandboxExecutable::Git
+            && self.profile_id != runner_contract::GIT_STATUS_PROFILE_ID
+        {
+            return Err(ExecutionRequirementsError::InvalidProfileId);
+        }
+        let arguments_valid = if self.profile_id == runner_contract::GIT_STATUS_PROFILE_ID {
+            self.executable == SandboxExecutable::Git
+                && self.arguments
+                    == runner_contract::GIT_STATUS_ARGUMENTS
+                        .iter()
+                        .map(|argument| (*argument).to_owned())
+                        .collect::<Vec<_>>()
+        } else if self.is_read_only_exec_v1() {
             runner_contract::is_valid_read_only_exec_arguments(&self.arguments)
         } else {
             !self.arguments.is_empty()
@@ -587,6 +683,12 @@ impl ValidatedExecutionRequirements {
         {
             return Err(ExecutionRequirementsError::InvalidResources);
         }
+        let allowed_environment_names = if self.profile_id == runner_contract::GIT_STATUS_PROFILE_ID
+        {
+            GIT_STATUS_ENVIRONMENT_NAMES
+        } else {
+            FIXED_CARGO_ENVIRONMENT_NAMES
+        };
         if self.environment_names.is_empty()
             || self.environment_names.len() > MAX_ENVIRONMENT_NAMES
             || self
@@ -594,7 +696,7 @@ impl ValidatedExecutionRequirements {
                 .iter()
                 .enumerate()
                 .any(|(index, name)| {
-                    !FIXED_CARGO_ENVIRONMENT_NAMES.contains(&name.as_str())
+                    !allowed_environment_names.contains(&name.as_str())
                         || self.environment_names[..index].contains(name)
                 })
         {
@@ -730,6 +832,9 @@ impl ValidatedExecutionRequirements {
         if self.is_fixed_offline_cargo_test() {
             return true;
         }
+        if self.is_git_status_v1() {
+            return true;
+        }
         self.is_read_only_exec_v1()
             && runner_contract::is_valid_read_only_exec_arguments(&self.arguments)
             && valid_workspace_relative_path(&self.working_directory)
@@ -754,6 +859,30 @@ impl ValidatedExecutionRequirements {
                     && self.network == NetworkRequirement::RestrictedEgress
                     && self.syscall == SyscallRequirement::ManagedConnectReadOnlyExecV1
                     && self.managed_connect.is_some()))
+            && self.process_tree == ProcessTreeRequirement::EphemeralTree
+    }
+
+    fn is_git_status_v1(&self) -> bool {
+        self.version == EXECUTION_REQUIREMENTS_VERSION
+            && self.profile_id == runner_contract::GIT_STATUS_PROFILE_ID
+            && self.executable == SandboxExecutable::Git
+            && self.arguments
+                == runner_contract::GIT_STATUS_ARGUMENTS
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect::<Vec<_>>()
+            && self.working_directory == "."
+            && self.resources == fixed_resource_requirements()
+            && self.environment_names
+                == GIT_STATUS_ENVIRONMENT_NAMES
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>()
+            && self.profile_limits == GIT_STATUS_PROFILE_LIMITS
+            && self.network == NetworkRequirement::DenyAll
+            && self.managed_connect.is_none()
+            && self.workspace == WorkspaceRequirement::ReadOnly
+            && self.syscall == SyscallRequirement::GitStatusV1
             && self.process_tree == ProcessTreeRequirement::EphemeralTree
     }
 }
@@ -2396,6 +2525,45 @@ mod execution_contract_tests {
             requirements.process_tree(),
             ProcessTreeRequirement::EphemeralTree
         );
+    }
+
+    #[test]
+    fn git_status_profile_is_fixed_read_only_and_rejects_generic_git_argv() {
+        let requirements = ValidatedExecutionRequirements::git_status_v1();
+
+        assert_eq!(
+            requirements.profile_id(),
+            runner_contract::GIT_STATUS_PROFILE_ID
+        );
+        assert_eq!(requirements.executable(), SandboxExecutable::Git);
+        assert_eq!(
+            requirements.arguments(),
+            runner_contract::GIT_STATUS_ARGUMENTS
+        );
+        assert_eq!(requirements.working_directory(), ".");
+        assert!(requirements
+            .resources()
+            .iter()
+            .all(|resource| { resource.access == PinnedResourceAccess::ReadOnly }));
+        assert_eq!(requirements.network(), NetworkRequirement::DenyAll);
+        assert_eq!(requirements.workspace(), WorkspaceRequirement::ReadOnly);
+        assert_eq!(
+            requirements.process_tree(),
+            ProcessTreeRequirement::EphemeralTree
+        );
+        assert!(requirements.has_supported_shape());
+        assert_eq!(requirements.syscall(), SyscallRequirement::GitStatusV1);
+
+        let mut generic_filter = requirements;
+        generic_filter.syscall = SyscallRequirement::OfflineReadOnlyExecV1;
+        assert!(!generic_filter.has_supported_shape());
+
+        assert!(OfflineReadOnlyExecRequest::new(
+            SandboxExecutable::Git,
+            vec!["status".into(), "--porcelain".into()],
+            "."
+        )
+        .is_err());
     }
 
     #[test]

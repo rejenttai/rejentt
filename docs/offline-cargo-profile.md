@@ -2,10 +2,35 @@
 
 ## Registered operation effects
 
-This page covers nine filesystem Tools and four fixed sandbox process profiles: `offline_cargo_test`, `offline_read_only_exec`,
+This page covers nine filesystem Tools, the fixed Git status Tool, and four
+fixed sandbox process profiles: `offline_cargo_test`, `offline_read_only_exec`,
 `isolated_loopback_read_only_exec`, and `managed_connect_read_only_exec`. The five read-only filesystem Tools are
 `read_file`, `read_range`, `list_directory`, `search_text`, and
-`search_tree_text`; each has the `read-only workspace access` effect. The four
+`search_tree_text`; each has the `read-only workspace access` effect. The
+`git_status` Tool has the same effect and returns the current branch plus
+staged, unstaged, unmerged, and untracked paths. It accepts no arguments and
+uses only the host-fixed Git status command in the read-only Linux sandbox.
+Required Landlock rules restrict executable access to the pinned Git binary
+and its ELF interpreter, denying direct execution of other helper paths. The
+Git-specific seccomp policy adds socket creation and socket-specific I/O denials
+to the baseline filter; it does not blanket-deny `execve` or `execveat`. The
+fixed invocation also disables fsmonitor, hooks, pager, optional locks and
+automatic maintenance; its cleared environment ignores system and global Git
+configuration. Treat status inspection as processing untrusted repository
+metadata. The strict native Git status fixtures require successful ordinary
+status and disabled repository fsmonitor without a workspace marker, and
+separately require a nonzero exit with confirmed cleanup when a required clean
+filter cannot execute. That second case returns no partial status and leaves
+tracked content and the index unchanged. The ordinary Git positive control
+establishes the conversion premise only, not sandbox confinement. See the
+[gated fixture guide](real-sandbox-fixtures.md) for qualification; results
+apply only to the host and exact revision actually tested.
+Paths are returned as JSON strings only when they can be represented exactly as
+UTF-8. A non-UTF-8 path produces a typed non-success outcome and no status
+snapshot. The operation does not return diffs, history, ignored paths, or
+submodule changes. Repositories whose Git metadata is outside
+the selected workspace may not be inspectable under the fixed sandbox.
+The four
 filesystem Tools that mutate the workspace are `create_directory`,
 `create_file`, `replace_text`, and `apply_patch`; each has the
 `workspace mutation` effect. `offline_cargo_test` has the
@@ -16,11 +41,13 @@ has the `sandboxed isolated-loopback read-only execution` effect.
 `sandboxed exact-destination HTTP CONNECT read-only execution` effect.
 
 These provider-facing descriptions are informational. Every workspace
-operation still requires its existing task authorization. Each process operation
-also requires host-owned authorization and verified Linux confinement. Direct-argv
-operations additionally require host approval for the exact request and a
-one-shot TaskSession grant. Runtime authorization checks remain authoritative
-and fail closed; descriptive metadata and model output do not grant access.
+operation still requires its existing task authorization. Git status also
+requires verified Linux confinement and fails closed when it is unavailable.
+The Cargo and direct-argv process operations require host-owned authorization
+and verified Linux confinement. Direct-argv operations additionally require
+host approval for the exact request and a one-shot TaskSession grant. Runtime
+authorization checks remain authoritative and fail closed; descriptive
+metadata and model output do not grant access.
 
 ## Fixed profile
 
@@ -133,8 +160,9 @@ does not inspect TLS, HTTP paths, methods, headers, redirects, or application co
 that ignore the proxy variables cannot reach external addresses directly and will fail to connect.
 The host resolver receives an absolute DNS name, preventing search-list expansion. Startup DNS
 resolution uses the host resolver before the broker accepts sandbox traffic. The broker then closes
-the pinned executable and resolver descriptors, denies new pathname opens with seccomp, and
-requires Landlock to deny file reads, directory listing, execution, and writes. It cannot continue
+the pinned executable and resolver descriptors. Its separate host-broker seccomp policy denies
+new pathname opens and `execve`/`execveat`; required Landlock additionally denies file reads,
+directory listing, execution, and writes. It cannot continue
 serving if that filesystem policy is unavailable. DNS resolution is bounded by the enclosing
 sandbox wall-time limit; it does not have a separate per-lookup deadline. The broker also applies
 the configured libc resolver retry bound, which depends on the host resolver implementation.
@@ -445,9 +473,9 @@ command, including `--ro-bind-fd`. The implementation requires `cgroup.kill`,
 cgroup namespaces, and disabled nested user namespaces. A historical fixture
 run recorded Linux 6.8, systemd 255 and Bubblewrap 0.9.0; it predates the
 current seccomp command and is not runtime evidence for the current Product
-revision. The current C2 fixture has one local Linux host result; it is not a
-cross-host CI guarantee. A version string alone does not establish option
-compatibility. Other deployments are unverified, and missing primitives or
+revision. The historical C2 fixture recorded one local Linux host result; it
+is not qualification of the current revision or a cross-host CI guarantee.
+A version string alone does not establish option compatibility. Other deployments are unverified, and missing primitives or
 options fail closed.
 
 The embedding process must be in the delegated user-manager cgroup subtree.

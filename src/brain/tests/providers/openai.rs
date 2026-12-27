@@ -65,10 +65,15 @@ fn openai_responses_request_uses_fixed_contract_and_normalizes_one_action() {
     assert!(body["input"].as_str().is_some_and(|text| {
         text.contains("Summarize the note") && text.contains("local-only fixture text")
     }));
-    assert_eq!(body["tools"][0]["type"], "function");
-    assert_eq!(body["tools"][0]["name"], "read_file");
+    let read_file_tool = body["tools"]
+        .as_array()
+        .expect("OpenAI tools array")
+        .iter()
+        .find(|tool| tool["name"] == "read_file")
+        .expect("read_file tool definition");
+    assert_eq!(read_file_tool["type"], "function");
     assert_eq!(
-        body["tools"][0]["parameters"]["properties"]["path"]["type"],
+        read_file_tool["parameters"]["properties"]["path"]["type"],
         "string"
     );
     assert!(!body.to_string().contains(api_key));

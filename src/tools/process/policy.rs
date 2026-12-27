@@ -325,6 +325,7 @@ impl OfflineCargoPolicy {
         let executable = match requirements.executable() {
             rejentt_sandbox::SandboxExecutable::Cargo => "/toolchain/bin/cargo",
             rejentt_sandbox::SandboxExecutable::Rustc => "/toolchain/bin/rustc",
+            rejentt_sandbox::SandboxExecutable::Git => "/usr/bin/git",
         };
         Ok(ProcessPolicyFacts {
             profile_version: requirements.version(),

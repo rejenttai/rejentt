@@ -71,9 +71,14 @@ fn anthropic_messages_request_uses_fixed_contract_and_normalizes_one_action() {
     assert!(body["messages"][0]["content"]
         .as_str()
         .is_some_and(|text| text.contains("Inspect the plan")));
-    assert_eq!(body["tools"][0]["name"], "read_file");
+    let read_file_tool = body["tools"]
+        .as_array()
+        .expect("Anthropic tools array")
+        .iter()
+        .find(|tool| tool["name"] == "read_file")
+        .expect("read_file tool definition");
     assert_eq!(
-        body["tools"][0]["input_schema"]["properties"]["path"]["type"],
+        read_file_tool["input_schema"]["properties"]["path"]["type"],
         "string"
     );
     assert_eq!(body["tool_choice"]["type"], "auto");

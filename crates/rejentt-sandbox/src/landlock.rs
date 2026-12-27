@@ -10,6 +10,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 const LANDLOCK_CREATE_RULESET: libc::c_long = 444;
 const LANDLOCK_ADD_RULE: libc::c_long = 445;
@@ -99,6 +100,54 @@ pub(crate) fn apply_fixed_write_policy() -> io::Result<LandlockSetupStatus> {
     // device-ioctl right, which Landlock can enforce starting with ABI 5.
     add_null_device_write_rule(ruleset.as_raw_fd())?;
 
+    restrict_filesystem(&ruleset)?;
+    Ok(LandlockSetupStatus::Applied { abi })
+}
+
+/// Restrict Git status writes to private scratch paths and executable access to Git's runtime.
+///
+/// A repository can configure clean filters that Git may invoke while inspecting changed files.
+/// The payload therefore receives execute permission only for the pinned Git binary and its ELF
+/// interpreter, which blocks direct execution of repository-configured helper paths.
+pub(crate) fn apply_fixed_git_status_policy(executable: &str) -> io::Result<LandlockSetupStatus> {
+    let abi = match query_abi() {
+        Ok(abi) => abi,
+        Err(error) if abi_unavailable(&error) => {
+            return Ok(LandlockSetupStatus::Unavailable { abi: None });
+        }
+        Err(error) => return Err(error),
+    };
+    if !(MIN_LANDLOCK_ABI..=MAX_LANDLOCK_ABI).contains(&abi) {
+        return Ok(LandlockSetupStatus::Unavailable { abi: Some(abi) });
+    }
+
+    let executable = std::fs::canonicalize(executable)?;
+    let interpreter = elf_interpreter(&executable)?
+        .map(std::fs::canonicalize)
+        .transpose()?;
+    let mut handled_access_fs = WRITE_ACCESS_ABI_1 | ACCESS_FS_REFER | ACCESS_FS_EXECUTE;
+    if abi >= 3 {
+        handled_access_fs |= ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        handled_access_fs |= ACCESS_FS_IOCTL_DEV;
+    }
+    let ruleset = create_filesystem_ruleset(handled_access_fs)?;
+    for scratch in [
+        crate::runner_contract::OFFLINE_CARGO_HOME,
+        crate::runner_contract::OFFLINE_CARGO_TMPDIR,
+    ] {
+        add_directory_rule(
+            ruleset.as_raw_fd(),
+            scratch,
+            handled_access_fs & !ACCESS_FS_EXECUTE,
+        )?;
+    }
+    add_null_device_write_rule(ruleset.as_raw_fd())?;
+    add_executable_rule(ruleset.as_raw_fd(), &executable)?;
+    if let Some(interpreter) = interpreter {
+        add_executable_rule(ruleset.as_raw_fd(), &interpreter)?;
+    }
     restrict_filesystem(&ruleset)?;
     Ok(LandlockSetupStatus::Applied { abi })
 }
@@ -254,6 +303,165 @@ fn add_directory_rule(ruleset_fd: RawFd, path: &str, access: u64) -> io::Result<
     add_path_beneath_rule(ruleset_fd, directory.as_raw_fd(), access)
 }
 
+fn add_executable_rule(ruleset_fd: RawFd, path: &Path) -> io::Result<()> {
+    let executable = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !executable.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fixed executable is not a regular file",
+        ));
+    }
+    add_path_beneath_rule(ruleset_fd, executable.as_raw_fd(), ACCESS_FS_EXECUTE)
+}
+
+fn elf_interpreter(path: &Path) -> io::Result<Option<PathBuf>> {
+    const ELF_HEADER_BYTES: usize = 64;
+    const PROGRAM_HEADER_BYTES: usize = 56;
+    const MAX_ELF_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_PROGRAM_HEADERS: usize = 128;
+    const MAX_INTERPRETER_BYTES: usize = 4096;
+    const PT_INTERP: u32 = 3;
+
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > MAX_ELF_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fixed executable has an unsupported file shape",
+        ));
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < ELF_HEADER_BYTES || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fixed executable is not a supported 64-bit ELF file",
+        ));
+    }
+    let program_header_offset = usize::try_from(read_u64(&bytes, 32)?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ELF program header offset overflow",
+        )
+    })?;
+    let program_header_size = usize::from(read_u16(&bytes, 54)?);
+    let program_header_count = usize::from(read_u16(&bytes, 56)?);
+    if program_header_size < PROGRAM_HEADER_BYTES || program_header_count > MAX_PROGRAM_HEADERS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fixed executable has unsupported ELF program headers",
+        ));
+    }
+
+    let mut interpreter = None;
+    for index in 0..program_header_count {
+        let header = program_header_offset
+            .checked_add(index.checked_mul(program_header_size).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ELF program header overflow")
+            })?)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ELF program header overflow")
+            })?;
+        if read_u32(&bytes, header)? != PT_INTERP {
+            continue;
+        }
+        if interpreter.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixed executable has multiple ELF interpreters",
+            ));
+        }
+        let offset = usize::try_from(read_u64(&bytes, header + 8)?).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ELF interpreter offset overflow",
+            )
+        })?;
+        let length = usize::try_from(read_u64(&bytes, header + 32)?).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ELF interpreter length overflow",
+            )
+        })?;
+        if length == 0 || length > MAX_INTERPRETER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixed executable has an invalid ELF interpreter length",
+            ));
+        }
+        let end = offset.checked_add(length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "ELF interpreter range overflow")
+        })?;
+        let raw = bytes.get(offset..end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ELF interpreter is out of bounds",
+            )
+        })?;
+        if raw.last() != Some(&0) || raw[..raw.len() - 1].contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixed executable has a malformed ELF interpreter",
+            ));
+        }
+        let interpreter_path = std::str::from_utf8(&raw[..raw.len() - 1]).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixed executable ELF interpreter is not UTF-8",
+            )
+        })?;
+        if !Path::new(interpreter_path).is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fixed executable ELF interpreter is not absolute",
+            ));
+        }
+        interpreter = Some(PathBuf::from(interpreter_path));
+    }
+    Ok(interpreter)
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> io::Result<u16> {
+    bytes
+        .get(
+            offset
+                ..offset.checked_add(2).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "ELF offset overflow")
+                })?,
+        )
+        .and_then(|value| value.try_into().ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ELF field is out of bounds"))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> io::Result<u32> {
+    bytes
+        .get(
+            offset
+                ..offset.checked_add(4).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "ELF offset overflow")
+                })?,
+        )
+        .and_then(|value| value.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ELF field is out of bounds"))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> io::Result<u64> {
+    bytes
+        .get(
+            offset
+                ..offset.checked_add(8).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "ELF offset overflow")
+                })?,
+        )
+        .and_then(|value| value.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ELF field is out of bounds"))
+}
+
 fn add_null_device_write_rule(ruleset_fd: RawFd) -> io::Result<()> {
     let device = OpenOptions::new()
         .write(true)
@@ -295,10 +503,11 @@ fn abi_unavailable(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        abi_unavailable, apply_broker_no_filesystem_access_policy, handled_filesystem_access,
-        PathBeneathAttr, ACCESS_FS_EXECUTE, ACCESS_FS_IOCTL_DEV, ACCESS_FS_READ_DIR,
-        ACCESS_FS_READ_FILE, ACCESS_FS_REFER, ACCESS_FS_TRUNCATE, ACCESS_FS_WRITE_FILE,
-        NULL_DEVICE_WRITE_ACCESS, READ_EXECUTE_ACCESS_ABI_1, WRITE_ACCESS_ABI_1,
+        abi_unavailable, apply_broker_no_filesystem_access_policy, elf_interpreter,
+        handled_filesystem_access, PathBeneathAttr, ACCESS_FS_EXECUTE, ACCESS_FS_IOCTL_DEV,
+        ACCESS_FS_READ_DIR, ACCESS_FS_READ_FILE, ACCESS_FS_REFER, ACCESS_FS_TRUNCATE,
+        ACCESS_FS_WRITE_FILE, NULL_DEVICE_WRITE_ACCESS, READ_EXECUTE_ACCESS_ABI_1,
+        WRITE_ACCESS_ABI_1,
     };
     use std::fs::OpenOptions;
     use std::io;
@@ -314,6 +523,35 @@ mod tests {
         assert_ne!(super::ACCESS_FS_REFER, 0);
         assert_ne!(super::ACCESS_FS_TRUNCATE, 0);
         assert_ne!(super::ACCESS_FS_IOCTL_DEV, 0);
+    }
+
+    #[test]
+    fn git_landlock_elf_interpreter_parser_requires_a_bounded_absolute_loader() {
+        let path =
+            std::env::temp_dir().join(format!("rejentt-landlock-elf-{}.bin", uuid::Uuid::new_v4()));
+        let make_elf = |interpreter: &[u8]| {
+            let mut bytes = vec![0_u8; 120];
+            bytes[..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+            bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+            bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+            bytes[64..68].copy_from_slice(&3_u32.to_le_bytes());
+            bytes[72..80].copy_from_slice(&120_u64.to_le_bytes());
+            bytes[96..104].copy_from_slice(&(interpreter.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(interpreter);
+            bytes
+        };
+
+        std::fs::write(&path, make_elf(b"/lib/ld-linux-test.so\0")).unwrap();
+        assert_eq!(
+            elf_interpreter(&path).unwrap().as_deref(),
+            Some(std::path::Path::new("/lib/ld-linux-test.so"))
+        );
+        std::fs::write(&path, make_elf(b"relative-loader\0")).unwrap();
+        assert!(elf_interpreter(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

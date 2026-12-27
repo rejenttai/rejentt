@@ -20,6 +20,19 @@ pub(super) fn execute_action_with_revision(
         return Ok(ActionExecution::Cancel);
     }
     match action {
+        WorkspaceAction::GitStatus => {
+            let result = session
+                .run_git_status(task_id, turn_id)
+                .map_err(GoalTurnError::WorkspaceRead)?;
+            let error = GoalTurnError::ReadOnlyProcess(result.outcome);
+            let succeeded = result.succeeded();
+            let observation = WorkspaceObservation::ProcessFinished { result };
+            Ok(if succeeded {
+                ActionExecution::Observation(observation)
+            } else {
+                ActionExecution::Failed { observation, error }
+            })
+        }
         WorkspaceAction::OfflineCargoTest { test_filter } => {
             let result = session
                 .run_offline_cargo_tests(task_id, turn_id, test_filter.as_deref())

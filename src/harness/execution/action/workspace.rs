@@ -238,7 +238,8 @@ pub(super) fn execute_workspace_action_with_revision(
                 Err(error) => Err(GoalTurnError::WorkspaceSearch(error)),
             }
         }
-        WorkspaceAction::OfflineCargoTest { .. }
+        WorkspaceAction::GitStatus
+        | WorkspaceAction::OfflineCargoTest { .. }
         | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
         | WorkspaceAction::OfflineReadOnlyExec { .. }
         | WorkspaceAction::ExecCommand { .. }

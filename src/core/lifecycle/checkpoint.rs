@@ -280,6 +280,7 @@ impl From<CheckpointTurnOutcome> for TurnOutcome {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CheckpointActivityAction {
+    GitStatus,
     OfflineCargoTest,
     OfflineReadOnlyExec,
     OfflineBoundedWorkspaceExec,
@@ -299,6 +300,7 @@ enum CheckpointActivityAction {
 impl From<TurnActivityAction> for CheckpointActivityAction {
     fn from(action: TurnActivityAction) -> Self {
         match action {
+            TurnActivityAction::GitStatus => Self::GitStatus,
             TurnActivityAction::OfflineCargoTest => Self::OfflineCargoTest,
             TurnActivityAction::OfflineReadOnlyExec => Self::OfflineReadOnlyExec,
             TurnActivityAction::OfflineBoundedWorkspaceExec => Self::OfflineBoundedWorkspaceExec,
@@ -319,6 +321,7 @@ impl From<TurnActivityAction> for CheckpointActivityAction {
 impl From<CheckpointActivityAction> for TurnActivityAction {
     fn from(action: CheckpointActivityAction) -> Self {
         match action {
+            CheckpointActivityAction::GitStatus => Self::GitStatus,
             CheckpointActivityAction::OfflineCargoTest => Self::OfflineCargoTest,
             CheckpointActivityAction::OfflineReadOnlyExec => Self::OfflineReadOnlyExec,
             CheckpointActivityAction::OfflineBoundedWorkspaceExec => {

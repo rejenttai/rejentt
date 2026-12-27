@@ -75,6 +75,303 @@ pub(crate) fn run_sandbox_direct_exec(
     )
 }
 
+/// Run the one fixed Git status action through the shared process observer and native sandbox.
+pub(crate) fn run_git_status_with_output_observer(
+    root: &WorkspaceRoot,
+    resources: crate::tools::permission_policy::ProcessResourcePolicy,
+    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    let profile = ProcessExecutionProfile::GitStatusV1;
+    let denied = |outcome| ProcessResult::empty_for_profile(outcome, profile);
+    #[cfg(target_os = "linux")]
+    {
+        if super::effective_uid() == 0 {
+            return denied(ProcessOutcome::SandboxUnavailable);
+        }
+        if cancellation.load(Ordering::SeqCst) {
+            return denied(ProcessOutcome::Cancelled);
+        }
+        let requirements = ValidatedExecutionRequirements::git_status_v1();
+        let workspace = match root.process_descriptor() {
+            Ok(workspace) => workspace,
+            Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
+        };
+        let toolchain = match workspace.try_clone() {
+            Ok(toolchain) => toolchain,
+            Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
+        };
+        let registry = match workspace.try_clone() {
+            Ok(registry) => registry,
+            Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
+        };
+        let directories = DirectoryDescriptors::new(workspace, toolchain, registry);
+        let limits = match bounded_native_run_limits(resources, requirements.profile_limits()) {
+            Ok(limits) => limits,
+            Err(_) => return denied(ProcessOutcome::Denied),
+        };
+        let request = SandboxRunRequest::new_with_requirements(
+            Uuid::new_v4(),
+            Some(directories),
+            None,
+            limits,
+            cancellation,
+            requirements,
+        )
+        .with_landlock_requirement(LandlockRequirement::Required)
+        .with_spawn_gate(spawn_gate);
+        let raw = run_process_with_output_observer(request, observer);
+        let parsed = if raw.outcome == SandboxOutcome::Exited(0)
+            && !raw.truncated
+            && raw.cleanup_confirmed
+        {
+            crate::tools::git_status::parse_porcelain_v2(&raw.stdout).ok()
+        } else {
+            None
+        };
+        let mut result = from_runner(raw, None, profile);
+        if !result.succeeded() {
+            if result.outcome == ProcessOutcome::Exited(0) {
+                result.outcome = ProcessOutcome::OutcomeUnknown;
+            }
+            result.stdout.clear();
+            result.stderr.clear();
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status could not be completed safely.".into());
+            return result;
+        }
+        let Some(snapshot) = parsed else {
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.stdout.clear();
+            result.stderr.clear();
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status returned invalid or incomplete data.".into());
+            return result;
+        };
+        let Ok(stdout) = serde_json::to_string(&snapshot) else {
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.stdout.clear();
+            result.stderr.clear();
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status returned invalid or incomplete data.".into());
+            return result;
+        };
+        if stdout.len() > result.output_limit {
+            result.outcome = ProcessOutcome::OutputLimitExceeded;
+            result.stdout.clear();
+            result.stderr.clear();
+            result.truncated = true;
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status output exceeded its fixed size limit.".into());
+            return result;
+        }
+        result.output_bytes = stdout.len();
+        result.stdout = stdout;
+        result.stderr.clear();
+        result.diagnostic = None;
+        result
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, resources, cancellation, spawn_gate, observer);
+        denied(ProcessOutcome::SandboxUnavailable)
+    }
+}
+
+// Resolve independent host bounds against the selected native contract ceiling.
+// Absent bounds leave that resource unchanged; a host request cannot raise the ceiling.
+#[cfg(any(target_os = "linux", test))]
+fn bounded_native_run_limits(
+    resources: crate::tools::permission_policy::ProcessResourcePolicy,
+    ceiling: rejentt_sandbox::ProfileLimits,
+) -> Result<RunLimits, &'static str> {
+    use crate::tools::permission_policy::ProcessResourcePolicy;
+    let default = ceiling.to_run_limits()?;
+    let ProcessResourcePolicy::HostSelected(limits) = resources else {
+        return Ok(default);
+    };
+    RunLimits::new(
+        limits
+            .timeout_ms
+            .unwrap_or(default.wall_millis)
+            .min(default.wall_millis),
+        limits
+            .cpu_ms
+            .map(|ms| ms.saturating_mul(1000))
+            .unwrap_or(default.cpu_budget_usec)
+            .min(default.cpu_budget_usec),
+        limits
+            .memory_bytes
+            .unwrap_or(default.memory_bytes)
+            .min(default.memory_bytes),
+        limits
+            .output_bytes
+            .unwrap_or(default.output_bytes)
+            .min(default.output_bytes),
+        limits
+            .process_count
+            .unwrap_or(default.processes)
+            .min(default.processes),
+    )
+}
+
+#[cfg(test)]
+mod bounded_native_limit_tests {
+    use super::*;
+    use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+
+    #[test]
+    fn native_bounds_intersect_each_host_axis_without_changing_others() {
+        for profile in [
+            ValidatedExecutionRequirements::git_status_v1().profile_limits(),
+            ValidatedExecutionRequirements::offline_cargo_test().profile_limits(),
+        ] {
+            let ceiling = profile.to_run_limits().unwrap();
+            assert_eq!(
+                bounded_native_run_limits(ProcessResourcePolicy::ReferenceDefaults, profile),
+                Ok(ceiling),
+            );
+            assert_eq!(
+                bounded_native_run_limits(
+                    ProcessResourcePolicy::HostSelected(ProcessResourceLimits::default()),
+                    profile,
+                ),
+                Ok(ceiling),
+            );
+            for (requested, expected) in [
+                (
+                    ProcessResourceLimits {
+                        timeout_ms: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        wall_millis: 1,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        cpu_ms: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        cpu_budget_usec: 1_000,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        memory_bytes: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        memory_bytes: 1,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        output_bytes: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        output_bytes: 1,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        process_count: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        processes: 1,
+                        ..ceiling
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    bounded_native_run_limits(
+                        ProcessResourcePolicy::HostSelected(requested),
+                        profile
+                    ),
+                    Ok(expected),
+                );
+            }
+            for requested in [
+                ProcessResourceLimits {
+                    timeout_ms: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    cpu_ms: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    memory_bytes: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    output_bytes: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    process_count: Some(0),
+                    ..Default::default()
+                },
+            ] {
+                assert!(bounded_native_run_limits(
+                    ProcessResourcePolicy::HostSelected(requested),
+                    profile,
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn git_status_preserves_fixed_ceilings_and_tighter_host_bounds() {
+        let ceiling = ValidatedExecutionRequirements::git_status_v1().profile_limits();
+        let fixed = ceiling.to_run_limits().unwrap();
+        let lower = bounded_native_run_limits(
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(1234),
+                cpu_ms: Some(234),
+                memory_bytes: Some(100_000_000),
+                output_bytes: Some(4096),
+                process_count: Some(4),
+            }),
+            ceiling,
+        )
+        .unwrap();
+        assert_eq!(
+            lower,
+            RunLimits::new(1234, 234_000, 100_000_000, 4096, 4).unwrap()
+        );
+        let higher = bounded_native_run_limits(
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(u64::MAX),
+                cpu_ms: Some(u64::MAX),
+                memory_bytes: Some(u64::MAX),
+                output_bytes: Some(usize::MAX),
+                process_count: Some(u64::MAX),
+            }),
+            ceiling,
+        )
+        .unwrap();
+        assert_eq!(higher, fixed);
+        assert!(bounded_native_run_limits(
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(0),
+                ..ProcessResourceLimits::default()
+            }),
+            ceiling
+        )
+        .is_err());
+    }
+}
+
 pub(crate) fn run_sandbox_direct_exec_observed(
     root: &WorkspaceRoot,
     policy: &OfflineCargoPolicy,
@@ -256,25 +553,12 @@ fn run_with_bounds_and_options(
         return ProcessResult::invalid_test_filter();
     }
     let profile = policy.profile().limits();
-    let profile_wall_millis = match profile.wall_secs.checked_mul(1_000) {
-        Some(value) => value,
-        None => {
-            return setup_failed(
-                test_filter,
-                "profile wall-seconds conversion overflow",
-                profile.output_bytes,
-            )
-        }
-    };
-    let profile_cpu_usec = match profile.cpu_ms.checked_mul(1_000) {
-        Some(value) => value,
-        None => {
-            return setup_failed(
-                test_filter,
-                "profile CPU-milliseconds conversion overflow",
-                profile.output_bytes,
-            )
-        }
+    let ceiling = match bounded_native_run_limits(
+        crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults,
+        profile,
+    ) {
+        Ok(limits) => limits,
+        Err(error) => return setup_failed(test_filter, error, profile.output_bytes),
     };
     let wall_millis = match u64::try_from(wall.as_millis()) {
         Ok(value) => value,
@@ -283,12 +567,12 @@ fn run_with_bounds_and_options(
                 test_filter,
                 "effective wall limit conversion overflow",
                 profile.output_bytes,
-            )
+            );
         }
     };
-    if wall_millis > profile_wall_millis
-        || cpu_budget_usec > profile_cpu_usec
-        || output > profile.output_bytes
+    if wall_millis > ceiling.wall_millis
+        || cpu_budget_usec > ceiling.cpu_budget_usec
+        || output > ceiling.output_bytes
     {
         return setup_failed(
             test_filter,
@@ -299,9 +583,9 @@ fn run_with_bounds_and_options(
     let limits = RunLimits::new(
         wall_millis,
         cpu_budget_usec,
-        profile.memory_bytes,
+        ceiling.memory_bytes,
         output,
-        profile.processes,
+        ceiling.processes,
     );
     let limits = match limits {
         Ok(limits) => limits,

@@ -51,6 +51,8 @@ pub enum ProcessExecutionProfile {
     OfflineCargoTest,
     /// The bounded direct-argv offline/read-only profile.
     OfflineReadOnlyExecV1,
+    /// The fixed read-only Git status operation.
+    GitStatusV1,
     /// Direct argv with namespace-local IPv4 and IPv6 loopback only.
     IsolatedLoopbackReadOnlyExecV1,
     /// Direct argv with one exact host-and-port TCP CONNECT route through the managed broker.
@@ -294,7 +296,9 @@ pub(crate) fn read_only_profile_for_network(
 pub(crate) fn direct_exec_profile(
     requirements: &rejentt_sandbox::ValidatedExecutionRequirements,
 ) -> ProcessExecutionProfile {
-    if requirements.workspace() == rejentt_sandbox::WorkspaceRequirement::BoundedCopyV1 {
+    if requirements.profile_id() == rejentt_sandbox::runner_contract::GIT_STATUS_PROFILE_ID {
+        ProcessExecutionProfile::GitStatusV1
+    } else if requirements.workspace() == rejentt_sandbox::WorkspaceRequirement::BoundedCopyV1 {
         ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
     } else {
         read_only_profile_for_network(requirements.network())

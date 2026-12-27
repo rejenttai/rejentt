@@ -104,6 +104,7 @@ fn gemini_generate_content_uses_native_schema_api_key_and_one_bounded_action() {
     assert_eq!(
         names,
         [
+            "git_status",
             "read_file",
             "read_range",
             "list_directory",

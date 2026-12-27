@@ -22,7 +22,7 @@ const OFFLINE_PROCESS_APPROVAL_LIFETIME: Duration = Duration::from_secs(60);
 pub(crate) type PermissionPrompt<'a> =
     dyn FnMut(Uuid, Uuid, &WorkspaceAction) -> Result<bool, ()> + 'a;
 
-/// Installs a host-owned interrupt handler for one exact offline process grant and returns an
+/// Installs a host-owned interrupt handler for an authorized process action and returns an
 /// opaque RAII guard that remains alive only until that action dispatch finishes.
 pub(crate) type ProcessInterruptRegistrar<'a> =
     dyn FnMut(Arc<AtomicBool>) -> io::Result<Box<dyn Any>> + 'a;
@@ -252,6 +252,29 @@ impl<'a> ActionPermissionGate<'a> {
             return Err(GoalTurnError::PermissionUnavailable {
                 action: workspace_action_name(action),
             });
+        }
+        if matches!(action, WorkspaceAction::GitStatus) {
+            // Git status has a host-defined, read-only request. TaskSession
+            // mints its exact grant at dispatch; attach to the same task
+            // cancellation token used by that grant without issuing another
+            // grant or requiring a separate approval.
+            self.authorize_decision(task_id, turn_id, action)?;
+            let operation = workspace_action_name(action);
+            let Some(registrar) = self.interrupt_registrar.as_mut() else {
+                return Ok(None);
+            };
+            let Some(cancellation) = session.task_cancellation_flag(task_id) else {
+                return Err(GoalTurnError::PermissionUnavailable { action: operation });
+            };
+            let registration = registrar(Arc::clone(&cancellation))
+                .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
+            if !session
+                .task_cancellation_flag(task_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &cancellation))
+            {
+                return Err(GoalTurnError::PermissionUnavailable { action: operation });
+            }
+            return Ok(Some(registration));
         }
         if let WorkspaceAction::ExecCommand { request } = action {
             if session.task_sandbox_mode(task_id)

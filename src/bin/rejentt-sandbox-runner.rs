@@ -7,11 +7,11 @@ mod loopback_verify;
 #[cfg(target_os = "linux")]
 mod linux {
     use rejentt_sandbox::runner_contract::{
-        is_valid_read_only_exec_arguments, is_valid_test_filter, is_valid_workspace_relative_path,
-        workspace_cwd_path, BOUNDED_COPY_EXEC_PROFILE_ID, FIXED_CARGO_ARGUMENTS,
-        ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID, READ_ONLY_EXEC_PROFILE_ID,
-        RESTRICTED_EGRESS_READ_ONLY_EXEC_PROFILE_ID, RUNNER_MOUNT_PATH, WORKSPACE_CWD_MOUNT_FD,
-        WORKSPACE_MOUNT,
+        is_valid_git_status_arguments, is_valid_read_only_exec_arguments, is_valid_test_filter,
+        is_valid_workspace_relative_path, workspace_cwd_path, BOUNDED_COPY_EXEC_PROFILE_ID,
+        FIXED_CARGO_ARGUMENTS, GIT_STATUS_PROFILE_ID, ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID,
+        READ_ONLY_EXEC_PROFILE_ID, RESTRICTED_EGRESS_READ_ONLY_EXEC_PROFILE_ID, RUNNER_MOUNT_PATH,
+        WORKSPACE_CWD_MOUNT_FD, WORKSPACE_MOUNT,
     };
     use rejentt_sandbox::runner_protocol::{
         encode_status, RunnerStatus, ACK_FD, ACK_FRAME, NETWORK_HANDOFF_FD, STATUS_FD,
@@ -27,6 +27,8 @@ mod linux {
 
     const CARGO_EXECUTABLE: &str = "/toolchain/bin/cargo";
     const RUSTC_EXECUTABLE: &str = "/toolchain/bin/rustc";
+    const GIT_EXECUTABLE: &str = "/usr/bin/git";
+    const OFFLINE_CARGO_TEST_PROFILE_ID: &str = "offline_cargo_test";
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct Invocation {
@@ -53,7 +55,7 @@ mod linux {
         let Some((setup_cwd, payload_cwd)) = expected_working_directories(&invocation) else {
             return report_failure(libc::EINVAL);
         };
-        if !valid_execution_context(&setup_cwd) {
+        if !valid_execution_context(&invocation, &setup_cwd) {
             return report_failure(libc::EPERM);
         }
         if let Some(parent) = invocation.parent_netns {
@@ -96,12 +98,12 @@ mod linux {
             );
         }
 
-        finish_after_setup(
-            invocation,
-            payload_cwd,
-            false,
-            apply_landlock_write_policy(),
-        )
+        let landlock_policy = if invocation.profile_id == GIT_STATUS_PROFILE_ID {
+            rejentt_sandbox::apply_landlock_git_status_policy(invocation.executable)
+        } else {
+            apply_landlock_write_policy()
+        };
+        finish_after_setup(invocation, payload_cwd, false, landlock_policy)
     }
 
     fn run_after_bounded_workspace_copy<T>(
@@ -279,6 +281,7 @@ mod linux {
         {
             let profile_id = match arguments[8].as_str() {
                 READ_ONLY_EXEC_PROFILE_ID => READ_ONLY_EXEC_PROFILE_ID,
+                GIT_STATUS_PROFILE_ID => GIT_STATUS_PROFILE_ID,
                 BOUNDED_COPY_EXEC_PROFILE_ID => BOUNDED_COPY_EXEC_PROFILE_ID,
                 ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID => {
                     ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID
@@ -309,13 +312,21 @@ mod linux {
             {
                 return None;
             }
-            let executable = match arguments.get(cwd_index + 3)?.as_str() {
-                CARGO_EXECUTABLE => CARGO_EXECUTABLE,
-                RUSTC_EXECUTABLE => RUSTC_EXECUTABLE,
+            let executable = match (profile_id, arguments.get(cwd_index + 3)?.as_str()) {
+                (GIT_STATUS_PROFILE_ID, GIT_EXECUTABLE) => GIT_EXECUTABLE,
+                (GIT_STATUS_PROFILE_ID, _) => return None,
+                (_, CARGO_EXECUTABLE) => CARGO_EXECUTABLE,
+                (_, RUSTC_EXECUTABLE) => RUSTC_EXECUTABLE,
                 _ => return None,
             };
             let payload_arguments = arguments.get(cwd_index + 4..)?.to_vec();
-            if !is_valid_read_only_exec_arguments(&payload_arguments) {
+            let arguments_valid = if profile_id == GIT_STATUS_PROFILE_ID {
+                arguments.get(cwd_index + 1).is_some_and(|cwd| cwd == ".")
+                    && is_valid_git_status_arguments(&payload_arguments)
+            } else {
+                is_valid_read_only_exec_arguments(&payload_arguments)
+            };
+            if !arguments_valid {
                 return None;
             }
             return Some(Invocation {
@@ -377,19 +388,49 @@ mod linux {
         Some((setup_cwd, payload_cwd))
     }
 
-    fn valid_execution_context(setup_cwd: &str) -> bool {
-        if std::env::current_exe().ok().as_deref() != Some(Path::new(RUNNER_MOUNT_PATH))
-            || std::env::current_dir().ok().as_deref() != Some(Path::new(setup_cwd))
-        {
-            return false;
-        }
+    fn valid_execution_context(invocation: &Invocation, setup_cwd: &str) -> bool {
+        let current_executable = std::env::current_exe().ok();
+        let current_directory = std::env::current_dir().ok();
         let actual = std::env::vars_os()
             .map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .collect::<Option<BTreeMap<_, _>>>();
         let Some(actual) = actual else {
             return false;
         };
-        let expected = rejentt_sandbox::OFFLINE_CARGO_TEST_ENVIRONMENT
+
+        execution_context_matches(
+            invocation,
+            setup_cwd,
+            current_executable.as_deref(),
+            current_directory.as_deref(),
+            &actual,
+        )
+    }
+
+    fn execution_context_matches(
+        invocation: &Invocation,
+        setup_cwd: &str,
+        current_executable: Option<&Path>,
+        current_directory: Option<&Path>,
+        actual_environment: &BTreeMap<String, String>,
+    ) -> bool {
+        if current_executable != Some(Path::new(RUNNER_MOUNT_PATH))
+            || current_directory != Some(Path::new(setup_cwd))
+        {
+            return false;
+        }
+        let expected_environment = match invocation.profile_id {
+            OFFLINE_CARGO_TEST_PROFILE_ID
+            | READ_ONLY_EXEC_PROFILE_ID
+            | BOUNDED_COPY_EXEC_PROFILE_ID
+            | ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID
+            | RESTRICTED_EGRESS_READ_ONLY_EXEC_PROFILE_ID => {
+                rejentt_sandbox::OFFLINE_CARGO_TEST_ENVIRONMENT
+            }
+            GIT_STATUS_PROFILE_ID => rejentt_sandbox::GIT_STATUS_ENVIRONMENT,
+            _ => return false,
+        };
+        let expected = expected_environment
             .iter()
             .map(|(name, value)| {
                 (
@@ -402,7 +443,7 @@ mod linux {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        actual == expected
+        actual_environment == &expected
     }
 
     #[cfg(all(
@@ -509,13 +550,32 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            parse_invocation, run_after_runner_setup, runner_status_after_landlock_setup,
-            Requirement, ACK_FD, CARGO_EXECUTABLE, STATUS_FD,
+            execution_context_matches, parse_invocation, run_after_runner_setup,
+            runner_status_after_landlock_setup, Requirement, ACK_FD, CARGO_EXECUTABLE,
+            GIT_EXECUTABLE, RUSTC_EXECUTABLE, STATUS_FD,
         };
         use rejentt_sandbox::runner_contract::RUNNER_MOUNT_PATH;
         use rejentt_sandbox::runner_protocol::RunnerStatus;
         use rejentt_sandbox::LandlockSetupStatus;
         use std::cell::Cell;
+        use std::collections::BTreeMap;
+        use std::path::Path;
+
+        fn fixed_environment(values: &[(&str, &str)], setup_cwd: &str) -> BTreeMap<String, String> {
+            values
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        (*name).to_owned(),
+                        if *name == "PWD" {
+                            setup_cwd.to_owned()
+                        } else {
+                            (*value).to_owned()
+                        },
+                    )
+                })
+                .collect()
+        }
 
         #[test]
         fn bounded_workspace_copy_failure_stops_before_payload_path() {
@@ -679,6 +739,113 @@ mod linux {
             args[12] = "/toolchain/bin/rustc".to_owned();
             args[10] = "../outside".to_owned();
             assert!(parse_invocation(&args).is_none());
+        }
+
+        #[test]
+        fn accepts_only_the_fixed_git_status_operation() {
+            let mut args = vec![
+                RUNNER_MOUNT_PATH.to_owned(),
+                "--rejentt-landlock-runner-v1".to_owned(),
+                "--status-fd".to_owned(),
+                STATUS_FD.to_string(),
+                "--ack-fd".to_owned(),
+                ACK_FD.to_string(),
+                "--required".to_owned(),
+                "--profile".to_owned(),
+                rejentt_sandbox::runner_contract::GIT_STATUS_PROFILE_ID.to_owned(),
+                "--cwd".to_owned(),
+                ".".to_owned(),
+                "--".to_owned(),
+                GIT_EXECUTABLE.to_owned(),
+            ];
+            args.extend(
+                rejentt_sandbox::runner_contract::GIT_STATUS_ARGUMENTS
+                    .iter()
+                    .map(|argument| (*argument).to_owned()),
+            );
+
+            let parsed = parse_invocation(&args).unwrap();
+            assert_eq!(parsed.executable, GIT_EXECUTABLE);
+            assert_eq!(
+                parsed.profile_id,
+                rejentt_sandbox::runner_contract::GIT_STATUS_PROFILE_ID
+            );
+
+            *args.last_mut().unwrap() = "--ignored".to_owned();
+            assert!(parse_invocation(&args).is_none());
+            *args.last_mut().unwrap() = "-z".to_owned();
+            args[10] = "nested".to_owned();
+            assert!(parse_invocation(&args).is_none());
+            args[10] = ".".to_owned();
+            args[6] = "--optional".to_owned();
+            assert!(parse_invocation(&args).is_none());
+            args[6] = "--required".to_owned();
+            args[12] = RUSTC_EXECUTABLE.to_owned();
+            assert!(parse_invocation(&args).is_none());
+        }
+
+        #[test]
+        fn execution_context_uses_the_environment_for_the_validated_profile() {
+            let git_args = {
+                let mut args = vec![
+                    RUNNER_MOUNT_PATH.to_owned(),
+                    "--rejentt-landlock-runner-v1".to_owned(),
+                    "--status-fd".to_owned(),
+                    STATUS_FD.to_string(),
+                    "--ack-fd".to_owned(),
+                    ACK_FD.to_string(),
+                    "--required".to_owned(),
+                    "--profile".to_owned(),
+                    rejentt_sandbox::runner_contract::GIT_STATUS_PROFILE_ID.to_owned(),
+                    "--cwd".to_owned(),
+                    ".".to_owned(),
+                    "--".to_owned(),
+                    GIT_EXECUTABLE.to_owned(),
+                ];
+                args.extend(
+                    rejentt_sandbox::runner_contract::GIT_STATUS_ARGUMENTS
+                        .iter()
+                        .map(|argument| (*argument).to_owned()),
+                );
+                args
+            };
+            let git_invocation = parse_invocation(&git_args).unwrap();
+            let cargo_invocation = parse_invocation(&invocation("--required", &[])).unwrap();
+            let cwd = "/workspace";
+            let current_executable = Some(Path::new(RUNNER_MOUNT_PATH));
+            let current_directory = Some(Path::new(cwd));
+            let git_environment = fixed_environment(rejentt_sandbox::GIT_STATUS_ENVIRONMENT, cwd);
+            let cargo_environment =
+                fixed_environment(rejentt_sandbox::OFFLINE_CARGO_TEST_ENVIRONMENT, cwd);
+
+            assert!(execution_context_matches(
+                &git_invocation,
+                cwd,
+                current_executable,
+                current_directory,
+                &git_environment,
+            ));
+            assert!(!execution_context_matches(
+                &git_invocation,
+                cwd,
+                current_executable,
+                current_directory,
+                &cargo_environment,
+            ));
+            assert!(execution_context_matches(
+                &cargo_invocation,
+                cwd,
+                current_executable,
+                current_directory,
+                &cargo_environment,
+            ));
+            assert!(!execution_context_matches(
+                &cargo_invocation,
+                cwd,
+                current_executable,
+                current_directory,
+                &git_environment,
+            ));
         }
 
         #[test]

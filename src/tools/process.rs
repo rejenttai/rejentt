@@ -45,7 +45,8 @@ pub(crate) struct ProcessSessionInsertError {
 }
 #[allow(dead_code, unused_imports)]
 pub(crate) use self::supervisor::{
-    run, run_observed, run_sandbox_direct_exec, run_sandbox_direct_exec_observed,
+    run, run_git_status_with_output_observer, run_observed, run_sandbox_direct_exec,
+    run_sandbox_direct_exec_observed,
 };
 pub use rejentt_sandbox::{
     OfflineBoundedWorkspaceExecRequest, OfflineReadOnlyExecRequest, SandboxExecutable,

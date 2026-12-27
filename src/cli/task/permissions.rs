@@ -120,6 +120,7 @@ fn confirm_task_action_with_terminal(
             let executable = match request.executable() {
                 SandboxExecutable::Cargo => "cargo",
                 SandboxExecutable::Rustc => "rustc",
+                SandboxExecutable::Git => "git",
             };
             if let Some(destination) = request.managed_connect() {
                 writeln!(
@@ -156,6 +157,7 @@ fn confirm_task_action_with_terminal(
             let executable = match requirements.executable() {
                 crate::SandboxExecutable::Cargo => "cargo",
                 crate::SandboxExecutable::Rustc => "rustc",
+                crate::SandboxExecutable::Git => "git",
             };
             writeln!(
                 terminal,
