@@ -123,6 +123,7 @@ class LocalLinuxBundleTest(unittest.TestCase):
             ("missing", {"missing": "bin/rejentt-tui"}, "required bundle members are missing"),
             ("missing notice", {"missing": "NOTICE"}, "required bundle members are missing"),
             ("missing Rust notice", {"missing": "notices/RUST-THIRD-PARTY.txt"}, "required bundle members are missing"),
+            ("missing helper digest", {"missing": "BWRAP_SHA256"}, "required bundle members are missing"),
             ("missing helper lock", {"missing": "notices/bubblewrap/Cargo.lock"}, "required bundle members are missing"),
             ("duplicate", {"extra": tarfile.TarInfo("VERSION")}, "duplicate bundle member"),
             ("unknown", {"extra": tarfile.TarInfo("other.txt")}, "unexpected bundle member"),

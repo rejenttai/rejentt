@@ -68,8 +68,12 @@ Use binaries built from that checkout; the recorded checkout is not a proof
 of binary origin. Bundled license and catalog notices come from that commit; native notices
 come from the verified OpenTUI archive. Verification checks both version
 outputs and then starts the installed binaries in a PTY. No provider account
-or model is required. Older verified archives with Crossterm notices continue
-to install without rewriting or mixing their format.
+or model is required. The current verifier accepts either the Crossterm or
+the OpenTUI native notice layout, but both require the bundled Bubblewrap
+helper, a matching `BWRAP_SHA256`, and its complete source and notices.
+Archives predating those requirements cannot be installed with the current
+verifier. Rebuild the bundle from a trusted current checkout; do not add a
+digest or substitute files in an old archive to make it pass.
 On x86_64 and aarch64 build hosts, the helper reads the ELF headers of all
 four binaries before packaging and again after extraction. A wrong
 architecture is rejected without first executing the supplied binaries.
