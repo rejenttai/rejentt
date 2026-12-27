@@ -166,6 +166,135 @@ fn decode_utf8(value: &[u8]) -> Result<String, GitStatusParseError> {
 mod tests {
     use super::{parse_porcelain_v2, GitStatusParseError};
 
+    // This is ordinary host Git output, not evidence of the native sandbox's
+    // authorization, containment, or linked-worktree support. Use the exact
+    // status arguments apart from substituting the fixture's host worktree
+    // path for the runner's /workspace mount.
+    #[cfg(target_os = "linux")]
+    fn fixture_git(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        args: &[&str],
+    ) -> std::process::Output {
+        std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run fixture Git command")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_snapshot(home: &std::path::Path, cwd: &std::path::Path) -> super::GitStatusSnapshot {
+        let worktree = format!("core.worktree={}", cwd.display());
+        let args = rejentt_sandbox::runner_contract::GIT_STATUS_ARGUMENTS
+            .iter()
+            .map(|&arg| {
+                if arg == "core.worktree=/workspace" {
+                    worktree.as_str()
+                } else {
+                    arg
+                }
+            })
+            .collect::<Vec<_>>();
+        let output = fixture_git(home, cwd, &args);
+        assert!(
+            output.status.success(),
+            "fixture Git status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        parse_porcelain_v2(&output.stdout).expect("parse actual porcelain v2 output")
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parses_actual_git_status_for_clean_conflict_and_linked_worktree() {
+        use crate::test_support::TempDir;
+        use std::fs;
+
+        let root = TempDir::with_prefix("rejentt-git-porcelain-");
+        let repository = root.path().join("repo");
+        let linked = root.path().join("linked");
+        fs::create_dir(&repository).unwrap();
+        let run = |args: &[&str]| {
+            let output = fixture_git(root.path(), &repository, args);
+            assert!(
+                output.status.success(),
+                "fixture Git command failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main", "--template="]);
+        run(&["config", "user.name", "Rejentt test"]);
+        run(&["config", "user.email", "rejentt-test@example.invalid"]);
+        fs::write(repository.join("conflict.txt"), "base\n").unwrap();
+        fs::write(repository.join("staged.txt"), "base\n").unwrap();
+        fs::write(repository.join("unstaged.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+
+        let clean = fixture_snapshot(root.path(), &repository);
+        assert_eq!(clean.branch_name.as_deref(), Some("main"));
+        assert!(clean.entries.is_empty());
+
+        run(&["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+        fs::write(linked.join("unstaged.txt"), "linked edit\n").unwrap();
+        let linked_status = fixture_snapshot(root.path(), &linked);
+        assert_eq!(linked_status.branch_name.as_deref(), Some("linked"));
+        assert_eq!(linked_status.branch_oid, clean.branch_oid);
+        assert_eq!(linked_status.entries.len(), 1);
+        assert_eq!(linked_status.entries[0].path, "unstaged.txt");
+        assert_eq!(linked_status.entries[0].index_status, '.');
+        assert_eq!(linked_status.entries[0].worktree_status, 'M');
+        assert!(fixture_snapshot(root.path(), &repository)
+            .entries
+            .is_empty());
+
+        run(&["checkout", "-qb", "side"]);
+        fs::write(repository.join("conflict.txt"), "side\n").unwrap();
+        run(&["commit", "-qam", "side edit"]);
+        run(&["checkout", "-q", "main"]);
+        fs::write(repository.join("conflict.txt"), "main\n").unwrap();
+        run(&["commit", "-qam", "main edit"]);
+        let conflict = fixture_git(root.path(), &repository, &["merge", "--no-edit", "side"]);
+        assert_eq!(
+            conflict.status.code(),
+            Some(1),
+            "fixture must produce a merge conflict"
+        );
+        fs::write(repository.join("staged.txt"), "staged edit\n").unwrap();
+        run(&["add", "staged.txt"]);
+        fs::write(repository.join("unstaged.txt"), "unstaged edit\n").unwrap();
+        fs::write(repository.join("new file.txt"), "new\n").unwrap();
+        let index_before = fs::read(repository.join(".git/index")).unwrap();
+        let status = fixture_snapshot(root.path(), &repository);
+        assert_eq!(status.branch_name.as_deref(), Some("main"));
+        assert_eq!(status.entries.len(), 4);
+        for (path, index, worktree) in [
+            ("conflict.txt", 'U', 'U'),
+            ("staged.txt", 'M', '.'),
+            ("unstaged.txt", '.', 'M'),
+            ("new file.txt", '?', '?'),
+        ] {
+            let entry = status
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap();
+            assert_eq!(
+                (entry.index_status, entry.worktree_status),
+                (index, worktree)
+            );
+        }
+        assert_eq!(
+            fs::read(repository.join(".git/index")).unwrap(),
+            index_before
+        );
+    }
+
     #[test]
     fn rejects_non_utf8_path_records_without_substituting_filenames() {
         let headers = b"# branch.oid (initial)\0# branch.head main\0";
