@@ -68,6 +68,8 @@ pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
 }
 
 struct ProcessExecutionLaunch<'a, 'hook> {
+    #[cfg(windows)]
+    job_limits: windows::JobLimits,
     profile: crate::ProcessExecutionProfile,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
@@ -796,6 +798,22 @@ pub(crate) fn run_observed_with_session(
     observer: &mut dyn ProcessOutputObserver,
     session: Option<ProcessSessionLaunch<'_, '_>>,
 ) -> ProcessResult {
+    #[cfg(windows)]
+    let (wall_limit, output_limit, job_limits) =
+        match windows::host_command_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return host_result(
+                    HostResultDetails::empty(
+                        ProcessOutcome::HostExecutionUnavailable,
+                        HOST_EXEC_OUTPUT_LIMIT,
+                        0,
+                    )
+                    .with_diagnostic(error),
+                );
+            }
+        };
+    #[cfg(not(windows))]
     let (wall_limit, output_limit) =
         match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
             Ok(limits) => limits,
@@ -835,6 +853,7 @@ pub(crate) fn run_observed_with_session(
             output_limit,
             observer,
             ProcessExecutionLaunch {
+                job_limits,
                 profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
                 session,
             },
@@ -887,6 +906,18 @@ pub(crate) fn run_external_sandbox_exec_command_with_session(
     if cancelled.load(Ordering::SeqCst) {
         return result_with_diagnostic(ProcessOutcome::Cancelled, None);
     }
+    #[cfg(windows)]
+    let (wall_limit, output_limit, job_limits) =
+        match windows::host_command_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
+            Ok(limits) => limits,
+            Err(error) => {
+                return result_with_diagnostic(
+                    ProcessOutcome::HostExecutionUnavailable,
+                    Some(error.into()),
+                );
+            }
+        };
+    #[cfg(not(windows))]
     let (wall_limit, output_limit) =
         match command_resource_limits(request, resources, HOST_EXEC_OUTPUT_LIMIT) {
             Ok(limits) => limits,
@@ -905,6 +936,8 @@ pub(crate) fn run_external_sandbox_exec_command_with_session(
         output_limit,
         observer,
         ProcessExecutionLaunch {
+            #[cfg(windows)]
+            job_limits,
             profile: ExternalSandboxExecCommandV1,
             session,
         },
@@ -2932,6 +2965,7 @@ fn run_with_limits_and_observer(
         output_limit,
         observer,
         ProcessExecutionLaunch {
+            job_limits: windows::JobLimits::default(),
             profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
             session: None,
         },
@@ -2948,7 +2982,11 @@ fn run_with_profile_and_observer(
     observer: &mut dyn ProcessOutputObserver,
     launch: ProcessExecutionLaunch<'_, '_>,
 ) -> ProcessResult {
-    let ProcessExecutionLaunch { profile, session } = launch;
+    let ProcessExecutionLaunch {
+        profile,
+        session,
+        job_limits,
+    } = launch;
     if request.tty {
         return host_result_for_profile(
             HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
@@ -2965,6 +3003,7 @@ fn run_with_profile_and_observer(
         observer,
         profile,
         session,
+        job_limits,
     )
 }
 
@@ -3808,7 +3847,7 @@ mod tests {
             );
         }
         let unsupported = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
-            process_count: Some(1),
+            cpu_ms: Some(1),
             ..ProcessResourceLimits::default()
         });
         let result = super::run_observed(
