@@ -34,7 +34,10 @@ class AuditPathsTests(unittest.TestCase):
                     "vendor/registry-notices/manifest.json",
                     "NOTICE",
                 }.issubset(selected))
-                self.assertIn("crates/**/Cargo.lock", paths)  # allow future nested locks
+                # New first-party crate locks and notices may live outside vendor/.
+                for pattern in ("crates/**/Cargo.lock", "crates/**/LICENSE*",
+                                "crates/**/COPYING*", "crates/**/NOTICE*"):
+                    self.assertIn(pattern, paths)
                 self.assertNotIn("src/main.rs", selected)
                 self.assertNotIn("tests/fixtures/context_model_eval/bug_clock_minutes/Cargo.toml", selected)
 

@@ -12,6 +12,9 @@ on:
       - crates/**/Cargo.lock
       - crates/**/vendor/**
       - crates/**/UPSTREAM.md
+      - crates/**/LICENSE*
+      - crates/**/COPYING*
+      - crates/**/NOTICE*
       - LICENSE
       - NOTICE
       - docs/third-party-licenses.md
@@ -34,6 +37,9 @@ on:
       - crates/**/Cargo.lock
       - crates/**/vendor/**
       - crates/**/UPSTREAM.md
+      - crates/**/LICENSE*
+      - crates/**/COPYING*
+      - crates/**/NOTICE*
       - LICENSE
       - NOTICE
       - docs/third-party-licenses.md
