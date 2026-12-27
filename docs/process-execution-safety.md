@@ -349,6 +349,27 @@ policy with shell commands. This avoids a second process permission channel and 
 one shared approval, cancellation, output and lifecycle contract. CLI `danger-full-access` requires the explicit `--sandbox-mode danger-full-access` host selection before provider startup; the pinned TUI exposes the same choice in its Permissions menu. Approval policy and a human response cannot change task-wide sandbox mode. The selected sandbox profile remains in force for every command request. Only an explicit trusted-host `danger-full-access` selection uses the host process path; approval alone cannot change that selection. A caller-owned outer `external-sandbox` remains in force. CLI and the opt-in TUI route
 reach the shared action and TaskSession authority. CLI mode selection is scoped to the invocation; TUI selection is bound to the exact task, workspace, route, and session. The opt-in [stdio App Server](app-server-foundation.md) is a one-shot handshake probe. It accepts only `initialize`, advertises no task capabilities, and exits after its reply. Clients cannot start a task or authorize a process through this transport.
 
+### How execution resources are selected
+
+A normal CLI or TUI user selects the existing permission mode, not a CPU,
+memory, process-count, or program profile. For a general command the Runtime
+uses the installed host policy; the model cannot raise its limits or select
+another authority. A supplied command timeout can only shorten an existing
+host timeout. The output capture ceiling is independent of the response's
+token budget. Unselected hard controls do not require extra kernel facilities.
+
+| Execution path | Additional host-selected hard controls |
+| --- | --- |
+| Windows host or explicitly selected external sandbox | The existing Job Object installs and reads back aggregate committed-memory and active-process limits **before** child creation. An unsupported total CPU budget blocks launch. This path does not add filesystem or network confinement; native Windows validation of these resource effects is required. |
+| Generic native sandbox on Linux, macOS or Windows; Unix host/external process supervisor | Wall and output bounds are supported. A required aggregate CPU, memory or process-count limit that this path cannot enforce blocks launch rather than silently becoming advisory. |
+| Bounded Linux Git status | Its exact host-owned operation narrows the consumed grant to read-only filesystem and restricted network. The fixed native runner remains in use for its additional controls. It is not the general command backend and is not evidence of arbitrary commands running with these limits. |
+
+The ordinary Git parser fixture uses real Git output, including a linked
+worktree and a merge conflict. It does **not** prove that an isolated Git
+process can open a linked worktree whose metadata resides outside its
+captured workspace. Failure to access that metadata is not a clean status,
+and is not authority to mount its parent directory.
+
 The Unix supervisor uses a dedicated process group, no implicit wall timeout
 for `exec_command`, a fixed one-MiB combined output capture cap, and bounded
 cleanup polling. A caller-supplied `timeout_ms` is the wall limit; omitted means
