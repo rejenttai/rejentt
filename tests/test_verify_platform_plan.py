@@ -386,6 +386,9 @@ class WorkflowPlannerTests(unittest.TestCase):
         self, repository, *, event, draft="false", full="false", base="", head=""
     ):
         shell = workflow_run("Select platform verification scope")
+        if not (repository / ".github/ci-workflows.json").exists():
+            shutil.copytree(ROOT / ".github/workflows", repository / ".github/workflows", dirs_exist_ok=True)
+            shutil.copy(ROOT / ".github/ci-workflows.json", repository / ".github/ci-workflows.json")
         output = repository / "github-output"
         summary = repository / "github-summary"
         environment = {
@@ -477,9 +480,9 @@ class WorkflowPlannerTests(unittest.TestCase):
                     self.assertEqual(matrix["include"], expected_matrix)
                     expected = {
                         "docs": (False, False, False, []),
-                        "cli": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
+                        "cli": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
                         "provider": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
-                        "app-server": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
+                        "app-server": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
                         "workflow": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
                     }[name]
                     self.assertEqual(
@@ -492,7 +495,7 @@ class WorkflowPlannerTests(unittest.TestCase):
                         expected,
                     )
                     self.assertEqual(
-                        values["run_tui"] == "true", name in {"cli", "provider", "workflow"}
+                        values["run_tui"] == "true", name in {"cli", "provider", "app-server", "workflow"}
                     )
                     if name == "docs":
                         self.assertIn("NOT_RUN", summary)

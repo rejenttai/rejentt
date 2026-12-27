@@ -1,6 +1,8 @@
 """Exercise the shared change-impact planner used by PR verification."""
 
 import importlib.util
+import json
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,6 +17,26 @@ SPEC.loader.exec_module(PLANNER)
 
 
 class PathPlanTests(unittest.TestCase):
+    def test_workflow_inventory_rejects_unregistered_future_workflow(self):
+        entries = PLANNER.workflow_contract(ROOT)
+        self.assertIn("verify.yml", entries)
+        self.assertEqual(entries["codeql.yml"]["selection"], "always")
+        self.assertEqual(entries["audit.yml"]["selection"], "existing-trigger")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github/workflows", root / ".github/workflows")
+            shutil.copy(ROOT / ".github/ci-workflows.json", root / ".github/ci-workflows.json")
+            (root / ".github/workflows/new.yml").write_text("name: new\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unregistered/missing workflows"):
+                PLANNER.workflow_contract(root)
+            entries["new.yml"] = {"owner": "new component", "tier": "operational", "selection": "platforms"}
+            (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
+            with self.assertRaisesRegex(ValueError, "invalid workflow selection"):
+                PLANNER.workflow_contract(root)
+            entries["new.yml"]["selection"] = "existing-trigger"
+            (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
+            self.assertIn("new.yml", PLANNER.workflow_contract(root))
+
     def test_documentation_only_selects_no_product_runners(self):
         plan = PLANNER.classify_paths(["README.md", "docs/runtime-turn-control.md"])
 

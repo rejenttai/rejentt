@@ -353,15 +353,54 @@ def build_plan(
     return plan
 
 
+def workflow_contract(repo_root: Path) -> dict:
+    """Check the complete workflow inventory without changing any workflow trigger.
+
+    Future workflows must declare ownership and their verification or operational
+    responsibility. The inventory itself cannot grant privileges or run jobs.
+    """
+    manifest = json.loads((repo_root / ".github/ci-workflows.json").read_text(encoding="utf-8"))
+    if manifest.get("version") != 1 or not isinstance(manifest.get("workflows"), dict):
+        raise ValueError("invalid CI workflow contract")
+    entries = manifest["workflows"]
+    actual = {p.name for p in (repo_root / ".github/workflows").iterdir()
+              if p.suffix in {".yml", ".yaml"} and p.is_file()}
+    if actual != set(entries):
+        raise ValueError(f"unregistered/missing workflows: {sorted(actual ^ set(entries))}")
+    for name, entry in entries.items():
+        if not isinstance(entry, dict) or set(entry) != {"owner", "tier", "selection"}:
+            raise ValueError(f"invalid contract entry for {name}")
+        if not isinstance(entry["owner"], str) or not entry["owner"].strip():
+            raise ValueError(f"missing workflow owner: {name}")
+        if entry["tier"] == "verification":
+            allowed = {"platforms", "always", "existing-trigger"}
+        elif entry["tier"] in {"operational", "explicit"}:
+            allowed = {"existing-trigger"}
+        else:
+            raise ValueError(f"invalid workflow tier: {name}")
+        if entry["selection"] not in allowed:
+            raise ValueError(f"invalid workflow selection: {name}")
+    if entries.get("verify.yml", {}).get("selection") != "platforms":
+        raise ValueError("the existing Verify impact gate must remain registered")
+    return entries
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", required=True)
+    parser.add_argument("--validate-contract", action="store_true")
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--full-platforms", action="store_true")
     parser.add_argument("--macos-paused", choices=("true", "false"), default="true")
     arguments = parser.parse_args(argv)
+    entries = None
+    if arguments.validate_contract:
+        try:
+            entries = workflow_contract(Path.cwd())
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     plan = build_plan(
         event=arguments.event,
         draft=arguments.draft,
@@ -370,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
         full_platforms=arguments.full_platforms,
         macos_paused=arguments.macos_paused == "true",
     )
+    if entries is not None:
+        plan["workflow_contract"] = entries
     print(json.dumps(plan, sort_keys=True, separators=(",", ":")))
     return 0
 

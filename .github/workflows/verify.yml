@@ -69,7 +69,7 @@ jobs:
             echo "::error::release-profile performance measurement requires full_platforms."
             exit 1
           fi
-          arguments=(--event "$GITHUB_EVENT_NAME" --macos-paused "$MACOS_CI_PAUSED")
+          arguments=(--event "$GITHUB_EVENT_NAME" --macos-paused "$MACOS_CI_PAUSED" --validate-contract)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             arguments+=(--base "$BASE_SHA" --head "$HEAD_SHA")
           fi
