@@ -766,6 +766,23 @@ impl ProcessSessionRegistry {
         true
     }
 
+    /// A yielded process without its native startup acknowledgement cannot remain usable.
+    /// Settle just this handle, not other processes belonging to the same task or turn.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn settle_failed_startup(&self, id: i32, owner: ProcessSessionOwner) -> bool {
+        let process = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&id).cloned());
+        let Some(process) = process.filter(|process| process.owner == owner) else {
+            return false;
+        };
+        self.settle_selected(vec![process]).is_ok_and(
+            |results| matches!(results.as_slice(), [(_, result)] if result.cleanup_confirmed),
+        )
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn set_sandbox_evidence(
         &self,

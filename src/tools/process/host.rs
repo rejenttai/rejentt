@@ -1751,9 +1751,8 @@ fn run_sandboxed_exec_command_with_session_hook(
         &mut result,
         read_macos_exec_status(status_reader),
         |process_id| {
-            if let Some((registry, owner)) = session_registry_owner {
-                registry.terminate(process_id, owner, ProcessOutcome::OutcomeUnknown);
-            }
+            session_registry_owner
+                .is_some_and(|(registry, owner)| registry.settle_failed_startup(process_id, owner))
         },
     );
     let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_macos_exec(
@@ -1843,7 +1842,7 @@ impl MacosPrivateDirectory {
 fn apply_macos_startup_status(
     result: &mut ProcessResult,
     marker: io::Result<bool>,
-    terminate: impl FnOnce(i32),
+    settle: impl FnOnce(i32) -> bool,
 ) -> bool {
     let error = match marker {
         Ok(true) => return true,
@@ -1854,12 +1853,14 @@ fn apply_macos_startup_status(
     // is live until the registry has actually revoked it and confirmed native cleanup.
     match result.outcome {
         ProcessOutcome::Running => {
-            if let Some(id) = result.session_id.take() {
-                terminate(id);
-            }
-            result.outcome = ProcessOutcome::OutcomeUnknown;
-            result.cleanup_confirmed = false;
-            result.recovery_hold = true;
+            let settled = result.session_id.take().is_some_and(settle);
+            result.cleanup_confirmed = settled;
+            result.recovery_hold = !settled;
+            result.outcome = if settled {
+                ProcessOutcome::SandboxSetupFailed
+            } else {
+                ProcessOutcome::OutcomeUnknown
+            };
         }
         ProcessOutcome::Denied
         | ProcessOutcome::Cancelled
@@ -4204,7 +4205,10 @@ mod tests {
             assert!(!super::apply_macos_startup_status(
                 &mut result,
                 marker,
-                |id| revoked = Some(id)
+                |id| {
+                    revoked = Some(id);
+                    false
+                }
             ));
             assert_eq!(revoked, Some(17));
             assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown);
@@ -4295,7 +4299,7 @@ mod tests {
             generation: 1,
         };
         let registry = ProcessSessionRegistry::default();
-        let launch = super::ProcessSessionLaunch {
+        let launch = || super::ProcessSessionLaunch {
             owner_wait: None,
             registry: &registry,
             owner,
@@ -4308,17 +4312,18 @@ mod tests {
         };
         let private_path = Arc::new(std::sync::OnceLock::new());
         let path_at_spawn = Arc::clone(&private_path);
+        let policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::ReadOnly,
+            windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
         let result = run_sandboxed_exec_command_with_session(
             &request,
             &workspace,
-            TaskExecutionPolicy {
-                approval: ApprovalPolicy::OnRequest,
-                sandbox: SandboxMode::ReadOnly,
-                windows_sandbox: crate::tools::permission_policy::WindowsSandboxMode::Automatic,
-                windows_mxc_allowed: true,
-                network: NetworkPolicy::Restricted,
-                resources: ProcessResourcePolicy::ReferenceDefaults,
-            },
+            policy,
             Arc::new(AtomicBool::new(false)),
             Box::new(move |command, spawn| {
                 let path = command
@@ -4329,7 +4334,7 @@ mod tests {
                 spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
             }),
             &mut discard_process_output,
-            Some(launch),
+            Some(launch()),
         );
         assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
         assert_eq!(
@@ -4348,6 +4353,33 @@ mod tests {
         let process_id = result
             .session_id
             .expect("running native process has a session ID");
+        // Feed a missing acknowledgement into the same classifier with a second, genuinely
+        // live process. It must settle only that exact handle, not the valid sibling.
+        let mut missing = run_sandboxed_exec_command_with_session(
+            &request,
+            &workspace,
+            policy,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+            Some(launch()),
+        );
+        assert_eq!(missing.outcome, ProcessOutcome::Running, "{missing:?}");
+        let revoked_id = missing.session_id.unwrap();
+        assert!(!super::apply_macos_startup_status(
+            &mut missing,
+            Ok(false),
+            |id| { registry.settle_failed_startup(id, owner) }
+        ));
+        assert_eq!(
+            missing.outcome,
+            ProcessOutcome::SandboxSetupFailed,
+            "{missing:?}"
+        );
+        assert!(missing.cleanup_confirmed && !missing.recovery_hold);
+        assert!(missing.session_id.is_none());
+        assert!(!registry.contains(revoked_id, owner));
+        assert!(registry.contains(process_id, owner));
         let completed = registry
             .poll(
                 crate::tools::process::ProcessSessionPoll {
