@@ -1,8 +1,10 @@
-//! Direct host execution for explicitly host-selected Full Access and External Sandbox modes.
+//! Process request validation and operating-system execution adapters for TaskSession.
 //!
-//! This module does not create a filesystem, network, syscall, or credential sandbox. Direct argv
-//! remains literal. Shell text is accepted only through the separate Codex-compatible command
-//! request and reaches the host only through TaskSession's task-bound process authorization.
+//! TaskSession owns authorization and selects managed native sandbox, an explicitly selected
+//! caller-owned external sandbox, or Full Access host execution. Native isolation is assembled by
+//! the platform adapters and `rejentt-sandbox`; this module does not independently grant it.
+//! Direct argv remains literal. Shell text is accepted only through the separate shell request
+//! and reaches any selected executor only through TaskSession's task-bound authorization.
 
 mod command_safety;
 #[cfg(target_os = "linux")]
@@ -112,6 +114,15 @@ pub struct HostProcessRequest {
     yield_time_ms: u64,
     max_output_tokens: Option<usize>,
     tty: bool,
+    contract: HostProcessContract,
+}
+
+/// A host-owned execution contract layered over the shared process request and authorization
+/// path. Model-created requests always use the general contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostProcessContract {
+    General,
+    BoundedGitStatusV1,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,6 +169,7 @@ impl HostProcessRequest {
             yield_time_ms: 10_000,
             max_output_tokens: None,
             tty: false,
+            contract: HostProcessContract::General,
         })
     }
 
@@ -194,6 +206,7 @@ impl HostProcessRequest {
             yield_time_ms: 10_000,
             max_output_tokens: None,
             tty: false,
+            contract: HostProcessContract::General,
         })
     }
 
@@ -227,7 +240,33 @@ impl HostProcessRequest {
             yield_time_ms: 10_000,
             max_output_tokens: None,
             tty: false,
+            contract: HostProcessContract::General,
         })
+    }
+
+    /// Build the fixed, host-owned Git status request. This request is still authorized and
+    /// supervised by TaskSession's shared process path; its native contract remains explicit
+    /// while generic exec backends lack equivalent CPU, memory, and process-count enforcement.
+    pub(crate) fn bounded_git_status() -> Self {
+        Self {
+            invocation: HostProcessInvocation::DirectArgv {
+                executable: "/usr/bin/git".into(),
+                arguments: rejentt_sandbox::runner_contract::GIT_STATUS_ARGUMENTS
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+            },
+            working_directory: Some(PathBuf::from(".")),
+            timeout_ms: Some(5_000),
+            yield_time_ms: 10_000,
+            max_output_tokens: None,
+            tty: false,
+            contract: HostProcessContract::BoundedGitStatusV1,
+        }
+    }
+
+    pub(crate) fn is_bounded_git_status(&self) -> bool {
+        self.contract == HostProcessContract::BoundedGitStatusV1
     }
 
     /// Select a Codex-compatible per-command wall timeout. `None` leaves the caller's

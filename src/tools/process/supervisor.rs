@@ -75,12 +75,13 @@ pub(crate) fn run_sandbox_direct_exec(
     )
 }
 
-/// Run the one fixed Git status action under the shared read-only sandbox.
-pub(crate) fn run_git_status(
+/// Run the one fixed Git status action through the shared process observer and native sandbox.
+pub(crate) fn run_git_status_with_output_observer(
     root: &WorkspaceRoot,
     resources: crate::tools::permission_policy::ProcessResourcePolicy,
     cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
     let profile = ProcessExecutionProfile::GitStatusV1;
     let denied = |outcome| ProcessResult::empty_for_profile(outcome, profile);
@@ -120,7 +121,7 @@ pub(crate) fn run_git_status(
         )
         .with_landlock_requirement(LandlockRequirement::Required)
         .with_spawn_gate(spawn_gate);
-        let raw = run_process_with_output_observer(request, &mut super::discard_process_output);
+        let raw = run_process_with_output_observer(request, observer);
         let parsed = if raw.outcome == SandboxOutcome::Exited(0)
             && !raw.truncated
             && raw.cleanup_confirmed
@@ -173,7 +174,7 @@ pub(crate) fn run_git_status(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (root, resources, cancellation, spawn_gate);
+        let _ = (root, resources, cancellation, spawn_gate, observer);
         denied(ProcessOutcome::SandboxUnavailable)
     }
 }

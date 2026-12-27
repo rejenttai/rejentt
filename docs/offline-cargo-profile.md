@@ -11,12 +11,14 @@ fixed sandbox process profiles: `offline_cargo_test`, `offline_read_only_exec`,
 staged, unstaged, unmerged, and untracked paths. It accepts no arguments and
 uses only the host-fixed Git status command in the read-only Linux sandbox.
 Landlock restricts executable access to the pinned Git binary and its ELF
-interpreter. Direct execution of other helper paths is denied. A repository
-that configures a native clean filter may still cause Git to execute code
-through the allowed interpreter; that code remains inside the same read-only,
-network-isolated sandbox with writes limited to private scratch space. Treat
-status inspection as processing untrusted repository metadata, not as proof
-that repository-controlled code never runs.
+interpreter. Direct execution of other helper paths is denied, and the Git
+profile's seccomp policy rejects `execve` and `execveat`. The fixed invocation
+also disables fsmonitor, hooks, pager, optional locks and automatic maintenance;
+its cleared environment ignores system and global Git configuration. Treat
+status inspection as processing untrusted repository metadata. The native
+fixture checks hostile repository fsmonitor and clean-filter configuration,
+requires successful status and confirms that neither workspace marker is
+created.
 Paths are returned as JSON strings only when they can be represented exactly as
 UTF-8. A non-UTF-8 path produces a typed non-success outcome and no status
 snapshot. The operation does not return diffs, history, ignored paths, or

@@ -76,6 +76,29 @@ fn git_status_fails_closed_without_task_permission_state_and_observes_cancellati
 }
 
 #[test]
+fn git_status_never_uses_the_unrestricted_full_access_executor() {
+    let workspace = TempDir::with_prefix("git-status-full-access-denied-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect repository status").id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(
+            task_id,
+            crate::tools::permission_policy::TaskExecutionPolicy::danger_full_access(
+                crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+            ),
+        )
+        .unwrap();
+
+    let result = session.run_git_status(task_id, turn_id).unwrap();
+
+    assert_eq!(result.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    assert_eq!(result.outcome, crate::ProcessOutcome::Denied);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.is_empty());
+}
+
+#[test]
 fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     let workspace = TempDir::with_prefix("process-observer-authority-workspace-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();

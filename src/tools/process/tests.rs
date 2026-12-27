@@ -143,7 +143,7 @@ fn git_status_fails_closed_or_returns_the_fixed_read_only_snapshot() {
 #[test]
 #[ignore = "opt-in actual native Git status qualification on a supported Linux host"]
 #[cfg(target_os = "linux")]
-fn real_git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects() {
+fn real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration() {
     assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
     let missing = super::host_fixtures::host_prerequisites()
         .into_iter()
@@ -159,6 +159,7 @@ fn real_git_status_uses_the_fixed_profile_and_contains_repository_filter_side_ef
 #[cfg(target_os = "linux")]
 fn exercise_git_status(require_native: bool) {
     use rejentt_sandbox::{SandboxControl, SandboxEvidenceStatus};
+    use std::os::unix::fs::PermissionsExt;
 
     fn assert_native(result: &crate::ProcessResult) {
         assert!(
@@ -215,6 +216,13 @@ fn exercise_git_status(require_native: bool) {
     fs::write(workspace.path().join("staged.txt"), "base\n").unwrap();
     fs::write(workspace.path().join("unstaged.txt"), "base\n").unwrap();
     fs::write(workspace.path().join("filter.txt"), "base\n").unwrap();
+    let fsmonitor_hook = workspace.path().join("fsmonitor-hook");
+    fs::write(
+        &fsmonitor_hook,
+        "#!/bin/sh\nprintf 'fsmonitor ran\\n' > /workspace/fsmonitor-ran\nexit 41\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fsmonitor_hook, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(
         workspace.path().join(".gitattributes"),
         "filter.txt filter=marker\n",
@@ -226,6 +234,7 @@ fn exercise_git_status(require_native: bool) {
         "unstaged.txt",
         "filter.txt",
         ".gitattributes",
+        "fsmonitor-hook",
     ]);
     run_git(&["commit", "-qm", "fixture"]);
     fs::write(workspace.path().join("staged.txt"), "staged change\n").unwrap();
@@ -242,7 +251,11 @@ fn exercise_git_status(require_native: bool) {
     session
         .set_task_execution_policy(
             task_id,
-            crate::tools::permission_policy::TaskExecutionPolicy::default(),
+            crate::tools::permission_policy::TaskExecutionPolicy {
+                sandbox: crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+                network: crate::tools::permission_policy::NetworkPolicy::Enabled,
+                ..crate::tools::permission_policy::TaskExecutionPolicy::default()
+            },
         )
         .unwrap();
     let result = session.run_git_status(task_id, turn_id).unwrap();
@@ -284,6 +297,7 @@ fn exercise_git_status(require_native: bool) {
         return;
     }
 
+    run_git(&["config", "core.fsmonitor", "/workspace/fsmonitor-hook"]);
     run_git(&[
         "config",
         "filter.marker.clean",
@@ -291,25 +305,27 @@ fn exercise_git_status(require_native: bool) {
     ]);
     run_git(&["config", "filter.marker.required", "true"]);
     fs::write(workspace.path().join("filter.txt"), "filtered change\n").unwrap();
-    let filtered = session.run_git_status(task_id, turn_id).unwrap();
+    let hostile_configured = session.run_git_status(task_id, turn_id).unwrap();
     if require_native {
-        assert!(
-            matches!(filtered.outcome, crate::ProcessOutcome::Exited(code) if code != 0),
-            "required filter denial did not execute Git: {:?}",
-            filtered.outcome
+        assert_eq!(
+            hostile_configured.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "fixed Git status failed to ignore hostile repository configuration: {:?}",
+            hostile_configured.outcome
         );
-        assert_native(&filtered);
+        assert_native(&hostile_configured);
     }
     assert!(
         !workspace.path().join("filter-ran").exists(),
         "repository-configured filter produced a workspace side effect"
     );
-    assert!(!filtered.succeeded());
-    assert_ne!(filtered.outcome, crate::ProcessOutcome::Exited(0));
-    assert!(filtered.stdout.is_empty());
-    assert!(filtered.stderr.is_empty());
+    assert!(
+        !workspace.path().join("fsmonitor-ran").exists(),
+        "repository-configured fsmonitor produced a workspace side effect"
+    );
+    assert!(hostile_configured.succeeded());
     if require_native {
-        eprintln!("native Git status: allowed status Exited(0), required filter {:?}, cleanup confirmed; no workspace side effect", filtered.outcome);
+        eprintln!("native Git status: allowed status Exited(0), hostile fsmonitor/filter configuration ignored, cleanup confirmed; no workspace side effect");
     }
 }
 

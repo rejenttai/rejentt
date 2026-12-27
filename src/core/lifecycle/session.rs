@@ -1104,7 +1104,7 @@ impl TaskSession {
         )
     }
 
-    /// Reads the current workspace Git status through the fixed read-only sandbox profile.
+    /// Reads the current workspace Git status through the shared, exact-request process grant.
     ///
     /// The application host must install the task's permission snapshot. A standalone
     /// session created by an embedder has no such snapshot and receives a denied result.
@@ -1115,101 +1115,28 @@ impl TaskSession {
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
 
-        let empty = |outcome| {
-            crate::ProcessResult::empty_for_profile(outcome, ProcessExecutionProfile::GitStatusV1)
-        };
-        let task = self.running_workspace_task(task_id, turn_id)?;
-        let root = task
-            .workspace_root
-            .as_ref()
-            .map_err(|error| WorkspaceReadError::File {
-                message: error.message().to_owned(),
-            })?;
-        let Ok(expected_identity) = root.identity() else {
-            return Ok(empty(ProcessOutcome::SandboxSetupFailed));
-        };
-        if !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root) {
-            return Ok(empty(ProcessOutcome::Denied));
+        let request = crate::tools::process::HostProcessRequest::bounded_git_status();
+        if self.task_cancellation_requested(task_id) {
+            return Ok(crate::ProcessResult::empty_for_profile(
+                ProcessOutcome::Cancelled,
+                ProcessExecutionProfile::GitStatusV1,
+            ));
         }
-        let (revision_guard, _) =
-            task.workspace_revision
-                .begin_read()
-                .map_err(|_| WorkspaceReadError::File {
-                    message: "workspace revision state is unavailable".into(),
-                })?;
-        let _revision_guard = revision_guard;
-        let (generation, resources, cancellation) = {
-            let Ok(snapshots) = self.permission_modes.lock() else {
-                return Ok(empty(ProcessOutcome::Denied));
+        if self
+            .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
+            .is_err()
+        {
+            let outcome = if self.task_cancellation_requested(task_id) {
+                ProcessOutcome::Cancelled
+            } else {
+                ProcessOutcome::Denied
             };
-            let Some(snapshot) = snapshots.get(&task_id) else {
-                return Ok(empty(ProcessOutcome::Denied));
-            };
-            if snapshot.host_cleanup_pending() {
-                return Ok(empty(ProcessOutcome::Denied));
-            }
-            (
-                snapshot.generation,
-                snapshot.policy.resources,
-                Arc::clone(&snapshot.task_cancellation),
-            )
-        };
-        if cancellation.load(Ordering::SeqCst) {
-            return Ok(empty(ProcessOutcome::Cancelled));
+            return Ok(crate::ProcessResult::empty_for_profile(
+                outcome,
+                ProcessExecutionProfile::GitStatusV1,
+            ));
         }
-
-        let root = Arc::clone(root);
-        let revision = Arc::clone(&task.workspace_revision);
-        let gate_cancellation = Arc::clone(&cancellation);
-        let cancelled_at_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let gate_cancelled = Arc::clone(&cancelled_at_gate);
-        let gate_root = Arc::clone(&root);
-        let permission_modes = Arc::clone(&self.permission_modes);
-        let spawn_gate: SpawnAuthorizationGate = Box::new(move |command, spawn_action| {
-            if gate_root.identity().ok() != Some(expected_identity)
-                || !workspace_revision_fence_is_registered_for_root(&revision, &gate_root)
-            {
-                return Err(SpawnGateError::Denied);
-            }
-            if gate_cancellation.load(Ordering::SeqCst) {
-                gate_cancelled.store(true, Ordering::SeqCst);
-                return Err(SpawnGateError::Denied);
-            }
-            let Ok(snapshots) = permission_modes.lock() else {
-                return Err(SpawnGateError::Denied);
-            };
-            if gate_cancellation.load(Ordering::SeqCst) {
-                gate_cancelled.store(true, Ordering::SeqCst);
-                return Err(SpawnGateError::Denied);
-            }
-            if !snapshots.get(&task_id).is_some_and(|snapshot| {
-                snapshot.generation == generation
-                    && !snapshot.host_cleanup_pending()
-                    && Arc::ptr_eq(&snapshot.task_cancellation, &gate_cancellation)
-            }) {
-                return Err(SpawnGateError::Denied);
-            }
-            // The same host snapshot lock used by exec_command prevents a policy
-            // replacement between the final authorization check and spawn.
-            spawn_action(command).map_err(SpawnGateError::Spawn)
-        });
-
-        let mut result =
-            crate::tools::process::run_git_status(&root, resources, cancellation, spawn_gate);
-        if result.recovery_hold || !result.cleanup_confirmed {
-            if let Ok(mut snapshots) = self.permission_modes.lock() {
-                if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                    snapshot.host_process_recovery_hold = true;
-                }
-            }
-        }
-        result.outcome = git_status_gate_outcome(
-            result.outcome,
-            cancelled_at_gate.load(Ordering::SeqCst),
-            result.cleanup_confirmed,
-            result.recovery_hold,
-        );
-        Ok(result)
+        self.run_exec_command(task_id, turn_id, &request)
     }
 
     /// Executes the fixed process profile and synchronously forwards bounded output chunks.
@@ -1631,16 +1558,44 @@ impl TaskSession {
         observer: &mut dyn crate::ProcessOutputObserver,
         owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        let Some(policy) = self.task_execution_policy(task_id) else {
-            return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+        use crate::tools::permission_policy::SandboxMode;
+
+        let is_bounded_git_status = request.is_bounded_git_status();
+        let Some(task_policy) = self.task_execution_policy(task_id) else {
+            return Ok(if is_bounded_git_status {
+                crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::Denied,
+                    crate::ProcessExecutionProfile::GitStatusV1,
+                )
+            } else {
+                crate::ProcessResult::denied_sandbox_exec_command()
+            });
         };
-        if policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess {
+        if !is_bounded_git_status && task_policy.sandbox == SandboxMode::DangerFullAccess {
             return self.run_danger_full_access_exec_command_with_output_observer(
                 task_id, turn_id, request, observer, owner_wait,
             );
         }
+        // The fixed Git request can only narrow an already managed native policy. It never
+        // inherits workspace writes, network access, external-sandbox trust, or Full Access.
+        let policy = if is_bounded_git_status {
+            let Some(policy) = bounded_git_status_execution_policy(task_policy) else {
+                return Ok(crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::Denied,
+                    crate::ProcessExecutionProfile::GitStatusV1,
+                ));
+            };
+            policy
+        } else {
+            task_policy
+        };
         let denied = || {
-            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+            if is_bounded_git_status {
+                crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::Denied,
+                    crate::ProcessExecutionProfile::GitStatusV1,
+                )
+            } else if task_policy.sandbox == SandboxMode::ExternalSandbox {
                 crate::ProcessResult::empty_for_profile(
                     crate::ProcessOutcome::Denied,
                     crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1,
@@ -1671,7 +1626,7 @@ impl TaskSession {
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let ConsumedExecAuthorization {
-            policy,
+            policy: authorized_policy,
             generation,
             cancellation,
         } = match self.consume_exec_command_authorization(
@@ -1689,34 +1644,45 @@ impl TaskSession {
             task_id,
             turn_id,
             generation,
-            expected_policy: policy,
+            expected_policy: authorized_policy,
             request: request.clone(),
             workspace_identity,
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
         };
-        let lease = revision_lease.process_lease();
-        let process_session = crate::tools::process::ProcessSessionLaunch {
-            owner_wait,
-            registry: &self.process_sessions,
-            owner: crate::tools::process::ProcessSessionOwner {
-                task_id,
-                turn_id,
-                generation,
-            },
-            yield_time: Duration::from_millis(request.yield_time_ms()),
-            max_output_tokens: request.max_output_tokens(),
-            cleanup_barrier: None,
-            finalizer: None,
-            sandbox_evidence: None,
-            guard: Some(Box::new(lease)),
-        };
-        let mut result =
-            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+        let process_guard = revision_lease.process_lease();
+        let mut result = if is_bounded_git_status {
+            let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+            let result = crate::tools::process::run_git_status_with_output_observer(
+                root,
+                policy.resources,
+                Arc::clone(&cancellation),
+                spawn_gate,
+                observer,
+            );
+            drop(process_guard);
+            result
+        } else {
+            let process_session = crate::tools::process::ProcessSessionLaunch {
+                owner_wait,
+                registry: &self.process_sessions,
+                owner: crate::tools::process::ProcessSessionOwner {
+                    task_id,
+                    turn_id,
+                    generation,
+                },
+                yield_time: Duration::from_millis(request.yield_time_ms()),
+                max_output_tokens: request.max_output_tokens(),
+                cleanup_barrier: None,
+                finalizer: None,
+                sandbox_evidence: None,
+                guard: Some(Box::new(process_guard)),
+            };
+            if authorized_policy.sandbox == SandboxMode::ExternalSandbox {
                 let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
                 crate::tools::process::run_external_sandbox_exec_command_with_session(
                     &resolved_request,
-                    policy.resources,
+                    authorized_policy.resources,
                     Arc::clone(&cancellation),
                     spawn_gate,
                     observer,
@@ -1733,10 +1699,12 @@ impl TaskSession {
                     observer,
                     Some(process_session),
                 )
-            };
+            }
+        };
         drop(revision_lease);
 
-        if result.outcome != crate::ProcessOutcome::Running
+        if !is_bounded_git_status
+            && result.outcome != crate::ProcessOutcome::Running
             && process_may_have_changed_workspace(&result.outcome)
             && (!result.cleanup_confirmed
                 || task
@@ -1762,7 +1730,8 @@ impl TaskSession {
                         snapshot.active_host_cancellation = None;
                     }
                     if result.recovery_hold
-                        || (process_may_have_changed_workspace(&result.outcome)
+                        || (!is_bounded_git_status
+                            && process_may_have_changed_workspace(&result.outcome)
                             && !result.cleanup_confirmed)
                     {
                         snapshot.host_process_recovery_hold = true;
@@ -2287,6 +2256,73 @@ fn process_may_have_changed_workspace(outcome: &crate::ProcessOutcome) -> bool {
     )
 }
 
+fn bounded_git_status_execution_policy(
+    task_policy: crate::tools::permission_policy::TaskExecutionPolicy,
+) -> Option<crate::tools::permission_policy::TaskExecutionPolicy> {
+    use crate::tools::permission_policy::SandboxMode;
+
+    match task_policy.sandbox {
+        SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite => {
+            Some(crate::tools::permission_policy::TaskExecutionPolicy {
+                sandbox: SandboxMode::ReadOnly,
+                network: crate::tools::permission_policy::NetworkPolicy::Restricted,
+                ..task_policy
+            })
+        }
+        SandboxMode::ExternalSandbox | SandboxMode::DangerFullAccess => None,
+    }
+}
+
+#[cfg(test)]
+mod bounded_git_status_policy_tests {
+    use super::bounded_git_status_execution_policy;
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
+        TaskExecutionPolicy, WindowsSandboxMode,
+    };
+
+    #[test]
+    fn fixed_git_request_only_narrows_filesystem_and_network_policy() {
+        let resources = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            timeout_ms: Some(5_000),
+            output_bytes: Some(128 * 1024),
+            cpu_ms: Some(3_000),
+            memory_bytes: Some(512 * 1024 * 1024),
+            process_count: Some(16),
+        });
+        let task_policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            windows_sandbox: WindowsSandboxMode::Automatic,
+            windows_mxc_allowed: true,
+            network: NetworkPolicy::Enabled,
+            resources,
+        };
+
+        let effective = bounded_git_status_execution_policy(task_policy).unwrap();
+        assert_eq!(effective.sandbox, SandboxMode::ReadOnly);
+        assert_eq!(effective.network, NetworkPolicy::Restricted);
+        assert_eq!(effective.approval, task_policy.approval);
+        assert_eq!(effective.windows_sandbox, task_policy.windows_sandbox);
+        assert_eq!(
+            effective.windows_mxc_allowed,
+            task_policy.windows_mxc_allowed
+        );
+        assert_eq!(effective.resources, resources);
+    }
+
+    #[test]
+    fn fixed_git_request_rejects_external_and_unrestricted_task_modes() {
+        for sandbox in [SandboxMode::ExternalSandbox, SandboxMode::DangerFullAccess] {
+            let task_policy = TaskExecutionPolicy {
+                sandbox,
+                ..TaskExecutionPolicy::default()
+            };
+            assert!(bounded_git_status_execution_policy(task_policy).is_none());
+        }
+    }
+}
+
 impl Default for TaskSession {
     fn default() -> Self {
         Self::new()
@@ -2300,40 +2336,3 @@ mod process_grant_tests;
 #[cfg(test)]
 #[path = "full_access_host_authorization_tests.rs"]
 mod full_access_host_authorization_tests;
-
-fn git_status_gate_outcome(
-    outcome: crate::ProcessOutcome,
-    cancelled_at_gate: bool,
-    cleanup_confirmed: bool,
-    recovery_hold: bool,
-) -> crate::ProcessOutcome {
-    use crate::ProcessOutcome;
-
-    if outcome == ProcessOutcome::Denied && cancelled_at_gate && cleanup_confirmed && !recovery_hold
-    {
-        ProcessOutcome::Cancelled
-    } else {
-        outcome
-    }
-}
-
-#[cfg(test)]
-mod git_status_gate_outcome_tests {
-    use super::git_status_gate_outcome;
-    use crate::ProcessOutcome::{Cancelled, Denied, OutcomeUnknown};
-
-    #[test]
-    fn only_cancellation_at_an_authorized_gate_with_confirmed_cleanup_is_relabelled() {
-        assert_eq!(
-            git_status_gate_outcome(Denied, true, true, false),
-            Cancelled
-        );
-        assert_eq!(git_status_gate_outcome(Denied, false, true, false), Denied);
-        assert_eq!(git_status_gate_outcome(Denied, true, false, false), Denied);
-        assert_eq!(git_status_gate_outcome(Denied, true, true, true), Denied);
-        assert_eq!(
-            git_status_gate_outcome(OutcomeUnknown, true, false, true),
-            OutcomeUnknown
-        );
-    }
-}

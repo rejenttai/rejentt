@@ -47,33 +47,39 @@ The sandbox crate is a private Cargo workspace member. It accepts only captured 
 
 The `git_status` workspace action has no model-selected executable, argv,
 working directory, environment, or limits. `TaskSession::run_git_status`
-checks the running task, captured workspace identity, registered revision fence,
-and task cancellation state before the fixed Git profile reaches the supervisor.
-The application host installs the task permission snapshot. A standalone
-embedding cannot grant this authority through the public API. The action
-uses the existing fixed-profile Linux runner shared with the retained offline
-Cargo and managed CONNECT profiles; it does not introduce a new backend, use
-unrestricted `exec_command`, or fall back to host execution. The existing
-host snapshot generation and recovery hold are checked at dispatch and the
-spawn gate. The fixed ceilings are 5 wall seconds, 3 aggregate CPU seconds,
-512 MiB memory, 16 processes and 128 KiB output; tighter selected host limits
-are honored. Successful execution on a supported Linux host is not yet established.
+constructs one fixed direct-argv request, mints and consumes its exact one-shot
+grant, and dispatches through the shared `run_exec_command` authorization and
+spawn-gate path. The grant remains bound to the task, turn, workspace identity,
+workspace revision and policy generation. The request narrows managed
+workspace-write and network-enabled task policies to read-only and restricted
+network. External-sandbox and Full Access task modes are denied; there is no
+unrestricted fallback. The application host must install the task permission
+snapshot, so a standalone embedding cannot grant this authority through the
+public API.
 
-Git can invoke repository-configured clean filters while checking modified
-files. The Git status Landlock policy allows executable access only to the
-pinned Git binary and its ELF interpreter; direct execution of other helper
-paths is denied. A repository may still direct the allowed interpreter to load
-native code from the workspace. The required boundary is a network-isolated
-sandbox with a read-only workspace and writes limited to private scratch space.
-Native Git execution and that boundary have not been verified on a supported
-host for this profile. Do not treat repository-controlled code as impossible.
-The ordinary fail-closed regression is not native qualification. On a compatible
-provisioned Linux host, build the runner and execute the strict ignored fixture
-`tools::process::tests::real_git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects`
-with `REJENTT_REAL_SANDBOX=1` through `scripts/verify-native-test.sh`. That
-fixture requires actual Exited(0), status content, required-filter denial,
-applied isolation/resource controls, and cleanup without a recovery hold.
-Git output is parsed from
+The Linux native runner retains the fixed Git contract while generic
+`exec_command` does not yet enforce the same aggregate CPU, memory and
+process-count controls. This is a concrete remaining backend gap, so the
+Git-specific native profile stays until the common backend can provide those
+controls equivalently. It uses 5 wall seconds, 3 aggregate CPU seconds, 512 MiB
+memory, 16 processes and 128 KiB output; tighter selected host limits are
+honored. Other platforms return an unavailable result rather than running Git
+outside the native sandbox.
+
+The request disables pager, fsmonitor, hooks, optional locks and automatic
+maintenance, and supplies a cleared Git configuration environment that ignores
+system and global config. The Git profile's seccomp policy denies `execve` and
+`execveat` as defense in depth. Its ignored host fixture includes
+repository-configured fsmonitor and clean-filter commands that would write
+workspace markers if executed;
+it requires actual successful status, both marker files absent, all declared
+filesystem, network and resource controls applied, and confirmed cleanup. This
+is host evidence for the tested Linux host and revision, not a claim about all
+Git versions or platforms. The ordinary regression cannot substitute for that
+native fixture. Run
+`tools::process::tests::real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration`
+with `REJENTT_REAL_SANDBOX=1` through `scripts/verify-native-test.sh` on a
+compatible provisioned Linux host. Git output is parsed from
 NUL-delimited porcelain v2 records before it is returned as JSON. Failed or
 incomplete runs discard raw output and return a typed non-success result, as do
 paths that cannot be represented exactly as UTF-8. A version 3 checkpoint
