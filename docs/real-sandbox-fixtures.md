@@ -104,7 +104,8 @@ invocations would contend for the same host resource.
 | `real_sandbox_cleanup_releases_state_for_the_next_run` | Cleanup is confirmed, no recovery hold is raised, and an immediately following run is not degraded. |
 | `real_sandbox_captured_workspace_path_swap_uses_pinned_root_or_fails_closed` | Replaces the captured workspace pathname with a symlink to a distinct canary root before launch; execution uses the captured directory or fails before tests, and the outside canary remains unchanged. |
 | `real_sandbox_caller_crash_retains_and_recovers_execution_lease` | Kills the Product test caller after its selected payload starts; observes that the selected payload exits while the transient systemd service remains active and its cgroup remains populated; verifies the durable receipt and service/cgroup identity; a new call reports unknown with cleanup unconfirmed and a recovery hold without stopping that service; then a fresh call succeeds after the fixture-owned service is stopped and its cgroup is empty. |
-| `real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration` | Runs the fixed Git status request through TaskSession's exact one-shot grant and shared `exec_command` spawn gate with a task policy that otherwise allows workspace writes and network. Requires actual status output, reported read-only/network, Landlock, seccomp and CPU/memory/process controls, hostile fsmonitor/filter marker files absent, and confirmed cleanup. The Git action itself has no network request; actual egress denial is exercised by the generic native exec fixture. Linux only; native evidence is host and revision specific. |
+| `real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration` | Runs benign status and the repository fsmonitor case through TaskSession's exact one-shot grant and shared `exec_command` spawn gate with a task policy that otherwise allows workspace writes and network. Requires actual successful status output, reported read-only/network, Landlock, seccomp and CPU/memory/process controls, no fsmonitor marker, and confirmed cleanup. The Git action itself has no network request; actual egress denial is exercised by the generic native exec fixture. Linux only; native evidence is host and revision specific. |
+| `real_git_status_required_clean_filter_fails_closed_and_confirms_cleanup` | After an ordinary Git positive control establishes that required clean conversion is invoked, runs the fixed native status operation and requires a real nonzero exit, no conversion marker or partial status output, unchanged tracked content and index, applied read-only/network, Landlock, seccomp and resource controls, and confirmed cleanup. Unavailable setup does not qualify. The positive control alone establishes the conversion premise, not native confinement. |
 | `real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata` | Runs actual generic `exec_command` payloads and requires an attempted write to fail under read-only mode, a write to succeed under workspace-write mode, protected metadata and external hardlink canaries to remain unchanged, and cleanup to be confirmed. |
 | `real_sandboxed_exec_enforces_restricted_network` | Runs an actual socket payload and requires socket creation to fail under restricted network policy, with cleanup confirmed. |
 | `real_offline_cargo_behavior_is_preserved_through_the_harness` | The registered profile still runs through `WorkspacePlan` and Harness with a literal filter: the selected test executes, the unrelated test is filtered. |
@@ -117,6 +118,26 @@ invocations would contend for the same host resource.
 | `real_managed_connect_routes_one_public_destination_and_blocks_bypass` | Requires working host IPv4 and IPv6 routes to `example.com:443`. Uses the exact one-shot destination grant, confirms a distinct network namespace, verifies one HTTP CONNECT reaches the public endpoint, rejects a different hostname and port, clears proxy variables, and checks direct IPv4/IPv6 TCP plus DNS/UDP bypass attempts fail. Separately checks applied payload Landlock, broker seccomp, broker no-filesystem-access Landlock, proxy setup evidence and confirmed cgroup cleanup after Cargo and its test descendant exit. It sends no TLS or application request bytes and establishes evidence only for the tested host and kernel. |
 | `real_isolated_loopback_is_namespace_local_and_has_no_external_route` | Uses the exact isolated-loopback one-shot grant and direct Cargo argv. Compares observed payload UID/GID against an offline-profile run and the invoking non-root host user. An exec descendant repeats confinement assertions. Namespace-creation probes fork single-thread children so libtest threading cannot produce a misleading `EINVAL`; user-namespace denial accepts `EPERM` or the `ENOSPC` from Bubblewrap's namespace-local limit. The payload proves its network namespace differs from the host; IPv4/IPv6 TCP and UDP work on namespace-local loopback; IPv4/IPv6 host TCP and UDP canaries are unreachable inside but reachable before and after outside; a workspace pathname Unix socket is reachable on the host but denied in the payload; datagram and raw AF_UNIX socket pairs are denied, and a host pathname datagram canary that is reachable by `sendto` and by a redirected pair end receives nothing from the payload, including through an allowed seqpacket pair; no AF_UNIX socket descriptor reaches the payload; only `lo` is present; usable IPv4/IPv6 default routes are absent; NNP is set; CapEff, CapPrm and CapInh are zero; and further user, network, mount, PID, IPC, UTS or cgroup namespace creation plus joining the current network namespace are denied. This is evidence for only the host and kernel where it runs. |
 | `real_macos_sandboxed_exec_enforces_filesystem_and_network_modes` | Native macOS Seatbelt boundary. Requires `REJENTT_REAL_SANDBOX=1` and a parent-only `REJENTT_TEST_PARENT_SENTINEL`. Proves the payload starts; read-only writes and sibling temporary-file reads are denied; workspace writes are allowed while protected metadata and external aliases stay protected; the parent sentinel is absent inside; restricted networking denies external access while enabled mode permits the fixture's loopback connection; and cleanup is confirmed. |
+
+For fixed Git status qualification on provisioned Linux, build the sibling runner
+as described above. Run each strict test separately so the wrapper verifies that
+exactly one native test actually executed and passed:
+
+```bash
+REJENTT_REAL_SANDBOX=1 bash scripts/verify-native-test.sh \
+  cargo test --locked --offline --lib \
+  tools::process::tests::real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration \
+  -- --ignored --exact --nocapture --test-threads=1
+
+REJENTT_REAL_SANDBOX=1 bash scripts/verify-native-test.sh \
+  cargo test --locked --offline --lib \
+  tools::process::tests::real_git_status_required_clean_filter_fails_closed_and_confirms_cleanup \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+The second fixture's expected *process* result is nonzero, while the fixture's
+assertions must pass. Neither the ordinary Git positive control nor the
+host-independent fail-closed regression substitutes for these native runs.
 
 Run the macOS fixture alone on native macOS:
 

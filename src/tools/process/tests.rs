@@ -144,6 +144,12 @@ fn git_status_fails_closed_or_returns_the_fixed_read_only_snapshot() {
 #[ignore = "opt-in actual native Git status qualification on a supported Linux host"]
 #[cfg(target_os = "linux")]
 fn real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration() {
+    require_native_git_status_host();
+    exercise_git_status(true);
+}
+
+#[cfg(target_os = "linux")]
+fn require_native_git_status_host() {
     assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
     let missing = super::host_fixtures::host_prerequisites()
         .into_iter()
@@ -153,44 +159,44 @@ fn real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configu
         missing.is_empty(),
         "native Git status prerequisites missing: {missing:?}"
     );
-    exercise_git_status(true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_native_git_status(result: &crate::ProcessResult) {
+    use rejentt_sandbox::{SandboxControl, SandboxEvidenceStatus};
+    assert!(
+        result.cleanup_confirmed && !result.recovery_hold,
+        "native cleanup unconfirmed: {:?}",
+        result.outcome
+    );
+    let evidence = result
+        .sandbox_evidence
+        .as_ref()
+        .expect("native evidence missing");
+    for expected in [
+        SandboxControl::ReadOnlyWorkspace,
+        SandboxControl::NetworkNamespace,
+        SandboxControl::SeccompFilter,
+        SandboxControl::LandlockFilesystemWrites,
+        SandboxControl::MemoryLimit,
+        SandboxControl::ProcessLimit,
+        SandboxControl::CpuLimit,
+        SandboxControl::CgroupCleanup,
+    ] {
+        assert!(
+            evidence
+                .controls()
+                .iter()
+                .any(|record| record.control == expected
+                    && record.status == SandboxEvidenceStatus::Applied),
+            "missing applied control {expected:?}: {evidence:?}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn exercise_git_status(require_native: bool) {
-    use rejentt_sandbox::{SandboxControl, SandboxEvidenceStatus};
     use std::os::unix::fs::PermissionsExt;
-
-    fn assert_native(result: &crate::ProcessResult) {
-        assert!(
-            result.cleanup_confirmed && !result.recovery_hold,
-            "native cleanup unconfirmed: {:?}",
-            result.outcome
-        );
-        let evidence = result
-            .sandbox_evidence
-            .as_ref()
-            .expect("native evidence missing");
-        for expected in [
-            SandboxControl::ReadOnlyWorkspace,
-            SandboxControl::NetworkNamespace,
-            SandboxControl::SeccompFilter,
-            SandboxControl::LandlockFilesystemWrites,
-            SandboxControl::MemoryLimit,
-            SandboxControl::ProcessLimit,
-            SandboxControl::CpuLimit,
-            SandboxControl::CgroupCleanup,
-        ] {
-            assert!(
-                evidence
-                    .controls()
-                    .iter()
-                    .any(|record| record.control == expected
-                        && record.status == SandboxEvidenceStatus::Applied),
-                "missing applied control {expected:?}: {evidence:?}"
-            );
-        }
-    }
 
     let workspace = TempDir::with_prefix("rejentt-git-status-");
     let run_git = |arguments: &[&str]| {
@@ -215,7 +221,6 @@ fn exercise_git_status(require_native: bool) {
     run_git(&["config", "user.email", "rejentt-test@example.invalid"]);
     fs::write(workspace.path().join("staged.txt"), "base\n").unwrap();
     fs::write(workspace.path().join("unstaged.txt"), "base\n").unwrap();
-    fs::write(workspace.path().join("filter.txt"), "base\n").unwrap();
     let fsmonitor_hook = workspace.path().join("fsmonitor-hook");
     fs::write(
         &fsmonitor_hook,
@@ -223,19 +228,7 @@ fn exercise_git_status(require_native: bool) {
     )
     .unwrap();
     fs::set_permissions(&fsmonitor_hook, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(
-        workspace.path().join(".gitattributes"),
-        "filter.txt filter=marker\n",
-    )
-    .unwrap();
-    run_git(&[
-        "add",
-        "staged.txt",
-        "unstaged.txt",
-        "filter.txt",
-        ".gitattributes",
-        "fsmonitor-hook",
-    ]);
+    run_git(&["add", "staged.txt", "unstaged.txt", "fsmonitor-hook"]);
     run_git(&["commit", "-qm", "fixture"]);
     fs::write(workspace.path().join("staged.txt"), "staged change\n").unwrap();
     fs::write(workspace.path().join("unstaged.txt"), "unstaged change\n").unwrap();
@@ -266,7 +259,7 @@ fn exercise_git_status(require_native: bool) {
             "Git status payload did not complete: {:?}",
             result.diagnostic
         );
-        assert_native(&result);
+        assert_native_git_status(&result);
     }
 
     assert_eq!(result.profile, crate::ProcessExecutionProfile::GitStatusV1);
@@ -298,13 +291,6 @@ fn exercise_git_status(require_native: bool) {
     }
 
     run_git(&["config", "core.fsmonitor", "/workspace/fsmonitor-hook"]);
-    run_git(&[
-        "config",
-        "filter.marker.clean",
-        "touch /workspace/filter-ran; cat",
-    ]);
-    run_git(&["config", "filter.marker.required", "true"]);
-    fs::write(workspace.path().join("filter.txt"), "filtered change\n").unwrap();
     let hostile_configured = session.run_git_status(task_id, turn_id).unwrap();
     if require_native {
         assert_eq!(
@@ -313,20 +299,156 @@ fn exercise_git_status(require_native: bool) {
             "fixed Git status failed to ignore hostile repository configuration: {:?}",
             hostile_configured.outcome
         );
-        assert_native(&hostile_configured);
+        assert_native_git_status(&hostile_configured);
     }
-    assert!(
-        !workspace.path().join("filter-ran").exists(),
-        "repository-configured filter produced a workspace side effect"
-    );
     assert!(
         !workspace.path().join("fsmonitor-ran").exists(),
         "repository-configured fsmonitor produced a workspace side effect"
     );
     assert!(hostile_configured.succeeded());
     if require_native {
-        eprintln!("native Git status: allowed status Exited(0), hostile fsmonitor/filter configuration ignored, cleanup confirmed; no workspace side effect");
+        eprintln!("native Git status: allowed status Exited(0), repository-configured fsmonitor disabled, cleanup confirmed; no workspace side effect");
     }
+}
+
+// Git may compare a worktree file's stat information and report it dirty
+// without invoking a configured clean filter. Prove the fixture requires
+// conversion by using equal-size content with independently changed mtime
+// and checking a harmless marker through the real ordinary Git command.
+#[cfg(target_os = "linux")]
+fn required_git_clean_filter_fixture() -> TempDir {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let workspace = TempDir::with_prefix("rejentt-git-required-filter-");
+    let run_git = |arguments: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", workspace.path())
+            .env("TMPDIR", workspace.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(arguments)
+            .current_dir(workspace.path())
+            .output()
+            .expect("run fixture Git command");
+        assert!(
+            output.status.success(),
+            "ordinary fixture Git command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    run_git(&["init", "-q", "--template="]);
+    run_git(&["config", "user.name", "Rejentt test"]);
+    run_git(&["config", "user.email", "rejentt-test@example.invalid"]);
+    run_git(&[
+        "config",
+        "filter.marker.clean",
+        "printf 'conversion completed\\n' > filter-ran; cat",
+    ]);
+    run_git(&["config", "filter.marker.required", "true"]);
+    fs::write(
+        workspace.path().join(".gitattributes"),
+        "filter.txt filter=marker\n",
+    )
+    .unwrap();
+    let tracked = workspace.path().join("filter.txt");
+    let marker = workspace.path().join("filter-ran");
+    let write_with_mtime = |contents: &str, seconds| {
+        fs::write(&tracked, contents).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tracked)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    };
+    write_with_mtime("base\n", 1_000_000_000);
+    run_git(&["add", ".gitattributes", "filter.txt"]);
+    run_git(&["commit", "-qm", "fixture"]);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "conversion completed\n"
+    );
+    fs::remove_file(&marker).unwrap();
+    write_with_mtime("edit\n", 1_000_000_002);
+
+    // The same fixed status argv, substituting the ordinary fixture worktree
+    // for the native runner mount. The positive control is not sandbox evidence.
+    let worktree = format!("core.worktree={}", workspace.path().display());
+    let args = rejentt_sandbox::runner_contract::GIT_STATUS_ARGUMENTS
+        .iter()
+        .map(|&arg| {
+            if arg == "core.worktree=/workspace" {
+                worktree.as_str()
+            } else {
+                arg
+            }
+        })
+        .collect::<Vec<_>>();
+    let output = run_git(&args);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "conversion completed\n"
+    );
+    let status = crate::tools::git_status::parse_porcelain_v2(&output).unwrap();
+    assert!(status.entries.iter().any(|entry| entry.path == "filter.txt"
+        && entry.index_status == '.'
+        && entry.worktree_status == 'M'));
+    fs::remove_file(&marker).unwrap();
+    workspace
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn git_status_required_clean_filter_positive_control_runs_conversion() {
+    let _workspace = required_git_clean_filter_fixture();
+}
+
+#[test]
+#[ignore = "opt-in native required Git conversion qualification on a supported Linux host"]
+#[cfg(target_os = "linux")]
+fn real_git_status_required_clean_filter_fails_closed_and_confirms_cleanup() {
+    require_native_git_status_host();
+    let workspace = required_git_clean_filter_fixture();
+    let index_before = fs::read(workspace.path().join(".git/index")).unwrap();
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session
+        .create_task("inspect required conversion status")
+        .id();
+    let owner = session.get_task_mut(task_id).unwrap();
+    owner.transition(TaskState::Running).unwrap();
+    let turn_id = owner.create_turn().unwrap();
+    owner.transition_turn(turn_id, TurnState::Running).unwrap();
+    session
+        .set_task_execution_policy(
+            task_id,
+            crate::tools::permission_policy::TaskExecutionPolicy::default(),
+        )
+        .unwrap();
+    let result = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(result.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    assert!(matches!(result.outcome, crate::ProcessOutcome::Exited(code) if code != 0), "required conversion must fail after native execution, not return a clean or unavailable status: {result:?}");
+    assert_native_git_status(&result);
+    assert!(!result.succeeded());
+    assert!(
+        result.stdout.is_empty() && result.stderr.is_empty(),
+        "failed inspection must not return partial status: {result:?}"
+    );
+    assert!(!workspace.path().join("filter-ran").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("filter.txt")).unwrap(),
+        "edit\n"
+    );
+    assert_eq!(
+        fs::read(workspace.path().join(".git/index")).unwrap(),
+        index_before
+    );
 }
 
 #[test]

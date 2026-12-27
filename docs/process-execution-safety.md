@@ -6,7 +6,7 @@
 
 ## Current state at dcd22b53b176668ae4b5f134d98b21b84ce55f40
 
-This section describes the process path in the current `main` revision. It separates runtime authority from descriptive metadata and does not claim host-level confinement from ordinary CI alone.
+This section describes the historical process path at the revision in the heading. It separates runtime authority from descriptive metadata and does not claim host-level confinement from ordinary CI alone.
 
 ### Implemented authority path
 
@@ -66,20 +66,30 @@ outside the native sandbox.
 
 The request disables pager, fsmonitor, hooks, optional locks and automatic
 maintenance, and supplies a cleared Git configuration environment that ignores
-system and global config. The Git-specific seccomp filter restricts network operations. Required
-Landlock rules constrain executable access to the trusted executable and its
-ELF interpreter and narrow write access to the permitted scratch paths and
-`/dev/null`; seccomp does not deny the initial exec. Its ignored host fixture includes
-repository-configured fsmonitor and clean-filter commands that would write
-workspace markers if executed;
-it requires actual successful status, both marker files absent, all declared
-filesystem, network and resource controls applied, and confirmed cleanup. This
-is host evidence for the tested Linux host and revision, not a claim about all
-Git versions or platforms. The ordinary regression cannot substitute for that
-native fixture. Run
-`tools::process::tests::real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration`
-with `REJENTT_REAL_SANDBOX=1` through `scripts/verify-native-test.sh` on a
-compatible provisioned Linux host. Git output is parsed from
+system and global config. The Git-specific seccomp filter denies socket creation
+and socket-specific I/O in addition to the baseline syscall restrictions; it
+does not blanket-deny `execve` or `execveat`. Required Landlock rules constrain executable
+access to the trusted Git binary and its ELF interpreter and narrow write
+access to the permitted scratch paths and `/dev/null`. The separately confined
+host-side managed CONNECT broker has its own seccomp policy, including denial
+of `execve` and `execveat` after setup; that broker policy is not the Git policy.
+Two ignored Git host fixtures are required for native qualification. The
+ordinary status/fsmonitor case requires actual successful status, no fsmonitor
+workspace marker, applied filesystem, network and resource controls, and
+confirmed cleanup. The required clean-filter case first establishes that
+ordinary Git invokes the configured conversion, then requires an actual
+nonzero native exit, no conversion marker or partial status output, unchanged
+tracked content and index, applied controls, and confirmed cleanup. The
+ordinary positive control and generic fail-closed regression do not establish
+native confinement. Run both strict tests:
+
+- `tools::process::tests::real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configuration`
+- `tools::process::tests::real_git_status_required_clean_filter_fails_closed_and_confirms_cleanup`
+
+Use `REJENTT_REAL_SANDBOX=1` through `scripts/verify-native-test.sh` on a
+compatible provisioned Linux host. Only executed and passing strict tests
+qualify their tested Linux host and revision; compilation, a skipped test, or
+an unavailable setup is not a pass. Git output is parsed from
 NUL-delimited porcelain v2 records before it is returned as JSON. Failed or
 incomplete runs discard raw output and return a typed non-success result, as do
 paths that cannot be represented exactly as UTF-8. A version 3 checkpoint
