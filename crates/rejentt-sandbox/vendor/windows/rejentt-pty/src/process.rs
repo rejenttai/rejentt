@@ -96,7 +96,7 @@ pub struct PtyHandles {
     #[cfg(not(unix))]
     pub master: Box<dyn MasterPty + Send>,
     #[cfg(unix)]
-    pub master: std::fs::File,
+    pub master: Arc<std::fs::File>,
 }
 
 impl fmt::Debug for PtyHandles {
@@ -539,7 +539,7 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
 /// PTY launchers.
 pub fn spawn_from_std_child(
     mut child: std::process::Child,
-    terminator: Box<dyn FnMut() + Send + Sync>,
+    mut terminator: Box<dyn FnMut() + Send + Sync>,
     tty: bool,
 ) -> io::Result<SpawnedProcess> {
     #[cfg(not(windows))]
@@ -548,6 +548,7 @@ pub fn spawn_from_std_child(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+        terminator();
         let _ = child.kill();
         let _ = child.wait();
         return Err(io::Error::other(
@@ -632,20 +633,24 @@ pub fn spawn_from_std_child_blocking(
 pub fn spawn_from_std_child_with_pty(
     mut child: std::process::Child,
     master: std::fs::File,
-    terminator: Box<dyn FnMut() + Send + Sync>,
+    mut terminator: Box<dyn FnMut() + Send + Sync>,
 ) -> io::Result<SpawnedProcess> {
     if child.stdin.is_some() || child.stdout.is_some() || child.stderr.is_some() {
+        terminator();
         let _ = child.kill();
         let _ = child.wait();
         return Err(io::Error::other(
             "PTY session child must attach all standard streams to its terminal",
         ));
     }
-    let output_master = master.try_clone()?;
-    let input_master = master.try_clone()?;
+    // All three operations use the same duplex descriptor. No fallible fd
+    // duplication may separate an already-launched child from its terminator.
+    let master = Arc::new(master);
+    let input_master = Arc::clone(&master);
+    let output_master = Arc::clone(&master);
     let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(128);
     let writer_handle = tokio::task::spawn_blocking(move || {
-        let mut writer = input_master;
+        let mut writer = input_master.as_ref();
         while let Some(bytes) = writer_rx.blocking_recv() {
             if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                 break;
@@ -655,7 +660,7 @@ pub fn spawn_from_std_child_with_pty(
 
     let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
     let stdout_reader = tokio::task::spawn_blocking(move || {
-        let mut reader = output_master;
+        let mut reader = output_master.as_ref();
         let mut buffer = vec![0_u8; 8_192];
         loop {
             match reader.read(&mut buffer) {

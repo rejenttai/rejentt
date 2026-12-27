@@ -2348,6 +2348,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
             let _ = signal_process_group(child.id(), libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
+            // Without the native owner we cannot prove tree-wide cleanup.
+            std::mem::forget(session.and_then(|session| session.guard));
             return host_result_for_profile(
                 HostResultDetails {
                     outcome: ProcessOutcome::OutcomeUnknown,
@@ -2381,33 +2383,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 nested_process_group.terminate();
             }
         });
-        let spawn_result = if let Some(TerminalOutput(master)) = terminal {
-            rejentt_pty::spawn_from_std_child_with_pty_blocking(child, master, terminator)
-        } else {
-            rejentt_pty::spawn_from_std_child_blocking(child, terminator, false)
-        };
-        let spawned = match spawn_result {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                return host_result_for_profile(
-                    HostResultDetails {
-                        outcome: ProcessOutcome::OutcomeUnknown,
-                        diagnostic: Some(format!(
-                            "authorized child could not be attached to a process session: {error}"
-                        )),
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        cleanup_confirmed: false,
-                        recovery_hold: true,
-                        output_limit,
-                        output_bytes: 0,
-                        truncated: false,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                    },
-                    profile,
-                );
-            }
-        };
         let nested_for_probe = nested_process_group.clone();
         let cleanup_barrier = session.cleanup_barrier.clone();
         let cleanup_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
@@ -2445,6 +2420,41 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 std::thread::sleep(POLL_INTERVAL);
             }
         });
+        let spawn_result = if let Some(TerminalOutput(master)) = terminal {
+            rejentt_pty::spawn_from_std_child_with_pty_blocking(child, master, terminator)
+        } else {
+            rejentt_pty::spawn_from_std_child_blocking(child, terminator, false)
+        };
+        let spawned = match spawn_result {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                // The transport requests tree termination and reaps the leader.
+                // Only the host can confirm descendants and backend cleanup.
+                let cleanup_confirmed = cleanup_probe();
+                if !cleanup_confirmed {
+                    std::mem::forget(session.guard);
+                }
+                let mut result = host_result_for_profile(
+                    HostResultDetails {
+                        outcome: ProcessOutcome::OutcomeUnknown,
+                        diagnostic: Some(format!(
+                            "authorized child could not be attached to a process session: {error}"
+                        )),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        cleanup_confirmed,
+                        recovery_hold: !cleanup_confirmed,
+                        output_limit,
+                        output_bytes: 0,
+                        truncated: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    },
+                    profile,
+                );
+                result.run_id = run_id;
+                return result;
+            }
+        };
         let process_id = match reservation
             .expect("session launch reserved its slot")
             .insert(
@@ -3507,6 +3517,68 @@ mod tests {
         );
         assert!(completed.stdout.contains("received:resume"));
         assert!(completed.cleanup_confirmed, "{completed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_pty_attachment_reaps_the_child_and_only_releases_a_verified_lease() {
+        use crate::tools::permission_policy::ProcessResourcePolicy;
+        use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let request = HostProcessRequest::new_shell(
+            "IFS= read -r line".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_tty(true);
+        for barrier in [true, false] {
+            let pid = Arc::new(AtomicU32::new(0));
+            let captured = Arc::clone(&pid);
+            let guard = Arc::new(());
+            let registry = ProcessSessionRegistry::default();
+            let result = super::run_observed_with_session(
+                &request,
+                ProcessResourcePolicy::ReferenceDefaults,
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move |mut command, spawn| {
+                    // Simulate a malformed transport handoff after a real host spawn.
+                    command.stdout(std::process::Stdio::piped());
+                    let child = spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)?;
+                    captured.store(child.id(), Ordering::Release);
+                    Ok(child)
+                }),
+                &mut crate::tools::process::discard_process_output,
+                Some(super::ProcessSessionLaunch {
+                    owner_wait: None,
+                    registry: &registry,
+                    owner: ProcessSessionOwner {
+                        task_id: Uuid::new_v4(),
+                        turn_id: Uuid::new_v4(),
+                        generation: 1,
+                    },
+                    yield_time: Duration::from_millis(250),
+                    max_output_tokens: None,
+                    cleanup_barrier: Some(Arc::new(move || barrier)),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: Some(Box::new(Arc::clone(&guard))),
+                }),
+            );
+            let child = pid.load(Ordering::Acquire);
+            assert_ne!(child, 0);
+            assert!(!super::signal_process_group(child, 0).unwrap());
+            assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown, "{result:?}");
+            assert_eq!(result.cleanup_confirmed, barrier, "{result:?}");
+            assert_eq!(result.recovery_hold, !barrier, "{result:?}");
+            assert_eq!(Arc::strong_count(&guard), if barrier { 1 } else { 2 });
+            assert_eq!(registry.len(), 0);
+        }
     }
 
     #[cfg(unix)]

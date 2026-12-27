@@ -424,7 +424,9 @@ async fn spawn_process_unix(
     #[cfg(not(target_os = "linux"))]
     let wait_handle = tokio::task::spawn_blocking(move || on_exit(child.wait()));
 
-    let handles = PtyHandles { master };
+    let handles = PtyHandles {
+        master: Arc::new(master),
+    };
 
     let handle = ProcessHandle::new(
         writer_tx,
