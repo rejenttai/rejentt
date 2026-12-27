@@ -185,3 +185,72 @@ async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::
     }
     Ok(())
 }
+
+/// Model a synchronous IPC write that does not return merely because the job
+/// was terminated. Exercise the production completion route with its transport
+/// lock still occupied. No receipt may be written, even for a session where
+/// the owner requested no wall-time limit.
+#[test]
+fn elevated_unconfirmed_drain_never_reacquires_stalled_ipc_writer() -> anyhow::Result<()> {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    for cancel in [false, true] {
+        let job = JobObject::create_without_breakaway()?;
+        let requested = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(Mutex::new(tempfile::tempfile()?));
+        let stalled_writer = Arc::clone(&writer);
+        let (entered, waiting) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (settled, done) = mpsc::channel();
+        let requested_by_test = Arc::clone(&requested);
+        let control = std::thread::spawn(move || {
+            waiting
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer occupied");
+            if cancel {
+                requested_by_test.store(true, Ordering::SeqCst);
+            }
+        });
+        let started = Instant::now();
+        let output = super::finish_runner_output(
+            &job,
+            false,
+            true,
+            (!cancel).then_some(Duration::from_secs(1)),
+            &requested,
+            None,
+            move |may_join| {
+                assert!(may_join);
+                let guard = stalled_writer.lock().expect("modeled IPC writer");
+                entered.send(()).expect("signal blocked writer");
+                // Keep the actual transport mutex held until the test has
+                // observed the failed drain and selected the no-receipt path.
+                // The long guard deadline only protects test failure cleanup.
+                let _ = hold.recv_timeout(Duration::from_secs(20));
+                drop(guard);
+                let _ = settled.send(());
+                true
+            },
+        );
+        control.join().expect("control signal");
+        assert!(output.is_err(), "stalled output could not have settled");
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(writer.try_lock().is_err(), "writer must still be occupied");
+        let exit_code = super::runner_exit_after_drain(output, None, |_| {
+            panic!("no Exit receipt is permitted with the IPC writer stalled");
+        });
+        assert_ne!(exit_code, 0);
+        release.send(())?;
+        done.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(job.active_process_count()?, 0);
+    }
+
+    // Positive control: settled output still uses the ordinary terminal route.
+    let exit = super::runner_exit_after_drain(Ok((false, false, true)), None, |state| {
+        assert_eq!(state, (false, false, true));
+        0
+    });
+    assert_eq!(exit, 0);
+    Ok(())
+}

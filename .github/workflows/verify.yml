@@ -380,7 +380,8 @@ jobs:
         run: |
           $cases = @(
             @{ target = @('--lib'); name = 'unified_exec::tests::legacy_pipe_session_retains_job_after_root_exit_until_output_drains' },
-            @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_drain_revokes_live_descendants_after_leader_exit' }
+            @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_drain_revokes_live_descendants_after_leader_exit' },
+            @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_unconfirmed_drain_never_reacquires_stalled_ipc_writer' }
           )
           foreach ($case in $cases) {
             $target = $case.target

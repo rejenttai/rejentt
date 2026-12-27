@@ -296,11 +296,9 @@ impl JobObject {
     pub fn drain_with_deadline<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
         &self,
         remaining: Option<Duration>,
+        cancelled: &std::sync::atomic::AtomicBool,
         drain: F,
     ) -> io::Result<(T, bool)> {
-        let Some(remaining) = remaining else {
-            return Ok((drain(), false));
-        };
         let start = Instant::now();
         let (finished, result) = std::sync::mpsc::channel();
         let (submit, work) = std::sync::mpsc::channel::<F>();
@@ -326,26 +324,40 @@ impl JobObject {
             drop(unsent);
             return Err(error);
         }
+        use std::sync::atomic::Ordering;
         use std::sync::mpsc::RecvTimeoutError;
-        match result.recv_timeout(remaining.saturating_sub(start.elapsed())) {
-            Ok(value) => Ok((value, false)),
-            Err(RecvTimeoutError::Disconnected) => Err(fail_closed(io::Error::other(
-                "native output worker exited without acknowledgement",
-            ))),
-            Err(RecvTimeoutError::Timeout) => {
-                self.terminate()?;
-                // A pipe or transport need not make progress merely because termination
-                // was requested. No unbounded join and no detach on missing evidence.
-                result
-                    .recv_timeout(Duration::from_secs(5))
-                    .map(|value| (value, true))
-                    .map_err(|error| {
-                        io::Error::other(format!(
-                            "native output did not settle after deadline: {error}"
-                        ))
-                    })
+        let poll = Duration::from_millis(25);
+        let timed_out = loop {
+            let left = remaining.map(|duration| duration.saturating_sub(start.elapsed()));
+            if cancelled.load(Ordering::SeqCst) {
+                break false;
             }
-        }
+            if left == Some(Duration::ZERO) {
+                break true;
+            }
+            match result.recv_timeout(left.map_or(poll, |left| left.min(poll))) {
+                Ok(value) => return Ok((value, false)),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(fail_closed(io::Error::other(
+                        "native output worker exited without acknowledgement",
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        self.terminate()?;
+        // A pipe or transport need not make progress merely because termination
+        // was requested. No unbounded join and no detach on missing evidence.
+        // A healthy session without a deadline has no arbitrary lifetime limit;
+        // this grace interval starts only when it has been revoked.
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .map(|value| (value, timed_out))
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "native output did not settle after revocation: {error}"
+                ))
+            })
     }
 
     /// Allows contained descendants to keep running after the root exits normally.

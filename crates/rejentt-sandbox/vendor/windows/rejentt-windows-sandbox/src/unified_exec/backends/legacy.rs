@@ -489,7 +489,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
             Some(std::time::Duration::from_secs(5))
         };
         let (readers_ok, drain_timed_out) =
-            match job_for_wait.drain_with_deadline(remaining, move || {
+            match job_for_wait.drain_with_deadline(remaining, &cancelled_for_wait, move || {
                 if let Some(hpc) = hpc_for_wait
                     && let Ok(mut guard) = hpc.lock()
                 {

@@ -496,7 +496,7 @@ fn finish_runner_output(
         remaining
     };
     let (readers_stopped, drain_timed_out) =
-        job.drain_with_deadline(remaining, move || drain(should_join))?;
+        job.drain_with_deadline(remaining, termination_requested, move || drain(should_join))?;
     let cancelled = termination_requested.load(Ordering::SeqCst);
     let process_tree_stopped = if initial_cleanup {
         child_stopped && initially_stopped
@@ -518,6 +518,27 @@ fn finish_runner_output(
         ));
     }
     Ok((drain_timed_out, cancelled, process_tree_stopped))
+}
+
+/// Only send a terminal IPC receipt after both output readers released their
+/// shared transport. A reader that failed to settle may still own the writer
+/// mutex while blocked in synchronous IPC. Returning a nonzero process exit
+/// without any receipt is deliberate: the host cannot prove cleanup.
+fn runner_exit_after_drain(
+    output: std::io::Result<(bool, bool, bool)>,
+    log_dir: Option<&Path>,
+    finish: impl FnOnce((bool, bool, bool)) -> i32,
+) -> i32 {
+    match output {
+        Ok(output) => finish(output),
+        Err(error) => {
+            log_note(
+                &format!("runner output drain unconfirmed: {error}"),
+                log_dir,
+            );
+            1
+        }
+    }
 }
 
 /// Read stdin/terminate frames and forward to the child process.
@@ -807,58 +828,50 @@ pub fn main() -> Result<()> {
             stdout_stopped && stderr_stopped
         },
     );
-    let (drain_timed_out, cancelled, process_tree_stopped, drain_failed) = match output {
-        Ok((timeout, cancelled, stopped)) => (timeout, cancelled, stopped, false),
-        Err(error) => {
-            log_note(
-                &format!("runner output drain unconfirmed: {error}"),
-                log_dir,
-            );
-            (
-                false,
-                termination_requested.load(Ordering::SeqCst),
-                false,
-                true,
-            )
-        }
-    };
-    let timed_out = timed_out || drain_timed_out;
+    let exit_code = runner_exit_after_drain(
+        output,
+        log_dir,
+        |(drain_timed_out, cancelled, process_tree_stopped)| {
+            let timed_out = timed_out || drain_timed_out;
 
-    let exit_code: i32;
-    unsafe {
-        if timed_out {
-            exit_code = 128 + 64;
-        } else {
-            let mut raw_exit: u32 = 1;
-            GetExitCodeProcess(pi.hProcess, &mut raw_exit);
-            exit_code = if (cancelled || drain_failed) && raw_exit == 0 {
-                1
-            } else {
-                raw_exit as i32
+            let exit_code: i32;
+            unsafe {
+                if timed_out {
+                    exit_code = 128 + 64;
+                } else {
+                    let mut raw_exit: u32 = 1;
+                    GetExitCodeProcess(pi.hProcess, &mut raw_exit);
+                    exit_code = if cancelled && raw_exit == 0 {
+                        1
+                    } else {
+                        raw_exit as i32
+                    };
+                }
+                if !pi.hThread.is_null() {
+                    CloseHandle(pi.hThread);
+                }
+                // The input thread still borrows hProcess for its termination fallback.
+                // Keep it valid until process::exit atomically ends all runner threads.
+            }
+
+            let exit_msg = FramedMessage {
+                version: IPC_PROTOCOL_VERSION,
+                message: Message::Exit {
+                    payload: ExitPayload {
+                        exit_code,
+                        timed_out,
+                        process_tree_stopped,
+                    },
+                },
             };
-        }
-        if !pi.hThread.is_null() {
-            CloseHandle(pi.hThread);
-        }
-        // The input thread still borrows hProcess for its termination fallback.
-        // Keep it valid until process::exit atomically ends all runner threads.
-    }
+            if let Ok(mut guard) = pipe_write.lock()
+                && let Err(err) = write_frame(&mut *guard, &exit_msg)
+            {
+                log_note(&format!("runner exit write failed: {err}"), log_dir);
+            }
 
-    let exit_msg = FramedMessage {
-        version: IPC_PROTOCOL_VERSION,
-        message: Message::Exit {
-            payload: ExitPayload {
-                exit_code,
-                timed_out,
-                process_tree_stopped,
-            },
+            exit_code
         },
-    };
-    if let Ok(mut guard) = pipe_write.lock()
-        && let Err(err) = write_frame(&mut *guard, &exit_msg)
-    {
-        log_note(&format!("runner exit write failed: {err}"), log_dir);
-    }
-
+    );
     std::process::exit(exit_code);
 }
