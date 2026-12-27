@@ -670,7 +670,7 @@ jobs:
           }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state
-        timeout-minutes: 10
+        timeout-minutes: 15
         shell: pwsh
         # Capture performs the stable WFP preflight and records the complete
         # host baseline. The native fixture is the next step; a second full
