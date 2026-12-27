@@ -1721,6 +1721,15 @@ fn run_sandboxed_exec_command_with_session_hook(
     // Test seams run after the parent-side check so native fixtures can exercise the child's
     // descriptor-pinned pre-exec identity check in the last pathname race window.
     before_spawn();
+    let private_directory = Arc::new(MacosPrivateDirectory::new(temp_directory, ambient_root));
+    if let Some(launch) = session.as_mut() {
+        let existing_barrier = launch.cleanup_barrier.take();
+        let directory = Arc::clone(&private_directory);
+        launch.cleanup_barrier = Some(Arc::new(move || {
+            existing_barrier.as_ref().is_none_or(|barrier| barrier())
+                && directory.remove_after_process_cleanup().is_ok()
+        }));
+    }
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     let mut result = run_prepared_command(PreparedHostProcess {
@@ -1760,18 +1769,74 @@ fn run_sandboxed_exec_command_with_session_hook(
         }
     }
     result.sandbox_evidence = Some(evidence);
-    if !result.cleanup_confirmed {
-        let retained_path = temp_directory.keep();
-        let retention_note = format!(
-            "private sandbox temporary directory retained because process cleanup is unconfirmed: {}",
-            retained_path.display()
+    if result.cleanup_confirmed {
+        // Also covers non-session execution and authorization failures before registration.
+        if let Err(error) = private_directory.remove_after_process_cleanup() {
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.cleanup_confirmed = false;
+            result.recovery_hold = true;
+            let note = format!("private sandbox temporary directory cleanup failed: {error}");
+            result.diagnostic = Some(match result.diagnostic.take() {
+                Some(existing) => format!("{existing}; {note}"),
+                None => note,
+            });
+        }
+    }
+    if !result.cleanup_confirmed && result.outcome != ProcessOutcome::Running {
+        let note = format!(
+            "private sandbox temporary directory cleanup unconfirmed: {}",
+            temp_directory_path.display()
         );
         result.diagnostic = Some(match result.diagnostic.take() {
-            Some(existing) => format!("{existing}; {retention_note}"),
-            None => retention_note,
+            Some(existing) => format!("{existing}; {note}"),
+            None => note,
         });
     }
     result
+}
+
+/// After the spawn boundary, dropping a handle is not evidence that the child is gone.
+/// The session cleanup probe owns removal, retries failures, and holds the workspace lease
+/// until both the native process and its private files are confirmed gone.
+#[cfg(target_os = "macos")]
+struct MacosPrivateDirectory(std::sync::Mutex<Option<crate::tools::WorkspaceRoot>>);
+
+#[cfg(target_os = "macos")]
+impl MacosPrivateDirectory {
+    fn new(temp: tempfile::TempDir, captured: crate::tools::WorkspaceRoot) -> Self {
+        // Preserve the directory on unconfirmed shutdown, even if session registration fails.
+        let _ = temp.keep();
+        Self(std::sync::Mutex::new(Some(captured)))
+    }
+
+    fn remove_after_process_cleanup(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let mut owned = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("sandbox cleanup state unavailable"))?;
+        let Some(root) = owned.as_ref() else {
+            return Ok(());
+        };
+        let captured = root.identity()?;
+        let current = std::fs::symlink_metadata(root.path())?;
+        if !current.is_dir() || current.dev() != captured.volume || current.ino() != captured.file {
+            return Err(io::Error::other(
+                "private sandbox temporary directory identity changed",
+            ));
+        }
+        std::fs::remove_dir_all(root.path())?;
+        match std::fs::symlink_metadata(root.path()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                *owned = None;
+                Ok(())
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "private sandbox temporary directory still present",
+            )),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2398,8 +2463,12 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 let nested_cleaned = nested_for_probe
                     .as_ref()
                     .is_none_or(NestedProcessGroup::cleaned);
-                let barrier_complete = cleanup_barrier.as_ref().is_none_or(|barrier| barrier());
-                if host_group_cleaned && nested_cleaned && barrier_complete {
+                // Barriers may release native resources. Never run them before both groups
+                // have been proved gone, including in session-registration failure recovery.
+                if host_group_cleaned
+                    && nested_cleaned
+                    && cleanup_barrier.as_ref().is_none_or(|barrier| barrier())
+                {
                     #[cfg(target_os = "linux")]
                     if metadata_guard
                         .as_ref()
@@ -4146,6 +4215,30 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_directory_cleanup_retries_without_removing_replacement() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(parent.path()).unwrap();
+        let path = directory.path().to_owned();
+        let captured = crate::tools::capture_workspace_root_at(&path).unwrap();
+        let cleanup = super::MacosPrivateDirectory::new(directory, captured);
+        let moved = parent.path().join("original");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("unrelated"), b"leave intact").unwrap();
+        assert!(cleanup.remove_after_process_cleanup().is_err());
+        assert!(path.join("unrelated").is_file());
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::rename(moved, &path).unwrap();
+        cleanup.remove_after_process_cleanup().unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        cleanup.remove_after_process_cleanup().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
     }
@@ -4213,6 +4306,8 @@ mod tests {
             sandbox_evidence: None,
             guard: None,
         };
+        let private_path = Arc::new(std::sync::OnceLock::new());
+        let path_at_spawn = Arc::clone(&private_path);
         let result = run_sandboxed_exec_command_with_session(
             &request,
             &workspace,
@@ -4225,7 +4320,14 @@ mod tests {
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             },
             Arc::new(AtomicBool::new(false)),
-            unrestricted_test_gate(),
+            Box::new(move |command, spawn| {
+                let path = command
+                    .get_envs()
+                    .find_map(|(name, value)| (name == "TMPDIR").then_some(value).flatten())
+                    .expect("native launch sets a private TMPDIR");
+                path_at_spawn.set(std::path::PathBuf::from(path)).unwrap();
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
             &mut discard_process_output,
             Some(launch),
         );
@@ -4237,6 +4339,11 @@ mod tests {
                 .and_then(|evidence| evidence.backend()),
             Some(rejentt_sandbox::SandboxBackend::Seatbelt),
             "{result:?}"
+        );
+        let private_path = private_path.get().expect("observed the native spawn");
+        assert!(
+            private_path.join("home").is_dir(),
+            "yield must not remove the live session directory"
         );
         let process_id = result
             .session_id
@@ -4266,6 +4373,11 @@ mod tests {
             "{completed:?}"
         );
         assert!(completed.cleanup_confirmed, "{completed:?}");
+        assert_eq!(
+            fs::symlink_metadata(private_path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "cleanup confirmation must include the yielded session's private TMPDIR"
+        );
         assert_eq!(
             completed
                 .sandbox_evidence
