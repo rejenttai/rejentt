@@ -22,6 +22,10 @@ const NESTED_GUIDANCE_MARKER: &str = "\n\n--- AGENTS.md: ";
 pub(crate) fn capture_workspace_root() -> Result<WorkspaceRoot, CliError> {
     let descriptor = open_current_directory()
         .map_err(|error| CliError::from_io(&error, "unable to open current directory"))?;
+    #[cfg(windows)]
+    let path = super::syscalls::final_directory_path(&descriptor)
+        .map_err(|error| CliError::from_io(&error, "unable to resolve current directory"))?;
+    #[cfg(not(windows))]
     let path = fs::canonicalize(".")
         .map_err(|error| CliError::new(format!("unable to resolve current directory: {error}")))?;
     verify_root_descriptor(&descriptor, &path).map_err(|error| {
@@ -38,8 +42,18 @@ pub(crate) fn capture_workspace_root_at(path: &Path) -> Result<WorkspaceRoot, Cl
 }
 
 pub(crate) fn capture_workspace_root_at_with_error(path: &Path) -> Result<WorkspaceRoot, CliError> {
+    #[cfg(windows)]
+    let (descriptor, path) = {
+        let descriptor = open_directory_path(path)
+            .map_err(|error| CliError::from_io(&error, "unable to open workspace path"))?;
+        let path = super::syscalls::final_directory_path(&descriptor)
+            .map_err(|error| CliError::from_io(&error, "unable to resolve workspace path"))?;
+        (descriptor, path)
+    };
+    #[cfg(not(windows))]
     let path = fs::canonicalize(path)
         .map_err(|error| CliError::new(format!("unable to resolve workspace path: {error}")))?;
+    #[cfg(not(windows))]
     let descriptor = open_directory_path(&path)
         .map_err(|error| CliError::from_io(&error, "unable to open workspace path"))?;
     verify_root_descriptor(&descriptor, &path).map_err(|error| {
@@ -62,12 +76,30 @@ pub(crate) fn read_text_file_at(root: &WorkspaceRoot, path: &OsStr) -> Result<St
 pub(crate) fn read_root_agents_md_at(
     root: &WorkspaceRoot,
 ) -> Result<Option<String>, RootGuidanceReadError> {
-    read_agents_md_at(&root.descriptor, |file| {
+    // Windows capture pins a native directory identity, not a pathname. A
+    // renamed/replaced root must not silently admit different guidance.
+    #[cfg(windows)]
+    verify_windows_guidance_root(root)?;
+    let result = read_agents_md_at(&root.descriptor, |file| {
         let mut contents = Vec::with_capacity(MAX_ROOT_AGENTS_BYTES + 1);
         file.take((MAX_ROOT_AGENTS_BYTES + 1) as u64)
             .read_to_end(&mut contents)?;
         Ok(contents)
-    })
+    });
+    #[cfg(windows)]
+    verify_windows_guidance_root(root)?;
+    result
+}
+
+#[cfg(windows)]
+fn verify_windows_guidance_root(root: &WorkspaceRoot) -> Result<(), RootGuidanceReadError> {
+    let final_path = root
+        .canonical_verified_path()
+        .map_err(|_| RootGuidanceReadError::ChangedDuringRead)?;
+    if final_path != root.path() {
+        return Err(RootGuidanceReadError::ChangedDuringRead);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -297,6 +329,7 @@ fn read_agents_md_at(
                 Err(_) => Err(RootGuidanceReadError::ReadFailed),
             }
         }
+        Err(error) if is_symlink_loop(&error) => return Err(RootGuidanceReadError::Symlink),
         Err(_) => return Err(RootGuidanceReadError::ReadFailed),
     };
     if is_symlink(&original_status) {

@@ -51,9 +51,13 @@ mod local_read_host {
         run_tui_local_read, run_tui_local_read_cancellable, LocalReadCancellation,
         LocalReadWorkspace,
     };
-    use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome};
+    use rejentt::frontend::event_viewer::capture::EventCapture;
+    use rejentt::streaming::{
+        JsonlEventReader, StreamEnvelope, StreamEvent, TaskInvocationOutcome,
+    };
     use rejentt::task_lifecycle::TaskActivityKind;
     use std::io;
+    use std::num::NonZeroUsize;
     use std::path::Path;
 
     fn read(workspace: &Path, relative_path: &str) -> (i32, String, Vec<StreamEnvelope>) {
@@ -114,8 +118,24 @@ mod local_read_host {
         std::fs::write(dir.path().join(path), contents).unwrap();
         let (code, output, events) = read(dir.path(), path);
         assert_eq!(code, 0);
+        assert!(output.len() <= 16 * 1024, "bounded local-read event stream");
+        assert!(output.lines().all(|line| line.len() <= 4096));
         assert!(!output.contains("ข้อมูล"));
         assert!(!output.contains(contents));
+        let mut reader = JsonlEventReader::new(output.as_bytes(), NonZeroUsize::new(4096).unwrap());
+        let mut capture = EventCapture::live();
+        let mut streamed_outcome = None;
+        while let Some(event) = reader.next_event().expect("valid local-read event stream") {
+            if let StreamEvent::TaskOutcome { outcome, .. } = &event.event {
+                streamed_outcome = Some(*outcome);
+            }
+            capture.apply(event).expect("capture local-read event");
+        }
+        assert_eq!(streamed_outcome, Some(TaskInvocationOutcome::Succeeded));
+        assert!(!capture
+            .display_text()
+            .unwrap_or_default()
+            .contains(contents));
         let reads: Vec<_> = events
             .iter()
             .filter_map(|event| match &event.event {
@@ -197,20 +217,17 @@ mod local_read_host {
         std::fs::write(root.join("only-in-replacement.txt"), "different root").unwrap();
 
         let mut output = Vec::new();
-        let code = run_tui_local_read(&capture, "only-in-replacement.txt", &mut output).unwrap();
-        assert_ne!(code, 0);
+        let result = run_tui_local_read(&capture, "only-in-replacement.txt", &mut output);
+        assert!(
+            result.is_err(),
+            "a replaced captured workspace must be rejected before launch"
+        );
         let events = String::from_utf8(output).unwrap();
+        assert!(
+            events.is_empty(),
+            "preflight rejection must not emit a task transcript"
+        );
         assert!(!events.contains("different root"));
-        assert!(events
-            .lines()
-            .map(|line| serde_json::from_str::<StreamEnvelope>(line).unwrap())
-            .any(|envelope| matches!(
-                envelope.event,
-                StreamEvent::TaskOutcome {
-                    outcome: TaskInvocationOutcome::Failed,
-                    ..
-                }
-            )));
     }
 
     #[test]

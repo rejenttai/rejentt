@@ -29,7 +29,32 @@ allow = [
     "Unlicense",
 ]
 
+# The root crate's pinned tree-sitter build dependency requires this exact
+# foldhash package; this exception does not cover other versions.
+[[licenses.exceptions]]
+name = "foldhash"
+version = "=0.2.0"
+allow = ["Zlib"]
+
+# Codex-derived Linux Bubblewrap helper; the full upstream source and license are retained.
+[[licenses.exceptions]]
+name = "rejentt-bwrap"
+version = "=0.0.0-dev.1"
+allow = ["Apache-2.0", "LGPL-2.0-or-later"]
+
+# Codex-derived utility dependencies; these exceptions apply to the pinned packages only.
+[[licenses.exceptions]]
+name = "arrayref"
+version = "=0.3.9"
+allow = ["BSD-2-Clause"]
+
+[[licenses.exceptions]]
+name = "option-ext"
+version = "=0.2.0"
+allow = ["MPL-2.0"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/microsoft/mxc"]

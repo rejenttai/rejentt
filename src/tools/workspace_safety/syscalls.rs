@@ -60,6 +60,11 @@ pub(super) fn fstat_directory(directory: &DirHandle) -> io::Result<FileStatus> {
     fstat_file(directory.file())
 }
 
+#[cfg(windows)]
+pub(super) fn final_directory_path(directory: &DirHandle) -> io::Result<std::path::PathBuf> {
+    backend::final_directory_path(directory.file())
+}
+
 pub(super) fn same_inode(left: &FileStatus, right: &FileStatus) -> bool {
     left.identity == right.identity
 }

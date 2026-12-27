@@ -146,9 +146,16 @@ pub enum WorkspaceAction {
     OfflineBoundedWorkspaceExec {
         request: rejentt_sandbox::OfflineBoundedWorkspaceExecRequest,
     },
-    /// Run one exact direct-argv host process for a task confirmed for Full Access.
-    FullAccessHostProcess {
+    /// Run one shell command under the task's explicitly host-selected Full Access sandbox mode.
+    ExecCommand {
         request: crate::tools::process::HostProcessRequest,
+    },
+    /// Continue a task-authorized resumable `exec_command` process session.
+    WriteStdin {
+        session_id: i32,
+        chars: String,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
     },
     /// Read one UTF-8 file under the task's workspace safety policy.
     ReadFile { path: PathBuf },
@@ -216,7 +223,8 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         }
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
-        WorkspaceAction::FullAccessHostProcess { .. } => "full_access_host_process",
+        WorkspaceAction::ExecCommand { .. } => "exec_command",
+        WorkspaceAction::WriteStdin { .. } => "write_stdin",
         WorkspaceAction::ReadFile { .. } => "read_file",
         WorkspaceAction::ReadRange { .. } => "read_range",
         WorkspaceAction::ListDirectory { .. } => "list_directory",
@@ -458,6 +466,8 @@ pub struct GoalTurnResult {
     pub(crate) turn_id: Uuid,
     pub(crate) read_result: String,
     pub(crate) observations: Vec<WorkspaceObservation>,
+    /// Number of trailing process observations collected at retained turn close.
+    pub(crate) settled_process_observations: usize,
     pub(crate) actions_taken: usize,
     pub(crate) stop_reason: GoalTurnStopReason,
     pub(crate) outcome: Option<TurnOutcome>,
@@ -507,6 +517,8 @@ impl GoalTurnResult {
 pub enum GoalTurnError {
     /// The fixed process profile did not produce verified success.
     Process(crate::contracts::process_execution::ProcessOutcome),
+    /// The general command did not produce verified success.
+    ExecCommand(crate::contracts::process_execution::ProcessOutcome),
     /// The bounded offline/read-only direct-argv profile did not produce verified success.
     ReadOnlyProcess(crate::contracts::process_execution::ProcessOutcome),
     /// The disposable workspace action did not produce verified success.
@@ -517,7 +529,7 @@ pub enum GoalTurnError {
     PermissionUnavailable { action: &'static str },
     /// The selected mode requires confirmation, but no trusted prompt channel is available.
     PermissionPromptUnavailable { action: &'static str },
-    /// The trusted confirmation callback failed; the action was not dispatched.
+    /// The trusted approval callback failed; the action was not dispatched.
     PermissionPromptFailed { action: &'static str },
     /// The decision source requested an unsupported action.
     UnsupportedAction { action: String },
@@ -553,6 +565,7 @@ impl fmt::Display for GoalTurnError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Process(outcome) => write!(formatter, "offline Cargo profile: {outcome:?}"),
+            Self::ExecCommand(outcome) => write!(formatter, "exec_command: {outcome:?}"),
             Self::ReadOnlyProcess(outcome) => {
                 write!(formatter, "offline read-only process: {outcome:?}")
             }
@@ -609,6 +622,7 @@ impl std::error::Error for GoalTurnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Process(_)
+            | Self::ExecCommand(_)
             | Self::ReadOnlyProcess(_)
             | Self::BoundedWorkspaceProcess(_)
             | Self::PermissionDenied { .. }
@@ -728,9 +742,8 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                 WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => {
                     TurnActivityAction::OfflineBoundedWorkspaceExec
                 }
-                WorkspaceAction::FullAccessHostProcess { .. } => {
-                    TurnActivityAction::FullAccessHostProcess
-                }
+                WorkspaceAction::ExecCommand { .. } => TurnActivityAction::ExecCommand,
+                WorkspaceAction::WriteStdin { .. } => TurnActivityAction::ExecCommand,
                 WorkspaceAction::ReadFile { .. } => TurnActivityAction::ReadFile,
                 WorkspaceAction::ReadRange { .. } => TurnActivityAction::ReadRange,
                 WorkspaceAction::ListDirectory { .. } => TurnActivityAction::ListDirectory,
@@ -851,6 +864,10 @@ mod offline_read_only_exec_activity_tests {
         assert_eq!(
             GoalTurnError::ReadOnlyProcess(ProcessOutcome::Exited(1)).to_string(),
             "offline read-only process: Exited(1)"
+        );
+        assert_eq!(
+            GoalTurnError::ExecCommand(ProcessOutcome::SandboxSetupFailed).to_string(),
+            "exec_command: SandboxSetupFailed"
         );
     }
 }

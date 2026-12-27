@@ -5,19 +5,21 @@
 //! depend on the Tools implementation module.
 
 use rejentt_sandbox::{CgroupMemoryEventEvidence, SandboxIsolationEvidence};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Terminal state of one fixed-profile attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+/// Lifecycle state of one fixed-profile process attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessOutcome {
+    /// The process remains active and can be polled or written to by session ID.
+    Running,
     Denied,
     InvalidTestFilter,
     NoTestsMatched,
     SandboxUnavailable,
     SandboxSetupFailed,
-    /// The requested direct host process is unavailable on this platform.
+    /// The host process or one of its required resource controls is unavailable.
     HostExecutionUnavailable,
     SpawnFailed,
     Exited(i32),
@@ -32,7 +34,7 @@ pub enum ProcessOutcome {
 }
 
 /// The kernel-enforced resource whose limit prevented normal completion.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessResource {
     Cpu,
@@ -42,7 +44,7 @@ pub enum ProcessResource {
 }
 
 /// Host-owned process profile represented by one result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessExecutionProfile {
     /// The legacy fixed offline Cargo test profile.
@@ -55,8 +57,12 @@ pub enum ProcessExecutionProfile {
     RestrictedEgressReadOnlyExecV1,
     /// Offline direct argv with writes confined to a disposable workspace copy.
     OfflineBoundedWorkspaceExecV1,
-    /// Direct host process execution after task-level Full Access confirmation.
-    FullAccessHostProcessV1,
+    /// `exec_command` launched without filesystem/network sandboxing after explicit task consent.
+    DangerFullAccessExecCommandV1,
+    /// `exec_command` delegated to an explicitly selected caller-owned outer sandbox.
+    ExternalSandboxExecCommandV1,
+    /// General command execution within a selected native sandbox profile.
+    SandboxedExecCommandV1,
 }
 
 impl ProcessExecutionProfile {
@@ -73,6 +79,14 @@ impl ProcessExecutionProfile {
 pub struct ProcessResult {
     #[serde(serialize_with = "serialize_run_id")]
     pub run_id: Uuid,
+    /// Codex-compatible session identifier, present while a process is resumable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i32>,
+    /// For `write_stdin`, whether the input was accepted by the process-session transport queue.
+    /// `None` means this result did not carry an input write. This does not claim the child
+    /// consumed the bytes; inspect the diagnostic before retrying a false result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_write_queued: Option<bool>,
     pub outcome: ProcessOutcome,
     /// Host-selected profile that produced the result. The fixed Cargo value is omitted from
     /// serialized legacy results to preserve their existing public representation.
@@ -80,6 +94,11 @@ pub struct ProcessResult {
     pub profile: ProcessExecutionProfile,
     pub stdout: String,
     pub stderr: String,
+    /// Ordered, bounded output captured from a resumable process session. This is the
+    /// model-facing Codex-shaped stream; the separate stream fields remain available to
+    /// trusted Rejentt callers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combined_output: Option<String>,
     pub truncated: bool,
     pub diagnostic: Option<String>,
     /// Whether this profile's cleanup boundary is verified. For Full Access this covers only
@@ -128,10 +147,13 @@ impl ProcessResult {
     pub(crate) fn empty_with_filter(outcome: ProcessOutcome, test_filter: Option<&str>) -> Self {
         Self {
             run_id: Uuid::new_v4(),
+            session_id: None,
+            stdin_write_queued: None,
             outcome,
             profile: ProcessExecutionProfile::OfflineCargoTest,
             stdout: String::new(),
             stderr: String::new(),
+            combined_output: None,
             truncated: false,
             diagnostic: None,
             cleanup_confirmed: true,
@@ -165,11 +187,34 @@ impl ProcessResult {
         result
     }
 
+    /// Build a bounded snapshot while the underlying process remains resumable.
+    pub(crate) fn running(
+        session_id: i32,
+        profile: ProcessExecutionProfile,
+        stdout: String,
+        stderr: String,
+        output_limit: usize,
+        elapsed_ms: u64,
+        truncated: bool,
+    ) -> Self {
+        let mut result = Self::empty_for_profile(ProcessOutcome::Running, profile);
+        result.session_id = Some(session_id);
+        result.stdout = stdout;
+        result.stderr = stderr;
+        result.combined_output = None;
+        result.output_bytes = result.stdout.len().saturating_add(result.stderr.len());
+        result.output_limit = output_limit;
+        result.elapsed_ms = elapsed_ms;
+        result.truncated = truncated;
+        result.cleanup_confirmed = false;
+        result
+    }
+
     pub(crate) fn denied_host_process() -> Self {
         let mut result = Self::empty(ProcessOutcome::Denied);
-        result.profile = ProcessExecutionProfile::FullAccessHostProcessV1;
+        result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic =
-            Some("host execution requires an explicitly confirmed Full Access task".into());
+            Some("host execution requires the trusted host to select danger-full-access".into());
         result
     }
 
@@ -183,9 +228,31 @@ impl ProcessResult {
         result
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn sandbox_exec_unavailable(diagnostic: impl Into<String>) -> Self {
+        let mut result = Self::empty_for_profile(
+            ProcessOutcome::SandboxUnavailable,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.diagnostic = Some(diagnostic.into());
+        result
+    }
+
+    pub(crate) fn denied_sandbox_exec_command() -> Self {
+        let mut result = Self::empty_for_profile(
+            ProcessOutcome::Denied,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.diagnostic = Some(
+            "exec_command requires a current, exact, one-shot sandbox grant for this task and turn"
+                .into(),
+        );
+        result
+    }
+
     pub(crate) fn empty_host_process(outcome: ProcessOutcome) -> Self {
         let mut result = Self::empty(outcome);
-        result.profile = ProcessExecutionProfile::FullAccessHostProcessV1;
+        result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic = Some(
             "direct host execution has no Rejentt sandbox, workspace fence, or egress restriction; process-group cleanup covers only the original group and captured pipes, so escaped descendants may remain undetected; outer OS policy still applies".into(),
         );
@@ -193,10 +260,18 @@ impl ProcessResult {
     }
 
     /// Reports whether the direct process completed successfully and profile-specific cleanup
-    /// was verified. Full Access cannot establish that a process did not escape its process group.
+    /// was verified. Truncated captured output is nonfatal for `exec_command`, matching the
+    /// command contract; other process profiles must produce complete output. Full Access cannot
+    /// establish that a process did not escape its process group.
     pub fn succeeded(&self) -> bool {
         self.outcome == ProcessOutcome::Exited(0)
-            && !self.truncated
+            && (!self.truncated
+                || matches!(
+                    self.profile,
+                    ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                        | ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                        | ProcessExecutionProfile::SandboxedExecCommandV1
+                ))
             && self.cleanup_confirmed
             && !self.recovery_hold
     }
@@ -223,5 +298,58 @@ pub(crate) fn direct_exec_profile(
         ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
     } else {
         read_only_profile_for_network(requirements.network())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+
+    #[test]
+    fn exec_command_output_capture_truncation_does_not_change_successful_exit() {
+        for profile in [
+            ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        ] {
+            let mut result = ProcessResult::empty_for_profile(ProcessOutcome::Exited(0), profile);
+            result.truncated = true;
+
+            assert!(
+                result.succeeded(),
+                "{profile:?} must treat truncation as capture-only"
+            );
+        }
+
+        let mut offline_process = ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(0),
+            ProcessExecutionProfile::OfflineCargoTest,
+        );
+        offline_process.truncated = true;
+        assert!(
+            !offline_process.succeeded(),
+            "offline test evidence remains incomplete when its output is truncated"
+        );
+    }
+
+    #[test]
+    fn running_exec_serializes_a_resumable_session_id() {
+        let result = ProcessResult::running(
+            1_234,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+            "partial output".into(),
+            String::new(),
+            1024,
+            10_000,
+            false,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Running);
+        assert_eq!(result.session_id, Some(1_234));
+        assert!(!result.cleanup_confirmed);
+        assert!(!result.succeeded());
+
+        let serialized = serde_json::to_value(&result).expect("serialize running process");
+        assert_eq!(serialized["session_id"], 1_234);
+        assert_eq!(serialized["outcome"], "running");
     }
 }

@@ -55,6 +55,19 @@ pub(super) fn open_workspace_directory(
     open_workspace_relative(root, path, true).map(DirHandle::from_file)
 }
 
+/// Open a workspace-relative directory through the captured root descriptor.
+///
+/// Native process launchers use the returned handle to pin their working directory
+/// across pathname changes between policy validation and process creation.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_workspace_directory_at(
+    root: &WorkspaceRoot,
+    path: &OsStr,
+) -> std::io::Result<File> {
+    open_workspace_relative(root, path, true)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.message()))
+}
+
 /// Open a workspace-relative directory without following any symlink component.
 ///
 /// Process working directories use this stricter walk because a symlink could select another
@@ -111,7 +124,7 @@ pub(crate) fn open_workspace_relative_with_resolved_path(
     open_root_relative_with_resolved_path(descriptor, &root.path, path, directory)
 }
 
-/// Reject model-controlled mutations beneath Git and Rejentt metadata directories.
+/// Reject model-controlled mutations beneath Git, Rejentt and Codex metadata directories.
 /// Callers still have to use the descriptor walk below: its no-symlink
 /// mutation path rejects aliases instead of following them into protected
 /// directories.
@@ -128,9 +141,18 @@ pub(super) fn validate_workspace_mutation_path(path: &OsStr) -> Result<(), CliEr
     Ok(())
 }
 
+pub(super) fn validate_mutation_root(root: &Path) -> Result<(), CliError> {
+    if super::super::owner_settings::inside_codex_metadata(root) {
+        return Err(CliError::WorkspaceMetadataMutationDenied);
+    }
+    Ok(())
+}
+
 fn is_protected_metadata_directory(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
-        name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".rejentt")
+        name.eq_ignore_ascii_case(".git")
+            || name.eq_ignore_ascii_case(".rejentt")
+            || name.eq_ignore_ascii_case(".codex")
     })
 }
 
@@ -270,6 +292,7 @@ pub(super) fn open_workspace_parent(
     root: &WorkspaceRoot,
     path: &OsStr,
 ) -> Result<(DirHandle, OsString), CliError> {
+    validate_mutation_root(root.path())?;
     validate_workspace_mutation_path(path)?;
     let mut components = split_components(path);
     let Some(name) = components.pop_back() else {

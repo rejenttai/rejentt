@@ -178,6 +178,18 @@ fn tools_core_guard_tracks_core_bearing_contract_items_without_tainting_siblings
             "use crate::contracts::process_execution::ProcessResult;",
             false,
         ),
+        (
+            "use crate::contracts::process_execution::ProcessExecutionProfile;",
+            false,
+        ),
+        (
+            "use crate::contracts::process_execution::ProcessOutcome;",
+            false,
+        ),
+        (
+            "use crate::contracts::process_execution::ProcessResource;",
+            false,
+        ),
     ];
 
     for (import, should_reject) in imports {
@@ -203,7 +215,12 @@ fn tools_core_guard_tracks_core_bearing_contract_items_without_tainting_siblings
                             }}
                             pub enum WorkspaceAction {{ Continue }}
                         }}
-                        pub mod process_execution {{ pub struct ProcessResult; }}
+                        pub mod process_execution {{
+                            pub struct ProcessResult;
+                            pub enum ProcessExecutionProfile {{ Offline }}
+                            pub enum ProcessOutcome {{ Exited }}
+                            pub enum ProcessResource {{ Cpu }}
+                        }}
                     }}
                     pub(crate) mod tools {{ {import} }}
                 "#

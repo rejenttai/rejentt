@@ -129,41 +129,199 @@ pub(crate) fn action_from_call(
             })?;
             Ok(WorkspaceAction::OfflineReadOnlyExec { request })
         }
-        "full_access_host_process" => {
+        "exec_command" => {
+            let object = arguments
+                .as_object()
+                .ok_or(ModelError::InvalidArguments("arguments must be an object"))?;
+            let command_form = object.contains_key("cmd");
+            let argv_form = object.contains_key("executable") || object.contains_key("argv");
+            if command_form == argv_form {
+                return Err(ModelError::InvalidArguments(
+                    "provide exactly one of cmd or executable with argv",
+                ));
+            }
+            let arguments = if command_form {
+                checked_arguments(
+                    arguments,
+                    &[
+                        "cmd",
+                        "shell",
+                        "login",
+                        "workdir",
+                        "timeout_ms",
+                        "yield_time_ms",
+                        "max_output_tokens",
+                        "tty",
+                    ],
+                    &["cmd"],
+                )?
+            } else {
+                checked_arguments(
+                    arguments,
+                    &[
+                        "executable",
+                        "argv",
+                        "workdir",
+                        "timeout_ms",
+                        "yield_time_ms",
+                        "max_output_tokens",
+                        "tty",
+                    ],
+                    &["executable", "argv"],
+                )?
+            };
+            let workdir = arguments
+                .get("workdir")
+                .map(|_| string_argument(arguments, "workdir").map(str::to_owned))
+                .transpose()?;
+            let tty = arguments
+                .get("tty")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or(ModelError::InvalidArguments("tty must be a boolean"))
+                })
+                .transpose()?
+                .unwrap_or(false);
+            let timeout_ms = arguments
+                .get("timeout_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|timeout_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*timeout_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "timeout_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?;
+            let yield_time_ms = arguments
+                .get("yield_time_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|yield_time_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*yield_time_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "yield_time_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?
+                .unwrap_or(10_000);
+            let max_output_tokens = arguments
+                .get("max_output_tokens")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .ok_or(ModelError::InvalidArguments(
+                            "max_output_tokens must be a non-negative integer",
+                        ))
+                })
+                .transpose()?;
+            let request = if command_form {
+                let shell = arguments
+                    .get("shell")
+                    .map(|_| string_argument(arguments, "shell").map(str::to_owned))
+                    .transpose()?;
+                let login = arguments
+                    .get("login")
+                    .map(|value| {
+                        value
+                            .as_bool()
+                            .ok_or(ModelError::InvalidArguments("login must be a boolean"))
+                    })
+                    .transpose()?;
+                crate::tools::process::HostProcessRequest::new_shell(
+                    string_argument(arguments, "cmd")?.to_owned(),
+                    workdir,
+                    shell,
+                    login,
+                )
+            } else {
+                let executable = string_argument(arguments, "executable")?.to_owned();
+                let argv = arguments.get("argv").and_then(Value::as_array).ok_or(
+                    ModelError::InvalidArguments("argv must be an array of strings"),
+                )?;
+                let argv = argv
+                    .iter()
+                    .map(|argument| {
+                        argument
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or(ModelError::InvalidArguments("argv items must be strings"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                crate::tools::process::HostProcessRequest::new_direct_argv(
+                    executable, argv, workdir,
+                )
+            }
+            .map_err(ModelError::InvalidArguments)?
+            .with_timeout_ms(timeout_ms)
+            .with_yield_time_ms(yield_time_ms)
+            .with_max_output_tokens(max_output_tokens)
+            .with_tty(tty);
+            Ok(WorkspaceAction::ExecCommand { request })
+        }
+        "write_stdin" => {
             let arguments = checked_arguments(
                 arguments,
-                &["executable", "argv", "working_directory"],
-                &["executable", "argv", "working_directory"],
+                &["session_id", "chars", "yield_time_ms", "max_output_tokens"],
+                &["session_id", "chars"],
             )?;
-            let executable = string_argument(arguments, "executable")?.to_owned();
-            let argv = arguments
-                .get("argv")
-                .and_then(Value::as_array)
-                .filter(|argv| argv.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENTS)
+            let session_id = arguments
+                .get("session_id")
+                .and_then(Value::as_i64)
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 0)
                 .ok_or(ModelError::InvalidArguments(
-                    "argv must contain at most 32 strings",
+                    "session_id must be a positive 32-bit integer",
                 ))?;
-            let mut checked_argv = Vec::with_capacity(argv.len());
-            for argument in argv {
-                let argument = argument
-                    .as_str()
-                    .filter(|argument| {
-                        argument.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES
-                            && !argument.chars().any(char::is_control)
-                    })
-                    .ok_or(ModelError::InvalidArguments(
-                        "argv items must be bounded strings without control characters",
-                    ))?;
-                checked_argv.push(argument.to_owned());
+            let chars = string_argument(arguments, "chars")?;
+            if chars.len() > 8_000 {
+                return Err(ModelError::InvalidArguments(
+                    "chars must not exceed 8000 bytes",
+                ));
             }
-            let working_directory = string_argument(arguments, "working_directory")?.to_owned();
-            let request = crate::tools::process::HostProcessRequest::new(
-                executable,
-                checked_argv,
-                working_directory,
-            )
-            .map_err(ModelError::InvalidArguments)?;
-            Ok(WorkspaceAction::FullAccessHostProcess { request })
+            let yield_time_ms = arguments
+                .get("yield_time_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|yield_time_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*yield_time_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "yield_time_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?
+                .unwrap_or(250);
+            let max_output_tokens = arguments
+                .get("max_output_tokens")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .ok_or(ModelError::InvalidArguments(
+                            "max_output_tokens must be a non-negative integer",
+                        ))
+                })
+                .transpose()?;
+            Ok(WorkspaceAction::WriteStdin {
+                session_id,
+                chars: chars.to_owned(),
+                yield_time_ms,
+                max_output_tokens,
+            })
         }
         "read_file" => {
             let arguments = checked_arguments(arguments, &["path"], &["path"])?;

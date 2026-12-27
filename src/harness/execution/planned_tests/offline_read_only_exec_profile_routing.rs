@@ -21,6 +21,7 @@ fn result_for(
         turn_id: uuid::Uuid::new_v4(),
         read_result: String::new(),
         observations: vec![WorkspaceObservation::ProcessFinished { result: process }],
+        settled_process_observations: 0,
         actions_taken: 1,
         stop_reason,
         outcome: Some(match stop_reason {

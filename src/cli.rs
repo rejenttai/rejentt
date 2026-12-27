@@ -5,7 +5,10 @@ use std::io::{self, Read, Write};
 mod chat_context;
 pub use self::chat_context::ChatContextReport;
 mod chat_session;
-pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
+pub use self::chat_session::{
+    ChatBackgroundProcess, ChatConnectionRefused, ChatProcessCleanupPending, ChatSession,
+    ChatSessionList, ChatSessionSummary,
+};
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
@@ -38,19 +41,21 @@ pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
 mod session_host;
 #[cfg(feature = "interactive-host")]
 mod tui_reasoning;
-#[cfg(feature = "interactive-host")]
-pub use self::session_host::run_session_input_events;
 pub use self::session_host::{
-    prepare_tui_full_access_confirmation, run_chat_session_message_events,
+    prepare_tui_full_access_authorization, run_chat_session_access_message_events,
+    run_chat_session_background_message_events, run_chat_session_message_events,
     run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
     run_tui_session_message_events, run_tui_session_message_turn,
     run_tui_session_streaming_message_events, run_tui_session_turn,
-    run_tui_work_mode_message_events, tui_full_access_supported, ChatMessageTurn, FinalMessage,
-    LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiBuildApproval,
-    TuiChatMessageTurn, TuiFinalMessage, TuiFullAccessConfirmation, TuiFullAccessSession,
-    TuiMessageTurn, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
-    TuiWorkspacePermission,
+    run_tui_work_mode_message_events, session_approval_default, tui_full_access_supported,
+    ChatMessageTurn, FinalMessage, LocalReadCancellation, LocalReadWorkspace, MessageTurn,
+    SessionTurn, TuiActionApproval, TuiApprovalMode, TuiBuildApproval, TuiChatMessageTurn,
+    TuiFinalMessage, TuiFullAccessAuthorization, TuiFullAccessSession, TuiGranularApprovals,
+    TuiMessageTurn, TuiNetworkScope, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode,
+    TuiWorkModeState, TuiWorkspacePermission,
 };
+#[cfg(feature = "interactive-host")]
+pub use self::session_host::{run_retained_tui_streaming_message_events, run_session_input_events};
 #[cfg(feature = "interactive-host")]
 pub use self::session_host::{
     run_tui_access_message_events, run_tui_access_message_events_with_full_access,
@@ -142,7 +147,6 @@ pub fn configured_model_groups_for_current_user(
 }
 
 /// Native session picker with catalog-linked, configured profile routes.
-#[cfg(feature = "interactive-host")]
 pub fn configured_session_model_groups_for_current_user(
 ) -> io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
     match model_routing::ModelRoutingService::for_current_user() {
@@ -153,7 +157,6 @@ pub fn configured_session_model_groups_for_current_user(
 
 /// Read the same non-secret model preference as a fresh CLI task without
 /// resolving automatic routing or contacting a provider.
-#[cfg(feature = "interactive-host")]
 pub fn session_model_default() -> io::Result<crate::frontend::session_model::SessionModelDefault> {
     use crate::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 

@@ -62,6 +62,19 @@ pub enum StreamEvent {
         stream: ProcessOutputStream,
         bytes: Vec<u8>,
     },
+    /// Actual bounded process settlement at a retained turn boundary. This
+    /// deliberately carries no command, raw output, diagnostic or workspace path.
+    TaskProcessSettled {
+        task_id: String,
+        turn_id: String,
+        run_id: String,
+        profile: crate::ProcessExecutionProfile,
+        outcome: crate::ProcessOutcome,
+        cleanup_confirmed: bool,
+        recovery_hold: bool,
+        retained_output_bytes: usize,
+        truncated: bool,
+    },
     ItemCompleted {
         item_id: String,
     },
@@ -154,6 +167,13 @@ impl FinalModelUsage<'_> {
 }
 
 impl StreamEvent {
+    /// Validate only the bounded, terminal process settlement metadata needed
+    /// by presentation consumers. This never grants tool authority.
+    pub fn is_valid_process_settlement(&self) -> bool {
+        matches!(self, Self::TaskProcessSettled { run_id, outcome, .. }
+            if *outcome != crate::ProcessOutcome::Running && uuid::Uuid::parse_str(run_id).is_ok())
+    }
+
     /// Read the existing usage event without copying route identifiers,
     /// adding counts, inferring context occupancy, or changing wire format.
     pub fn final_model_usage(&self) -> Option<FinalModelUsage<'_>> {

@@ -7,6 +7,14 @@ Rejentt's own source is offered under Apache-2.0; see the root [LICENSE](../LICE
 - `snapshots/models-dev/api.json` is a vendored snapshot of [models.dev](https://models.dev), used as offline model metadata. The upstream MIT copyright and permission notice is preserved verbatim at [`snapshots/models-dev/LICENSE`](../snapshots/models-dev/LICENSE); [`metadata.json`](../snapshots/models-dev/metadata.json) records provenance and checksum. Keep these files together when distributing the snapshot.
 - The MIT terms apply to the upstream snapshot, not automatically to Rejentt's original Rust code. Apache-2.0 and MIT can coexist with their respective notices retained.
 
+## Native sandbox source
+
+The Linux helper `crates/rejentt-bwrap` adapts OpenAI Codex's `codex-rs/bwrap` package from commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). It builds the vendored Bubblewrap 0.11.2 C sources from Git tree `709a9d2d381455d74fd04838a8e708e59dd7f10c`; those files remain under LGPL-2.0-or-later with the complete original `COPYING` text and file-level notices retained. Distributions containing the helper must retain the matching source and license/provenance notices. The build uses libcap development files and links libcap.
+
+The Windows source under `crates/rejentt-sandbox/vendor/windows` adapts the pinned Codex `windows-sandbox-rs`, `mxc-sandbox`, and required path, PTY, and permission utility crates. Upstream Codex source is Apache-2.0. The separately pinned Microsoft MXC SDK is MIT-licensed; its license is kept with the adapter. Component provenance and local adaptations are recorded in [`vendor/windows/UPSTREAM.md`](../crates/rejentt-sandbox/vendor/windows/UPSTREAM.md). Seatbelt policy source and other adapted Codex sandbox files retain the same pinned source attribution in [`NOTICE`](../NOTICE).
+
+Codex is a source reference for this migration. Rejentt builds, installs, and runs its own sandbox without a Codex CLI, Core library, API, or synchronization step. The Rama vendor tree, managed-proxy package, Starlark crate, and execution-policy crates are removed from the active workspace and dependency graph. The inactive source fragments guarded by the retired feature cfg values are removed; dependency, notice, and native qualification remain subject to final-head verification.
+
 ## Rust dependencies
 
 The root Cargo workspace builds the renderer-free CLI and App Server.
@@ -20,6 +28,25 @@ notices from those sources and keeps them with the binaries. See the
 [vendor provenance](../vendor/opentui-no-video-0.9.19/README.md).
 
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
+
+The isolated [`examples/opentui-shell`](../examples/opentui-shell/Cargo.toml)
+companion has a separately locked and audited dependency graph. A local
+CLI/TUI bundle includes `rejentt-tui` built with the ordinary `runtime-host`
+feature, alongside `rejentt` and the applicable native sandbox helpers. The
+bundle builder uses the pinned OpenTUI 0.9.19 source-only Rust bindings and a
+matching, verified native archive built with `-Dvideo=false`, not the stock
+FFmpeg-enabled release archive. It checks native archive members, symbols and
+the no-video behavior, checks the linked executable, and retains the
+target-specific native notices with the bundle.
+
+The stock published OpenTUI FFI package declares compound MIT and LGPL-2.1-or-later
+licensing for its release contents. The disposable registry audit view restores
+that exact 0.9.19 registry identity for advisory and yank checks only; it is
+never built or packaged. The actual no-video path crates and all-features
+dependency graph are audited separately with the unchanged license policy.
+There is no OpenTUI LGPL waiver. Preserve the native notices and dependency
+inventory for every intended distribution. These are local qualification
+bundles, not approval to publish a release.
 
 The license decision relies on crate-supplied metadata when available; the check cannot verify that metadata against every license or notice in the package contents. It also does not verify project-code ownership, contributor authorization, every bundled source file's notice, or the notice bundle for a specific distribution. Do not treat a passing check as legal clearance.
 
@@ -44,9 +71,11 @@ below match the targets checked by [the dependency audit](../deny.toml):
 - macOS Apple Silicon: `aarch64-apple-darwin`
 - Windows x86-64 MSVC: `x86_64-pc-windows-msvc`
 
-If needed, cache the locked packages first with
-`cargo fetch --locked --target <target>`, replacing `<target>` with the value
-above. The inventory writes nothing into the checkout. It compares the
+If needed, cache the locked packages for both workspaces first with
+`cargo fetch --locked --target <target>` and
+`cargo fetch --locked --manifest-path examples/opentui-shell/Cargo.toml --target <target>`,
+replacing `<target>` with the value above. The inventory writes nothing into
+the checkout. It compares the
 renderer-free CLI graph with the native companion graph, without development-only
 edges. Cargo can resolve these graphs from the same host; this is not a
 cross-compiled build or proof a binary works on the selected target.
@@ -98,6 +127,37 @@ of any shipped artifact. It does not include checked-in assets such as the
 models.dev snapshot, and is not a complete software bill of materials (SBOM)
 or a substitute for the existing dependency audit. Review missing or ambiguous
 declarations and gather the actual package and asset notices before releasing.
+
+## Bundle Cargo source notices
+
+The local Linux and portable ZIP packaging smokes now generate the fixed
+`notices/RUST-THIRD-PARTY.txt` member using Python 3.11+ and the same locked
+Cargo target and feature graphs as the bundled executables and helper builds.
+The collector includes normal and build dependencies conservatively, verifies
+registry archives against the committed lock checksum, and records original
+recursive license/notice texts (including declared registry license files),
+source identities and content hashes. Pinned git and selected tracked path
+notices are taken from their source trees. Existing native and asset notices
+remain separate. The package verifiers require this file within a fixed size
+limit, and the smokes compare extracted bytes with the generated report. No
+network retrieval or dependency change is performed by the collector.
+Earlier local rehearsal archives without this required member are refused by
+the current verifier; this is not a released archive compatibility claim.
+
+The report is not evidence that every graph dependency is retained in a binary,
+that all obligations are captured by named files, or that a release is legally
+cleared. Source-header and embedded-code obligations and any missing or ambiguous
+notice texts still require release review.
+
+The reviewed `vendor/registry-notices/manifest.json` records exact lock
+identities for observed missing notices, upstream pinned repository revisions,
+original notice SHA-256 values, and published registry archive VCS fields. Where
+VCS metadata is absent or dirty, supplemental license texts require verified
+byte-identical Rust source witnesses (manifest publication differences are
+recorded in the supplemental README). The report verifies these bytes and
+provenance from the committed inventory offline, and distinguishes incomplete
+source-header-only or unresolved cases. This is not a claim that all embedded
+source notices or any unsettled release obligations have been resolved.
 
 ## Distribution checklist
 

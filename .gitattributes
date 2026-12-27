@@ -4,6 +4,9 @@ vendor/crossterm-0.29.0/** -text whitespace=cr-at-eol
 # Unified diff context includes intentional whitespace.
 vendor/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof
 
+# The pinned Windows reference overlay is a byte-exact unified diff.
+tests/fixtures/codex_reference/windows-managed-proxy.patch -text whitespace=-blank-at-eol
+
 # The two untouched upstream READMEs contain trailing whitespace.
 vendor/crossterm-0.29.0/**/README.md whitespace=cr-at-eol,-blank-at-eol
 vendor/crossterm-0.29.0/** linguist-vendored=true
@@ -11,3 +14,9 @@ vendor/crossterm-0.29.0/** linguist-vendored=true
 # The native build verifies this exact upstream Rust source byte-for-byte.
 vendor/opentui-no-video-0.9.19/crates/*/src/** -text linguist-vendored=true
 vendor/opentui-no-video-0.9.19/crates/*/LICENSE -text linguist-vendored=true
+
+# Preserve exact original upstream registry notice bytes.
+vendor/registry-notices/*.txt -text whitespace=-blank-at-eof,cr-at-eol linguist-vendored=true
+
+# Retain intentional trailing spaces in the exact Microsoft Node MIT notice.
+vendor/registry-notices/9de0280ebd934658ad5c47972fde59ca8a140d263793fd562b2e70d903a1736e.txt whitespace=-blank-at-eof,-blank-at-eol,cr-at-eol

@@ -63,10 +63,13 @@ fn process_result(
 ) -> ProcessResult {
     ProcessResult {
         run_id: Uuid::new_v4(),
+        session_id: None,
+        stdin_write_queued: None,
         outcome,
         profile: crate::ProcessExecutionProfile::OfflineCargoTest,
         stdout: stdout.to_owned(),
         stderr: stderr.to_owned(),
+        combined_output: None,
         truncated: false,
         diagnostic: None,
         cleanup_confirmed: true,

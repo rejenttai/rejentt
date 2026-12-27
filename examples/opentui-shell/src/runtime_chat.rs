@@ -344,7 +344,7 @@ impl Chat {
             chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
-            let permission = chat.mode.build_approval();
+            let permission = chat.mode.build_permission();
             chat.menu.set_build_permission(permission);
             chat.refresh_full_access_availability();
             chat.refresh_access_display();
@@ -541,10 +541,10 @@ impl Chat {
                 if self.running.is_none() {
                     if self.host.route.as_ref() != Some(&route) {
                         self.full_access_session.revoke();
-                        if self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+                        if self.mode.build_permission() == TuiWorkspacePermission::FullAccess {
                             let _ = self
                                 .mode
-                                .select_build_approval(TuiWorkspacePermission::Ask, true);
+                                .select_build_permission(TuiWorkspacePermission::Ask, true);
                             self.menu.set_build_permission(TuiWorkspacePermission::Ask);
                         }
                         self.reasoning.clear();
@@ -575,18 +575,18 @@ impl Chat {
                 {
                     return;
                 }
-                let previous = self.mode.build_approval();
-                if self.mode.select_build_approval(permission, true).is_err() {
+                let previous = self.mode.build_permission();
+                if self.mode.select_build_permission(permission, true).is_err() {
                     return;
                 }
                 if permission == TuiWorkspacePermission::FullAccess {
                     let granted = self.host.route.as_ref().is_some_and(|route| {
                         self.full_access_session
-                            .confirm(&self.host.workspace, route, self.mode.snapshot())
+                            .authorize_selection(&self.host.workspace, route, self.mode.snapshot())
                             .is_ok()
                     });
                     if !granted {
-                        let _ = self.mode.select_build_approval(previous, true);
+                        let _ = self.mode.select_build_permission(previous, true);
                         self.notice(app, "Full Access could not be granted for this session");
                         return;
                     }
@@ -644,10 +644,10 @@ impl Chat {
     fn refresh_full_access_availability(&mut self) {
         let available = self.full_access_available();
         self.menu.set_full_access_available(available);
-        if !available && self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+        if !available && self.mode.build_permission() == TuiWorkspacePermission::FullAccess {
             let _ = self
                 .mode
-                .select_build_approval(TuiWorkspacePermission::Ask, true);
+                .select_build_permission(TuiWorkspacePermission::Ask, true);
             self.menu.set_build_permission(TuiWorkspacePermission::Ask);
         }
     }
@@ -2214,7 +2214,7 @@ mod tests {
         chat.shown_reasoning = Some(TuiReasoning::Thinking);
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
         for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
-            chat.mode.select_build_approval(choice, true).unwrap();
+            chat.mode.select_build_permission(choice, true).unwrap();
             chat.refresh_access_display();
             assert_eq!(chat.shell.footer.text(), "Ctrl+P commands");
             assert!(app

@@ -291,7 +291,8 @@ def smoke_model_composer(binary, workspace, env):
                     provider.cancel_before_reply = cancel_provider_request
                 provider.step(1)
                 if case != "read":
-                    read_until(fd, data, b"Cancelled" if case == "cancelled" else b"Task result unavailable")
+                    terminal = b"Cancelled" if case == "cancelled" else b"Failed"
+                    read_until(fd, data, terminal)
                     assert set(workspace.iterdir()) == original_files
                     assert not select.select([provider.socket], [], [], 0.15)[0]
                     draft_and_submit("fixture followup", "fixture fresh")
@@ -308,14 +309,20 @@ def smoke_model_composer(binary, workspace, env):
 
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
-    with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
+    with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as root:
+        root = Path(root)
+        workspace = root / "workspace"
+        home = root / "home"
+        config_home = home / ".config"
+        workspace.mkdir(mode=0o700)
+        config_home.mkdir(parents=True, mode=0o700)
         env = {
             "PATH": "/usr/bin:/bin",
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "LANG": "C.UTF-8",
-            "HOME": workspace,
-            "XDG_CONFIG_HOME": workspace,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(config_home),
         }
         result = subprocess.run(
             [binary, "--help"], cwd=workspace, env=env, capture_output=True, timeout=10

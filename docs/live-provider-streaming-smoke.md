@@ -24,7 +24,7 @@ profile does not verify these built-in decisions.
 
 In a Bash shell, set `PROVIDER` and `MODEL` to the chosen selector and model
 and ensure `rejentt` points to the revision you intend to verify. Use a fresh
-empty workspace and the bounded Ask permission mode:
+empty workspace and the bounded `on-request` approval policy:
 
 ```bash
 (
@@ -40,7 +40,7 @@ empty workspace and the bounded Ask permission mode:
   smoke_root=$(mktemp -d)
   trap 'rm -rf -- "$smoke_root"' EXIT
   mkdir "$smoke_root/workspace"
-  if rejentt task --no-config --permission-mode ask \
+  if rejentt task --no-config --approval-policy on-request \
       --provider "$PROVIDER" --model "$MODEL" \
       --workspace "$smoke_root/workspace" --max-actions 1 \
       --goal 'Without reading or modifying files, call complete_task with the result smoke-ok.' \

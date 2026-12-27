@@ -121,7 +121,7 @@ pub(crate) fn apply_broker_no_filesystem_access_policy() -> io::Result<LandlockS
         return Ok(LandlockSetupStatus::Unavailable { abi: Some(abi) });
     }
 
-    let ruleset = create_filesystem_ruleset(broker_handled_access(abi))?;
+    let ruleset = create_filesystem_ruleset(handled_filesystem_access(abi))?;
     restrict_filesystem(&ruleset)?;
     Ok(LandlockSetupStatus::Applied { abi })
 }
@@ -163,7 +163,7 @@ fn apply_bounded_workspace_allowlist(
     if !(MIN_LANDLOCK_ABI..=MAX_LANDLOCK_ABI).contains(&abi) {
         return Ok(LandlockSetupStatus::Unavailable { abi: Some(abi) });
     }
-    let handled_access_fs = broker_handled_access(abi);
+    let handled_access_fs = handled_filesystem_access(abi);
     let ruleset = create_filesystem_ruleset(handled_access_fs)?;
     for path in read_execute {
         add_directory_rule(ruleset.as_raw_fd(), path, READ_EXECUTE_ACCESS_ABI_1)?;
@@ -214,7 +214,7 @@ fn restrict_filesystem(ruleset: &std::fs::File) -> io::Result<()> {
     Ok(())
 }
 
-fn broker_handled_access(abi: i32) -> u64 {
+fn handled_filesystem_access(abi: i32) -> u64 {
     let mut handled_access_fs = READ_EXECUTE_ACCESS_ABI_1 | WRITE_ACCESS_ABI_1;
     if abi >= 2 {
         handled_access_fs |= ACCESS_FS_REFER;
@@ -295,7 +295,7 @@ fn abi_unavailable(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        abi_unavailable, apply_broker_no_filesystem_access_policy, broker_handled_access,
+        abi_unavailable, apply_broker_no_filesystem_access_policy, handled_filesystem_access,
         PathBeneathAttr, ACCESS_FS_EXECUTE, ACCESS_FS_IOCTL_DEV, ACCESS_FS_READ_DIR,
         ACCESS_FS_READ_FILE, ACCESS_FS_REFER, ACCESS_FS_TRUNCATE, ACCESS_FS_WRITE_FILE,
         NULL_DEVICE_WRITE_ACCESS, READ_EXECUTE_ACCESS_ABI_1, WRITE_ACCESS_ABI_1,
@@ -329,16 +329,19 @@ mod tests {
             ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR
         );
         assert_eq!(
-            broker_handled_access(1),
+            handled_filesystem_access(1),
             READ_EXECUTE_ACCESS_ABI_1 | WRITE_ACCESS_ABI_1
         );
-        assert_eq!(broker_handled_access(2) & ACCESS_FS_REFER, ACCESS_FS_REFER);
         assert_eq!(
-            broker_handled_access(3) & ACCESS_FS_TRUNCATE,
+            handled_filesystem_access(2) & ACCESS_FS_REFER,
+            ACCESS_FS_REFER
+        );
+        assert_eq!(
+            handled_filesystem_access(3) & ACCESS_FS_TRUNCATE,
             ACCESS_FS_TRUNCATE
         );
         assert_eq!(
-            broker_handled_access(5) & ACCESS_FS_IOCTL_DEV,
+            handled_filesystem_access(5) & ACCESS_FS_IOCTL_DEV,
             ACCESS_FS_IOCTL_DEV
         );
     }

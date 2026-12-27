@@ -33,6 +33,14 @@ export REJENTT_OPENTUI_NO_VIDEO_DIR="$stage/qualified-no-video"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 CARGO_TARGET_DIR="$(mkdir -p -- "$CARGO_TARGET_DIR" && cd -- "$CARGO_TARGET_DIR" && pwd -P)"
 manifest="$root/examples/opentui-shell/Cargo.toml"
+cargo_profile=release
+if [[ "$profile" == debug ]]; then
+  cargo_profile=dev
+fi
+if [[ "$platform" == linux-x64 ]]; then
+  cargo build --locked --manifest-path "$root/Cargo.toml" -p rejentt-bwrap --bin rejentt-bwrap --profile "$cargo_profile"
+  export REJENTT_BWRAP_SHA256="$(sha256sum "$CARGO_TARGET_DIR/$profile/rejentt-bwrap" | cut -d' ' -f1)"
+fi
 # Do not allow the compatibility renderer to slip into either packaged executable.
 for graph in renderer cli; do
   if [[ "$graph" == renderer ]]; then
@@ -60,8 +68,15 @@ fi
 if [[ -z "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
   cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"
 fi
-cargo build --locked --manifest-path "$root/Cargo.toml" \
-  --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
+# The sandbox-runner is Linux-only; other platforms use their native
+# backend, not the non-Linux exit-126 compatibility stub.
+if [[ "$platform" == linux-x64 ]]; then
+  cargo build --locked --manifest-path "$root/Cargo.toml" \
+    --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
+else
+  cargo build --locked --manifest-path "$root/Cargo.toml" \
+    --no-default-features --features opentui-launcher --bin rejentt --profile "$cargo_profile"
+fi
 if [[ "$profile" == debug ]]; then
   REJENTT_TEST_PAIRED_CLI="$CARGO_TARGET_DIR/debug/rejentt" \
     cargo test --locked --manifest-path "$manifest" --features runtime-host --test checkpoint -- --ignored
@@ -85,10 +100,13 @@ python3 "$root/scripts/qualify-opentui-no-video.py" \
 mkdir -- "$out"
 mkdir -p "$out/notices/opentui"
 cp "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell" "$out/rejentt-tui"
-cp "$CARGO_TARGET_DIR/$profile/rejentt" "$CARGO_TARGET_DIR/$profile/rejentt-sandbox-runner" "$out/"
+cp "$CARGO_TARGET_DIR/$profile/rejentt" "$out/"
+if [[ "$platform" == linux-x64 ]]; then
+  cp "$CARGO_TARGET_DIR/$profile/rejentt-sandbox-runner" "$CARGO_TARGET_DIR/$profile/rejentt-bwrap" "$out/"
+fi
 cp "$REJENTT_OPENTUI_NO_VIDEO_DIR"/notices/* "$out/notices/opentui/"
 if [[ "$platform" == darwin-arm64 ]]; then
-  for binary in rejentt rejentt-tui rejentt-sandbox-runner; do
+  for binary in rejentt rejentt-tui; do
     strip -S "$out/$binary"
     # Apple silicon requires the signature to cover the stripped executable.
     codesign --force --sign - "$out/$binary"

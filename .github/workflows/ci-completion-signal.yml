@@ -167,7 +167,10 @@ jobs:
                   # than the merge. Include the merge second and exhaust only
                   # this smaller window, subject to the job timeout.
                   try:
-                      merged_at = datetime.fromisoformat(pr.get("merged_at") or "")
+                      merged_at_text = pr.get("merged_at") or ""
+                      if merged_at_text.endswith("Z"):
+                          merged_at_text = merged_at_text[:-1] + "+00:00"
+                      merged_at = datetime.fromisoformat(merged_at_text)
                       if merged_at.utcoffset() is None:
                           return
                       since = {"since": (merged_at - timedelta(seconds=1)).isoformat()}

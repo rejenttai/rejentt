@@ -446,11 +446,11 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
             super::TaskHost {
                 pinned_setup_source: None,
                 use_config: false,
+                private_lifetime_directory: Some(&fixture.root.join("lifetime")),
                 workspace_reads_only: true,
                 #[cfg(feature = "interactive-host")]
                 reasoning: None,
                 auto_workspace_build: false,
-                frontend_full_access_confirmed: false,
                 workspace_build_prompt: None,
                 pinned_session: Some(session),
                 retained_chat: None,
