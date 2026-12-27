@@ -105,6 +105,64 @@ async fn externally_spawned_child_keeps_the_codex_session_transport() -> anyhow:
     Ok(())
 }
 
+#[tokio::test]
+async fn externally_spawned_pipe_burst_reaches_both_capture_streams() -> anyhow::Result<()> {
+    // A burst larger than both old queues combined cannot fit while the
+    // stdout consumer is deliberately paused. Use distinguishable blocks so
+    // the final checks also catch reordering or duplication.
+    let dir = tempfile::tempdir()?;
+    let mut burst = Vec::new();
+    for seq in 0..1024 {
+        let block = format!("{seq:08x}");
+        burst.extend(block.as_bytes().repeat(1024));
+    }
+    std::fs::write(dir.path().join("burst"), &burst)?;
+    let (program, args) = shell_command(if cfg!(windows) {
+        "type burst & type burst >&2"
+    } else {
+        "cat burst && cat burst >&2"
+    });
+    let child = std::process::Command::new(program)
+        .args(args)
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let SpawnedProcess {
+        session: _session,
+        stdout_rx,
+        mut stderr_rx,
+        exit_rx,
+    } = spawn_from_std_child(child, Box::new(|| {}), false)?;
+
+    // Stderr is written only after stdout. Give the producer an opportunity
+    // to finish stdout without draining it. Its success is not required:
+    // backpressure on stdout is the intended behavior.
+    let prefix = tokio::time::timeout(std::time::Duration::from_secs(1), stderr_rx.recv())
+        .await
+        .ok()
+        .flatten();
+    let (stdout, rest, code) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            collect_split_output(stdout_rx),
+            collect_split_output(stderr_rx),
+            exit_rx
+        )
+    })
+    .await?;
+    let mut stderr = prefix.unwrap_or_default();
+    stderr.extend(rest);
+    assert_eq!(code?, 0);
+    assert_eq!(stdout.len(), burst.len());
+    assert_eq!(stderr.len(), burst.len());
+    assert!(
+        stdout == burst && stderr == burst,
+        "pipe bytes changed or were reordered"
+    );
+    Ok(())
+}
+
 fn echo_sleep_command(marker: &str) -> String {
     if cfg!(windows) {
         format!("echo {marker} & ping -n 2 127.0.0.1 > NUL")
@@ -658,8 +716,8 @@ async fn pipe_process_can_expose_split_stdout_and_stderr() -> anyhow::Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_backed_process_can_expose_split_stdout_and_stderr() -> anyhow::Result<()> {
     let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-    let (stdout_tx, stdout_driver_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
-    let (stderr_tx, stderr_driver_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
+    let (stdout_tx, stdout_driver_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (stderr_tx, stderr_driver_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<i32>();
 
     let spawned = spawn_from_driver(ProcessDriver {
@@ -688,8 +746,8 @@ async fn driver_backed_process_can_expose_split_stdout_and_stderr() -> anyhow::R
     let stdout_task = tokio::spawn(async move { collect_split_output(stdout_rx).await });
     let stderr_task = tokio::spawn(async move { collect_split_output(stderr_rx).await });
 
-    stdout_tx.send(b"driver-out".to_vec())?;
-    stderr_tx.send(b"driver-err".to_vec())?;
+    stdout_tx.send(b"driver-out".to_vec()).await?;
+    stderr_tx.send(b"driver-err".to_vec()).await?;
     drop(stdout_tx);
     drop(stderr_tx);
     exit_tx.send(0).expect("send exit code");
@@ -713,13 +771,50 @@ async fn driver_backed_process_can_expose_split_stdout_and_stderr() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn terminating_backpressured_driver_releases_the_producer() -> anyhow::Result<()> {
+    let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(1);
+    let (producer, input) = tokio::sync::mpsc::channel(1);
+    let (_exit, exit_rx) = tokio::sync::oneshot::channel();
+    let (terminated_tx, mut terminated_rx) = tokio::sync::mpsc::channel(1);
+    let spawned = spawn_from_driver(ProcessDriver {
+        writer_tx,
+        stdout_rx: input,
+        stderr_rx: None,
+        exit_rx,
+        terminator: Some(Box::new(move || {
+            terminated_tx.try_send(()).unwrap();
+        })),
+        writer_handle: None,
+        resizer: None,
+        #[cfg(windows)]
+        tty: false,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // Fill the consumer, the item in the forwarding task, and the
+        // one-slot producer queue. No drain or wall-clock race is involved.
+        for _ in 0..spawned.stdout_rx.max_capacity() + 2 {
+            producer.send(vec![0]).await.unwrap();
+        }
+        assert!(matches!(
+            producer.try_send(vec![1]),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+        spawned.session.terminate();
+        assert_eq!(terminated_rx.recv().await, Some(()));
+        assert!(producer.send(vec![2]).await.is_err());
+    })
+    .await?;
+    Ok(())
+}
+
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_backed_interrupt_terminates_once() {
     let terminations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let callback_terminations = std::sync::Arc::clone(&terminations);
     let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-    let (_stdout_tx, stdout_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(1);
+    let (_stdout_tx, stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
     let (_exit_tx, exit_rx) = tokio::sync::oneshot::channel::<i32>();
     let spawned = spawn_from_driver(ProcessDriver {
         writer_tx,
@@ -747,7 +842,7 @@ async fn driver_backed_interrupt_terminates_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_backed_process_can_resize_via_resizer_hook() -> anyhow::Result<()> {
     let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-    let (_stdout_tx, stdout_driver_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
+    let (_stdout_tx, stdout_driver_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<i32>();
     let (size_tx, size_rx) = tokio::sync::oneshot::channel::<TerminalSize>();
 
@@ -802,7 +897,7 @@ async fn driver_backed_process_can_resize_via_resizer_hook() -> anyhow::Result<(
 async fn driver_backed_process_drains_output_that_arrives_after_exit_signal() -> anyhow::Result<()>
 {
     let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-    let (stdout_tx, stdout_driver_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
+    let (stdout_tx, stdout_driver_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<i32>();
 
     let spawned = spawn_from_driver(ProcessDriver {
@@ -837,7 +932,7 @@ async fn driver_backed_process_drains_output_that_arrives_after_exit_signal() ->
         (true, Some(code))
     );
 
-    stdout_tx.send(b"tail".to_vec())?;
+    stdout_tx.send(b"tail".to_vec()).await?;
     drop(stdout_tx);
     let stdout = tokio::time::timeout(timeout, stdout_task)
         .await

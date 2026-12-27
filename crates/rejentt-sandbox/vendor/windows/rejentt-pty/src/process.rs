@@ -20,7 +20,6 @@ use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
@@ -441,8 +440,8 @@ pub struct SpawnedProcess {
 /// Driver-backed process handles for non-standard spawn backends.
 pub struct ProcessDriver {
     pub writer_tx: mpsc::Sender<Vec<u8>>,
-    pub stdout_rx: broadcast::Receiver<Vec<u8>>,
-    pub stderr_rx: Option<broadcast::Receiver<Vec<u8>>>,
+    pub stdout_rx: mpsc::Receiver<Vec<u8>>,
+    pub stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub exit_rx: oneshot::Receiver<i32>,
     pub terminator: Option<Box<dyn FnMut() + Send + Sync>>,
     pub writer_handle: Option<JoinHandle<()>>,
@@ -471,47 +470,23 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
 
     let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
     let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (exit_seen_tx, exit_seen_rx) = watch::channel(false);
-    let spawn_stream_reader =
-        |mut output_rx: broadcast::Receiver<Vec<u8>>,
-         output_tx: mpsc::Sender<Vec<u8>>,
-         mut exit_seen_rx: watch::Receiver<bool>| {
-            tokio::spawn(async move {
-                loop {
-                    let recv_result = if *exit_seen_rx.borrow() {
-                        // Once exit has been observed, we no longer want a timer here. Some
-                        // backends publish the exit code before their final stdout/stderr bytes
-                        // have been forwarded through the broadcast channel, so a fixed grace
-                        // period can still drop the tail of the stream under load.
-                        //
-                        // Instead, keep waiting until the driver closes the broadcast sender.
-                        // That makes the shutdown contract explicit: the backend is responsible
-                        // for dropping its sender when it has truly finished forwarding output.
-                        output_rx.recv().await
-                    } else {
-                        tokio::select! {
-                            _ = exit_seen_rx.changed() => {
-                                continue;
-                            }
-                            result = output_rx.recv() => result,
-                        }
-                    };
-                    match recv_result {
-                        Ok(chunk) => {
-                            if output_tx.send(chunk).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
+    // Keep the forwarding tasks abortable even while a producer thread is
+    // blocked on a full queue. Exit is independent: drain until producer EOF,
+    // not until receipt of the child's exit code.
+    let spawn_stream_reader = |mut input: mpsc::Receiver<Vec<u8>>,
+                               output: mpsc::Sender<Vec<u8>>| {
+        tokio::spawn(async move {
+            while let Some(chunk) = input.recv().await {
+                if output.send(chunk).await.is_err() {
+                    break;
                 }
-            })
-        };
-    let reader_handle = spawn_stream_reader(stdout_driver_rx, stdout_tx, exit_seen_rx.clone());
+            }
+        })
+    };
+    let reader_handle = spawn_stream_reader(stdout_driver_rx, stdout_tx);
     let stderr_reader_handle = stderr_driver_rx
         .take()
-        .map(|rx| spawn_stream_reader(rx, stderr_tx, exit_seen_rx));
+        .map(|rx| spawn_stream_reader(rx, stderr_tx));
 
     let writer_handle = writer_handle.unwrap_or_else(|| tokio::spawn(async {}));
 
@@ -521,7 +496,6 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
     let wait_handle = tokio::spawn(async move {
         let code = exit_rx.await.unwrap_or(-1);
         let _ = wait_exit_code.set(code);
-        let _ = exit_seen_tx.send(true);
         let _ = exit_tx.send(code);
     });
 
@@ -591,8 +565,8 @@ pub fn spawn_from_std_child(
         }
     };
 
-    let (stdout_tx, stdout_rx) = broadcast::channel::<Vec<u8>>(256);
-    let (stderr_tx, stderr_rx) = broadcast::channel::<Vec<u8>>(256);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>(256);
     let _stdout_handle = tokio::task::spawn_blocking(move || {
         forward_blocking_output(stdout, stdout_tx);
     });
@@ -748,13 +722,15 @@ pub fn spawn_from_std_child_with_pty_blocking(
     spawn_from_std_child_with_pty(child, master, terminator)
 }
 
-fn forward_blocking_output(mut reader: impl Read, output_tx: broadcast::Sender<Vec<u8>>) {
+fn forward_blocking_output(mut reader: impl Read, output_tx: mpsc::Sender<Vec<u8>>) {
     let mut buffer = vec![0_u8; 8_192];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(length) => {
-                let _ = output_tx.send(buffer[..length].to_vec());
+                // Receiver drop detaches observation, not the child. Continue
+                // draining its pipe as before rather than causing a broken pipe.
+                let _ = output_tx.blocking_send(buffer[..length].to_vec());
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,

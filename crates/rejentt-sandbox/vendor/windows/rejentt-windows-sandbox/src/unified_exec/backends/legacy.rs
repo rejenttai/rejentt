@@ -37,7 +37,6 @@ use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -87,8 +86,8 @@ fn spawn_legacy_process(
     private_desktop_name: Option<&str>,
     tty: bool,
     stdin_open: bool,
-    stdout_tx: broadcast::Sender<Vec<u8>>,
-    stderr_tx: Option<broadcast::Sender<Vec<u8>>>,
+    stdout_tx: mpsc::Sender<Vec<u8>>,
+    stderr_tx: Option<mpsc::Sender<Vec<u8>>>,
     writer_rx: mpsc::Receiver<Vec<u8>>,
     logs_base_dir: Option<&Path>,
 ) -> Result<LegacyProcessHandles> {
@@ -182,12 +181,12 @@ fn spawn_legacy_process(
 
 fn spawn_output_reader(
     output_read: HANDLE,
-    output_tx: broadcast::Sender<Vec<u8>>,
+    output_tx: mpsc::Sender<Vec<u8>>,
 ) -> std::thread::JoinHandle<()> {
     // SAFETY: The spawn path transfers this pipe's read end to the reader.
     let output_read = unsafe { OwnedHandle::from_raw_handle(output_read) };
     read_handle_loop(output_read, move |chunk| {
-        let _ = output_tx.send(chunk.to_vec());
+        let _ = output_tx.blocking_send(chunk.to_vec());
     })
 }
 
@@ -416,11 +415,11 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
     }
 
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>(128);
-    let (stdout_tx, stdout_rx) = broadcast::channel::<Vec<u8>>(256);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
     let stderr_rx = if tty {
         None
     } else {
-        Some(broadcast::channel::<Vec<u8>>(256))
+        Some(mpsc::channel::<Vec<u8>>(256))
     };
     let (exit_tx, exit_rx) = oneshot::channel::<i32>();
 

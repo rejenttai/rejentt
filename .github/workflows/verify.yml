@@ -373,25 +373,29 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 5
         run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
-      - name: Verify Windows session revocation while descendant output is draining
+      - name: Verify Windows session output integrity and revocation
         if: runner.os == 'Windows'
         timeout-minutes: 5
         shell: pwsh
         run: |
           $cases = @(
+            @{ package = 'rejentt-pty'; target = @('--lib'); name = 'tests::externally_spawned_pipe_burst_reaches_both_capture_streams' },
+            @{ package = 'rejentt-pty'; target = @('--lib'); name = 'tests::terminating_backpressured_driver_releases_the_producer' },
+            @{ target = @('--lib'); name = 'unified_exec::backends::windows_common::tests::runner_output_burst_preserves_both_streams_before_exit' },
             @{ target = @('--lib'); name = 'unified_exec::tests::legacy_pipe_session_retains_job_after_root_exit_until_output_drains' },
             @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_drain_revokes_live_descendants_after_leader_exit' },
             @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_unconfirmed_drain_never_reacquires_stalled_ipc_writer' }
           )
           foreach ($case in $cases) {
+            $package = $case.package ?? 'rejentt-windows-sandbox'
             $target = $case.target
             $fixture = $case.name
-            $output = cargo test --locked -p rejentt-windows-sandbox @target $fixture -- --exact --show-output
+            $output = cargo test --locked -p $package @target $fixture -- --exact --show-output
             $testExit = $LASTEXITCODE
             $output
             if ($testExit -ne 0) { exit $testExit }
             if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-              throw "Native Windows inherited-output revocation fixture did not execute exactly once: $fixture"
+              throw "Native Windows session output fixture did not execute exactly once: $fixture"
             }
           }
       - name: Verify complete native Windows write-denial ACL and inheritance

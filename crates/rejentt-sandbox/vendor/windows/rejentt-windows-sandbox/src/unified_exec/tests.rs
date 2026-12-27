@@ -40,7 +40,6 @@ use std::time::Duration;
 use std::time::Instant;
 use tempfile::TempDir;
 use tokio::runtime::Builder;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -657,7 +656,7 @@ fn finish_driver_spawn_keeps_stdin_open_when_requested() {
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
         let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(1);
-        let (_stdout_tx, stdout_rx) = broadcast::channel::<Vec<u8>>(1);
+        let (_stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(1);
         let (exit_tx, exit_rx) = oneshot::channel::<i32>();
         drop(exit_tx);
 
@@ -690,7 +689,7 @@ fn finish_driver_spawn_closes_stdin_when_not_requested() {
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
         let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(1);
-        let (_stdout_tx, stdout_rx) = broadcast::channel::<Vec<u8>>(1);
+        let (_stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(1);
         let (exit_tx, exit_rx) = oneshot::channel::<i32>();
         drop(exit_tx);
 

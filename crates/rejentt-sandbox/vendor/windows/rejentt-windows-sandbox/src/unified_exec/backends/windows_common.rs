@@ -15,7 +15,6 @@ use rejentt_pty::TerminalSize;
 use rejentt_pty::WindowsTtyInputNormalizer;
 use rejentt_pty::spawn_from_driver;
 use std::fs::File;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -81,8 +80,8 @@ pub(crate) fn start_runner_stdin_writer(
 #[cfg(test)]
 pub(crate) fn start_runner_stdout_reader(
     pipe_read: File,
-    stdout_tx: broadcast::Sender<Vec<u8>>,
-    stderr_tx: Option<broadcast::Sender<Vec<u8>>>,
+    stdout_tx: mpsc::Sender<Vec<u8>>,
+    stderr_tx: Option<mpsc::Sender<Vec<u8>>>,
     exit_tx: oneshot::Sender<i32>,
     runner_process: Option<std::os::windows::io::OwnedHandle>,
 ) {
@@ -99,8 +98,8 @@ pub(crate) fn start_runner_stdout_reader(
 
 pub(crate) fn start_runner_stdout_reader_with_cleanup(
     mut pipe_read: File,
-    stdout_tx: broadcast::Sender<Vec<u8>>,
-    stderr_tx: Option<broadcast::Sender<Vec<u8>>>,
+    stdout_tx: mpsc::Sender<Vec<u8>>,
+    stderr_tx: Option<mpsc::Sender<Vec<u8>>>,
     exit_tx: oneshot::Sender<i32>,
     runner_process: Option<std::os::windows::io::OwnedHandle>,
     cleanup_confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -133,13 +132,13 @@ pub(crate) fn start_runner_stdout_reader_with_cleanup(
                     if let Ok(data) = decode_bytes(&payload.data_b64) {
                         match payload.stream {
                             OutputStream::Stdout => {
-                                let _ = stdout_tx.send(data);
+                                let _ = stdout_tx.blocking_send(data);
                             }
                             OutputStream::Stderr => {
                                 if let Some(stderr_tx) = stderr_tx.as_ref() {
-                                    let _ = stderr_tx.send(data);
+                                    let _ = stderr_tx.blocking_send(data);
                                 } else {
-                                    let _ = stdout_tx.send(data);
+                                    let _ = stdout_tx.blocking_send(data);
                                 }
                             }
                         }
@@ -216,14 +215,14 @@ pub(crate) fn make_runner_resizer(
 
 fn send_runner_error(
     message: &str,
-    stdout_tx: &broadcast::Sender<Vec<u8>>,
-    stderr_tx: Option<&broadcast::Sender<Vec<u8>>>,
+    stdout_tx: &mpsc::Sender<Vec<u8>>,
+    stderr_tx: Option<&mpsc::Sender<Vec<u8>>>,
 ) {
     let formatted = format!("runner error: {message}\n").into_bytes();
     if let Some(stderr_tx) = stderr_tx {
-        let _ = stderr_tx.send(formatted);
+        let _ = stderr_tx.blocking_send(formatted);
     } else {
-        let _ = stdout_tx.send(formatted);
+        let _ = stdout_tx.blocking_send(formatted);
     }
 }
 

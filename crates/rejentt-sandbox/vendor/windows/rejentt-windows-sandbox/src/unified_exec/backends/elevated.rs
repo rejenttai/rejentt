@@ -25,7 +25,6 @@ use rejentt_sandbox_permissions::models::PermissionProfile;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -316,11 +315,11 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
     let (pipe_write, pipe_read, runner_process) = transport.into_files();
 
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>(128);
-    let (stdout_tx, stdout_rx) = broadcast::channel::<Vec<u8>>(256);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
     let stderr_rx = if tty {
         None
     } else {
-        Some(broadcast::channel::<Vec<u8>>(256))
+        Some(mpsc::channel::<Vec<u8>>(256))
     };
     let (exit_tx, exit_rx) = oneshot::channel::<i32>();
 

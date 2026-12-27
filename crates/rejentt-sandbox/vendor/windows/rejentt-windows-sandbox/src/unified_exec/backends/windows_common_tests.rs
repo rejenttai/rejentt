@@ -36,13 +36,64 @@ fn runner_result_reporting_preserves_exit_and_closed_pipe_results() -> Result<()
             )?;
         }
         frames.rewind()?;
-        let (stdout_tx, _stdout_rx) = broadcast::channel(1);
+        let (stdout_tx, _stdout_rx) = mpsc::channel(1);
         let (exit_tx, exit_rx) = oneshot::channel();
         start_runner_stdout_reader(
             frames, stdout_tx, /*stderr_tx*/ None, exit_tx, /*runner_process*/ None,
         );
         assert_eq!(exit_rx.blocking_recv()?, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn runner_output_burst_preserves_both_streams_before_exit() -> Result<()> {
+    let mut frames = tempfile::tempfile()?;
+    let mut expected = Vec::new();
+    for value in 0_u32..320 {
+        let bytes = value.to_le_bytes();
+        expected.extend(bytes);
+        for stream in [OutputStream::Stdout, OutputStream::Stderr] {
+            write_frame(
+                &mut frames,
+                &FramedMessage {
+                    version: IPC_PROTOCOL_VERSION,
+                    message: Message::Output {
+                        payload: crate::ipc_framed::OutputPayload {
+                            stream,
+                            data_b64: encode_bytes(&bytes),
+                        },
+                    },
+                },
+            )?;
+        }
+    }
+    write_frame(
+        &mut frames,
+        &FramedMessage {
+            version: IPC_PROTOCOL_VERSION,
+            message: Message::Exit {
+                payload: ExitPayload {
+                    exit_code: 0,
+                    timed_out: false,
+                    process_tree_stopped: true,
+                },
+            },
+        },
+    )?;
+    frames.rewind()?;
+    let (out, mut stdout) = mpsc::channel(1);
+    let (err, mut stderr) = mpsc::channel(1);
+    let (exit, status) = oneshot::channel();
+    start_runner_stdout_reader(frames, out, Some(err), exit, None);
+    // The runner reader owns a single IPC stream including the exit frame.
+    // Drain both streams, never await exit first with full output queues.
+    for bytes in expected.chunks_exact(4) {
+        assert_eq!(stdout.blocking_recv().as_deref(), Some(bytes));
+        assert_eq!(stderr.blocking_recv().as_deref(), Some(bytes));
+    }
+    assert_eq!(status.blocking_recv()?, 0);
+    assert!(stdout.blocking_recv().is_none() && stderr.blocking_recv().is_none());
     Ok(())
 }
 

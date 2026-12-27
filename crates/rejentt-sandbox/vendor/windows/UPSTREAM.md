@@ -27,6 +27,10 @@ permission utilities are locally named packages adapted from the pinned source.
 The Rejentt PTY adaptation additionally disarms the exact owned terminator only
 after the leader exit and host-confirmed complete cleanup, avoiding a retired
 process-group signal when buffered results are later collected and dropped.
+Process-driver stdout and stderr use bounded single-consumer queues for the
+host-attached pipe, restricted-token and elevated runner backends. Producers
+apply backpressure until the Runtime collectors drain output; only the
+existing capture budget omits bytes in successful session results.
 The synchronous pipe and Unix PTY attachment adapters schedule transport work
 on the existing process-owned multi-thread Tokio runtime even when invoked
 from a different Tokio runtime. A synchronous wait on a caller's current-thread
