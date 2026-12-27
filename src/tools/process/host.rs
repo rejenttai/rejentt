@@ -1838,7 +1838,9 @@ impl MacosPrivateDirectory {
     }
 }
 
-#[cfg(target_os = "macos")]
+// The classification logic is independent of Seatbelt, so non-macOS unit tests can also
+// verify that missing or unreadable startup evidence never claims an unproved outcome.
+#[cfg(any(target_os = "macos", test))]
 fn apply_macos_startup_status(
     result: &mut ProcessResult,
     marker: io::Result<bool>,
@@ -1849,27 +1851,34 @@ fn apply_macos_startup_status(
         Ok(false) => None,
         Err(error) => Some(error.to_string()),
     };
-    // Inspect the original outcome before classifying startup failure. A yielded handle
-    // is live until the registry has actually revoked it and confirmed native cleanup.
+    // The trampoline exits before exec if writing the marker fails. A confirmed empty
+    // pipe therefore differs from a read error: the latter cannot rule out payload effects.
     match result.outcome {
         ProcessOutcome::Running => {
             let settled = result.session_id.take().is_some_and(settle);
             result.cleanup_confirmed = settled;
             result.recovery_hold = !settled;
-            result.outcome = if settled {
-                ProcessOutcome::SandboxSetupFailed
-            } else {
-                ProcessOutcome::OutcomeUnknown
-            };
         }
         ProcessOutcome::Denied
         | ProcessOutcome::Cancelled
         | ProcessOutcome::SpawnFailed
+        | ProcessOutcome::HostExecutionUnavailable
+        | ProcessOutcome::SandboxUnavailable
         | ProcessOutcome::OutcomeUnknown => return false,
-        _ => result.outcome = ProcessOutcome::SandboxSetupFailed,
+        _ => {}
     }
+    result.outcome = if error.is_none() && result.cleanup_confirmed {
+        ProcessOutcome::SandboxSetupFailed
+    } else {
+        // Unknown execution with confirmed cleanup still needs workspace revision accounting.
+        // Only unconfirmed cleanup requires a recovery hold.
+        result.recovery_hold |= !result.cleanup_confirmed;
+        ProcessOutcome::OutcomeUnknown
+    };
     if let Some(error) = error {
-        result.diagnostic = Some(error);
+        result.diagnostic = Some(format!(
+            "Seatbelt startup acknowledgement could not be verified: {error}"
+        ));
     } else if result.diagnostic.is_none() {
         result.diagnostic = Some(format!(
             "Seatbelt did not start the payload under the requested profile{}",
@@ -1909,11 +1918,18 @@ fn macos_exec_status_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
     Ok((reader, writer))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn read_macos_exec_status(reader: std::fs::File) -> io::Result<bool> {
     let mut bytes = Vec::new();
     reader.take(8).read_to_end(&mut bytes)?;
-    Ok(bytes == [1])
+    match bytes.as_slice() {
+        [1] => Ok(true),
+        [] => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Seatbelt startup acknowledgement",
+        )),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -4198,29 +4214,109 @@ mod tests {
         assert!(result.cleanup_confirmed, "{result:?}");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn missing_seatbelt_marker_revokes_the_original_yielded_session() {
-        for marker in [Ok(false), Err(std::io::Error::other("marker unreadable"))] {
-            let mut result = crate::ProcessResult::empty_for_profile(
-                ProcessOutcome::Running,
-                crate::ProcessExecutionProfile::SandboxedExecCommandV1,
-            );
-            result.session_id = Some(17);
-            let mut revoked = None;
+        for unreadable in [false, true] {
+            for settled in [false, true] {
+                let marker = if unreadable {
+                    Err(std::io::Error::other("marker unreadable"))
+                } else {
+                    Ok(false)
+                };
+                let mut result = crate::ProcessResult::running(
+                    17,
+                    crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                    String::new(),
+                    String::new(),
+                    1024,
+                    0,
+                    false,
+                );
+                let mut revoked = None;
+                assert!(!super::apply_macos_startup_status(
+                    &mut result,
+                    marker,
+                    |id| {
+                        revoked = Some(id);
+                        settled
+                    }
+                ));
+                assert_eq!(revoked, Some(17));
+                let expected = if unreadable || !settled {
+                    ProcessOutcome::OutcomeUnknown
+                } else {
+                    ProcessOutcome::SandboxSetupFailed
+                };
+                assert_eq!(result.outcome, expected);
+                assert_eq!(result.session_id, None);
+                assert_eq!(result.cleanup_confirmed, settled);
+                assert_eq!(result.recovery_hold, !settled);
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_seatbelt_marker_does_not_claim_absence_of_payload_effects() {
+        use crate::ProcessExecutionProfile::SandboxedExecCommandV1;
+        let mut result = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(0),
+            SandboxedExecCommandV1,
+        );
+        assert!(!super::apply_macos_startup_status(
+            &mut result,
+            Err(std::io::Error::other("marker unreadable")),
+            |_| unreachable!(),
+        ));
+        assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown);
+        assert!(result.cleanup_confirmed);
+        assert!(!result.recovery_hold);
+        for outcome in [
+            ProcessOutcome::Denied,
+            ProcessOutcome::SpawnFailed,
+            ProcessOutcome::HostExecutionUnavailable,
+            ProcessOutcome::SandboxUnavailable,
+            ProcessOutcome::Cancelled,
+        ] {
+            let mut result =
+                crate::ProcessResult::empty_for_profile(outcome, SandboxedExecCommandV1);
             assert!(!super::apply_macos_startup_status(
                 &mut result,
-                marker,
-                |id| {
-                    revoked = Some(id);
-                    false
-                }
+                Err(std::io::Error::other("marker unreadable")),
+                |_| unreachable!(),
             ));
-            assert_eq!(revoked, Some(17));
-            assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown);
-            assert_eq!(result.session_id, None);
-            assert!(!result.cleanup_confirmed);
-            assert!(result.recovery_hold);
+            assert_eq!(result.outcome, outcome);
+        }
+        let mut result = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            SandboxedExecCommandV1,
+        );
+        assert!(!super::apply_macos_startup_status(
+            &mut result,
+            Ok(false),
+            |_| unreachable!()
+        ));
+        assert_eq!(result.outcome, ProcessOutcome::SandboxSetupFailed);
+        assert!(result.cleanup_confirmed);
+        assert!(!result.recovery_hold);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_marker_distinguishes_empty_pipe_from_invalid_acknowledgement() {
+        use std::io::{Seek, Write};
+        for (bytes, expected) in [
+            (&[][..], Ok(false)),
+            (&[1][..], Ok(true)),
+            (&[1, 0][..], Err(std::io::ErrorKind::InvalidData)),
+            (&[0][..], Err(std::io::ErrorKind::InvalidData)),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(bytes).unwrap();
+            file.rewind().unwrap();
+            assert_eq!(
+                super::read_macos_exec_status(file).map_err(|error| error.kind()),
+                expected
+            );
         }
     }
 
@@ -4359,8 +4455,9 @@ mod tests {
         let process_id = result
             .session_id
             .expect("running native process has a session ID");
-        // Feed a missing acknowledgement into the same classifier with a second, genuinely
-        // live process. It must settle only that exact handle, not the valid sibling.
+        // Simulate losing the startup acknowledgement for a second, genuinely live
+        // payload. It must settle only that exact handle, and report uncertainty about
+        // execution even when cleanup succeeded, leaving the valid sibling untouched.
         let mut missing = run_sandboxed_exec_command_with_session(
             &request,
             &workspace,
@@ -4374,12 +4471,12 @@ mod tests {
         let revoked_id = missing.session_id.unwrap();
         assert!(!super::apply_macos_startup_status(
             &mut missing,
-            Ok(false),
+            Err(std::io::Error::other("marker unreadable")),
             |id| { registry.settle_failed_startup(id, owner) }
         ));
         assert_eq!(
             missing.outcome,
-            ProcessOutcome::SandboxSetupFailed,
+            ProcessOutcome::OutcomeUnknown,
             "{missing:?}"
         );
         assert!(missing.cleanup_confirmed && !missing.recovery_hold);
