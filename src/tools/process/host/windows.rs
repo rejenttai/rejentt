@@ -4110,6 +4110,9 @@ foreach ($label in @('TEMP','TMP')) {
             if &host_udp_control[..host_udp_length] != b"host-udp-control" {
                 return Err("host UDP loopback control returned unexpected bytes".to_owned());
             }
+            drop(host_udp);
+            drop(host_listener);
+            wfp_checkpoint("AfterHostNetworkControl");
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
@@ -4270,6 +4273,7 @@ foreach ($label in @('TEMP','TMP')) {
                         "pinned Codex enabled TCP loopback effect failed: {codex_enabled_network:?}, accepted={accepted}"
                     ));
                 }
+                wfp_checkpoint("AfterReferenceNetwork");
             } else {
                 let _ = finish_loopback_listener(stop_listener, listener_thread)?;
             }
@@ -4341,6 +4345,7 @@ foreach ($label in @('TEMP','TMP')) {
                     "restricted Windows UDP effect was not denied: {restricted_udp:?}, reached_host={reached_host}"
                 ));
             }
+            wfp_checkpoint("AfterRestrictedNetwork");
 
             let (port, stop_listener, listener_thread) = start_loopback_listener()?;
             let probe_script = format!(
@@ -4375,6 +4380,7 @@ foreach ($label in @('TEMP','TMP')) {
                     "enabled Windows network effect was not allowed: {enabled:?}, accepted={accepted}"
                 ));
             }
+            wfp_checkpoint("AfterEnabledTcp");
 
             let (port, stop_listener, listener_thread) = start_udp_listener()?;
             let enabled_udp_request = HostProcessRequest::new(

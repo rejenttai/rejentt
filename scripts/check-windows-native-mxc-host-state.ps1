@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Capture', 'Verify', 'Checkpoint')]
     [string]$Action,
-    [ValidateSet('IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated')]
+    [ValidateSet('IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterHostNetworkControl', 'AfterReferenceNetwork', 'AfterRestrictedNetwork', 'AfterEnabledTcp', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated')]
     [string]$Phase
 )
 
@@ -101,8 +101,9 @@ function Test-WfpMxcSublayerKey {
 }
 
 function Get-WfpPolicyFingerprint {
-    param([Parameter(Mandatory)][string]$Path)
+    param([Parameter(Mandatory)][string]$Path, [switch]$IncludeFieldDiagnostics)
 
+    $fieldCounts = @{}
     $categoryNames = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
     $categoryRecords = [ordered]@{}
     $identities = [System.Collections.Generic.List[object]]::new()
@@ -190,6 +191,35 @@ function Get-WfpPolicyFingerprint {
             Get-WfpNodeCanonical -Node $item -IgnoreFilterKey -IgnoreContextKey
         } else {
             Get-WfpNodeCanonical -Node $item -ContextMap $contextMap -IgnoreFilterKey
+        }
+        # Diagnostic projection only. The qualification fingerprint below
+        # continues to use every complete canonical object as before.
+        if ($IncludeFieldDiagnostics) {
+            foreach ($child in $item.ChildNodes) {
+                if ($child.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+                $field = Get-WfpNodeCanonical -Node $child -ContextMap $contextMap -IgnoreFilterKey -IgnoreContextKey:($category -ceq 'providerContexts')
+                if (!$field) { continue }
+                # Fixed field labels, never raw node names or contents.
+                $fieldGroup = switch -Regex ($child.LocalName) {
+                    '^displayData$' { 'displayData'; break }
+                    '^providerKey$' { 'providerKey'; break }
+                    '^subLayerKey$' { 'subLayerKey'; break }
+                    '^layerKey$' { 'layerKey'; break }
+                    '^providerContextKey$' { 'providerContextKey'; break }
+                    '^providerData$' { 'providerData'; break }
+                    '^contextData$' { 'contextData'; break }
+                    '^action$' { 'action'; break }
+                    '^filterCondition(s)?$' { 'conditions'; break }
+                    '^flags$' { 'flags'; break }
+                    '^effectiveWeight$' { 'effectiveWeight'; break }
+                    '^weight$' { 'weight'; break }
+                    '^field(s)?$' { 'fields'; break }
+                    default { 'other' }
+                }
+                $fieldHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($field)))
+                $fieldKey = "$category/$fieldGroup/$fieldHash"
+                $fieldCounts[$fieldKey] = [int]$fieldCounts[$fieldKey] + 1
+            }
         }
         if (!$canonical -or !$policyCanonical) { continue }
         $displayName = Get-WfpDisplayName -Node $item
@@ -290,10 +320,38 @@ function Get-WfpPolicyFingerprint {
             ObservedObjectCount = $observedObjectCount
             Categories = $categoryFingerprints.ToArray()
             Identities = $identities.ToArray()
+            FieldCounts = $fieldCounts
         }
     } finally {
         $sha256.Dispose()
     }
+}
+
+function Get-WfpFieldDeltaMessage {
+    param(
+        [Parameter(Mandatory)][string]$BeforePath,
+        [Parameter(Mandatory)][string]$ObservedPath
+    )
+    $before = (Get-WfpPolicyFingerprint -Path $BeforePath -IncludeFieldDiagnostics).FieldCounts
+    $observed = (Get-WfpPolicyFingerprint -Path $ObservedPath -IncludeFieldDiagnostics).FieldCounts
+    $buckets = @{}
+    foreach ($key in @(@($before.Keys) + @($observed.Keys) | Sort-Object -Unique)) {
+        $delta = [int]$observed[$key] - [int]$before[$key]
+        if (!$delta) { continue }
+        # Even in-memory hashes are not emitted. Restrict output to the
+        # static category/field vocabulary and counts; never raw host data.
+        $fieldMatch = [regex]::Match($key, '^(providers|sublayers|layers|callouts|providerContexts|filters)/(displayData|providerKey|subLayerKey|layerKey|providerContextKey|providerData|contextData|action|conditions|flags|effectiveWeight|weight|fields|other)/[0-9A-F]{64}$')
+        if (!$fieldMatch.Success) {
+            throw 'Invalid WFP diagnostic field metadata.'
+        }
+        $direction = if ($delta -gt 0) { 'added' } else { 'removed' }
+        $bucket = "$direction/$($fieldMatch.Groups[1].Value)/$($fieldMatch.Groups[2].Value)"
+        $buckets[$bucket] = [int]$buckets[$bucket] + [Math]::Abs($delta)
+    }
+    $changes = @($buckets.Keys | Sort-Object | ForEach-Object { "$_=$($buckets[$_])" })
+    # Unpaired field multisets cannot prove that object relationships,
+    # attributes or policy are unchanged, even when the counts match.
+    return "WFP semantic field deltas (unpaired field multisets; diagnostic only): $($changes -join ', ')"
 }
 
 function Test-WfpSemanticFingerprint {
@@ -341,6 +399,17 @@ function Test-WfpSemanticFingerprint {
     if ($first.Hash -ceq $changed.Hash) {
         throw 'WFP semantic fingerprint failed to detect a changed filter action.'
     }
+    $withFieldDiagnostics = Get-WfpPolicyFingerprint -Path $firstPath -IncludeFieldDiagnostics
+    if ($withFieldDiagnostics.Hash -cne $first.Hash -or $withFieldDiagnostics.ObjectCount -ne $first.ObjectCount) {
+        throw 'WFP diagnostic field projection changed the mandatory fingerprint.'
+    }
+    $sameFields = Get-WfpFieldDeltaMessage -BeforePath $firstPath -ObservedPath $samePath
+    $changedFields = Get-WfpFieldDeltaMessage -BeforePath $firstPath -ObservedPath $changedPath
+    if ($sameFields -cne 'WFP semantic field deltas (unpaired field multisets; diagnostic only): ' -or
+        $changedFields -cne 'WFP semantic field deltas (unpaired field multisets; diagnostic only): added/filters/action=1, removed/filters/action=1') {
+        throw 'WFP diagnostic field projection failed to distinguish semantic changes from transient handles or leaked unexpected metadata.'
+    }
+
 }
 
 function Test-WfpMpsSvcFingerprintIntegrity {
@@ -1186,7 +1255,7 @@ function Get-WfpDiagnosticMessage {
     # even the persisted identity records before forming printable buckets.
     $categories = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
     $owners = @('rejentt', 'codex', 'mxc', 'windows', 'other')
-    if ($Phase -cnotin @('PreEffectCollection', 'IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated', 'AfterCleanup') -or
+    if ($Phase -cnotin @('PreEffectCollection', 'IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterHostNetworkControl', 'AfterReferenceNetwork', 'AfterRestrictedNetwork', 'AfterEnabledTcp', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated', 'AfterCleanup') -or
         $BeforeHash -cnotmatch '^[0-9A-F]{64}$' -or $ObservedHash -cnotmatch '^[0-9A-F]{64}$' -or
         $ObjectCount -lt 0 -or $ObjectCount -ne $Observed.Count) {
         throw 'Invalid WFP diagnostic comparison metadata.'
@@ -1299,6 +1368,15 @@ function Write-WfpDiagnosticCheckpoint {
         $message = Get-WfpDiagnosticMessage -Phase $Phase -Evidence PointInTime -BeforeHash $beforeHash -ObservedHash $sample.Hash -ObjectCount $sample.ObjectCount -Baseline $baseline -Observed $sample.Identities
         Write-Output $message
         $message >> $env:GITHUB_STEP_SUMMARY
+        if ($sample.Hash -cne $beforeHash) {
+            try {
+                $fields = Get-WfpFieldDeltaMessage -BeforePath (Join-Path $stateDir 'wfp-before.xml') -ObservedPath $samplePath
+                Write-Output "WFP checkpoint $Phase field comparison: $fields"
+                "WFP checkpoint $Phase field comparison: $fields" >> $env:GITHUB_STEP_SUMMARY
+            } catch {
+                Write-Warning "WFP checkpoint $Phase field comparison INCONCLUSIVE."
+            }
+        }
         if ($RequireBaseline -and $sample.Hash -cne $beforeHash) {
             throw 'WFP policy changed after the preflight baseline; native qualification was not started.'
         }
@@ -1500,6 +1578,12 @@ try {
             if ($finalBaseline.Count -ne [int]$beforeCount) { throw 'Invalid saved WFP baseline count.' }
             $finalMessage = Get-WfpDiagnosticMessage -Phase AfterCleanup -Evidence PointInTime -BeforeHash $beforeWfpPolicy.Trim() -ObservedHash $afterWfpPolicy.Trim() -ObjectCount ([int]$afterCount) -Baseline $finalBaseline -Observed $finalObserved
             $failures.Add($finalMessage)
+            try {
+                $finalFields = Get-WfpFieldDeltaMessage -BeforePath (Join-Path $stateDir 'wfp-before.xml') -ObservedPath (Join-Path $stateDir 'wfp-after.xml')
+                $failures.Add($finalFields)
+            } catch {
+                $failures.Add('WFP semantic field comparison AfterCleanup INCONCLUSIVE.')
+            }
         } catch {
             $failures.Add('WFP diagnostic AfterCleanup INCONCLUSIVE: saved inventory comparison unavailable.')
         }
