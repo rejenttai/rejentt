@@ -828,11 +828,20 @@ impl WorkspaceRevisionFence {
     /// Keep Rejentt-managed workspace mutations fenced for the lifetime of a
     /// yielded process without storing a self-referential `RwLockReadGuard`.
     pub(super) fn begin_process_session(self: &Arc<Self>) -> Result<WorkspaceProcessLease, ()> {
-        let _read_guard = self.lock.read().map_err(|_| ())?;
-        self.active_process_sessions.fetch_add(1, Ordering::AcqRel);
-        Ok(WorkspaceProcessLease {
-            fence: Arc::clone(self),
-        })
+        Ok(self.begin_process_read()?.0.process_lease())
+    }
+
+    pub(super) fn begin_process_read(
+        self: &Arc<Self>,
+    ) -> Result<(ProcessRevisionRead<'_>, u64), ()> {
+        let (guard, revision) = self.begin_read()?;
+        Ok((
+            ProcessRevisionRead {
+                fence: self,
+                _guard: guard,
+            },
+            revision,
+        ))
     }
 
     pub(super) fn begin_mutation(&self) -> Result<RwLockWriteGuard<'_, ()>, ()> {
@@ -886,6 +895,25 @@ impl WorkspaceRevisionFence {
 
     pub(super) fn current_revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+}
+
+/// A process authorization read and its originating fence cannot be separated.
+pub(super) struct ProcessRevisionRead<'a> {
+    fence: &'a Arc<WorkspaceRevisionFence>,
+    _guard: RwLockReadGuard<'a, ()>,
+}
+
+impl ProcessRevisionRead<'_> {
+    /// Mint the longer-lived lease under this read, without reacquiring a
+    /// reader behind a sibling writer that is already waiting for us.
+    pub(super) fn process_lease(&self) -> WorkspaceProcessLease {
+        self.fence
+            .active_process_sessions
+            .fetch_add(1, Ordering::AcqRel);
+        WorkspaceProcessLease {
+            fence: Arc::clone(self.fence),
+        }
     }
 }
 

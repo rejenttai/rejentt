@@ -1552,10 +1552,11 @@ impl TaskSession {
         if !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root) {
             return Ok(denied());
         }
-        let (revision_lease, workspace_revision) = match task.workspace_revision.begin_read() {
-            Ok(lease) => lease,
-            Err(()) => return Ok(denied()),
-        };
+        let (revision_lease, workspace_revision) =
+            match task.workspace_revision.begin_process_read() {
+                Ok(lease) => lease,
+                Err(()) => return Ok(denied()),
+            };
         let workspace_identity = match root.identity() {
             Ok(identity) => identity,
             Err(_) => return Ok(denied()),
@@ -1586,24 +1587,7 @@ impl TaskSession {
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
         };
-        let lease = match task.workspace_revision.begin_process_session() {
-            Ok(lease) => lease,
-            Err(()) => {
-                if let Ok(mut snapshots) = self.permission_modes.lock() {
-                    if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                        snapshot.exec_command_grant = None;
-                        if snapshot
-                            .active_host_cancellation
-                            .as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
-                        {
-                            snapshot.active_host_cancellation = None;
-                        }
-                    }
-                }
-                return Ok(denied());
-            }
-        };
+        let lease = revision_lease.process_lease();
         let process_session = crate::tools::process::ProcessSessionLaunch {
             owner_wait,
             registry: &self.process_sessions,

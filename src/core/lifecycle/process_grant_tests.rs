@@ -1125,6 +1125,50 @@ fn sibling_task_workspace_mutation_waits_for_process_read_lease() {
 }
 
 #[test]
+fn process_reader_mints_session_lease_while_a_sibling_writer_is_pending() {
+    let workspace = TempDir::with_prefix("process-grant-sibling-handoff-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("process").id();
+    let sibling_id = session.create_task("mutation").id();
+    let fence = Arc::clone(&session.get_task(task_id).unwrap().workspace_revision);
+    let sibling = Arc::clone(&session.get_task(sibling_id).unwrap().workspace_revision);
+    assert!(Arc::ptr_eq(&fence, &sibling));
+
+    let (read_tx, read_rx) = mpsc::sync_channel(0);
+    let (mint_tx, mint_rx) = mpsc::sync_channel(0);
+    let (lease_tx, lease_rx) = mpsc::sync_channel(1);
+    let reader_fence = Arc::clone(&fence);
+    let reader = thread::spawn(move || {
+        let (read, revision) = reader_fence.begin_process_read().unwrap();
+        read_tx.send(revision).unwrap();
+        mint_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lease = read.process_lease();
+        drop(read);
+        lease_tx.send(lease).unwrap();
+    });
+    assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    let writer = thread::spawn(move || sibling.begin_mutation().is_err());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fence.pending_mutations() == 0 && std::time::Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(fence.pending_mutations(), 1);
+    mint_tx.send(()).unwrap();
+    let lease = lease_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("lease must not wait on the sibling writer");
+    assert!(
+        writer.join().unwrap(),
+        "the active process still fences mutation"
+    );
+    reader.join().unwrap();
+    assert_eq!(fence.current_revision(), 0);
+    drop(lease);
+    assert!(fence.begin_mutation().is_ok());
+    assert_eq!(fence.current_revision(), 1);
+}
+
+#[test]
 fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() {
     let workspace = TempDir::with_prefix("process-grant-gate-workspace-");
     let root = Arc::new(capture_workspace_root_at_with_error(workspace.path()).unwrap());
