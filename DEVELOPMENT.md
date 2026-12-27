@@ -39,9 +39,17 @@ Windows sandbox has separate provisioning and teardown requirements from the
 Linux sandbox. See the [parity matrix](docs/codex-parity-matrix.md) for observed
 runner results and remaining coverage.
 
-The Verify workflow currently selects Linux and Windows for ordinary PRs and
-main pushes under the temporary macOS CI pause. macOS support and native
-tests remain intact. At exact PR head
+The Verify workflow uses the exact PR base/head diff to plan platform and
+release checks. Documentation-only changes skip product runners. CLI, provider,
+and runtime changes retain the TUI integration and preview checks while
+omitting unrelated release bundles; App Server changes omit both. Sandbox,
+dependency, workflow, and unknown changes retain the broader native and release
+checks. Main pushes retain broad post-merge Linux
+and Windows verification. The temporary macOS pause remains in effect for
+ordinary PR and main runs; full manual qualification includes macOS. The
+complete impact mapping and gate behavior are in the [CI verification
+strategy](.github/workflows/README.md). macOS support and native tests remain
+intact. At exact PR head
 `bea75104ea69a89504c91810554ad4cdad0ddd33`, full-platform run
 [`50746850868`](https://github.com/rejenttai/rejentt/actions/runs/50746850868)
 passed Linux, macOS and Windows native jobs after its first Windows attempt
@@ -52,10 +60,10 @@ session, cancellation, controller-crash, cleanup-retry and host-state checks
 passed on the rerun. The earlier failure still leaves Windows crash-cleanup
 repeatability open. The MSRV all-target run also passed after its failed test
 job was rerun at the same head.
-Restore the full three-platform matrix for PRs and main pushes through the
-reviewed workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
-Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,
-and exercises the TUI in a native pseudoconsole plus an extracted CLI/TUI
+When selected, Linux and macOS jobs run all-target tests and documentation
+examples. On Windows, the platform job compiles all Rust targets, runs focused
+TUI tests when the impact plan selects them, and exercises the TUI in a native
+pseudoconsole plus an extracted CLI/TUI
 bundle. It does not run the full all-target test suite, Clippy, or documentation
 tests on Windows. The MSRV workflow runs all-target tests and documentation
 examples on Ubuntu. The user-facing [platform support table](README.md#platform-support)

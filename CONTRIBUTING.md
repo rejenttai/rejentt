@@ -28,9 +28,17 @@ cargo test --all-targets --locked
 ```
 
 The required GitHub checks are the final evidence for the exact pull request
-head. During the temporary macOS CI pause, normal PR and main-push Verify
-runs select Linux and Windows. An explicit manual Verify run with
-`full_platforms: true` selects all three. When the pause is lifted, PRs and main pushes select the full matrix. Selected Linux and macOS jobs run all-target tests and documentation
+head. The Verify planner uses the exact base/head diff and selects checks for
+the affected module and its integration boundaries. Documentation-only changes
+skip product platform jobs. CLI, provider, and shared runtime changes select
+Linux and Windows plus TUI integration checks; App Server changes use the
+platform checks without TUI qualification. TUI, sandbox, dependency, workflow,
+and uncertain changes add their relevant preview, native, or release-profile
+checks. See the [CI verification strategy](.github/workflows/README.md)
+for the complete mapping. During the temporary macOS CI pause, macOS is not
+scheduled for ordinary PR or main-push checks and is reported as NOT_RUN. An
+explicit manual Verify run with `full_platforms: true` selects all three
+platforms. Selected Linux and macOS jobs run all-target tests and documentation
 examples. Windows compiles all Rust targets, runs focused TUI tests, and
 executes native pseudoconsole and extracted-bundle smoke checks; it does not run
 the full all-target test suite, Clippy, or documentation examples. Catalog
@@ -201,9 +209,38 @@ separately built renderer-free CLI. No release is created by these checks.
 
 ## CI queue and recovery
 
-**Temporary macOS CI pause (maintainer-approved, December 2026).** Normal PR, main-push and default manual Verify runs select Linux and Windows. macOS is not scheduled and its evidence is NOT_RUN, not PASS; support code and native tests are retained. The stable `verify` gate requires successful planning and every selected job. This is not full native qualification. Do not force-merge or change branch protections to bypass a failing required check.
+**Temporary macOS CI pause (maintainer-approved, December 2026).** The
+planner selects checks from each PR's exact changed-path impact. Product
+changes ordinarily select Linux and Windows; documentation-only changes select
+no product runner; Linux-only or Windows-only sandbox changes can select their
+platform-specific job. macOS is not scheduled for ordinary PR or main-push
+runs and its evidence is NOT_RUN, not PASS; support code and native tests are
+retained. The stable `verify` gate requires successful planning and every
+selected job, including the Windows native MXC job when the impact plan
+requires it. This is not full native qualification. Do not force-merge or
+change branch protections to bypass a failing required check.
 
-Before any cross-platform release, run Verify manually with `full_platforms: true` on the exact selected reviewed revision and require success of all three actual platform jobs, plus applicable native packaging evidence. A green paused run, local dev version preflight, or merge is not release authorization. To restore ordinary native CI, change `MACOS_CI_PAUSED` to `'false'` in `.github/workflows/verify.yml` through a reviewed PR, after checking runner availability; review the pause at the next release decision or when native runner capacity recovers, whichever comes first. Ordinary verification on review-ready PRs and main pushes includes Linux and Windows, and all three platforms after restoration. Draft PRs run only advisory Rust formatting, patch whitespace and CI planner regression checks, plus the existing path-filtered dependency/license Audit. They do not run full Verify, MSRV, Coverage, CodeQL or Ubuntu installation jobs. Deferred jobs have distinct draft-only check names; skipped checks are NOT_RUN, never merge evidence. Marking a draft Ready for Review automatically triggers the ordinary Verify, MSRV, Coverage, CodeQL and applicable Audit and installation checks. Subsequent review-ready pushes run the same ordinary checks. The existing manual qualification and main-push/scheduled behavior is retained. Manual runs use a separate `verify-manual` aggregate name and cannot replace the PR's `verify` signal. The standard macOS ARM64 image remains pinned to `macos-15`.
+Before a cross-platform release, run Verify manually with `full_platforms:
+true` on the exact reviewed revision and require success of all three platform
+jobs and applicable native packaging evidence. A green paused run, local dev
+version preflight, or merge is not release authorization. To restore ordinary
+native CI, change `MACOS_CI_PAUSED` to `'false'` in
+`.github/workflows/verify.yml` through a reviewed PR, after checking runner
+availability; review the pause at the next release decision or when native
+runner capacity recovers, whichever comes first. Main pushes retain broad
+post-merge Linux and Windows, native MXC, TUI, and release-profile verification;
+macOS remains NOT_RUN during the pause. Draft PRs run advisory Rust formatting,
+patch whitespace, and CI planner/gate regressions, plus the existing
+path-filtered dependency/license Audit. They do not run product platform
+checks, MSRV, Coverage, CodeQL, or Ubuntu installation jobs. Deferred jobs have
+distinct draft-only check names; skipped checks are NOT_RUN, never merge
+evidence. Marking a draft Ready for Review automatically triggers impact-aware
+Verify, MSRV, Coverage, CodeQL, and applicable Audit and installation checks.
+Subsequent review-ready pushes run the same checks against the new head. The
+existing manual qualification and main-push/scheduled behavior is retained.
+Manual runs use a separate `verify-manual` aggregate name and cannot replace
+the PR's `verify` signal. The standard macOS ARM64 image remains pinned to
+`macos-15`.
 
 Each workflow cancels superseded runs only within the same pull request. Main pushes, scheduled runs and manual runs retain independent evidence. A queued job with no setup steps has not demonstrated a code or test failure. Inspect the job status and logs before retrying; if GitHub reports cancellation or a runner provisioning failure, rerun only the affected job and its dependent gate on the same revision once, then reassess. Do not repeatedly retry an unchanged failing test or count missing, cancelled, or skipped selected platform verification as a pass. For runs that actually selected macOS (including older full-matrix runs), the default-branch `Verify runner recovery` workflow automatically requests one targeted retry on the first failed Verify attempt when the current same-repository PR or main revision has an isolated macOS cancellation with no setup steps, Linux and Windows succeeded, and the final gate failed. It does not execute PR code with write permissions, change a check result, retry a started test, or retry a superseded revision. A no-step cancellation is a suspected allocation failure, not proof of the provider's internal cause. After the retry limit, inspect the run manually. Persistent runner allocation problems should be investigated via GitHub Actions status/support rather than bypassing the selected required checks.
 

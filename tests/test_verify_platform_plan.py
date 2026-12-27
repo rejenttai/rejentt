@@ -1,25 +1,25 @@
-"""Execute the real Verify planner and aggregate gate without network access."""
+"""Exercise the existing Verify aggregate gate and workflow contracts."""
+
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from textwrap import dedent
 import unittest
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/verify.yml"
-PLATFORMS = [
-    {"os": "ubuntu-22.04", "run_catalog": True},
-    {"os": "macos-15", "run_catalog": False},
-    {"os": "windows-latest", "run_catalog": False},
-]
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/verify.yml"
+PLANNER_PATH = ROOT / "scripts/plan-draft-ci.py"
 
 
 def workflow_run(step_name):
-    """Extract only a named literal run block, independent of later jobs."""
     source = WORKFLOW.read_text(encoding="utf-8").splitlines(keepends=True)
     header = f"      - name: {step_name}\n"
-    positions = [i for i, line in enumerate(source) if line == header]
+    positions = [index for index, line in enumerate(source) if line == header]
     if len(positions) != 1:
         raise ValueError(f"expected exactly one workflow step: {step_name}")
     step = []
@@ -33,218 +33,313 @@ def workflow_run(step_name):
         if line.strip() and not line.startswith("          "):
             break
         body.append(line)
-    shell = dedent("".join(body))
-    if not shell.strip():
-        raise ValueError(f"empty workflow run block: {step_name}")
-    return shell
-
-
-class WorkflowPauseTests(unittest.TestCase):
-    # Exercise the actual planner shell step, rather than a second policy
-    # implementation. No checkout, network, or GitHub credentials needed.
-    def select(self, event, full="false", paused="true", measure="false", draft="false"):
-        shell = workflow_run("Select platform verification scope")
-        with tempfile.TemporaryDirectory() as tmp:
-            out, summary = Path(tmp) / "out", Path(tmp) / "summary"
-            env = {
-                **os.environ,
-                "GITHUB_EVENT_NAME": event,
-                "MACOS_CI_PAUSED": paused,
-                "FULL_PLATFORMS": full,
-                "MEASURE_PERFORMANCE": measure,
-                "DRAFT_PR": draft,
-                "GITHUB_OUTPUT": str(out),
-                "GITHUB_STEP_SUMMARY": str(summary),
-            }
-            result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
-            values = (
-                dict(line.split("=", 1) for line in out.read_text().splitlines())
-                if out.exists()
-                else {}
-            )
-            return result.returncode, values, summary.read_text() if summary.exists() else ""
-
-    def test_normal_events_require_linux_and_windows_without_macos(self):
-        for event in ("pull_request", "push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                code, values, summary = self.select(event)
-                self.assertEqual(code, 0)
-                self.assertEqual(values["scope"], "macos-paused")
-                self.assertEqual(
-                    json.loads(values["matrix"])["include"],
-                    [PLATFORMS[0], PLATFORMS[2]],
-                )
-                self.assertIn("NOT_RUN", summary)
-
-    def test_only_manual_full_qualification_overrides_pause(self):
-        code, values, _ = self.select("workflow_dispatch", full="true")
-        self.assertEqual(code, 0)
-        self.assertEqual(values["scope"], "full")
-        self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
-        _, values, _ = self.select("pull_request", full="true")
-        self.assertEqual(values["scope"], "macos-paused")
-
-    def test_draft_pr_is_advisory_but_manual_and_main_keep_full_policy(self):
-        for event in ("pull_request", "workflow_dispatch", "push"):
-            code, values, summary = self.select(event, draft="true")
-            self.assertEqual(code, 0)
-            self.assertEqual(values["scope"], "draft-fast" if event == "pull_request" else "macos-paused")
-            self.assertIn("NOT_RUN", summary)
-        code, values, _ = self.select("workflow_dispatch", full="true", draft="true")
-        self.assertEqual(code, 0)
-        self.assertEqual(values["scope"], "full")
-
-    def test_performance_measurement_requires_full_platforms(self):
-        code, values, summary = self.select("workflow_dispatch", measure="true")
-        self.assertNotEqual(code, 0)
-        self.assertFalse(values)
-        self.assertFalse(summary)
-        code, values, summary = self.select(
-            "workflow_dispatch", full="true", measure="true"
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(values["scope"], "full")
-        self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
-        self.assertIn("explicit manual qualification", summary)
-
-    def test_restore_and_invalid_policy(self):
-        for event in ("pull_request", "push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                code, values, _ = self.select(event, paused="false")
-                self.assertEqual(code, 0)
-                self.assertEqual(values["scope"], "full")
-                self.assertEqual(json.loads(values["matrix"])["include"], PLATFORMS)
-        code, values, _ = self.select("push", paused="invalid")
-        self.assertNotEqual(code, 0)
-        self.assertFalse(values)
-
+    return dedent("".join(body))
 
 
 class AggregateGateTests(unittest.TestCase):
     def gate(
         self,
-        scope,
+        *,
+        scope="runtime",
         plan="success",
         platform="success",
+        platforms_required="true",
         native_windows="success",
+        native_required="true",
+        run_tui="false",
+        run_release="false",
+        release_qualification="false",
+        selected_platforms=None,
+        platform_matrix=None,
         connect_requested="false",
         connect="skipped",
-        event="workflow_dispatch",
+        event="pull_request",
         draft="false",
     ):
         shell = workflow_run("Require all selected platform checks to pass")
-        with tempfile.TemporaryDirectory() as tmp:
-            summary = Path(tmp) / "summary"
+        if selected_platforms is None:
+            selected = (
+                ["ubuntu-22.04", "macos-15", "windows-latest"]
+                if release_qualification == "true"
+                else ["ubuntu-22.04", "windows-latest"]
+                if platforms_required == "true"
+                else []
+            )
+        else:
+            selected = json.loads(selected_platforms)
+        if platform_matrix is None:
+            entries = (
+                [
+                    {"os": platform, "run_catalog": platform == "ubuntu-22.04"}
+                    for platform in selected
+                ]
+                if selected
+                else [{"os": "ubuntu-22.04", "run_catalog": False}]
+            )
+            platform_matrix = json.dumps({"include": entries})
+        with tempfile.TemporaryDirectory() as temporary:
+            summary = Path(temporary) / "summary"
             env = {
                 **os.environ,
                 "PLAN_RESULT": plan,
                 "RUN_EVENT": event,
                 "DRAFT_PR": draft,
                 "PLATFORM_SCOPE": scope,
+                "SELECTED_PLATFORMS": json.dumps(selected),
+                "PLATFORM_MATRIX": platform_matrix,
+                "PLATFORMS_REQUIRED": platforms_required,
                 "PLATFORM_RESULT": platform,
+                "NATIVE_MXC_REQUIRED": native_required,
                 "NATIVE_WINDOWS_RESULT": native_windows,
+                "RUN_TUI": run_tui,
+                "RUN_RELEASE": run_release,
+                "RELEASE_QUALIFICATION": release_qualification,
+                "UNVERIFIED_PLATFORMS": "[]",
                 "MANAGED_CONNECT_REQUESTED": connect_requested,
                 "MANAGED_CONNECT_RESULT": connect,
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
-            result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
-            return result.returncode, summary.read_text()
+            result = subprocess.run(
+                ["bash", "-c", shell], env=env, capture_output=True, text=True
+            )
+            return result.returncode, summary.read_text() if summary.exists() else ""
 
-    def test_successful_selected_platforms(self):
-        cases = (
-            ("full", "workflow_dispatch"),
-            ("macos-paused", "pull_request"),
-            ("macos-paused", "push"),
+    def test_selected_platform_and_native_jobs_must_succeed_exactly(self):
+        for state in ("success", "failure", "cancelled", "skipped", ""):
+            with self.subTest(state=state):
+                self.assertEqual(self.gate(platform=state)[0] == 0, state == "success")
+                self.assertEqual(
+                    self.gate(native_windows=state)[0] == 0, state == "success"
+                )
+
+    def test_documentation_only_plan_accepts_only_expected_skips(self):
+        code, summary = self.gate(
+            scope="docs",
+            platform="skipped",
+            platforms_required="false",
+            native_windows="skipped",
+            native_required="false",
         )
-        for scope, event in cases:
-            with self.subTest(scope=scope, event=event):
-                code, summary = self.gate(scope, event=event)
-                self.assertEqual(code, 0)
-                self.assertEqual("NOT_RUN" in summary, scope == "macos-paused")
+        self.assertEqual(code, 0)
+        self.assertIn("NOT_RUN", summary)
 
-    def test_unsuccessful_dependencies_never_pass(self):
-        for scope in ("full", "macos-paused"):
-            for result in ("failure", "cancelled", "skipped", ""):
-                with self.subTest(scope=scope, result=result):
-                    self.assertNotEqual(self.gate(scope, plan=result)[0], 0)
-                    self.assertNotEqual(self.gate(scope, platform=result)[0], 0)
-                    self.assertNotEqual(self.gate(scope, native_windows=result)[0], 0)
+        self.assertNotEqual(
+            self.gate(
+                scope="docs",
+                platform="success",
+                platforms_required="false",
+                native_windows="skipped",
+                native_required="false",
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.gate(
+                scope="docs",
+                platform="skipped",
+                platforms_required="false",
+                native_windows="success",
+                native_required="false",
+            )[0],
+            0,
+        )
+
+    def test_planner_failure_never_passes_even_if_jobs_succeed(self):
+        for state in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(state=state):
+                self.assertNotEqual(self.gate(plan=state)[0], 0)
+
+    def test_missing_or_invalid_plan_requirements_never_pass(self):
+        for field, value in (
+            ("scope", ""),
+            ("platforms_required", "unknown"),
+            ("native_required", "unknown"),
+            ("run_tui", "unknown"),
+            ("run_release", "unknown"),
+            ("release_qualification", "unknown"),
+        ):
+            with self.subTest(field=field):
+                self.assertNotEqual(self.gate(**{field: value})[0], 0)
+
+    def test_selected_platform_list_must_match_the_expanded_matrix(self):
+        wrong_matrix = json.dumps({
+            "include": [{"os": "windows-latest", "run_catalog": False}]
+        })
+        self.assertNotEqual(
+            self.gate(platform_matrix=wrong_matrix)[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.gate(selected_platforms="[]")[0],
+            0,
+        )
 
     def test_requested_connect_requires_a_real_success(self):
         for state in ("success", "failure", "skipped", "cancelled", ""):
             with self.subTest(state=state):
-                code, summary = self.gate("full", connect_requested="true", connect=state)
+                code, summary = self.gate(
+                    connect_requested="true", connect=state
+                )
                 self.assertEqual(code == 0, state == "success")
                 self.assertIn(f"First-party CONNECT qualification: {state}", summary)
-        code, summary = self.gate("full")
+
+    def test_manual_full_qualification_requires_release_and_all_platform_jobs(self):
+        code, summary = self.gate(
+            event="workflow_dispatch",
+            run_tui="true",
+            run_release="true",
+            release_qualification="true",
+        )
         self.assertEqual(code, 0)
-        self.assertNotIn("First-party CONNECT qualification: success", summary)
+        self.assertNotIn("NOT_RUN", summary)
 
-    def test_connect_job_is_manual_only_and_requires_each_exact_fixture(self):
+    def test_main_push_gate_keeps_broad_post_merge_verification(self):
+        code, _ = self.gate(
+            event="push",
+            run_tui="true",
+            run_release="true",
+        )
+        self.assertEqual(code, 0)
+        self.assertNotEqual(
+            self.gate(
+                event="push",
+                native_required="false",
+                run_tui="true",
+                run_release="true",
+            )[0],
+            0,
+        )
+
+    def test_native_windows_mxc_job_keeps_real_host_state_and_cleanup_assertions(self):
         source = WORKFLOW.read_text(encoding="utf-8")
-        job = source.split("  qualify-managed-connect:\n", 1)[1].split("\n  verify-platforms:", 1)[0]
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect", job)
-        self.assertIn("ref: ${{ github.sha }}", job)
-        self.assertIn("REJENTT_REAL_SANDBOX: '1'", job)
-        self.assertIn("real_managed_connect_routes_one_public_destination_and_blocks_bypass", job)
-        self.assertIn("real_managed_connect_cancels_an_active_tunnel_and_confirms_cleanup", job)
-        self.assertIn("bash scripts/verify-native-test.sh", job)
-        self.assertIn("--ignored --exact", job)
-        self.assertNotIn("sudo ", job)
-        self.assertNotIn("FORCE_BUNDLED", job)
-
-    def test_invalid_or_removed_scope_never_passes(self):
-        for scope in ("", "unknown", "linux-only"):
-            with self.subTest(scope=scope):
-                self.assertNotEqual(self.gate(scope)[0], 0)
-
-    def test_native_windows_mxc_runs_in_the_required_windows_platform_job(self):
-        source = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn('"os":"windows-latest"', source)
-        self.assertIn("verify-windows-native-mxc:", source)
         self.assertIn("runs-on: windows-11-arm", source)
-        self.assertIn("needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, qualify-managed-connect]", source)
-        native_job = source.split("  verify-windows-native-mxc:\n", 1)[1].split("\n  verify:\n", 1)[0]
-        self.assertIn("name: Verify native MXC through the integrated x64 exec path", source)
-        self.assertIn("name: Verify native MXC through the integrated x64 exec path", native_job)
+        native_job = source.split("  verify-windows-native-mxc:\n", 1)[1].split(
+            "\n  verify:\n", 1
+        )[0]
         self.assertIn(
             "tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup",
             native_job,
         )
         self.assertIn("test result: ok\\. 1 passed; 0 failed; 0 ignored;", native_job)
         self.assertIn("name: Capture Windows host security state before native sandbox tests", native_job)
-        self.assertNotIn("-Action VerifyPreEffect", native_job)
         self.assertIn("name: Clean exact temporary native Windows sandbox state", native_job)
         self.assertIn("name: Verify native MXC cleanup and unchanged host state", native_job)
-        self.assertNotIn(
-            "name: Verify native MXC through the integrated x64 exec path",
-            source.split("  verify-windows-native-mxc:", 1)[0],
-        )
+        self.assertNotIn("-Action VerifyPreEffect", native_job)
         self.assertNotIn("verify-windows11-native-sandbox", source)
 
-    def test_required_verify_name_is_stable_for_pr_and_manual_runs(self):
+    def test_required_verify_name_and_manual_release_name_remain_stable(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(source.splitlines()[0], "name: Verify")
-        self.assertIn("workflow_dispatch:", source)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
-        self.assertIn("  verify:\n", source)
-        self.assertIn("name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual'", source)
+        self.assertIn(
+            "name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual'",
+            source,
+        )
+        self.assertIn("full_platforms:", source)
+        self.assertIn("macos-15", source)
+        self.assertIn("github.event_name == 'pull_request' && 2 || 1", source)
 
-    def test_draft_gate_never_publishes_full_qualification(self):
-        args = dict(scope="draft-fast", platform="skipped", native_windows="skipped",
-                    event="pull_request", draft="true")
-        code, summary = self.gate(**args)
+    def test_draft_gate_is_advisory_and_cannot_claim_full_checks(self):
+        code, summary = self.gate(
+            scope="draft-fast",
+            platform="skipped",
+            platforms_required="false",
+            native_windows="skipped",
+            native_required="false",
+            event="pull_request",
+            draft="true",
+        )
         self.assertEqual(code, 0)
         self.assertIn("NOT_RUN", summary)
         for field, invalid in (
-            ("draft", "false"), ("event", "workflow_dispatch"), ("plan", "failure"),
-            ("platform", "success"), ("native_windows", "success"), ("scope", "full"),
+            ("draft", "false"),
+            ("event", "workflow_dispatch"),
+            ("plan", "failure"),
+            ("platform", "success"),
+            ("native_windows", "success"),
+            ("platforms_required", "true"),
+            ("native_required", "true"),
         ):
             with self.subTest(field=field):
-                self.assertNotEqual(self.gate(**{**args, field: invalid})[0], 0)
+                arguments = {
+                    "scope": "draft-fast",
+                    "platform": "skipped",
+                    "platforms_required": "false",
+                    "native_windows": "skipped",
+                    "native_required": "false",
+                    "event": "pull_request",
+                    "draft": "true",
+                }
+                arguments[field] = invalid
+                self.assertNotEqual(self.gate(**arguments)[0], 0)
 
-    def test_deferred_jobs_use_distinct_check_names_and_ready_trigger(self):
-        directory = WORKFLOW.parent
+    def test_expensive_steps_use_planner_outputs_and_fail_on_unexpected_skips(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("needs.plan-platforms.outputs.run_tui == 'true'", source)
+        self.assertIn("needs.plan-platforms.outputs.run_release == 'true'", source)
+        self.assertIn("scripts/check-ci-step-selection.py", source)
+        check_path = ROOT / "scripts/check-ci-step-selection.py"
+        spec = importlib.util.spec_from_file_location("ci_step_selection", check_path)
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        failures = checker.validate(
+            "Windows",
+            run_tui=True,
+            run_release=False,
+            release_qualification=False,
+            outcomes={
+                "tui_interactive_host": "success",
+                "windows_tui_preview": "skipped",
+                "windows_release_bundle": "skipped",
+            },
+        )
+        self.assertEqual(failures, ["windows_tui_preview"])
+
+    def test_selected_step_checker_rejects_missing_cancelled_and_unexpected_runs(self):
+        check_path = ROOT / "scripts/check-ci-step-selection.py"
+        spec = importlib.util.spec_from_file_location("ci_step_selection", check_path)
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+
+        cases = (
+            ("Linux", True, True, False, {
+                "tui_headless_cli_build": "success", "tui_interactive_host": "success",
+                "linux_tui_runtime": "success", "linux_system_bwrap": "skipped"
+            }, [
+                "unix_release_bundle", "linux_release_native_prepare",
+                "linux_release_native_fs", "linux_release_native_network",
+                "linux_release_package_smoke",
+            ]),
+            ("Windows", False, False, False, {
+                "tui_interactive_host": "skipped", "windows_tui_preview": "skipped",
+                "windows_release_bundle": "success"
+            }, ["windows_release_bundle"]),
+            ("Linux", False, True, True, {
+                "tui_headless_cli_build": "skipped", "tui_interactive_host": "skipped",
+                "linux_tui_runtime": "skipped", "unix_release_bundle": "success",
+                "linux_release_native_prepare": "success", "linux_release_native_fs": "cancelled",
+                "linux_release_native_network": "success", "linux_release_package_smoke": "success",
+                "linux_system_bwrap": "success",
+            }, ["linux_release_native_fs"]),
+            ("macOS", True, True, True, {
+                "tui_headless_cli_build": "success", "tui_interactive_host": "success",
+                "unix_release_bundle": "success", "macos_release_package_smoke": "success",
+                "macos_installed_sandbox": "success",
+            }, []),
+        )
+        for platform, run_tui, run_release, qualification, outcomes, expected in cases:
+            with self.subTest(platform=platform, outcomes=outcomes):
+                failures = checker.validate(
+                    platform,
+                    run_tui=run_tui,
+                    run_release=run_release,
+                    release_qualification=qualification,
+                    outcomes=outcomes,
+                )
+                self.assertCountEqual(failures, expected)
+
+    def test_deferred_workflows_keep_draft_names_and_ready_for_review_triggers(self):
+        workflows = WORKFLOW.parent
         for filename, draft_name, required in (
             ("msrv.yml", "msrv-draft", "msrv"),
             ("coverage.yml", "coverage-draft", "coverage"),
@@ -252,13 +347,181 @@ class AggregateGateTests(unittest.TestCase):
             ("ubuntu-local-install.yml", "rehearse-local-install-draft", "rehearse-local-install"),
         ):
             with self.subTest(filename=filename):
-                source = (directory / filename).read_text(encoding="utf-8")
+                source = (workflows / filename).read_text(encoding="utf-8")
                 self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", source)
                 self.assertIn(f"'{draft_name}' || '{required}'", source)
-                self.assertIn("if: github.event_name != 'pull_request' || !github.event.pull_request.draft", source)
+                self.assertIn(
+                    "if: github.event_name != 'pull_request' || !github.event.pull_request.draft",
+                    source,
+                )
+
+    def test_only_same_pr_runs_are_cancelled(self):
         source = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("github.event.pull_request.draft && 'verify-draft' || 'verify'", source)
-        self.assertIn("outputs.scope != 'draft-fast'", source)
+        self.assertIn("github.event.pull_request.number", source)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", source)
+
+
+class WorkflowPlannerTests(unittest.TestCase):
+    def run_planner_step(
+        self, repository, *, event, draft="false", full="false", base="", head=""
+    ):
+        shell = workflow_run("Select platform verification scope")
+        output = repository / "github-output"
+        summary = repository / "github-summary"
+        environment = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "MACOS_CI_PAUSED": "true",
+            "FULL_PLATFORMS": full,
+            "MEASURE_PERFORMANCE": "false",
+            "DRAFT_PR": draft,
+            "BASE_SHA": base,
+            "HEAD_SHA": head,
+        }
+        result = subprocess.run(
+            ["bash", "-c", shell],
+            cwd=repository,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return values, summary.read_text()
+
+    def synthetic_pr(self, repository, changed_path):
+        shutil.copy(PLANNER_PATH, repository / "scripts/plan-draft-ci.py")
+        self.git(repository, "init", "-q")
+        self.git(repository, "config", "user.name", "CI planner workflow test")
+        self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+        path = repository / changed_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("base\n", encoding="utf-8")
+        self.git(repository, "add", ".")
+        self.git(repository, "commit", "-qm", "base")
+        base = self.git(repository, "rev-parse", "HEAD").strip()
+        path.write_text("changed\n", encoding="utf-8")
+        self.git(repository, "add", changed_path)
+        self.git(repository, "commit", "-qm", "head")
+        head = self.git(repository, "rev-parse", "HEAD").strip()
+        tree = self.git(repository, "rev-parse", "HEAD^{tree}").strip()
+        merge = self.git(
+            repository,
+            "commit-tree", tree, "-p", base, "-p", head,
+            input_text="PR merge\n",
+        ).strip()
+        self.git(repository, "checkout", "-q", "--detach", merge)
+        return base, head
+
+    @staticmethod
+    def git(repository, *arguments, input_text=None):
+        result = subprocess.run(
+            ["git", *arguments],
+            cwd=repository,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    def test_workflow_plan_outputs_match_draft_ready_main_and_manual_scopes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (
+                ("docs", "README.md"),
+                ("cli", "src/cli/task.rs"),
+                ("provider", "src/brain/providers.rs"),
+                ("app-server", "src/bin/rejentt-app-server/main.rs"),
+                ("workflow", ".github/workflows/verify.yml"),
+            )
+            for name, path in cases:
+                with self.subTest(scope=name):
+                    repository = root / name
+                    (repository / "scripts").mkdir(parents=True)
+                    base, head = self.synthetic_pr(repository, path)
+                    values, summary = self.run_planner_step(
+                        repository,
+                        event="pull_request",
+                        base=base,
+                        head=head,
+                    )
+                    plan = json.loads(values["plan"])
+                    matrix = json.loads(values["matrix"])
+                    expected_matrix = plan["matrix"] or [
+                        {"os": "ubuntu-22.04", "run_catalog": False}
+                    ]
+                    self.assertEqual(json.loads(values["platforms"]), plan["platforms"])
+                    self.assertEqual(matrix["include"], expected_matrix)
+                    expected = {
+                        "docs": (False, False, False, []),
+                        "cli": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
+                        "provider": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
+                        "app-server": (True, False, False, ["ubuntu-22.04", "windows-latest"]),
+                        "workflow": (True, True, True, ["ubuntu-22.04", "windows-latest"]),
+                    }[name]
+                    self.assertEqual(
+                        (
+                            values["platforms_required"] == "true",
+                            values["native_mxc_required"] == "true",
+                            values["run_release"] == "true",
+                            plan["platforms"],
+                        ),
+                        expected,
+                    )
+                    self.assertEqual(
+                        values["run_tui"] == "true", name in {"cli", "provider", "workflow"}
+                    )
+                    if name == "docs":
+                        self.assertIn("NOT_RUN", summary)
+
+            for name, event, draft, full, expected_scope, expected_platforms in (
+                ("draft", "pull_request", "true", "false", "draft-fast", []),
+                (
+                    "main", "push", "false", "false", "full",
+                    ["ubuntu-22.04", "windows-latest"],
+                ),
+                (
+                    "manual", "workflow_dispatch", "false", "true", "full",
+                    ["ubuntu-22.04", "macos-15", "windows-latest"],
+                ),
+            ):
+                with self.subTest(event=name):
+                    repository = root / name
+                    repository.mkdir()
+                    (repository / "scripts").mkdir()
+                    shutil.copy(PLANNER_PATH, repository / "scripts/plan-draft-ci.py")
+                    values, summary = self.run_planner_step(
+                        repository, event=event, draft=draft, full=full
+                    )
+                    plan = json.loads(values["plan"])
+                    self.assertEqual(plan["scope"], expected_scope)
+                    self.assertEqual(plan["platforms"], expected_platforms)
+                    self.assertEqual(
+                        plan["release_qualification"], event == "workflow_dispatch"
+                    )
+                    self.assertEqual(
+                        (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
+                        (
+                            event != "pull_request",
+                            event != "pull_request",
+                            event != "pull_request",
+                        ),
+                    )
+                    self.assertEqual(
+                        (
+                            values["native_mxc_required"] == "true",
+                            values["run_tui"] == "true",
+                            values["run_release"] == "true",
+                        ),
+                        (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
+                    )
+                    if name == "manual":
+                        self.assertNotIn("NOT_RUN", summary)
+                    else:
+                        self.assertIn("NOT_RUN", summary)
 
 
 if __name__ == "__main__":

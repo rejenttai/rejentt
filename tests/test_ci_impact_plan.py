@@ -1,0 +1,330 @@
+"""Exercise the shared change-impact planner used by PR verification."""
+
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PLANNER_PATH = ROOT / "scripts/plan-draft-ci.py"
+SPEC = importlib.util.spec_from_file_location("ci_impact_plan", PLANNER_PATH)
+PLANNER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PLANNER)
+
+
+class PathPlanTests(unittest.TestCase):
+    def test_documentation_only_selects_no_product_runners(self):
+        plan = PLANNER.classify_paths(["README.md", "docs/runtime-turn-control.md"])
+
+        self.assertEqual(plan["scope"], "docs")
+        self.assertEqual(plan["platforms"], [])
+        self.assertFalse(plan["native_mxc"])
+        self.assertFalse(plan["run_tui"])
+        self.assertFalse(plan["run_release"])
+
+    def test_product_modules_select_only_the_affected_expensive_checks(self):
+        cases = {
+            "TUI": ("examples/opentui-shell/src/main.rs", "tui", True, True),
+            "TUI module root": ("src/frontend.rs", "tui", True, True),
+            "TUI CLI bridge": ("src/cli/tui_reasoning.rs", "tui", True, True),
+            "CLI": ("src/cli/task.rs", "cli", True, False),
+            "providers": ("src/brain/providers/openai.rs", "providers", True, False),
+            "provider module root": ("src/brain/providers.rs", "providers", True, False),
+            "provider bridge root": ("src/brain/provider_bridge.rs", "providers", True, False),
+            "catalog module root": ("src/catalog_sources.rs", "providers", True, False),
+            "routing module root": ("src/routing.rs", "providers", True, False),
+            "provider tests": ("src/brain/tests/providers/openai.rs", "providers", True, False),
+            "App Server": ("src/bin/rejentt-app-server/main.rs", "app-server", False, False),
+            "App Server probe": ("examples/app_server_probe/client.rs", "app-server", False, False),
+            "Runtime": ("src/core/task.rs", "runtime", True, False),
+        }
+
+        for label, (path, scope, run_tui, release) in cases.items():
+            with self.subTest(label=label):
+                plan = PLANNER.classify_paths([path])
+                self.assertEqual(plan["scope"], scope)
+                self.assertEqual(
+                    plan["platforms"], ["ubuntu-22.04", "windows-latest"]
+                )
+                self.assertFalse(plan["native_mxc"])
+                self.assertEqual(plan["run_tui"], run_tui)
+                self.assertEqual(plan["run_release"], release)
+
+    def test_sandbox_dependencies_and_workflow_changes_expand_verification(self):
+        cases = {
+            "Sandbox": ("crates/rejentt-sandbox/src/lib.rs", True, True),
+            "dependencies": ("crates/rejentt-sandbox/Cargo.toml", True, True),
+            "workflow": (".github/workflows/verify.yml", True, True),
+        }
+
+        for label, (path, native_mxc, release) in cases.items():
+            with self.subTest(label=label):
+                plan = PLANNER.classify_paths([path])
+                self.assertEqual(plan["scope"], "full")
+                self.assertTrue(plan["fallback"] is False)
+                self.assertTrue(native_mxc == plan["native_mxc"])
+                self.assertTrue(release == plan["run_release"])
+
+        root_dependencies = PLANNER.classify_paths(["Cargo.lock"])
+        self.assertIn("dependencies", root_dependencies["components"])
+        self.assertTrue(root_dependencies["run_tui"])
+        self.assertTrue(root_dependencies["run_release"])
+
+        tui_manifest = PLANNER.classify_paths(["examples/opentui-shell/Cargo.toml"])
+        self.assertEqual(tui_manifest["scope"], "tui")
+        self.assertTrue(tui_manifest["run_tui"])
+        self.assertTrue(tui_manifest["run_release"])
+
+        nested_dependency = PLANNER.classify_paths(["crates/rejentt-bwrap/Cargo.toml"])
+        self.assertTrue(nested_dependency["native_mxc"])
+        self.assertTrue(nested_dependency["run_tui"])
+        self.assertTrue(nested_dependency["run_release"])
+
+    def test_platform_specific_sandbox_paths_select_only_the_affected_native_job(self):
+        linux = PLANNER.classify_paths(["crates/rejentt-sandbox/src/linux.rs"])
+        self.assertEqual(linux["scope"], "linux-only")
+        self.assertEqual(linux["platforms"], ["ubuntu-22.04"])
+        self.assertFalse(linux["native_mxc"])
+        self.assertTrue(linux["run_release"])
+
+        windows = PLANNER.classify_paths(["src/tools/process/host/windows.rs"])
+        self.assertEqual(windows["scope"], "windows-only")
+        self.assertEqual(windows["platforms"], ["windows-latest"])
+        self.assertTrue(windows["native_mxc"])
+        self.assertTrue(windows["run_release"])
+
+    def test_mixed_and_unknown_paths_escalate_to_full(self):
+        mixed = PLANNER.classify_paths(["src/cli.rs", "docs/runtime-turn-control.md"])
+        self.assertEqual(mixed["scope"], "full")
+        self.assertEqual(mixed["components"], ["cli", "docs"])
+        self.assertEqual(mixed["platforms"], ["ubuntu-22.04", "windows-latest"])
+        self.assertFalse(mixed["native_mxc"])
+
+        unknown = PLANNER.classify_paths(["unclassified/new-component/file.rs"])
+        self.assertEqual(unknown["scope"], "full")
+        self.assertTrue(unknown["fallback"])
+        self.assertTrue(unknown["native_mxc"])
+        self.assertTrue(unknown["run_tui"])
+        self.assertTrue(unknown["run_release"])
+
+    def test_rename_and_delete_records_include_every_changed_path(self):
+        paths = PLANNER.parse_name_status_z(
+            b"R100\0README.md\0docs/new-guide.md\0D\0src/cli.rs\0"
+        )
+
+        self.assertEqual(paths, ["README.md", "docs/new-guide.md", "src/cli.rs"])
+
+    def test_unsupported_statuses_and_unsafe_paths_fail_closed(self):
+        self.assertIsNone(PLANNER.parse_name_status_z(b"C100\0src/old.rs\0src/new.rs\0"))
+        self.assertIsNone(PLANNER.parse_name_status_z(b"R100\0src/old.rs\0"))
+
+        unsafe_path = PLANNER.classify_paths(["../outside/Cargo.toml"])
+        self.assertTrue(unsafe_path["fallback"])
+        self.assertTrue(unsafe_path["native_mxc"])
+        self.assertTrue(unsafe_path["run_release"])
+
+    def test_exact_merge_head_plan_compares_base_and_head_and_rejects_missing_history(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self.git(repository, "init", "-q")
+            self.git(repository, "config", "user.name", "CI planner test")
+            self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+            (repository / "README.md").write_text("base\n", encoding="utf-8")
+            self.git(repository, "add", "README.md")
+            self.git(repository, "commit", "-qm", "base")
+            base = self.git(repository, "rev-parse", "HEAD").strip()
+            (repository / "README.md").write_text("changed documentation\n", encoding="utf-8")
+            (repository / "docs").mkdir()
+            (repository / "docs/new-guide.md").write_text("new\n", encoding="utf-8")
+            self.git(repository, "add", "README.md", "docs/new-guide.md")
+            self.git(repository, "commit", "-qm", "head")
+            head = self.git(repository, "rev-parse", "HEAD").strip()
+            tree = self.git(repository, "rev-parse", "HEAD^{tree}").strip()
+            merge = self.git(
+                repository, "commit-tree", tree, "-p", base, "-p", head,
+                input_text="PR merge\n",
+            ).strip()
+            self.git(repository, "checkout", "-q", "--detach", merge)
+
+            plan = PLANNER.plan_pull_request(base, head, repo_root=repository)
+            missing = PLANNER.plan_pull_request("f" * 40, head, repo_root=repository)
+
+        self.assertEqual(plan["scope"], "docs")
+        self.assertFalse(plan["fallback"])
+        self.assertTrue(missing["fallback"])
+        self.assertEqual(missing["scope"], "full")
+
+    def test_real_diff_includes_renamed_old_and_new_paths_and_deletions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self.git(repository, "init", "-q")
+            self.git(repository, "config", "user.name", "CI planner test")
+            self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+            (repository / "docs").mkdir()
+            (repository / "docs/old-guide.md").write_text("same bytes\n", encoding="utf-8")
+            (repository / "README.md").write_text("delete me\n", encoding="utf-8")
+            self.git(repository, "add", "docs/old-guide.md", "README.md")
+            self.git(repository, "commit", "-qm", "base")
+            base = self.git(repository, "rev-parse", "HEAD").strip()
+            self.git(repository, "rm", "README.md")
+            (repository / "src").mkdir()
+            self.git(repository, "mv", "docs/old-guide.md", "src/cli.rs")
+            self.git(repository, "commit", "-qm", "rename and delete")
+            head = self.git(repository, "rev-parse", "HEAD").strip()
+            merge = self.merge_checkout(repository, base, head)
+            self.git(repository, "checkout", "-q", "--detach", merge)
+
+            plan = PLANNER.plan_pull_request(base, head, repo_root=repository)
+
+        self.assertEqual(plan["scope"], "full")
+        self.assertEqual(plan["components"], ["cli", "docs"])
+        self.assertFalse(plan["fallback"])
+
+    def test_pull_request_planner_rejects_invalid_or_unrelated_merge_head(self):
+        plan = PLANNER.plan_pull_request("invalid", "0" * 40, repo_root=ROOT)
+
+        self.assertEqual(plan["scope"], "full")
+        self.assertTrue(plan["fallback"])
+
+    def test_stale_pr_base_can_widen_selection_but_keeps_both_tree_deltas(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self.git(repository, "init", "-q")
+            self.git(repository, "config", "user.name", "CI planner test")
+            self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+            (repository / "README.md").write_text("base\n", encoding="utf-8")
+            self.git(repository, "add", "README.md")
+            self.git(repository, "commit", "-qm", "fork point")
+            fork = self.git(repository, "rev-parse", "HEAD").strip()
+
+            self.git(repository, "checkout", "-qb", "pr-head")
+            (repository / "src/cli").mkdir(parents=True)
+            (repository / "src/cli/task.rs").write_text("head change\n", encoding="utf-8")
+            self.git(repository, "add", "src/cli/task.rs")
+            self.git(repository, "commit", "-qm", "PR change")
+            head = self.git(repository, "rev-parse", "HEAD").strip()
+
+            self.git(repository, "checkout", "-q", "-b", "base", fork)
+            (repository / "src/brain").mkdir(parents=True)
+            (repository / "src/brain/providers.rs").write_text("base update\n", encoding="utf-8")
+            self.git(repository, "add", "src/brain/providers.rs")
+            self.git(repository, "commit", "-qm", "base update")
+            base = self.git(repository, "rev-parse", "HEAD").strip()
+            self.git(repository, "merge", "--no-ff", "-qm", "synthetic PR merge", head)
+
+            plan = PLANNER.plan_pull_request(base, head, repo_root=repository)
+
+        self.assertFalse(plan["fallback"])
+        self.assertEqual(plan["scope"], "full")
+        self.assertEqual(plan["components"], ["cli", "providers"])
+        self.assertFalse(plan["run_release"])
+
+    def test_draft_ready_push_and_manual_events_keep_distinct_evidence_scopes(self):
+        draft = PLANNER.build_plan(event="pull_request", draft=True)
+        self.assertEqual(draft["scope"], "draft-fast")
+        self.assertEqual(draft["platforms"], [])
+        self.assertFalse(draft["native_mxc"])
+
+        pushed = PLANNER.build_plan(event="push")
+        self.assertEqual(pushed["scope"], "full")
+        self.assertEqual(pushed["platforms"], ["ubuntu-22.04", "windows-latest"])
+        self.assertTrue(pushed["run_release"])
+
+        manual = PLANNER.build_plan(event="workflow_dispatch", full_platforms=True)
+        self.assertEqual(
+            manual["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"]
+        )
+        self.assertTrue(manual["release_qualification"])
+        self.assertTrue(manual["run_release"])
+
+        resumed_macos = PLANNER.build_plan(
+            event="pull_request",
+            base="0" * 40,
+            head="1" * 40,
+            macos_paused=False,
+        )
+        self.assertEqual(
+            resumed_macos["platforms"],
+            ["ubuntu-22.04", "macos-15", "windows-latest"],
+        )
+        self.assertEqual(resumed_macos["unverified_platforms"], [])
+
+    def test_security_sensitive_changes_keep_native_and_release_qualification(self):
+        policy = PLANNER.classify_paths(["src/tools/permission_policy.rs"])
+        workflow = PLANNER.classify_paths([".github/workflows/verify.yml"])
+
+        for plan in (policy, workflow):
+            with self.subTest(scope=plan["scope"]):
+                self.assertEqual(plan["platforms"], ["ubuntu-22.04", "windows-latest"])
+                self.assertTrue(plan["native_mxc"])
+                self.assertTrue(plan["run_release"])
+        self.assertTrue(workflow["run_tui"])
+
+    def test_pull_request_without_full_merge_history_falls_back_to_full(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            plan = PLANNER.plan_pull_request("a" * 40, "b" * 40, repo_root=repository)
+
+        self.assertTrue(plan["fallback"])
+        self.assertEqual(plan["platforms"], ["ubuntu-22.04", "windows-latest"])
+        self.assertTrue(plan["native_mxc"])
+        self.assertTrue(plan["run_tui"])
+        self.assertTrue(plan["run_release"])
+
+    def test_ready_and_subsequent_heads_are_replanned_from_their_actual_diff(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self.git(repository, "init", "-q")
+            self.git(repository, "config", "user.name", "CI planner test")
+            self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+            (repository / "src").mkdir()
+            (repository / "src/cli.rs").write_text("base\n", encoding="utf-8")
+            self.git(repository, "add", "src/cli.rs")
+            self.git(repository, "commit", "-qm", "base")
+            base = self.git(repository, "rev-parse", "HEAD").strip()
+            (repository / "src/cli.rs").write_text("first head\n", encoding="utf-8")
+            self.git(repository, "add", "src/cli.rs")
+            self.git(repository, "commit", "-qm", "ready head")
+            first_head = self.git(repository, "rev-parse", "HEAD").strip()
+            first_merge = self.merge_checkout(repository, base, first_head)
+            self.git(repository, "checkout", "-q", "--detach", first_merge)
+            ready = PLANNER.build_plan(
+                event="pull_request", base=base, head=first_head, repo_root=repository
+            )
+
+            self.git(repository, "checkout", "-q", first_head)
+            (repository / "src/cli.rs").write_text("second head\n", encoding="utf-8")
+            self.git(repository, "add", "src/cli.rs")
+            self.git(repository, "commit", "-qm", "subsequent push")
+            second_head = self.git(repository, "rev-parse", "HEAD").strip()
+            second_merge = self.merge_checkout(repository, base, second_head)
+            self.git(repository, "checkout", "-q", "--detach", second_merge)
+            subsequent = PLANNER.build_plan(
+                event="pull_request", base=base, head=second_head, repo_root=repository
+            )
+
+        self.assertEqual(ready["scope"], "cli")
+        self.assertEqual(subsequent["scope"], "cli")
+        self.assertEqual(ready["matrix"], subsequent["matrix"])
+
+    @classmethod
+    def merge_checkout(cls, repository, base, head):
+        tree = cls.git(repository, "rev-parse", f"{head}^{{tree}}").strip()
+        return cls.git(
+            repository, "commit-tree", tree, "-p", base, "-p", head,
+            input_text="PR merge\n",
+        ).strip()
+
+    @staticmethod
+    def git(repository, *arguments, input_text=None):
+        result = subprocess.run(
+            ["git", *arguments], cwd=repository, input=input_text,
+            capture_output=True, text=True, check=True,
+        )
+        return result.stdout.strip()
+
+
+if __name__ == "__main__":
+    unittest.main()
