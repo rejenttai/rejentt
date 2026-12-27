@@ -49,6 +49,7 @@ class AggregateGateTests(unittest.TestCase):
         run_tui="false",
         run_release="false",
         release_qualification="false",
+        unverified_platforms="[]",
         selected_platforms=None,
         platform_matrix=None,
         connect_requested="false",
@@ -94,7 +95,7 @@ class AggregateGateTests(unittest.TestCase):
                 "RUN_TUI": run_tui,
                 "RUN_RELEASE": run_release,
                 "RELEASE_QUALIFICATION": release_qualification,
-                "UNVERIFIED_PLATFORMS": "[]",
+                "UNVERIFIED_PLATFORMS": unverified_platforms,
                 "MANAGED_CONNECT_REQUESTED": connect_requested,
                 "MANAGED_CONNECT_RESULT": connect,
                 "GITHUB_STEP_SUMMARY": str(summary),
@@ -192,6 +193,25 @@ class AggregateGateTests(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertNotIn("NOT_RUN", summary)
+
+    def test_aggregate_passes_the_planner_unverified_platform_output(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        step = source.split("      - name: Require all selected platform checks to pass\n", 1)[1]
+        env = step.split("        run: |", 1)[0]
+        self.assertIn("UNVERIFIED_PLATFORMS: ${{ needs.plan-platforms.outputs.unverified_platforms }}", env)
+
+    def test_missing_or_malformed_unverified_platforms_fails_closed(self):
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            for value in ("", "null", "{}", '[1]', '["windows"]', "not-json"):
+                with self.subTest(event=event, value=value):
+                    self.assertNotEqual(
+                        self.gate(event=event, run_tui="true", run_release="true",
+                                  unverified_platforms=value)[0], 0)
+        self.assertEqual(self.gate(event="workflow_dispatch", run_tui="true",
+                                   run_release="true", unverified_platforms='["macos"]')[0], 0)
+        self.assertNotEqual(self.gate(event="workflow_dispatch", run_tui="true",
+                                      run_release="true", release_qualification="true",
+                                      unverified_platforms='["macos"]')[0], 0)
 
     def test_main_push_gate_keeps_broad_post_merge_verification(self):
         code, _ = self.gate(

@@ -815,6 +815,7 @@ jobs:
           RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
           RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
           RELEASE_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 'true' || 'false' }}
+          UNVERIFIED_PLATFORMS: ${{ needs.plan-platforms.outputs.unverified_platforms }}
           MANAGED_CONNECT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect && 'true' || 'false' }}
           MANAGED_CONNECT_RESULT: ${{ needs.qualify-managed-connect.result }}
         run: |
@@ -871,6 +872,18 @@ jobs:
           PYTHON
           then
             echo '::error::The selected platform matrix is missing or disagrees with the impact plan.'
+            exit 1
+          fi
+          if ! python3 - "$UNVERIFIED_PLATFORMS" <<'PYTHON'
+          import json
+          import sys
+
+          unverified = json.loads(sys.argv[1])
+          if unverified not in ([], ["macos"]):
+              raise SystemExit("invalid unverified platform list")
+          PYTHON
+          then
+            echo '::error::Missing or invalid unverified platform evidence.'
             exit 1
           fi
           if [ "$RUN_EVENT" != pull_request ]; then
