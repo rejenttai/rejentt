@@ -107,7 +107,7 @@ pub(crate) fn run_git_status_with_output_observer(
             Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
         };
         let directories = DirectoryDescriptors::new(workspace, toolchain, registry);
-        let limits = match git_status_run_limits(resources, requirements.profile_limits()) {
+        let limits = match bounded_native_run_limits(resources, requirements.profile_limits()) {
             Ok(limits) => limits,
             Err(_) => return denied(ProcessOutcome::Denied),
         };
@@ -179,9 +179,10 @@ pub(crate) fn run_git_status_with_output_observer(
     }
 }
 
-// Preserve fixed Git ceilings and honor any tighter host-selected bound.
+// Resolve independent host bounds against the selected native contract ceiling.
+// Absent bounds leave that resource unchanged; a host request cannot raise the ceiling.
 #[cfg(any(target_os = "linux", test))]
-fn git_status_run_limits(
+fn bounded_native_run_limits(
     resources: crate::tools::permission_policy::ProcessResourcePolicy,
     ceiling: rejentt_sandbox::ProfileLimits,
 ) -> Result<RunLimits, &'static str> {
@@ -216,15 +217,124 @@ fn git_status_run_limits(
 }
 
 #[cfg(test)]
-mod git_status_limit_tests {
+mod bounded_native_limit_tests {
     use super::*;
     use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+
+    #[test]
+    fn native_bounds_intersect_each_host_axis_without_changing_others() {
+        for profile in [
+            ValidatedExecutionRequirements::git_status_v1().profile_limits(),
+            ValidatedExecutionRequirements::offline_cargo_test().profile_limits(),
+        ] {
+            let ceiling = profile.to_run_limits().unwrap();
+            assert_eq!(
+                bounded_native_run_limits(ProcessResourcePolicy::ReferenceDefaults, profile),
+                Ok(ceiling),
+            );
+            assert_eq!(
+                bounded_native_run_limits(
+                    ProcessResourcePolicy::HostSelected(ProcessResourceLimits::default()),
+                    profile,
+                ),
+                Ok(ceiling),
+            );
+            for (requested, expected) in [
+                (
+                    ProcessResourceLimits {
+                        timeout_ms: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        wall_millis: 1,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        cpu_ms: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        cpu_budget_usec: 1_000,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        memory_bytes: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        memory_bytes: 1,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        output_bytes: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        output_bytes: 1,
+                        ..ceiling
+                    },
+                ),
+                (
+                    ProcessResourceLimits {
+                        process_count: Some(1),
+                        ..Default::default()
+                    },
+                    RunLimits {
+                        processes: 1,
+                        ..ceiling
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    bounded_native_run_limits(
+                        ProcessResourcePolicy::HostSelected(requested),
+                        profile
+                    ),
+                    Ok(expected),
+                );
+            }
+            for requested in [
+                ProcessResourceLimits {
+                    timeout_ms: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    cpu_ms: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    memory_bytes: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    output_bytes: Some(0),
+                    ..Default::default()
+                },
+                ProcessResourceLimits {
+                    process_count: Some(0),
+                    ..Default::default()
+                },
+            ] {
+                assert!(bounded_native_run_limits(
+                    ProcessResourcePolicy::HostSelected(requested),
+                    profile,
+                )
+                .is_err());
+            }
+        }
+    }
 
     #[test]
     fn git_status_preserves_fixed_ceilings_and_tighter_host_bounds() {
         let ceiling = ValidatedExecutionRequirements::git_status_v1().profile_limits();
         let fixed = ceiling.to_run_limits().unwrap();
-        let lower = git_status_run_limits(
+        let lower = bounded_native_run_limits(
             ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
                 timeout_ms: Some(1234),
                 cpu_ms: Some(234),
@@ -239,7 +349,7 @@ mod git_status_limit_tests {
             lower,
             RunLimits::new(1234, 234_000, 100_000_000, 4096, 4).unwrap()
         );
-        let higher = git_status_run_limits(
+        let higher = bounded_native_run_limits(
             ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
                 timeout_ms: Some(u64::MAX),
                 cpu_ms: Some(u64::MAX),
@@ -251,7 +361,7 @@ mod git_status_limit_tests {
         )
         .unwrap();
         assert_eq!(higher, fixed);
-        assert!(git_status_run_limits(
+        assert!(bounded_native_run_limits(
             ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
                 timeout_ms: Some(0),
                 ..ProcessResourceLimits::default()
@@ -443,25 +553,12 @@ fn run_with_bounds_and_options(
         return ProcessResult::invalid_test_filter();
     }
     let profile = policy.profile().limits();
-    let profile_wall_millis = match profile.wall_secs.checked_mul(1_000) {
-        Some(value) => value,
-        None => {
-            return setup_failed(
-                test_filter,
-                "profile wall-seconds conversion overflow",
-                profile.output_bytes,
-            )
-        }
-    };
-    let profile_cpu_usec = match profile.cpu_ms.checked_mul(1_000) {
-        Some(value) => value,
-        None => {
-            return setup_failed(
-                test_filter,
-                "profile CPU-milliseconds conversion overflow",
-                profile.output_bytes,
-            )
-        }
+    let ceiling = match bounded_native_run_limits(
+        crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults,
+        profile,
+    ) {
+        Ok(limits) => limits,
+        Err(error) => return setup_failed(test_filter, error, profile.output_bytes),
     };
     let wall_millis = match u64::try_from(wall.as_millis()) {
         Ok(value) => value,
@@ -470,12 +567,12 @@ fn run_with_bounds_and_options(
                 test_filter,
                 "effective wall limit conversion overflow",
                 profile.output_bytes,
-            )
+            );
         }
     };
-    if wall_millis > profile_wall_millis
-        || cpu_budget_usec > profile_cpu_usec
-        || output > profile.output_bytes
+    if wall_millis > ceiling.wall_millis
+        || cpu_budget_usec > ceiling.cpu_budget_usec
+        || output > ceiling.output_bytes
     {
         return setup_failed(
             test_filter,
@@ -486,9 +583,9 @@ fn run_with_bounds_and_options(
     let limits = RunLimits::new(
         wall_millis,
         cpu_budget_usec,
-        profile.memory_bytes,
+        ceiling.memory_bytes,
         output,
-        profile.processes,
+        ceiling.processes,
     );
     let limits = match limits {
         Ok(limits) => limits,
