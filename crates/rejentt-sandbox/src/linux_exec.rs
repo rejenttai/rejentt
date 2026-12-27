@@ -78,10 +78,10 @@ pub fn capture_workspace_protections(
     let root = directory_at(root, c".")?;
     root_stamp.check_same_object(&linux_exec_stamp(&root)?)?;
     let mut pending = vec![(PathBuf::new(), root_stamp)];
-    let mut scanned_directories = Vec::new();
+    let mut scanned_directories = HashMap::new();
     let mut protected = Vec::new();
     let mut protects_workspace_metadata = false;
-    let mut hardlinks: HashMap<(u64, u64), (u64, Vec<LinuxExecReadOnlyPath>)> = HashMap::new();
+    let mut hardlinks: HashMap<(u64, u64), (LinuxExecStamp, Vec<PathBuf>)> = HashMap::new();
 
     while let Some((relative_directory, directory_stamp)) = pending.pop() {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -92,7 +92,7 @@ pub fn capture_workspace_protections(
         }
         let directory = open_workspace_directory(&root, &relative_directory)?;
         directory_stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
-        scanned_directories.push((relative_directory.clone(), directory_stamp));
+        scanned_directories.insert(relative_directory.clone(), directory_stamp);
         let scan = directory_at(&directory, c".")?;
         let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
         let mut entries = RawDir::new(&scan, &mut buffer);
@@ -150,16 +150,9 @@ pub fn capture_workspace_protections(
             if kind == FileType::RegularFile && stamp.stat.st_nlink > 1 {
                 let group = hardlinks
                     .entry((stamp.stat.st_dev, stamp.stat.st_ino))
-                    .or_insert_with(|| (stamp.stat.st_nlink, Vec::new()));
-                if group.0 != stamp.stat.st_nlink {
-                    return Err(invalid_workspace_entry(
-                        "workspace hardlink count changed during protection scan",
-                    ));
-                }
-                group.1.push(LinuxExecReadOnlyPath {
-                    relative_path,
-                    source_fd,
-                });
+                    .or_insert_with(|| (stamp, Vec::new()));
+                group.0.check_same_object(&stamp)?;
+                group.1.push(relative_path);
                 continue;
             }
             if kind == FileType::Directory {
@@ -171,27 +164,47 @@ pub fn capture_workspace_protections(
         directory_stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
     }
 
-    for (relative_path, stamp) in &scanned_directories {
-        let directory = open_workspace_directory(&root, relative_path)?;
-        stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
-    }
-    for ((device, inode), (link_count, aliases)) in &hardlinks {
-        for alias in aliases {
-            let current = linux_exec_stamp(&alias.source_fd)?;
-            if current.stat.st_dev != *device
-                || current.stat.st_ino != *inode
-                || current.stat.st_nlink != *link_count
-            {
-                return Err(invalid_workspace_entry(
-                    "workspace hardlink group changed during protection scan",
+    // Do not keep an open file per ordinary hardlink. Reopen each name relative to the
+    // captured root and revalidate both the parent and the full inode/mount stamp. Only
+    // sources that will actually be mounted read-only stay pinned beyond this pass.
+    for (stamp, aliases) in hardlinks.into_values() {
+        let external = u128::from(stamp.stat.st_nlink) > aliases.len() as u128;
+        for relative_path in aliases {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "workspace protection scan was cancelled",
                 ));
+            }
+            let parent = relative_path.parent().ok_or_else(|| {
+                invalid_workspace_entry("workspace hardlink has no containing directory")
+            })?;
+            let directory = open_workspace_directory(&root, parent)?;
+            scanned_directories
+                .get(parent)
+                .ok_or_else(|| {
+                    invalid_workspace_entry("workspace hardlink parent was not scanned")
+                })?
+                .check_same_object(&linux_exec_stamp(&directory)?)?;
+            let name = relative_path.file_name().ok_or_else(|| {
+                invalid_workspace_entry("workspace hardlink has no final component")
+            })?;
+            let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                invalid_workspace_entry("workspace hardlink name contains a null byte")
+            })?;
+            let (source_fd, current) = pin_entry(&directory, &name, stamp.stat.st_ino)?;
+            stamp.check_same_object(&current)?;
+            if external {
+                protected.push(LinuxExecReadOnlyPath {
+                    relative_path,
+                    source_fd,
+                });
             }
         }
     }
-    for (link_count, aliases) in hardlinks.into_values() {
-        if u128::from(link_count) > aliases.len() as u128 {
-            protected.extend(aliases);
-        }
+    for (relative_path, stamp) in scanned_directories {
+        let directory = open_workspace_directory(&root, &relative_path)?;
+        stamp.check_same_object(&linux_exec_stamp(&directory)?)?;
     }
     protected.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok((protected, protects_workspace_metadata))
@@ -645,11 +658,17 @@ mod tests {
     fn workspace_protection_scan_keeps_descriptor_use_bounded() {
         const ROOT_ENV: &str = "REJENTT_LINUX_SCAN_LOW_NOFILE_ROOT";
         if let Some(root) = std::env::var_os(ROOT_ENV) {
-            let root = File::open(root).expect("open low-descriptor workspace");
+            let workspace = std::path::PathBuf::from(root);
+            let root = File::open(&workspace).expect("open low-descriptor workspace");
             let (protected, protects_metadata) =
                 capture_workspace_protections(&root, &std::sync::atomic::AtomicBool::new(false))
                     .expect("scan a wide workspace within a small fd budget");
-            assert!(protected.is_empty());
+            assert_eq!(protected.len(), 1);
+            assert_eq!(protected[0].relative_path, Path::new("external-alias"));
+            use std::os::unix::fs::MetadataExt;
+            let alias = protected[0].source_fd.metadata().unwrap();
+            let external = fs::metadata(workspace.parent().unwrap().join("external")).unwrap();
+            assert_eq!((alias.dev(), alias.ino()), (external.dev(), external.ino()));
             assert!(!protects_metadata);
             return;
         }
@@ -657,8 +676,17 @@ mod tests {
         let temporary =
             std::env::temp_dir().join(format!("rejentt-linux-exec-low-nofile-{}", Uuid::new_v4()));
         fs::create_dir(&temporary).unwrap();
+        let workspace = temporary.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let external = temporary.join("external");
+        fs::write(&external, "external").unwrap();
+        fs::hard_link(&external, workspace.join("external-alias")).unwrap();
         for index in 0..256 {
-            fs::create_dir(temporary.join(format!("directory-{index}"))).unwrap();
+            let directory = workspace.join(format!("directory-{index}"));
+            fs::create_dir(&directory).unwrap();
+            let original = directory.join("original");
+            fs::write(&original, "internal").unwrap();
+            fs::hard_link(&original, workspace.join(format!("alias-{index}"))).unwrap();
         }
 
         let mut command = std::process::Command::new(
@@ -668,7 +696,7 @@ mod tests {
             .arg("--exact")
             .arg("linux_exec::tests::workspace_protection_scan_keeps_descriptor_use_bounded")
             .arg("--nocapture")
-            .env(ROOT_ENV, &temporary);
+            .env(ROOT_ENV, &workspace);
         use std::os::unix::process::CommandExt;
         unsafe {
             command.pre_exec(|| {
