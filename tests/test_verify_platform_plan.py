@@ -127,6 +127,8 @@ class AggregateGateTests(unittest.TestCase):
         plan="success",
         platform="success",
         native_windows="success",
+        connect_requested="false",
+        connect="skipped",
         event="workflow_dispatch",
         draft="false",
     ):
@@ -141,6 +143,8 @@ class AggregateGateTests(unittest.TestCase):
                 "PLATFORM_SCOPE": scope,
                 "PLATFORM_RESULT": platform,
                 "NATIVE_WINDOWS_RESULT": native_windows,
+                "MANAGED_CONNECT_REQUESTED": connect_requested,
+                "MANAGED_CONNECT_RESULT": connect,
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
             result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
@@ -166,6 +170,29 @@ class AggregateGateTests(unittest.TestCase):
                     self.assertNotEqual(self.gate(scope, platform=result)[0], 0)
                     self.assertNotEqual(self.gate(scope, native_windows=result)[0], 0)
 
+    def test_requested_connect_requires_a_real_success(self):
+        for state in ("success", "failure", "skipped", "cancelled", ""):
+            with self.subTest(state=state):
+                code, summary = self.gate("full", connect_requested="true", connect=state)
+                self.assertEqual(code == 0, state == "success")
+                self.assertIn(f"First-party CONNECT qualification: {state}", summary)
+        code, summary = self.gate("full")
+        self.assertEqual(code, 0)
+        self.assertNotIn("First-party CONNECT qualification: success", summary)
+
+    def test_connect_job_is_manual_only_and_requires_each_exact_fixture(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        job = source.split("  qualify-managed-connect:\n", 1)[1].split("\n  verify-platforms:", 1)[0]
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect", job)
+        self.assertIn("ref: ${{ github.sha }}", job)
+        self.assertIn("REJENTT_REAL_SANDBOX: '1'", job)
+        self.assertIn("real_managed_connect_routes_one_public_destination_and_blocks_bypass", job)
+        self.assertIn("real_managed_connect_cancels_an_active_tunnel_and_confirms_cleanup", job)
+        self.assertIn("bash scripts/verify-native-test.sh", job)
+        self.assertIn("--ignored --exact", job)
+        self.assertNotIn("sudo ", job)
+        self.assertNotIn("FORCE_BUNDLED", job)
+
     def test_invalid_or_removed_scope_never_passes(self):
         for scope in ("", "unknown", "linux-only"):
             with self.subTest(scope=scope):
@@ -176,7 +203,7 @@ class AggregateGateTests(unittest.TestCase):
         self.assertIn('"os":"windows-latest"', source)
         self.assertIn("verify-windows-native-mxc:", source)
         self.assertIn("runs-on: windows-11-arm", source)
-        self.assertIn("needs: [plan-platforms, verify-platforms, verify-windows-native-mxc]", source)
+        self.assertIn("needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, qualify-managed-connect]", source)
         native_job = source.split("  verify-windows-native-mxc:\n", 1)[1].split("\n  verify:\n", 1)[0]
         self.assertIn("name: Verify native MXC through the integrated x64 exec path", source)
         self.assertIn("name: Verify native MXC through the integrated x64 exec path", native_job)

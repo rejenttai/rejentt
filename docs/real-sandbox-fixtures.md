@@ -168,6 +168,13 @@ REJENTT_TEST_REGISTRY=/opt/cargo-registry \
 cargo test --offline --locked --lib real_managed_connect -- --ignored --nocapture --test-threads=1
 ```
 
+The optional manual Verify input `qualify_managed_connect` runs both strict tests at the
+selected commit with Rust 1.94.1. It does not provision host security controls. Hosts without
+compatible `/usr/bin/bwrap`, delegated cgroup v2, a user systemd manager, supported Landlock,
+or the required network connectivity cannot qualify. A successful general native Bubblewrap
+job (including with the bundled helper) is separate evidence: the original fixed-profile
+authorization checks the system helper path. Do not claim bundled fixed-profile support.
+
 These results describe the one provisioned host, kernel and Bubblewrap build where they ran.
 Ordinary CI checks the typed request, authorization, generated command and failure handling; it
 does not run payload-controlled code or prove host namespace, seccomp, descriptor or filesystem
