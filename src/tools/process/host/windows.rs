@@ -295,7 +295,21 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let ambient_authority_home = rejentt_home.clone();
-    let deny_read_paths = windows_rejentt_secret_paths(&rejentt_home);
+    let deny_read_paths = match windows_rejentt_secret_paths(&rejentt_home) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(format!(
+                    "cannot establish owner-private read restrictions: {error}"
+                )),
+                true,
+            );
+        }
+    };
+    let authorized_deny_read_paths = deny_read_paths.clone();
     let mxc_available = policy.windows_mxc_allowed && rejentt_windows_mxc_sandbox::is_available();
     let elevated_ready = rejentt_sandbox::windows_sandbox_setup_is_complete(&rejentt_home);
     let resolved_permissions = rejentt_sandbox::WindowsSandboxResolvedPermissions::
@@ -465,6 +479,12 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     // their captured identities and owner authority at the final spawn gate;
     // never replace an unsafe/different directory with a new writable grant.
     let spawn: SpawnAction<rejentt_pty::SpawnedProcess> = Box::new(move |command| {
+        if windows_rejentt_secret_paths(&ambient_authority_home)? != authorized_deny_read_paths {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "owner-private paths changed before sandbox launch",
+            ));
+        }
         for root in &admitted_temp_roots {
             verify_windows_ambient_root(root, &ambient_authority_home)
                 .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
@@ -1039,25 +1059,78 @@ fn restricted_windows_environment() -> std::collections::HashMap<String, String>
     .collect()
 }
 
+/// Inspect only metadata. The owner settings loader and native helper setup can select
+/// different roots. Never infer that there are no carveouts from an inspection error.
 fn windows_rejentt_secret_paths(
-    rejentt_home: &std::path::Path,
-) -> Vec<rejentt_sandbox::WindowsSandboxAbsolutePathBuf> {
-    [
-        "config.toml",
-        "credentials.json",
-        "permission-mode",
-        "provider-profiles.json",
-        "model-evidence.json",
-        "model-evidence.key",
-        "offline-process.json",
-    ]
-    .into_iter()
-    .map(|name| rejentt_home.join(name))
-    .filter(|path| path.exists())
-    .filter_map(|path| {
-        rejentt_sandbox::WindowsSandboxAbsolutePathBuf::from_absolute_path_checked(path).ok()
-    })
-    .collect()
+    native_home: &Path,
+) -> io::Result<Vec<rejentt_sandbox::WindowsSandboxAbsolutePathBuf>> {
+    let ordinary = crate::tools::owner_settings::current_ordinary_config_path()
+        .ok_or_else(|| io::Error::other("ordinary owner settings location is unavailable"))?;
+    let ordinary = ordinary
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid settings path"))?;
+    let mut paths = std::collections::BTreeSet::new();
+    let mut direct_directory = |home: &Path, protect_entire_root: bool| -> io::Result<()> {
+        if !home.is_absolute()
+            || home
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::other("owner-private directory is not direct"));
+        }
+        for ancestor in home.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(metadata)
+                    if metadata.is_dir() && !crate::tools::owner_settings::is_link(&metadata) => {}
+                Ok(_) => return Err(io::Error::other("owner-private directory is not direct")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        let root = normalize_windows_process_path(&std::fs::canonicalize(home)?);
+        if protect_entire_root {
+            paths.insert(root);
+            return Ok(());
+        }
+        // Native setup shares this directory with ordinary settings on many hosts.
+        // The runner needs its helper/log directories. Protect all other children
+        // as units (including provider directories, transaction files and scratch
+        // files); do not maintain a second list of credential file names here.
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if crate::tools::owner_settings::is_link(&metadata) {
+                return Err(io::Error::other("owner-private entry is not direct"));
+            }
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|n| {
+                (metadata.is_dir()
+                    && (n.eq_ignore_ascii_case(".sandbox")
+                        || n.eq_ignore_ascii_case(".sandbox-bin")))
+                    || (metadata.is_file() && n.eq_ignore_ascii_case("cap_sid"))
+            }) {
+                continue;
+            }
+            paths.insert(normalize_windows_process_path(&std::fs::canonicalize(
+                path,
+            )?));
+        }
+        Ok(())
+    };
+    direct_directory(native_home, false)?;
+    if !(path_within_windows_root(ordinary, native_home)
+        && path_within_windows_root(native_home, ordinary))
+    {
+        direct_directory(ordinary, true)?;
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            rejentt_sandbox::WindowsSandboxAbsolutePathBuf::from_absolute_path_checked(path)
+                .map_err(io::Error::other)
+        })
+        .collect()
 }
 
 fn terminate_child_and_wait(child: &mut Child) -> bool {
@@ -3249,6 +3322,44 @@ foreach ($label in @('TEMP','TMP')) {
     }
 
     #[test]
+    fn native_read_denies_cover_the_owner_loader_and_nested_provider_records() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        let _guard = lock_environment();
+        let fixture = tempfile::tempdir().unwrap();
+        let profile = fixture.path().join("profile");
+        let home = fixture.path().join("home");
+        let _profile = RestoreEnvironmentVariable::set("USERPROFILE", &profile);
+        let _home = RestoreEnvironmentVariable::set("HOME", &home);
+        let _xdg = RestoreEnvironmentVariable::remove("XDG_CONFIG_HOME");
+        let ordinary = home.join(".config").join("rejentt");
+        let nested = ordinary.join("nvidia-nim");
+        let native = super::resolve_rejentt_sandbox_home().unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("credentials.json"), b"synthetic fixture").unwrap();
+        let covers = |path: &std::path::Path| {
+            let path = super::normalize_windows_process_path(&std::fs::canonicalize(path).unwrap());
+            super::windows_rejentt_secret_paths(&native)
+                .unwrap()
+                .iter()
+                .any(|deny| super::path_within_windows_root(&path, deny.as_path()))
+        };
+        assert!(covers(&nested.join("credentials.json")));
+        let _same = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", native.parent().unwrap());
+        let provider = native.join("nvidia-nim");
+        std::fs::create_dir_all(&provider).unwrap();
+        std::fs::write(
+            provider.join("credentials.json.pending"),
+            b"synthetic transaction",
+        )
+        .unwrap();
+        assert!(covers(&provider.join("credentials.json.pending")));
+        let bad_config = fixture.path().join("not-a-directory");
+        std::fs::write(&bad_config, b"fixture").unwrap();
+        let _bad = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &bad_config);
+        assert!(super::windows_rejentt_secret_paths(&native).is_err());
+    }
+
+    #[test]
     fn windows_sandbox_spawn_gate_denial_does_not_start_unelevated_backend() {
         use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
         use crate::tools::capture_workspace_root_at;
@@ -3270,7 +3381,9 @@ foreach ($label in @('TEMP','TMP')) {
         let _config = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &config);
         let settings_home = super::resolve_rejentt_sandbox_home().expect("isolated settings home");
         assert_eq!(settings_home, config.join("rejentt"));
-        assert!(super::windows_rejentt_secret_paths(&settings_home).is_empty());
+        assert!(super::windows_rejentt_secret_paths(&settings_home)
+            .unwrap()
+            .is_empty());
         let workspace = capture_workspace_root_at(&workspace_path)
             .expect("capture Windows sandbox authorization workspace");
         verify_native_spawn_gate_denial(&workspace, WindowsSandboxMode::Unelevated)
@@ -3513,6 +3626,46 @@ foreach ($label in @('TEMP','TMP')) {
             {
                 return Err(format!("read-only allowed effect failed: {read_result:?}"));
             }
+            // Use only an isolated synthetic record; prove the native deny through
+            // the shared product entrypoint rather than only inspecting its path list.
+            let private_dir = config_home.join("rejentt").join("nvidia-nim");
+            std::fs::create_dir_all(&private_dir).map_err(|e| e.to_string())?;
+            let private_file = private_dir.join(format!("synthetic-{}.txt", uuid::Uuid::new_v4()));
+            let content = "synthetic-private-owner-record";
+            std::fs::write(&private_file, content).map_err(|e| e.to_string())?;
+            let private_read = HostProcessRequest::new(
+                "cmd.exe".into(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    format!("type \"{}\"", private_file.display()),
+                ],
+                cwd.clone(),
+            )
+            .map_err(str::to_owned)?;
+            let denied = run_sandboxed_exec_command_observed(
+                &private_read,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::ReadOnly,
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut observer,
+            );
+            if !matches!(denied.outcome, ProcessOutcome::Exited(code) if code != 0)
+                || denied.stdout.contains(content)
+                || !denied.sandbox_evidence.as_ref().is_some_and(|e| {
+                    e.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
+                })
+                || std::fs::read_to_string(&private_file).map_err(|e| e.to_string())? != content
+            {
+                return Err(format!(
+                    "isolated native owner-private read was not denied: {denied:?}"
+                ));
+            }
+            std::fs::remove_file(private_file).map_err(|e| e.to_string())?;
             // This authorized native fixture has just executed a real MXC
             // read. Now require the explicitly selected MXC launcher to
             // reach the same final gate and be denied without a child effect.
