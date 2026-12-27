@@ -119,15 +119,16 @@ def _component(path: str) -> tuple[str, str | None] | None:
         "snapshots/models-dev/"
     ):
         return "providers", None
-    if path.startswith(("src/cli/task/", "src/cli/permissions/")) or path in {
-        "src/cli/task.rs", "src/cli/permissions.rs", "src/main.rs", "src/cli.rs",
-        "tests/full_access_cli.rs", "tests/full_access_windows_cli.rs",
+    # CLI owns the trusted session host, permission settings, checkpoint/resume
+    # and execution entrypoints. Keep unknown CLI paths conservative rather
+    # than assuming a new authority-bearing module is presentation-only.
+    if path in {"src/cli/help.rs", "src/cli/thread_title.rs"}:
+        return "cli", None
+    if path.startswith(("src/cli/", "tests/cli")) or path in {
+        "src/main.rs", "src/cli.rs", "tests/full_access_cli.rs",
+        "tests/full_access_windows_cli.rs",
     }:
         return "sandbox", None
-    if path.startswith("src/cli/") or path in {"src/main.rs", "src/cli.rs"} or path.startswith(
-        "tests/cli"
-    ) or path in {"tests/full_access_cli.rs", "tests/full_access_windows_cli.rs"}:
-        return "cli", None
     if path.startswith(("crates/rejentt-sandbox/", "crates/rejentt-bwrap/")) or path.startswith(
         (
             "src/tools/process/",
@@ -189,8 +190,11 @@ def classify_paths(paths):
         return full_plan("empty change set")
 
     docs_only = components == {"docs"}
+    # Documentation alongside a known component does not broaden that component.
+    code_components = components - {"docs"}
     platform_only = bool(platforms) and all(
-        _component(path)[1] is not None for path in paths
+        _component(path)[1] is not None or _component(path)[0] == "docs"
+        for path in paths
     )
     if docs_only:
         scope = "docs"
@@ -200,10 +204,10 @@ def classify_paths(paths):
     elif platform_only and platforms == {"windows"}:
         scope, selected_platforms = "windows-only", ["windows-latest"]
     else:
-        if len(components) == 1 and not components.intersection(
+        if len(code_components) == 1 and not code_components.intersection(
             {"dependencies", "ci", "sandbox"}
         ):
-            scope = next(iter(components))
+            scope = next(iter(code_components))
         else:
             scope = "full"
         selected_platforms = ["ubuntu-22.04", "windows-latest"]
@@ -228,6 +232,10 @@ def classify_paths(paths):
     run_release = bool(components.intersection({"sandbox", "app-server", "dependencies", "tui", "ci"}))
     if "macos" in platforms:
         selected_platforms = ["ubuntu-22.04", "windows-latest"]
+    # Full means full coverage, not an ambiguous label for partial flags.
+    # The current macOS pause remains represented separately.
+    if scope == "full":
+        native_mxc = run_tui = run_release = True
 
     return {
         "scope": scope,

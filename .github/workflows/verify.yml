@@ -859,51 +859,74 @@ jobs:
             true:true:true|true:true:false|true:false:false|false:true:false|false:false:false) ;;
             *) echo '::error::The impact planner returned invalid TUI or release requirements.'; exit 1 ;;
           esac
-          if [ "${DRAFT_PR:-false}" = true ] || [ "$PLATFORM_SCOPE" = draft-fast ]; then
-            echo 'Draft advisory only; native verification NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
-            if [ "$RUN_EVENT" = pull_request ] && [ "${DRAFT_PR:-false}" = true ] &&
-               [ "$PLAN_RESULT" = success ] && [ "$PLATFORM_SCOPE" = draft-fast ] &&
-               [ "$PLATFORMS_REQUIRED" = false ] && [ "$NATIVE_MXC_REQUIRED" = false ] &&
-               [ "$PLATFORM_RESULT" = skipped ] && [ "$NATIVE_WINDOWS_RESULT" = skipped ]; then
-              exit 0
-            fi
-            echo "::error::Invalid or unsuccessful draft advisory verification"
-            exit 1
-          fi
           if [ "$PLAN_RESULT" != success ]; then
             echo "::error::The impact planner did not succeed (plan=$PLAN_RESULT)."
             exit 1
           fi
-          if ! python3 - "$SELECTED_PLATFORMS" "$PLATFORM_MATRIX" "$PLATFORMS_REQUIRED" <<'PYTHON'
+          if ! python3 - "$SELECTED_PLATFORMS" "$PLATFORM_MATRIX" "$PLATFORMS_REQUIRED" "$PLATFORM_SCOPE" "$NATIVE_MXC_REQUIRED" "$RUN_TUI" "$RUN_RELEASE" "$UNVERIFIED_PLATFORMS" "$RUN_EVENT" "$DRAFT_PR" "$RELEASE_QUALIFICATION" <<'PYTHON'
           import json
           import sys
 
           selected = json.loads(sys.argv[1])
           matrix = json.loads(sys.argv[2])
-          required = sys.argv[3] == "true"
+          required, scope, native, tui, release, unverified, event, draft, qualification = sys.argv[3:]
+          unverified = json.loads(unverified)
+          linux, macos, windows = "ubuntu-22.04", "macos-15", "windows-latest"
+          known = {linux, macos, windows}
+          if (not isinstance(selected, list)
+              or any(type(platform) is not str or platform not in known for platform in selected)
+              or len(set(selected)) != len(selected)):
+              raise SystemExit("invalid selected platform array")
           expected = (
-              [{"os": platform, "run_catalog": platform == "ubuntu-22.04"}
-               for platform in selected]
-              if selected else [{"os": "ubuntu-22.04", "run_catalog": False}]
+              [{"os": platform, "run_catalog": platform == linux} for platform in selected]
+              if selected else [{"os": linux, "run_catalog": False}]
           )
-          if matrix.get("include") != expected or bool(selected) != required:
+          if (not isinstance(matrix, dict) or set(matrix) != {"include"}
+              or not isinstance(matrix["include"], list)
+              or any(not isinstance(entry, dict) or type(entry.get("run_catalog")) is not bool
+                     for entry in matrix["include"])
+              or matrix["include"] != expected
+              or bool(selected) != (required == "true")):
               raise SystemExit("planner platform list and expanded matrix do not match")
+
+          rules = {
+              "docs": ([], "false", "false", "false"),
+              "draft-fast": ([], "false", "false", "false"),
+              "linux-only": ([linux], "false", "true", "true"),
+              "windows-only": ([windows], "true", "true", "true"),
+              "cli": ([linux, windows], "false", "true", "false"),
+              "providers": ([linux, windows], "false", "true", "false"),
+              "runtime": ([linux, windows], "false", "true", "false"),
+              "tui": ([linux, windows], "false", "true", "true"),
+              "app-server": ([linux, windows], "true", "true", "true"),
+              "full": ([linux, windows], "true", "true", "true"),
+          }
+          if scope not in rules or event not in {"pull_request", "push", "workflow_dispatch"} or draft not in {"true", "false"}:
+              raise SystemExit("unknown verification scope or event")
+          platforms, *flags = rules[scope]
+          if [native, tui, release] != flags:
+              raise SystemExit("verification scope and required checks disagree")
+          if scope == "draft-fast":
+              if event != "pull_request" or draft != "true" or qualification != "false" or unverified != ["linux", "macos", "windows"]:
+                  raise SystemExit("invalid draft advisory scope")
+          else:
+              if draft != "false" or unverified not in ([], ["macos"]):
+                  raise SystemExit("invalid non-draft platform evidence")
+              if event != "pull_request" and scope != "full":
+                  raise SystemExit("non-PR verification requires full scope")
+              if qualification == "true" and (event != "workflow_dispatch" or unverified != []):
+                  raise SystemExit("invalid manual release qualification")
+              if platforms and unverified == []:
+                  platforms = [linux, macos, windows]
+          if selected != platforms:
+              raise SystemExit("verification scope and selected platforms disagree")
           PYTHON
           then
-            echo '::error::The selected platform matrix is missing or disagrees with the impact plan.'
+            echo '::error::Invalid verification scope, platform matrix or required-check evidence.'
             exit 1
           fi
-          if ! python3 - "$UNVERIFIED_PLATFORMS" <<'PYTHON'
-          import json
-          import sys
-
-          unverified = json.loads(sys.argv[1])
-          if unverified not in ([], ["macos"]):
-              raise SystemExit("invalid unverified platform list")
-          PYTHON
-          then
-            echo '::error::Missing or invalid unverified platform evidence.'
-            exit 1
+          if [ "$PLATFORM_SCOPE" = draft-fast ]; then
+            echo 'Draft advisory only; native verification NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$RUN_EVENT" != pull_request ]; then
             if [ "$PLATFORMS_REQUIRED" != true ] || [ "$NATIVE_MXC_REQUIRED" != true ] ||
@@ -948,10 +971,10 @@ jobs:
             echo "::error::Unselected Windows native MXC job had an unexpected result ($NATIVE_WINDOWS_RESULT)."
             exit 1
           fi
-          if [ "$PLATFORMS_REQUIRED" = false ]; then
-            echo 'Documentation-only plan: code, native, MSRV and release qualification are NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PLATFORM_SCOPE" = docs ]; then
+            echo 'Documentation-only Verify plan: product, native and release qualification are NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "$UNVERIFIED_PLATFORMS" != '[]' ]; then
+          if [ "$UNVERIFIED_PLATFORMS" = '["macos"]' ]; then
             echo 'macOS native qualification: NOT_RUN under the current temporary CI pause; full-platform manual qualification remains required before release.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$RUN_RELEASE" = false ]; then

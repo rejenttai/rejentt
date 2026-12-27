@@ -40,16 +40,16 @@ class AggregateGateTests(unittest.TestCase):
     def gate(
         self,
         *,
-        scope="runtime",
+        scope="full",
         plan="success",
         platform="success",
         platforms_required="true",
         native_windows="success",
         native_required="true",
-        run_tui="false",
-        run_release="false",
+        run_tui=None,
+        run_release=None,
         release_qualification="false",
-        unverified_platforms="[]",
+        unverified_platforms=None,
         selected_platforms=None,
         platform_matrix=None,
         connect_requested="false",
@@ -58,6 +58,16 @@ class AggregateGateTests(unittest.TestCase):
         draft="false",
     ):
         shell = workflow_run("Require all selected platform checks to pass")
+        if run_tui is None:
+            run_tui = "false" if scope in ("docs", "draft-fast") else "true"
+        if run_release is None:
+            run_release = "true" if scope in ("full", "linux-only", "windows-only", "app-server", "tui") else "false"
+        if unverified_platforms is None:
+            unverified_platforms = (
+                '["linux","macos","windows"]' if scope == "draft-fast"
+                else '[]' if release_qualification == "true"
+                else '["macos"]'
+            )
         if selected_platforms is None:
             selected = (
                 ["ubuntu-22.04", "macos-15", "windows-latest"]
@@ -67,14 +77,17 @@ class AggregateGateTests(unittest.TestCase):
                 else []
             )
         else:
-            selected = json.loads(selected_platforms)
+            try:
+                selected = json.loads(selected_platforms)
+            except ValueError:
+                selected = None
         if platform_matrix is None:
             entries = (
                 [
                     {"os": platform, "run_catalog": platform == "ubuntu-22.04"}
                     for platform in selected
                 ]
-                if selected
+                if isinstance(selected, list) and selected
                 else [{"os": "ubuntu-22.04", "run_catalog": False}]
             )
             platform_matrix = json.dumps({"include": entries})
@@ -86,7 +99,7 @@ class AggregateGateTests(unittest.TestCase):
                 "RUN_EVENT": event,
                 "DRAFT_PR": draft,
                 "PLATFORM_SCOPE": scope,
-                "SELECTED_PLATFORMS": json.dumps(selected),
+                "SELECTED_PLATFORMS": json.dumps(selected) if selected_platforms is None else selected_platforms,
                 "PLATFORM_MATRIX": platform_matrix,
                 "PLATFORMS_REQUIRED": platforms_required,
                 "PLATFORM_RESULT": platform,
@@ -174,6 +187,48 @@ class AggregateGateTests(unittest.TestCase):
             self.gate(selected_platforms="[]")[0],
             0,
         )
+
+    def test_malformed_and_inconsistent_no_run_plan_cannot_pass(self):
+        docs = dict(scope="docs", platform="skipped", platforms_required="false",
+                    native_windows="skipped", native_required="false")
+        for raw in ("null", "{}", "false", '"ubuntu-22.04"', "[null]", "[1]",
+                    '["ubuntu-22.04","ubuntu-22.04"]', '["unknown"]', "not-json"):
+            with self.subTest(raw=raw):
+                self.assertNotEqual(self.gate(**docs, selected_platforms=raw)[0], 0)
+        for scope in ("unknown", "full", "runtime", "providers", "cli", "tui", "app-server"):
+            with self.subTest(scope=scope):
+                self.assertNotEqual(self.gate(**{
+                    **docs, "scope": scope, "run_tui": "false", "run_release": "false",
+                })[0], 0)
+        for key in ("run_tui", "run_release"):
+            self.assertNotEqual(self.gate(**docs, **{key: "true"})[0], 0)
+        self.assertNotEqual(self.gate(**docs, platform_matrix='{"include":[{"os":"ubuntu-22.04","run_catalog":0}]}')[0], 0)
+
+    def test_valid_scoped_gate_and_inconsistent_flags(self):
+        cases = {
+            "linux-only": (["ubuntu-22.04"], False, True),
+            "windows-only": (["windows-latest"], True, True),
+            "cli": (["ubuntu-22.04", "windows-latest"], False, False),
+            "providers": (["ubuntu-22.04", "windows-latest"], False, False),
+            "runtime": (["ubuntu-22.04", "windows-latest"], False, False),
+            "tui": (["ubuntu-22.04", "windows-latest"], False, True),
+            "app-server": (["ubuntu-22.04", "windows-latest"], True, True),
+            "full": (["ubuntu-22.04", "windows-latest"], True, True),
+        }
+        for scope, (platforms, native, release) in cases.items():
+            args = dict(scope=scope, selected_platforms=json.dumps(platforms),
+                        native_required=str(native).lower(), native_windows="success" if native else "skipped",
+                        run_release=str(release).lower())
+            with self.subTest(scope=scope):
+                self.assertEqual(self.gate(**args)[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "run_release": str(not release).lower()})[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "run_tui": "false"})[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "native_required": str(not native).lower()})[0], 0)
+                self.assertNotEqual(self.gate(**{**args, "selected_platforms": '["unknown"]'})[0], 0)
+                self.assertEqual(self.gate(**{**args,
+                    "selected_platforms": '["ubuntu-22.04","macos-15","windows-latest"]',
+                    "unverified_platforms": "[]",
+                })[0], 0)
 
     def test_requested_connect_requires_a_real_success(self):
         for state in ("success", "failure", "skipped", "cancelled", ""):

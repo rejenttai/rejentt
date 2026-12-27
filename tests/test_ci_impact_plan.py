@@ -136,12 +136,18 @@ class PathPlanTests(unittest.TestCase):
         self.assertTrue(windows["native_mxc"])
         self.assertTrue(windows["run_release"])
 
-    def test_mixed_and_unknown_paths_escalate_to_full(self):
-        mixed = PLANNER.classify_paths(["src/cli/tui_status.rs", "docs/runtime-turn-control.md"])
-        self.assertEqual(mixed["scope"], "full")
+    def test_documentation_preserves_single_scope_and_mixed_code_widens(self):
+        mixed = PLANNER.classify_paths(["src/cli/help.rs", "docs/runtime-turn-control.md"])
+        self.assertEqual(mixed["scope"], "cli")
         self.assertEqual(mixed["components"], ["cli", "docs"])
         self.assertEqual(mixed["platforms"], ["ubuntu-22.04", "windows-latest"])
         self.assertFalse(mixed["native_mxc"])
+
+        full = PLANNER.classify_paths(["src/cli/help.rs", "src/brain/providers/openai.rs"])
+        self.assertEqual(full["scope"], "full")
+        self.assertTrue(full["native_mxc"])
+        self.assertTrue(full["run_tui"])
+        self.assertTrue(full["run_release"])
 
         unknown = PLANNER.classify_paths(["src/new_component/file.rs"])
         self.assertEqual(unknown["scope"], "full")
@@ -156,6 +162,10 @@ class PathPlanTests(unittest.TestCase):
             "src/tools/git_status.rs", "src/tools/workspace_safety.rs",
             "src/harness/execution/turn/permission.rs", "src/contracts/process_execution.rs",
             "src/cli/task/permissions.rs", "src/bin/rejentt-app-server/main.rs",
+            "src/cli/session_host.rs", "src/cli/settings/permission_mode.rs",
+            "src/cli/settings/offline_process.rs", "src/cli/settings.rs",
+            "src/cli/chat_session.rs", "src/cli/verified_task.rs",
+            "src/cli/task_args.rs", "src/cli/unknown_future_authority.rs",
             "vendor/opentui-no-video-0.9.19/crates/opentui-sys/Cargo.toml",
         ):
             with self.subTest(path=path):
