@@ -290,6 +290,38 @@ impl JobObject {
         Ok(child)
     }
 
+    /// A root may exit while another member still holds its pipes or console.
+    /// Keep the original wall deadline armed across that final I/O drain.
+    /// The clock worker is stopped and joined before normal detach is possible.
+    pub fn drain_with_deadline<T>(
+        &self,
+        remaining: Option<Duration>,
+        drain: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        let Some(remaining) = remaining else {
+            return (drain(), false);
+        };
+        std::thread::scope(|scope| {
+            let (done, drained) = std::sync::mpsc::channel::<()>();
+            let timer = scope.spawn(move || {
+                if matches!(
+                    drained.recv_timeout(remaining),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    if let Err(error) = self.terminate() {
+                        log::warn!("Could not terminate job at output drain deadline: {error}");
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            let result = drain();
+            drop(done);
+            (result, timer.join().expect("job deadline worker panicked"))
+        })
+    }
+
     /// Allows contained descendants to keep running after the root exits normally.
     ///
     /// This disables both explicit job termination and kill-on-close for this

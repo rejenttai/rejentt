@@ -53,8 +53,6 @@ use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-const WAIT_TIMEOUT: u32 = 0x0000_0102;
-
 struct NonOwningProcessHandle(HANDLE);
 
 // SAFETY: Process handles are opaque process-wide tokens that may be used from
@@ -267,7 +265,7 @@ fn finalize_exit(
     exit_tx: oneshot::Sender<i32>,
     process_handle: Arc<StdMutex<Option<NonOwningProcessHandle>>>,
     thread_handle: OwnedHandle,
-    output_join: std::thread::JoinHandle<()>,
+    stopped: bool,
     logs_base_dir: Option<&Path>,
     command: Vec<String>,
 ) {
@@ -284,7 +282,6 @@ fn finalize_exit(
         raw_exit as i32
     };
 
-    let _ = output_join.join();
     // Callers use completion as the cleanup fence, so close owned process
     // handles before publishing the exit result.
     drop(thread_handle);
@@ -297,6 +294,11 @@ fn finalize_exit(
             CloseHandle(handle.raw());
         }
     }
+    let exit_code = if stopped && exit_code == 0 {
+        1
+    } else {
+        exit_code
+    };
     let _ = exit_tx.send(exit_code);
 
     if exit_code == 0 {
@@ -457,30 +459,48 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
     let command_for_wait = command.clone();
     let hpc_for_wait = hpc_handle.clone();
     let wait_logs_base_dir = common.logs_base_dir.clone();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_for_wait = Arc::clone(&cancelled);
     std::thread::spawn(move || {
         let _desktop = desktop;
-        let timeout = timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);
-        let wait_res = unsafe { WaitForSingleObject(wait_process_handle.raw(), timeout) };
-        if wait_res == WAIT_TIMEOUT {
+        let started = std::time::Instant::now();
+        let timeout = timeout_ms.map(|ms| ms.min(u64::from(u32::MAX - 1)) as u32);
+        let wait_res =
+            unsafe { WaitForSingleObject(wait_process_handle.raw(), timeout.unwrap_or(INFINITE)) };
+        let root_exited = wait_res == windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        if !root_exited {
             terminate_job_or_process(&job_for_wait, &wait_handle, wait_logs_base_dir.as_deref());
-        } else if let Err(err) = job_for_wait.preserve_descendants() {
+        }
+        let remaining = timeout.filter(|_| root_exited).map(|ms| {
+            std::time::Duration::from_millis(u64::from(ms)).saturating_sub(started.elapsed())
+        });
+        let (readers_ok, drain_timed_out) = job_for_wait.drain_with_deadline(remaining, || {
+            if let Some(hpc) = hpc_for_wait
+                && let Ok(mut guard) = hpc.lock()
+            {
+                let _ = guard.take();
+            }
+            drop(conpty_owner.take());
+            output_join.join().is_ok()
+        });
+        let stopped = !root_exited
+            || !readers_ok
+            || drain_timed_out
+            || cancelled_for_wait.load(std::sync::atomic::Ordering::SeqCst);
+        if !stopped && let Err(err) = job_for_wait.preserve_descendants() {
             log_note(
-                &format!("legacy spawn failed to preserve descendants after root exit: {err}"),
+                &format!(
+                    "legacy spawn failed to preserve descendants after session completion: {err}"
+                ),
                 wait_logs_base_dir.as_deref(),
             );
         }
-        if let Some(hpc) = hpc_for_wait
-            && let Ok(mut guard) = hpc.lock()
-        {
-            let _ = guard.take();
-        }
-        drop(conpty_owner.take());
         drop(token_handle);
         finalize_exit(
             exit_tx,
             wait_handle,
             thread_handle,
-            output_join,
+            stopped,
             wait_logs_base_dir.as_deref(),
             command_for_wait,
         );
@@ -491,6 +511,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
         let process_handle = Arc::clone(&process_handle);
         let logs_base_dir = common.logs_base_dir;
         Some(Box::new(move || {
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             terminate_job_or_process(&job, &process_handle, logs_base_dir.as_deref());
         }) as Box<dyn FnMut() + Send + Sync>)
     };

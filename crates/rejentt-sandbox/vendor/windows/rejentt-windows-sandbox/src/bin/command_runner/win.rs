@@ -700,6 +700,7 @@ pub fn main() -> Result<()> {
         .timeout_ms
         .map(|ms| ms.min(u64::from(u32::MAX - 1)) as u32)
         .unwrap_or(INFINITE);
+    let started = std::time::Instant::now();
     let wait_res = unsafe { WaitForSingleObject(pi.hProcess, timeout) };
     let timed_out = wait_res == WAIT_TIMEOUT;
     let child_stopped = if timed_out {
@@ -726,25 +727,43 @@ pub fn main() -> Result<()> {
         false
     };
 
-    let termination_requested = termination_requested.load(Ordering::SeqCst);
-    if !timed_out && child_stopped && (req.terminate_descendants_on_exit || termination_requested) {
-        // A one-shot capture owns the complete process-tree lifetime. Interactive sessions
-        // keep the reference backend's normal descendant-preservation behavior unless they
-        // were explicitly cancelled.
-    } else if !timed_out && child_stopped {
+    // A one-shot capture owns the whole tree immediately. For an interactive
+    // request, keep the job and input loop *live* until both streams reach EOF.
+    let initial_cleanup = timed_out
+        || req.terminate_descendants_on_exit
+        || termination_requested.load(Ordering::SeqCst);
+    let initially_stopped = initial_cleanup && terminate_job_and_confirm_empty(&job, log_dir);
+    let remaining = (timeout != INFINITE && !initial_cleanup && child_stopped).then(|| {
+        std::time::Duration::from_millis(u64::from(timeout)).saturating_sub(started.elapsed())
+    });
+    let (readers_stopped, drain_timed_out) = job.drain_with_deadline(remaining, || {
+        if let Ok(mut guard) = hpc_handle.lock() {
+            let _ = guard.take();
+        }
+        drop(conpty_owner.take());
+        if !child_stopped || (initial_cleanup && !initially_stopped) {
+            return false;
+        }
+        let stdout_stopped = out_thread.join().is_ok();
+        let stderr_stopped = err_thread.is_none_or(|thread| thread.join().is_ok());
+        if !(stdout_stopped && stderr_stopped) {
+            log_note("runner output reader thread panicked", log_dir);
+        }
+        stdout_stopped && stderr_stopped
+    });
+    let timed_out = timed_out || drain_timed_out;
+    let cancelled = termination_requested.load(Ordering::SeqCst);
+    let process_tree_stopped = if initial_cleanup {
+        child_stopped && initially_stopped
+    } else if timed_out || cancelled || !readers_stopped {
+        terminate_job_and_confirm_empty(&job, log_dir) && child_stopped
+    } else {
         if let Err(err) = job.preserve_descendants() {
             log_note(
-                &format!("runner failed to preserve descendants after root exit: {err}"),
+                &format!("runner failed to preserve descendants after session completion: {err}"),
                 log_dir,
             );
         }
-    }
-
-    let cleanup_required = timed_out || req.terminate_descendants_on_exit || termination_requested;
-    let process_tree_stopped = if cleanup_required {
-        let job_empty = terminate_job_and_confirm_empty(&job, log_dir);
-        child_stopped && job_empty
-    } else {
         false
     };
 
@@ -755,35 +774,18 @@ pub fn main() -> Result<()> {
         } else {
             let mut raw_exit: u32 = 1;
             GetExitCodeProcess(pi.hProcess, &mut raw_exit);
-            exit_code = raw_exit as i32;
+            exit_code = if cancelled && raw_exit == 0 {
+                1
+            } else {
+                raw_exit as i32
+            };
         }
         if !pi.hThread.is_null() {
             CloseHandle(pi.hThread);
         }
-        if !pi.hProcess.is_null() {
-            CloseHandle(pi.hProcess);
-        }
+        // The input thread still borrows hProcess for its termination fallback.
+        // Keep it valid until process::exit atomically ends all runner threads.
     }
-
-    if let Ok(mut guard) = hpc_handle.lock() {
-        let _ = guard.take();
-    }
-    drop(conpty_owner.take());
-
-    let should_join_readers = child_stopped && (!cleanup_required || process_tree_stopped);
-    let readers_stopped = if should_join_readers {
-        let stdout_stopped = out_thread.join().is_ok();
-        if !stdout_stopped {
-            log_note("runner stdout reader thread panicked", log_dir);
-        }
-        let stderr_stopped = err_thread.is_none_or(|thread| thread.join().is_ok());
-        if !stderr_stopped {
-            log_note("runner stderr reader thread panicked", log_dir);
-        }
-        stdout_stopped && stderr_stopped
-    } else {
-        false
-    };
 
     let exit_msg = FramedMessage {
         version: IPC_PROTOCOL_VERSION,

@@ -814,6 +814,26 @@ fn run_legacy_process_fixture(role: &str) {
         fs::write(cwd.join("descendant-survived"), "survived").expect("write survival marker");
         return;
     }
+    if role == "pipe-holder-parent" {
+        fs::write(cwd.join("root-pid"), std::process::id().to_string()).unwrap();
+        // A benign child keeps the inherited session output open after its parent
+        // exits. The test obtains real process handles before releasing the parent.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .creation_flags(0x0800_0000)
+            .args(["--exact", LEGACY_FIXTURE_TEST, "--nocapture"])
+            .env(LEGACY_FIXTURE_ROLE, "child")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        drop(child);
+        assert!(wait_for_path(
+            &cwd.join("release-root"),
+            Duration::from_secs(10)
+        ));
+        return;
+    }
     assert!(matches!(role, "capture" | "preserve" | "terminate"));
     if role == "capture" {
         assert!(unsafe { GetConsoleWindow() }.is_null());
@@ -1201,6 +1221,72 @@ fn legacy_tty_job_terminates_and_preserves_descendants() {
     current_thread_runtime().block_on(async move {
         assert_legacy_tty_descendant_lifecycle(LegacyTtyDescendantLifecycle::Terminate).await;
         assert_legacy_tty_descendant_lifecycle(LegacyTtyDescendantLifecycle::Preserve).await;
+    });
+}
+
+#[test]
+fn legacy_pipe_session_retains_job_after_root_exit_until_output_drains() {
+    let _guard = legacy_process_test_guard();
+    current_thread_runtime().block_on(async {
+        for cancel in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let cwd = workspace.path();
+            let home = sandbox_home("drain-ownership");
+            let spawned = spawn_windows_sandbox_session_legacy(
+                &PermissionProfile::workspace_write(),
+                workspace_roots_for(cwd).as_slice(),
+                home.path(),
+                vec![
+                    std::env::current_exe().unwrap().display().to_string(),
+                    "--exact".into(),
+                    LEGACY_FIXTURE_TEST.into(),
+                    "--nocapture".into(),
+                ],
+                cwd,
+                HashMap::from([(
+                    LEGACY_FIXTURE_ROLE.to_owned(),
+                    "pipe-holder-parent".to_owned(),
+                )]),
+                Some(15_000),
+                &[],
+                &[],
+                false,
+                true,
+            )
+            .await
+            .expect("start pipe session");
+            let ready = cwd.join("descendant-started");
+            assert!(wait_for_path_async(&ready, Duration::from_secs(10)).await);
+            let open = |path: &Path| {
+                open_process_for_wait(fs::read_to_string(path).unwrap().trim().parse().unwrap())
+                    .unwrap()
+            };
+            let root = open(&cwd.join("root-pid"));
+            let child = open(&ready);
+            fs::write(cwd.join("release-root"), b"done").unwrap();
+            wait_for_process_exit(&root, Duration::from_secs(5))
+                .expect("root must exit before revocation");
+            assert_eq!(
+                unsafe { WaitForSingleObject(child.as_raw_handle() as _, 0) },
+                WAIT_TIMEOUT
+            );
+            if cancel {
+                spawned.session.request_terminate();
+            }
+            let (_, code) = collect_stdout_and_exit(
+                spawned,
+                home.path(),
+                if cancel {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(20)
+                },
+            )
+            .await;
+            assert_ne!(code, 0, "revocation must not inherit successful root exit");
+            wait_for_process_exit(&child, Duration::from_secs(2)).expect("job member must be gone");
+            assert!(!cwd.join("descendant-survived").exists());
+        }
     });
 }
 
