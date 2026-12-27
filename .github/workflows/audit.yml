@@ -8,6 +8,13 @@ on:
       - Cargo.lock
       - examples/opentui-shell/Cargo.toml
       - examples/opentui-shell/Cargo.lock
+      - crates/**/Cargo.toml
+      - crates/**/Cargo.lock
+      - crates/**/vendor/**
+      - crates/**/UPSTREAM.md
+      - LICENSE
+      - NOTICE
+      - docs/third-party-licenses.md
       - deny.toml
       - .gitattributes
       - .github/workflows/audit.yml
@@ -23,6 +30,13 @@ on:
       - Cargo.lock
       - examples/opentui-shell/Cargo.toml
       - examples/opentui-shell/Cargo.lock
+      - crates/**/Cargo.toml
+      - crates/**/Cargo.lock
+      - crates/**/vendor/**
+      - crates/**/UPSTREAM.md
+      - LICENSE
+      - NOTICE
+      - docs/third-party-licenses.md
       - deny.toml
       - .gitattributes
       - .github/workflows/audit.yml
