@@ -39,12 +39,15 @@ Windows sandbox has separate provisioning and teardown requirements from the
 Linux sandbox. See the [parity matrix](docs/codex-parity-matrix.md) for observed
 runner results and remaining coverage.
 
-The Verify workflow uses the exact PR base/head diff to plan platform and
-release checks. Documentation-only changes skip product runners. CLI, provider,
-and runtime changes retain the TUI integration and preview checks while
-omitting unrelated release bundles; App Server changes omit both. Sandbox,
-dependency, workflow, and unknown changes retain the broader native and release
-checks. Main pushes retain broad post-merge Linux
+The Verify workflow uses the exact tested PR merge tree against its base
+parent. Documentation-only changes skip Verify product runners. Non-authority
+CLI, provider and streaming changes retain TUI integration and preview checks
+while omitting unrelated release bundles. Shared execution, App Server,
+sandbox, dependency, workflow and unknown changes retain broader native and
+release checks. Cargo's local dependency graph is used conservatively; missing
+graph data widens verification. The independent checks retain their existing
+triggers. The shared workflow inventory requires new workflows to declare their
+responsibilities before Verify accepts the configuration. Main pushes retain broad post-merge Linux
 and Windows verification. The temporary macOS pause remains in effect for
 ordinary PR and main runs; full manual qualification includes macOS. The
 complete impact mapping and gate behavior are in the [CI verification

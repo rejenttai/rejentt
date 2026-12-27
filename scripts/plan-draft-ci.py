@@ -286,6 +286,68 @@ def _git(repo_root: Path, *arguments: str) -> bytes:
     )
 
 
+def cargo_affected_packages(metadata: list[dict], paths: list[str], repo_root: Path) -> list[str]:
+    """Compute transitive consumers of changed local Cargo packages.
+
+    Cargo's no-deps metadata includes declared path dependencies regardless of
+    target/feature activation. Conservatively include all of those edges. An
+    unrecognized package path is not evidence that a suite is unaffected.
+    """
+    roots: dict[str, str] = {}
+    consumers: dict[str, set[str]] = {}
+    root = repo_root.resolve()
+    for document in metadata:
+        for package in document["packages"]:
+            directory = Path(package["manifest_path"]).parent.resolve()
+            relative = directory.relative_to(root).as_posix()
+            package_name = package["name"]
+            if relative in roots and roots[relative] != package_name:
+                raise ValueError("ambiguous Cargo package ownership")
+            roots[relative] = package_name
+            for dependency in package["dependencies"]:
+                if dependency.get("path"):
+                    dep_root = Path(dependency["path"]).resolve().relative_to(root).as_posix()
+                    consumers.setdefault(dep_root, set()).add(relative)
+                    roots.setdefault(dep_root, dependency["name"])
+    affected = set()
+    for path in paths:
+        matches = [
+            directory for directory in roots
+            if directory == "." or path == directory or path.startswith(directory + "/")
+        ]
+        if not matches:
+            raise ValueError(f"missing Cargo ownership for {path}")
+        owner = max(matches, key=len)
+        if owner == "." and path.startswith(("crates/", "vendor/", "examples/opentui-shell/")):
+            raise ValueError(f"unrecognized nested Cargo package: {path}")
+        affected.add(owner)
+    pending = list(affected)
+    while pending:
+        for consumer in consumers.get(pending.pop(), ()):
+            if consumer not in affected:
+                affected.add(consumer)
+                pending.append(consumer)
+    return sorted(affected)
+
+
+def cargo_impact(repo_root: Path, paths: list[str]) -> list[str]:
+    # No dependency downloads, executable-specific assumptions or build execution.
+    # A metadata failure widens verification rather than accepting an incomplete graph.
+    documents = []
+    for manifest in ("Cargo.toml", "examples/opentui-shell/Cargo.toml"):
+        if not (repo_root / manifest).is_file():
+            continue
+        output = subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--locked", "--offline",
+             "--format-version", "1", "--manifest-path", manifest],
+            cwd=repo_root, stderr=subprocess.DEVNULL, timeout=60,
+        )
+        documents.append(json.loads(output))
+    if not documents:
+        raise ValueError("no Cargo workspace metadata")
+    return cargo_affected_packages(documents, paths, repo_root)
+
+
 def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) -> dict:
     """Classify the actual tested merge tree against its exact base parent."""
     repo_root = Path(repo_root or Path.cwd())
@@ -306,7 +368,15 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
         return full_plan("required Git history or diff is unavailable")
     if paths is None:
         return full_plan("Git reported an unsupported or malformed change status")
-    return classify_paths(paths)
+    plan = classify_paths(paths)
+    # Documentation and already comprehensive plans need no Cargo invocation.
+    # The exact tested merge is used for metadata as well as Git evidence.
+    if not plan["fallback"] and plan["scope"] != "docs" and (repo_root / "Cargo.toml").is_file():
+        try:
+            plan["affected_cargo_packages"] = cargo_impact(repo_root, paths)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            plan = full_plan("Cargo metadata unavailable or ambiguous")
+    return plan
 
 
 def build_plan(

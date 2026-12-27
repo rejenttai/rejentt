@@ -37,6 +37,26 @@ class PathPlanTests(unittest.TestCase):
             (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
             self.assertIn("new.yml", PLANNER.workflow_contract(root))
 
+    def test_cargo_reverse_graph_includes_all_transitive_local_consumers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def package(name, path, deps=()):
+                return {
+                    "name": name, "manifest_path": str(root / path / "Cargo.toml"),
+                    "dependencies": [{"name": dep, "path": str(root / loc)} for dep, loc in deps],
+                }
+            packages = [{"packages": [
+                package("root", ".", [("sandbox", "crates/sandbox")]),
+                package("sandbox", "crates/sandbox", [("helper", "crates/helper")]),
+                package("helper", "crates/helper"),
+                package("independent", "crates/independent"),
+            ]}]
+            self.assertEqual(PLANNER.cargo_affected_packages(
+                packages, ["crates/helper/src/lib.rs"], root
+            ), [".", "crates/helper", "crates/sandbox"])
+            with self.assertRaisesRegex(ValueError, "unrecognized nested"):
+                PLANNER.cargo_affected_packages(packages, ["crates/future/src/lib.rs"], root)
+
     def test_documentation_only_selects_no_product_runners(self):
         plan = PLANNER.classify_paths(["README.md", "docs/runtime-turn-control.md"])
 
