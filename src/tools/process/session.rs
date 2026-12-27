@@ -112,7 +112,7 @@ pub(crate) struct ProcessSessionReservation<'a> {
 }
 
 impl ProcessSessionReservation<'_> {
-    #[cfg(any(windows, test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn observe_results(mut self, observer: ProcessSessionFinalizer) -> Self {
         self.result_observer = Some(observer);
         self

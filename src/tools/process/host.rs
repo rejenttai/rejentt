@@ -1321,6 +1321,16 @@ fn run_linux_sandboxed_exec_command(
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: Some(nested_process_group),
         metadata_guard: metadata_guard.clone(),
+        result_observer: resource_guard.clone().map(|guard| {
+            let observe: super::ProcessSessionFinalizer = Arc::new(move |result| {
+                if result.outcome == ProcessOutcome::Running {
+                    if let Some(evidence) = &mut result.sandbox_evidence {
+                        guard.record_live_evidence(evidence);
+                    }
+                }
+            });
+            observe
+        }),
         session,
     });
     let bubblewrap_status = regular_status_monitor.map(BubblewrapStatusMonitor::finish);
@@ -1373,6 +1383,12 @@ fn apply_linux_exec_resource_outcome(
     result: &mut ProcessResult,
     guard: &rejentt_sandbox::LinuxExecResourceGuard,
 ) {
+    if result.outcome == ProcessOutcome::Running {
+        if let Some(evidence) = &mut result.sandbox_evidence {
+            guard.record_live_evidence(evidence);
+        }
+        return;
+    }
     if let Some(evidence) = &mut result.sandbox_evidence {
         guard.record_evidence(evidence);
     }
@@ -2460,6 +2476,8 @@ fn run_with_profile_and_observer(
         nested_process_group: None,
         #[cfg(target_os = "linux")]
         metadata_guard: None,
+        #[cfg(target_os = "linux")]
+        result_observer: None,
         session,
     })
 }
@@ -2479,6 +2497,8 @@ struct PreparedHostProcess<'a, 'hook> {
     nested_process_group: Option<NestedProcessGroup>,
     #[cfg(target_os = "linux")]
     metadata_guard: Option<Arc<rejentt_sandbox::LinuxMetadataGuard>>,
+    #[cfg(target_os = "linux")]
+    result_observer: Option<super::ProcessSessionFinalizer>,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
 
@@ -2563,12 +2583,21 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         nested_process_group,
         #[cfg(target_os = "linux")]
         metadata_guard,
+        #[cfg(target_os = "linux")]
+        result_observer,
         session,
     } = prepared;
 
     let reservation = match session.as_ref() {
         Some(launch) => match launch.registry.try_reserve(launch.owner) {
-            Some(slot) => Some(slot),
+            Some(slot) => {
+                #[cfg(target_os = "linux")]
+                let slot = match result_observer {
+                    Some(observer) => slot.observe_results(observer),
+                    None => slot,
+                };
+                Some(slot)
+            }
             None => {
                 return host_result_for_profile(
                     HostResultDetails::empty(
@@ -3592,6 +3621,7 @@ mod tests {
                 profile,
                 nested_process_group: None,
                 metadata_guard: None,
+                result_observer: None,
                 session: Some(super::ProcessSessionLaunch {
                     owner_wait: None,
                     registry: &test_registry,

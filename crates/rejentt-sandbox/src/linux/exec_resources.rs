@@ -282,6 +282,22 @@ impl LinuxExecResourceGuard {
     }
 
     pub fn record_evidence(&self, evidence: &mut SandboxIsolationEvidence) {
+        self.record_live_evidence(evidence);
+        if self
+            .inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.finish.as_ref().is_some_and(|(clean, _)| *clean))
+        {
+            evidence.set_status(
+                SandboxControl::CgroupCleanup,
+                SandboxEvidenceStatus::Applied,
+            );
+        }
+    }
+
+    /// Refresh acknowledged attachment without finalizing a running session.
+    pub fn record_live_evidence(&self, evidence: &mut SandboxIsolationEvidence) {
         if !self.attached.load(Ordering::Acquire) {
             let mut byte = [0u8];
             if self
@@ -323,17 +339,6 @@ impl LinuxExecResourceGuard {
                 };
                 evidence.set_status(control, status);
             }
-        }
-        if self
-            .inner
-            .lock()
-            .ok()
-            .is_some_and(|inner| inner.finish.as_ref().is_some_and(|(clean, _)| *clean))
-        {
-            evidence.set_status(
-                SandboxControl::CgroupCleanup,
-                SandboxEvidenceStatus::Applied,
-            );
         }
     }
 }

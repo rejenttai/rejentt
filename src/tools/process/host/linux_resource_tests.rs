@@ -341,7 +341,31 @@ fn real_linux_generic_resources_survive_resume_and_cancel_with_cleanup() {
     let source =
         r#"printf 'waiting-for-input\n'; IFS= read -r line; printf 'received:%s\n' "$line""#;
     let wait_for_input = || {
+        let assert_live = |snapshot: &ProcessResult| {
+            assert_eq!(snapshot.outcome, ProcessOutcome::Running, "{snapshot:?}");
+            assert!(!snapshot.cleanup_confirmed, "{snapshot:?}");
+            let evidence = snapshot
+                .sandbox_evidence
+                .as_ref()
+                .expect("native resource evidence");
+            for control in controls {
+                assert!(
+                    evidence.controls().iter().any(|record| {
+                        record.control == control && record.status == SandboxEvidenceStatus::Applied
+                    }),
+                    "missing live resource evidence {control:?}: {snapshot:?}"
+                );
+            }
+            assert!(
+                !evidence.controls().iter().any(|record| {
+                    record.control == SandboxControl::CgroupCleanup
+                        && record.status == SandboxEvidenceStatus::Applied
+                }),
+                "reported cleanup for a live process: {snapshot:?}"
+            );
+        };
         let mut result = fixture.start("/bin/sh", &["-c", source], 250);
+        assert_live(&result);
         let mut stdout = result.stdout.clone();
         let deadline = Instant::now() + Duration::from_secs(4);
         while result.outcome == ProcessOutcome::Running
@@ -353,7 +377,12 @@ fn real_linux_generic_resources_survive_resume_and_cancel_with_cleanup() {
         }
         assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
         assert!(stdout.contains("waiting-for-input"), "{result:?}");
-        result.session_id.expect("native session ID")
+        assert_live(&result);
+        let id = result.session_id.expect("native session ID");
+        let resumed = fixture.poll(id, "", 250);
+        assert_live(&resumed);
+        assert_eq!(resumed.session_id, Some(id));
+        id
     };
     let id = wait_for_input();
     let completed = fixture.finish(fixture.poll(id, "ready\n", 1_000));
