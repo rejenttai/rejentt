@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+from verify_clean_task_state import capture_roots, verify as verify_clean_task_state
+
 
 def digest(path):
     checksum = hashlib.sha256()
@@ -36,13 +38,17 @@ def run(command, args, cwd, env, input_text=None):
     )
 
 
-def verify(cli, tui, version_file, sandbox_runner=None):
+def verify(cli, tui, version_file, sandbox_runner=None, bubblewrap=None):
     suffix = ".exe" if os.name == "nt" else ""
     names = {"rejentt": cli, "rejentt-tui": tui}
     if sandbox_runner is not None:
         if os.name != "posix":
             raise RuntimeError("unexpected sandbox companion for this host")
         names["rejentt-sandbox-runner"] = sandbox_runner
+    if bubblewrap is not None:
+        if sys.platform != "linux":
+            raise RuntimeError("unexpected Bubblewrap companion for this host")
+        names["rejentt-bwrap"] = bubblewrap
     version = version_file.read_text(encoding="ascii").rstrip("\r\n")
     if not version.startswith("rejentt ") or not version[8:] or "\n" in version:
         raise RuntimeError("unexpected bundle VERSION")
@@ -91,11 +97,14 @@ def verify(cli, tui, version_file, sandbox_runner=None):
                 raise RuntimeError(f"installed executable not found in isolated PATH: {name}")
             installed[name] = target
 
+        original_roots = capture_roots(home, cwd)
         for name, expected in expected_versions.items():
             found = shutil.which(name + suffix, path=env["PATH"])
             result = run(found, ["--version"], cwd, env)
             if result.returncode or result.stderr or result.stdout.strip() != expected:
                 raise RuntimeError(f"unexpected version from the installed {name}")
+        if capture_roots(home, cwd) != original_roots or list(cwd.iterdir()) or list(home.iterdir()):
+            raise RuntimeError("version smoke wrote to the isolated workspace or user settings")
         # Exercise the copyable Quickstart command through the Linux user PATH.
         # Keep the existing direct executable launch on other hosts.
         command = installed["rejentt"]
@@ -117,8 +126,7 @@ def verify(cli, tui, version_file, sandbox_runner=None):
             and "Turn outcome: success: Hello from Rejentt" not in task.stdout.splitlines()
         ):
             raise RuntimeError("installed CLI did not return the documented Quickstart result")
-        if list(cwd.iterdir()) or list(home.iterdir()):
-            raise RuntimeError("smoke wrote to the isolated workspace or user settings")
+        verify_clean_task_state(home, cwd, original_roots)
         for name, target in installed.items():
             target.unlink()
             if shutil.which(name + suffix, path=env["PATH"]) is not None:
@@ -136,8 +144,9 @@ def main():
     parser.add_argument("tui", type=Path)
     parser.add_argument("version", type=Path)
     parser.add_argument("--sandbox-runner", type=Path)
+    parser.add_argument("--bubblewrap", type=Path)
     args = parser.parse_args()
-    verify(args.cli, args.tui, args.version, args.sandbox_runner)
+    verify(args.cli, args.tui, args.version, args.sandbox_runner, args.bubblewrap)
 
 
 if __name__ == "__main__":

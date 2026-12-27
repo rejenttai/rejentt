@@ -17,7 +17,7 @@ provider, and permission boundaries.
 
 ## Toolchain and validation
 
-The minimum supported Rust version is `1.89.0` (`Cargo.toml` is the source of
+The minimum supported Rust version is `1.94.1` (`Cargo.toml` is the source of
 truth). Before opening a pull request that changes Rust code, run:
 
 ```sh
@@ -184,164 +184,26 @@ local install only, not a release package or live provider compatibility.
 To exercise a prebuilt package without Cargo on the runtime PATH, follow the
 [local Linux binary bundle smoke test](docs/local-cli-binary-smoke.md).
 
-### Install and remove the opt-in TUI alongside the CLI on Linux
+### Build and test the OpenTUI bundle locally
 
-Use the same checked source archive, but install both binaries into a new
-temporary root. This is a local source-install check, not a published package.
-It does not install the separate sandbox runner. If dependencies are already
-cached, add `--offline` to the install command.
+Use the [OpenTUI build and usage guide](docs/opentui-cutover.md) for the
+pinned native bundle commands and supported targets. Keep the built CLI,
+terminal companion and bundled notices together. Use an empty output
+directory path and the disposable install guides in the README; do not
+overwrite an existing installation.
 
-```sh
-(
-  set -eu
-  archive="$stage/$archive_name"
-  pilot="$(mktemp -d)"
-  printf 'CLI/TUI install check: %s\n' "$pilot"
-  mkdir "$pilot/home" "$pilot/workspace"
-  tar -xzf "$archive" -C "$pilot"
-  cd "$pilot/rejentt-$commit"
-  cargo install --path . --root "$pilot/install" --locked --debug \
-    --features tui --bin rejentt --bin rejentt-tui
-  cd "$pilot/workspace"
-  run_installed() {
-    program="$1"
-    shift
-    env -i HOME="$pilot/home" PATH=/usr/bin:/bin "$pilot/install/bin/$program" "$@"
-  }
-
-  cli_output="$(run_installed rejentt --version)"
-  package_version="${cli_output#rejentt }"
-  test "$cli_output" != "$package_version"
-  test -n "$package_version"
-  test "$(run_installed rejentt-tui --version)" = "rejentt-tui $package_version"
-  run_installed rejentt-tui --help > "$pilot/tui-help.log"
-  grep -F 'rejentt-tui --take-terminal' "$pilot/tui-help.log"
-  printf '%s\n' 'complete smoke check' |
-    run_installed rejentt task --no-config --goal "Check the local install" --max-actions 1 > "$pilot/complete.log"
-  grep -Fx 'Task outcome: succeeded' "$pilot/complete.log"
-
-  cargo uninstall --root "$pilot/install" rejentt
-  test ! -e "$pilot/install/bin/rejentt"
-  test ! -e "$pilot/install/bin/rejentt-tui"
-)
-```
-
-This checks version identity, help without terminal takeover, a no-model
-CLI invocation, and removal of both binaries from the temporary root. The
-normal Cargo install directory, PATH, and user configuration are not changed
-by the installed binaries. The temporary directory is left for inspection.
-
-### Rehearse the renamed binaries without losing a saved task
-
-This Linux dry run installs two trusted source revisions in a disposable
-install root. Set `OLD_REV` and `NEW_REV` to two different
-commits already present in the trusted checkout. Use revisions with the
-opt-in TUI and checkpoint support: the older CLI must save a task using
-`--checkpoint-out`, and the newer TUI and CLI must support
-`--inspect-checkpoint` and `--resume`, respectively. A tested pair is
-`407c268d71ba906bb04933c2243b1246751b1685` (old) and
-`ae7411efc627c5d90dee9d4e1adf21e850caca27` (new). Both report version
-`0.1.0`. The commands read each revision's CLI and TUI target names from its
-own manifest. Since the package identities differ, Cargo leaves both sets of
-binary names in this disposable install root; the rehearsal checks that the
-saved task remains usable through the identity change. Run from the repository
-root. This does not test a published upgrade, an automatic update, signature
-verification or compatibility across releases.
-
-```sh
-(
-  set -eu
-  old="$(git --no-replace-objects rev-parse --verify --end-of-options "${OLD_REV:?Set OLD_REV}^{commit}")"
-  new="$(git --no-replace-objects rev-parse --verify --end-of-options "${NEW_REV:?Set NEW_REV}^{commit}")"
-  test "$old" != "$new"
-  pilot="$(mktemp -d /tmp/rejentt-replacement.XXXXXXXX)"
-  printf 'Replacement dry run: %s\n' "$pilot"
-  mkdir "$pilot/home" "$pilot/workspace"
-  for rev in "$old" "$new"; do
-    name="rejentt-$rev.tar.gz"
-    bash scripts/build-source-archive.sh "$rev" > "$pilot/$name.partial"
-    mv "$pilot/$name.partial" "$pilot/$name"
-  done
-  python3 scripts/release_checksums.py --write "$pilot" \
-    "rejentt-$old.tar.gz" "rejentt-$new.tar.gz"
-  (cd "$pilot" && sha256sum --check SHA256SUMS)
-  for rev in "$old" "$new"; do
-    tar -xzf "$pilot/rejentt-$rev.tar.gz" -C "$pilot"
-  done
-
-  binary_targets() {
-    (cd "$1" && cargo metadata --no-deps --format-version 1) |
-      python3 -c 'import json,sys; m=json.load(sys.stdin); p=next(p for p in m["packages"] if p["manifest_path"] == m["workspace_root"] + "/Cargo.toml"); cli=p.get("default_run") or p["name"]; tui=next(t["name"] for t in p["targets"] if "bin" in t["kind"] and "tui" in t.get("required-features", [])); print(cli, tui)'
-  }
-  old_targets="$(binary_targets "$pilot/rejentt-$old")"
-  old_cli="${old_targets%% *}"
-  old_tui="${old_targets#* }"
-  new_targets="$(binary_targets "$pilot/rejentt-$new")"
-  new_cli="${new_targets%% *}"
-  new_tui="${new_targets#* }"
-  install_pair() {
-    source_dir="$1"
-    cli="$2"
-    tui="$3"
-    shift 3
-    cargo install --path "$source_dir" --root "$pilot/install" --locked \
-      --debug --features tui --bin "$cli" --bin "$tui" "$@"
-  }
-  run_installed() {
-    binary="$1"
-    shift
-    env -i HOME="$pilot/home" PATH=/usr/bin:/bin "$pilot/install/bin/$binary" "$@"
-  }
-  install_pair "$pilot/rejentt-$old" "$old_cli" "$old_tui"
-  cd "$pilot/workspace"
-  printf '%s\n' 'create first.txt before pause' 'continue' |
-    run_installed "$old_cli" task --no-config --goal "Rehearse replacement" \
-      --max-actions 3 --checkpoint-out "$pilot/checkpoint.json" > "$pilot/pause.log"
-  grep -Fx 'Task outcome: paused (still running)' "$pilot/pause.log"
-  test "$(cat first.txt)" = 'before pause'
-  printf '%s' 'edited between builds' > first.txt
-  cp "$pilot/checkpoint.json" "$pilot/original.json"
-
-  install_pair "$pilot/rejentt-$new" "$new_cli" "$new_tui" --force
-  run_installed "$new_tui" --inspect-checkpoint "$pilot/checkpoint.json" > "$pilot/inspect.log"
-  grep -Fx 'Recorded state: running (saved; not resumed)' "$pilot/inspect.log"
-  cmp "$pilot/original.json" "$pilot/checkpoint.json"
-  test "$(cat first.txt)" = 'edited between builds'
-  test ! -e second.txt
-  printf '%s\n' 'create second.txt after resume' 'complete replacement check' |
-    run_installed "$new_cli" task --no-config --resume "$pilot/checkpoint.json" \
-      --max-actions 2 > "$pilot/resume.log"
-  grep -Fx 'Task outcome: succeeded' "$pilot/resume.log"
-  test "$(cat first.txt)" = 'edited between builds'
-  test "$(cat second.txt)" = 'after resume'
-)
-```
-
-The TUI inspects the checkpoint without resuming; only the explicit CLI command
-continues it. The earlier file edit staying in place checks that the first
-action was not replayed. Never use this recipe's `--force` on your normal
-Cargo root. When you are done inspecting, remove the **exact** directory
-printed by this dry run, including its archives, binaries and checkpoint.
-Replace the example path below with that printed path. Unlike
-`cargo uninstall`, this removes the entire disposable directory:
-
-```sh
-pilot='/tmp/rejentt-replacement.abcdefgh'
-case "$pilot" in
-  /tmp/rejentt-replacement.????????)
-    test "$(dirname -- "$pilot")" = /tmp &&
-      test -d "$pilot" && test ! -L "$pilot" && rm -r -- "$pilot"
-    ;;
-  *) printf '%s
-' 'Use only the printed replacement dry-run directory.' >&2 ;;
-esac
-```
+To verify the runtime contract separately, run
+`cargo test --locked --features interactive-host --test frontend_host`.
+Debug Unix bundle builds also verify a saved checkpoint can be inspected
+through the companion and resumed explicitly through the CLI without replay
+or a settings change. The Linux Verify job repeats the resume through a
+separately built renderer-free CLI. No release is created by these checks.
 
 ## CI queue and recovery
 
 **Temporary macOS CI pause (maintainer-approved, December 2026).** Normal PR, main-push and default manual Verify runs select Linux and Windows. macOS is not scheduled and its evidence is NOT_RUN, not PASS; support code and native tests are retained. The stable `verify` gate requires successful planning and every selected job. This is not full native qualification. Do not force-merge or change branch protections to bypass a failing required check.
 
-Before any cross-platform release, run Verify manually with `full_platforms: true` on the exact selected reviewed revision and require success of all three actual platform jobs, plus applicable native packaging evidence. A green paused run, local dev version preflight, or merge is not release authorization. To restore ordinary native CI, change `MACOS_CI_PAUSED` to `'false'` in `.github/workflows/verify.yml` through a reviewed PR, after checking runner availability; review the pause at the next release decision or when native runner capacity recovers, whichever comes first. No source-change classifier is used: ordinary verification always includes Linux and Windows, and all three platforms after restoration. Manual runs use a separate `verify-manual` aggregate name and cannot replace the PR's `verify` signal. The standard macOS ARM64 image remains pinned to `macos-15`.
+Before any cross-platform release, run Verify manually with `full_platforms: true` on the exact selected reviewed revision and require success of all three actual platform jobs, plus applicable native packaging evidence. A green paused run, local dev version preflight, or merge is not release authorization. To restore ordinary native CI, change `MACOS_CI_PAUSED` to `'false'` in `.github/workflows/verify.yml` through a reviewed PR, after checking runner availability; review the pause at the next release decision or when native runner capacity recovers, whichever comes first. Ordinary verification on review-ready PRs and main pushes includes Linux and Windows, and all three platforms after restoration. Draft PRs run only advisory Rust formatting, patch whitespace and CI planner regression checks, plus the existing path-filtered dependency/license Audit. They do not run full Verify, MSRV, Coverage, CodeQL or Ubuntu installation jobs. Deferred jobs have distinct draft-only check names; skipped checks are NOT_RUN, never merge evidence. Marking a draft Ready for Review automatically triggers the ordinary Verify, MSRV, Coverage, CodeQL and applicable Audit and installation checks. Subsequent review-ready pushes run the same ordinary checks. The existing manual qualification and main-push/scheduled behavior is retained. Manual runs use a separate `verify-manual` aggregate name and cannot replace the PR's `verify` signal. The standard macOS ARM64 image remains pinned to `macos-15`.
 
 Each workflow cancels superseded runs only within the same pull request. Main pushes, scheduled runs and manual runs retain independent evidence. A queued job with no setup steps has not demonstrated a code or test failure. Inspect the job status and logs before retrying; if GitHub reports cancellation or a runner provisioning failure, rerun only the affected job and its dependent gate on the same revision once, then reassess. Do not repeatedly retry an unchanged failing test or count missing, cancelled, or skipped selected platform verification as a pass. For runs that actually selected macOS (including older full-matrix runs), the default-branch `Verify runner recovery` workflow automatically requests one targeted retry on the first failed Verify attempt when the current same-repository PR or main revision has an isolated macOS cancellation with no setup steps, Linux and Windows succeeded, and the final gate failed. It does not execute PR code with write permissions, change a check result, retry a started test, or retry a superseded revision. A no-step cancellation is a suspected allocation failure, not proof of the provider's internal cause. After the retry limit, inspect the run manually. Persistent runner allocation problems should be investigated via GitHub Actions status/support rather than bypassing the selected required checks.
 

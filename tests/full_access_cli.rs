@@ -11,9 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -139,7 +137,7 @@ fn full_access_action_arguments(workspace: &Path) -> Value {
             "full_access_process_group_child_fixture",
             "--nocapture"
         ],
-        "working_directory": workspace
+        "workdir": workspace
     })
 }
 
@@ -154,7 +152,7 @@ fn full_access_public_egress_action_arguments(workspace: &Path) -> Value {
             "full_access_public_https_probe_fixture",
             "--nocapture"
         ],
-        "working_directory": workspace
+        "workdir": workspace
     })
 }
 
@@ -165,30 +163,19 @@ struct FullAccessCliNetworkFixture {
 }
 
 impl FullAccessCliNetworkFixture {
-    fn new(config_home: &Path, workspace: &Path, confirmation_submitted: Arc<AtomicBool>) -> Self {
+    fn new(config_home: &Path, workspace: &Path) -> Self {
         Self::with_action(
             config_home,
-            confirmation_submitted,
-            "full_access_host_process",
+            "exec_command",
             full_access_action_arguments(workspace),
         )
     }
 
-    fn with_action(
-        config_home: &Path,
-        confirmation_submitted: Arc<AtomicBool>,
-        action_name: &'static str,
-        action_arguments: Value,
-    ) -> Self {
+    fn with_action(config_home: &Path, action_name: &'static str, action_arguments: Value) -> Self {
         let (provider_listener, provider_address) = bind_loopback_listener();
         let (host_access_listener, host_access_address) = bind_loopback_listener();
         write_fixture_provider_profile(config_home, provider_address);
-        let provider = start_provider_server(
-            provider_listener,
-            action_name,
-            action_arguments,
-            confirmation_submitted,
-        );
+        let provider = start_provider_server(provider_listener, action_name, action_arguments);
         provider
             .ready
             .recv_timeout(PTY_READ_TIMEOUT)
@@ -307,8 +294,10 @@ fn configured_full_access_cli(fixture: &FullAccessCliFixture<'_>, goal: &str) ->
             "fixture-model",
             "--provider",
             "fixture",
-            "--permission-mode",
-            "full-access",
+            "--approval-policy",
+            "untrusted",
+            "--sandbox-mode",
+            "danger-full-access",
             "--no-config",
         ])
         .env_clear()
@@ -339,19 +328,14 @@ fn configured_full_access_cli(fixture: &FullAccessCliFixture<'_>, goal: &str) ->
 }
 
 #[test]
-fn declining_full_access_does_not_start_model_or_host_process() {
+fn declining_full_access_action_does_not_start_host_process() {
     let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-decline-canary");
     let root = &task_fixture.root;
     let workspace = &task_fixture.workspace;
     let outside_file = &task_fixture.outside_file;
     let config_home = &task_fixture.config_home;
 
-    let confirmation_submitted = Arc::new(AtomicBool::new(false));
-    let network_fixture = FullAccessCliNetworkFixture::new(
-        config_home,
-        workspace,
-        Arc::clone(&confirmation_submitted),
-    );
+    let network_fixture = FullAccessCliNetworkFixture::new(config_home, workspace);
     let host_access_address = network_fixture.host_access_address;
 
     let (master, slave) = open_pty();
@@ -379,11 +363,12 @@ fn declining_full_access_does_not_start_model_or_host_process() {
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Confirm Full Access for this task only?",
+        "because the host selected danger-full-access.",
         PTY_READ_TIMEOUT,
     );
     assert!(
-        String::from_utf8_lossy(&terminal_output).contains("no process sandbox"),
+        String::from_utf8_lossy(&terminal_output)
+            .contains("because the host selected danger-full-access"),
         "the trusted terminal should describe Full Access risk before confirmation"
     );
     let mut terminal = master.try_clone().expect("clone PTY master for input");
@@ -396,7 +381,6 @@ fn declining_full_access_does_not_start_model_or_host_process() {
         &mut terminal_output,
         PTY_READ_TIMEOUT,
     );
-    drop(terminal);
     drop(master);
     terminal_output.extend(output_receiver.into_iter().flatten());
 
@@ -416,18 +400,15 @@ fn declining_full_access_does_not_start_model_or_host_process() {
         "declining Full Access must fail the task"
     );
     assert!(
-        output.contains("Full Access was not confirmed; no task was started"),
-        "declining Full Access should explain that the task was not started: {output}"
+        output.contains("permission denied for action 'exec_command'"),
+        "declining the host action should explain that it was not approved: {output}"
     );
-    assert!(requests.is_empty(), "declining must send no model request");
     assert_eq!(
-        network_fixture
-            .provider
-            .premature_requests
-            .load(Ordering::SeqCst),
-        0,
-        "the model provider must not receive a request before confirmation"
+        requests.len(),
+        1,
+        "the provider returns one requested action"
     );
+    assert!(String::from_utf8_lossy(&requests[0]).contains("exec_command"));
     assert!(
         !leader_pid_path.exists() && !descendant_pid_path.exists(),
         "declining must not start the host process fixture"
@@ -443,7 +424,7 @@ fn declining_full_access_does_not_start_model_or_host_process() {
 }
 
 #[test]
-fn full_access_without_controlling_terminal_does_not_start_task_or_host_process() {
+fn full_access_without_controlling_terminal_does_not_start_host_process() {
     let task_fixture =
         FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-no-terminal-canary");
     let root = &task_fixture.root;
@@ -451,12 +432,7 @@ fn full_access_without_controlling_terminal_does_not_start_task_or_host_process(
     let outside_file = &task_fixture.outside_file;
     let config_home = &task_fixture.config_home;
 
-    let confirmation_submitted = Arc::new(AtomicBool::new(false));
-    let network_fixture = FullAccessCliNetworkFixture::new(
-        config_home,
-        workspace,
-        Arc::clone(&confirmation_submitted),
-    );
+    let network_fixture = FullAccessCliNetworkFixture::new(config_home, workspace);
     let host_access_address = network_fixture.host_access_address;
 
     let leader_pid_path = workspace.join("leader.pid");
@@ -502,22 +478,15 @@ fn full_access_without_controlling_terminal_does_not_start_task_or_host_process(
         "Full Access without a controlling terminal must fail the task"
     );
     assert!(
-        output.contains("Full Access needs a trusted controlling-terminal confirmation (")
-            && output.contains("no task was started"),
-        "missing terminal should report the trusted-confirmation failure and that no task started: {output}"
-    );
-    assert!(
-        requests.is_empty(),
-        "missing terminal must send no model request"
+        output.contains("confirmation failed for action 'exec_command'"),
+        "missing terminal should report that host action approval was unavailable: {output}"
     );
     assert_eq!(
-        network_fixture
-            .provider
-            .premature_requests
-            .load(Ordering::SeqCst),
-        0,
-        "the provider must receive no connection before terminal confirmation"
+        requests.len(),
+        1,
+        "the provider returns one requested action"
     );
+    assert!(String::from_utf8_lossy(&requests[0]).contains("exec_command"));
     assert_no_host_process_side_effects(
         &network_fixture.host_access_listener,
         &leader_pid_path,
@@ -537,11 +506,9 @@ fn full_access_host_process_reaches_public_https_only_after_confirmation() {
     let probe_started_path = workspace.join("public-egress-started");
     let probe_status_path = workspace.join("public-egress-status");
 
-    let confirmation_submitted = Arc::new(AtomicBool::new(false));
     let network_fixture = FullAccessCliNetworkFixture::with_action(
         config_home,
-        Arc::clone(&confirmation_submitted),
-        "full_access_host_process",
+        "exec_command",
         full_access_public_egress_action_arguments(workspace),
     );
     let host_access_address = network_fixture.host_access_address;
@@ -571,11 +538,12 @@ fn full_access_host_process_reaches_public_https_only_after_confirmation() {
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Confirm Full Access for this task only?",
+        "because the host selected danger-full-access.",
         PTY_READ_TIMEOUT,
     );
     assert!(
-        String::from_utf8_lossy(&terminal_output).contains("no process sandbox"),
+        String::from_utf8_lossy(&terminal_output)
+            .contains("because the host selected danger-full-access"),
         "the trusted terminal should describe Full Access risk before confirmation"
     );
     assert_no_host_process_side_effects(
@@ -592,7 +560,6 @@ fn full_access_host_process_reaches_public_https_only_after_confirmation() {
     let mut terminal = master.try_clone().expect("clone PTY master for input");
     terminal.write_all(b"yes\n").expect("confirm Full Access");
     terminal.flush().expect("flush Full Access confirmation");
-    confirmation_submitted.store(true, Ordering::SeqCst);
 
     wait_for_file(
         &probe_started_path,
@@ -612,7 +579,6 @@ fn full_access_host_process_reaches_public_https_only_after_confirmation() {
         &mut terminal_output,
         Duration::from_secs(15),
     );
-    drop(terminal);
     drop(master);
     terminal_output.extend(output_receiver.into_iter().flatten());
 
@@ -643,7 +609,7 @@ fn full_access_host_process_reaches_public_https_only_after_confirmation() {
         "the successful process action should be followed by one completion request"
     );
     assert!(
-        String::from_utf8_lossy(&requests[0]).contains("full_access_host_process"),
+        String::from_utf8_lossy(&requests[0]).contains("exec_command"),
         "the local model should request the Full Access process action"
     );
     assert!(
@@ -664,10 +630,8 @@ fn full_access_does_not_authorize_fixed_offline_cargo_execution() {
     let outside_file = &task_fixture.outside_file;
     let config_home = &task_fixture.config_home;
 
-    let confirmation_submitted = Arc::new(AtomicBool::new(false));
     let network_fixture = FullAccessCliNetworkFixture::with_action(
         config_home,
-        Arc::clone(&confirmation_submitted),
         "offline_cargo_test",
         json!({"test_filter":"full_access_must_not_enable_cargo"}),
     );
@@ -695,30 +659,12 @@ fn full_access_does_not_authorize_fixed_offline_cargo_execution() {
     let output_receiver = start_terminal_reader(&master);
 
     let mut terminal_output = Vec::new();
-    receive_until(
-        &output_receiver,
-        &mut terminal_output,
-        "Confirm Full Access for this task only?",
-        PTY_READ_TIMEOUT,
-    );
-    assert!(
-        String::from_utf8_lossy(&terminal_output).contains("no process sandbox"),
-        "the trusted terminal should describe Full Access risk before confirmation"
-    );
-    let mut terminal = master.try_clone().expect("clone PTY master for input");
-    terminal
-        .write_all(b"yes\n")
-        .expect("confirm Full Access for this task");
-    terminal.flush().expect("flush Full Access confirmation");
-    confirmation_submitted.store(true, Ordering::SeqCst);
-
     let status = wait_for_exit(
         &mut child.child,
         &output_receiver,
         &mut terminal_output,
         PTY_READ_TIMEOUT,
     );
-    drop(terminal);
     drop(master);
     terminal_output.extend(output_receiver.into_iter().flatten());
 
@@ -777,12 +723,7 @@ fn terminal_sigint_cancels_full_access_host_process_group_before_another_model_r
     let outside_file = &task_fixture.outside_file;
     let config_home = &task_fixture.config_home;
 
-    let confirmation_submitted = Arc::new(AtomicBool::new(false));
-    let network_fixture = FullAccessCliNetworkFixture::new(
-        config_home,
-        workspace,
-        Arc::clone(&confirmation_submitted),
-    );
+    let network_fixture = FullAccessCliNetworkFixture::new(config_home, workspace);
     let host_access_address = network_fixture.host_access_address;
 
     let (master, slave) = open_pty();
@@ -811,18 +752,19 @@ fn terminal_sigint_cancels_full_access_host_process_group_before_another_model_r
     receive_until(
         &output_receiver,
         &mut terminal_output,
-        "Confirm Full Access for this task only?",
+        "because the host selected danger-full-access.",
         PTY_READ_TIMEOUT,
     );
     assert!(
-        String::from_utf8_lossy(&terminal_output).contains("no process sandbox"),
+        String::from_utf8_lossy(&terminal_output)
+            .contains("because the host selected danger-full-access"),
         "the trusted terminal should describe Full Access risk before confirmation"
     );
     let (drained_sender, drained_receiver) = mpsc::channel();
     network_fixture
         .provider
         .control
-        .send(ProviderCommand::DrainBeforeConfirmation(drained_sender))
+        .send(ProviderCommand::DrainBeforeActionApproval(drained_sender))
         .expect("synchronize with the active provider monitor");
     drained_receiver
         .recv_timeout(PTY_READ_TIMEOUT)
@@ -846,9 +788,8 @@ fn terminal_sigint_cancels_full_access_host_process_group_before_another_model_r
     let mut terminal = master.try_clone().expect("clone PTY master for input");
     terminal.write_all(b"yes\n").expect("confirm Full Access");
     terminal.flush().expect("flush Full Access confirmation");
-    // Keep the monitor in its pre-confirmation phase through the PTY write. A request
-    // accepted during that transition is conservatively counted as premature.
-    confirmation_submitted.store(true, Ordering::SeqCst);
+    // The provider request is drained before the host's action approval. This keeps
+    // the test focused on the point where process side effects become authorized.
 
     wait_for_file(
         &leader_pid_path,
@@ -910,15 +851,7 @@ fn terminal_sigint_cancels_full_access_host_process_group_before_another_model_r
         1,
         "cancellation must stop before another model request"
     );
-    assert_eq!(
-        network_fixture
-            .provider
-            .premature_requests
-            .load(Ordering::SeqCst),
-        0,
-        "the active provider monitor must see no request before confirmation is submitted"
-    );
-    assert!(String::from_utf8_lossy(&requests[0]).contains("full_access_host_process"));
+    assert!(String::from_utf8_lossy(&requests[0]).contains("exec_command"));
     assert!(
         !terminal_output
             .windows(synthetic_content.len())
@@ -1065,9 +998,12 @@ fn receive_until(
             !remaining.is_zero(),
             "timed out waiting for PTY output: {expected}"
         );
-        let bytes = receiver
-            .recv_timeout(remaining)
-            .unwrap_or_else(|error| panic!("PTY output ended before {expected}: {error}"));
+        let bytes = receiver.recv_timeout(remaining).unwrap_or_else(|error| {
+            panic!(
+                "PTY output ended before {expected}: {error}; output: {}",
+                String::from_utf8_lossy(output)
+            )
+        });
         output.extend(bytes);
     }
 }
@@ -1180,7 +1116,7 @@ fn assert_no_host_process_side_effects(
 }
 
 enum ProviderCommand {
-    DrainBeforeConfirmation(mpsc::Sender<()>),
+    DrainBeforeActionApproval(mpsc::Sender<()>),
     Stop,
 }
 
@@ -1188,19 +1124,15 @@ struct ProviderFixture {
     server: thread::JoinHandle<Vec<Vec<u8>>>,
     control: mpsc::Sender<ProviderCommand>,
     ready: Receiver<()>,
-    premature_requests: Arc<AtomicUsize>,
 }
 
 fn start_provider_server(
     listener: TcpListener,
     action_name: &'static str,
     action_arguments: Value,
-    confirmation_submitted: Arc<AtomicBool>,
 ) -> ProviderFixture {
     let (control_sender, control_receiver) = mpsc::channel();
     let (ready_sender, ready_receiver) = mpsc::channel();
-    let premature_requests = Arc::new(AtomicUsize::new(0));
-    let premature_for_server = Arc::clone(&premature_requests);
     let handle = thread::spawn(move || {
         ready_sender
             .send(())
@@ -1209,14 +1141,12 @@ fn start_provider_server(
         let mut stop_deadline = None;
         loop {
             match control_receiver.try_recv() {
-                Ok(ProviderCommand::DrainBeforeConfirmation(drained)) => {
+                Ok(ProviderCommand::DrainBeforeActionApproval(drained)) => {
                     while let Some(stream) = accept_before(&listener, Duration::ZERO) {
                         handle_provider_request(
                             stream,
                             action_name,
                             &action_arguments,
-                            &confirmation_submitted,
-                            &premature_for_server,
                             &mut requests,
                         );
                     }
@@ -1236,14 +1166,7 @@ fn start_provider_server(
             }
 
             if let Some(stream) = accept_before(&listener, Duration::from_millis(5)) {
-                handle_provider_request(
-                    stream,
-                    action_name,
-                    &action_arguments,
-                    &confirmation_submitted,
-                    &premature_for_server,
-                    &mut requests,
-                );
+                handle_provider_request(stream, action_name, &action_arguments, &mut requests);
             }
 
             if stop_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1256,7 +1179,6 @@ fn start_provider_server(
         server: handle,
         control: control_sender,
         ready: ready_receiver,
-        premature_requests,
     }
 }
 
@@ -1264,13 +1186,8 @@ fn handle_provider_request(
     mut stream: TcpStream,
     action_name: &str,
     action_arguments: &Value,
-    confirmation_submitted: &AtomicBool,
-    premature_requests: &AtomicUsize,
     requests: &mut Vec<Vec<u8>>,
 ) {
-    if !confirmation_submitted.load(Ordering::SeqCst) {
-        premature_requests.fetch_add(1, Ordering::SeqCst);
-    }
     let Ok(request) = read_http_request(&mut stream) else {
         return;
     };

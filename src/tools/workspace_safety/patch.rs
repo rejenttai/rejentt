@@ -620,10 +620,13 @@ mod tests {
             super::super::read_file_contents_at_for_verification,
         );
         let error = readback_failure.unwrap_err();
-        assert!(matches!(
-            &error,
-            super::super::CliError::WorkspaceMutationCommittedButUnverified
-        ));
+        assert!(
+            matches!(
+                &error,
+                super::super::CliError::WorkspaceMutationCommittedButUnverified
+            ),
+            "unexpected committed replacement error: {error:?}"
+        );
         assert_eq!(
             error.message(),
             "workspace file replacement committed but could not be verified; inspect it before retrying"

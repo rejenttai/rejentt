@@ -430,41 +430,6 @@ fn history_prefix_digest(
     digest.as_ref().try_into().ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{history_prefix_digest, history_prefix_digest_matches};
-    use crate::task_lifecycle::TaskSession;
-
-    #[test]
-    fn saved_v2_cursor_rejects_invalid_digest_and_out_of_range_positions() {
-        let mut session = TaskSession::new();
-        let task_id = session.create_task("canonical cursor fixture").id();
-        session
-            .get_task_mut(task_id)
-            .unwrap()
-            .create_turn()
-            .unwrap();
-        let positions = (1, 0);
-
-        let current = history_prefix_digest(&session, task_id, positions).unwrap();
-        let mut tampered = current;
-        tampered[0] ^= 1;
-
-        assert!(history_prefix_digest_matches(
-            &session, task_id, positions, current
-        ));
-        assert!(!history_prefix_digest_matches(
-            &session, task_id, positions, tampered
-        ));
-        assert!(!history_prefix_digest_matches(
-            &session,
-            task_id,
-            (u64::MAX, 0),
-            current
-        ));
-    }
-}
-
 fn update_history_digest<T>(
     context: &mut Context,
     records: &[T],
@@ -590,4 +555,39 @@ struct Activity {
 
 fn activity_kind(value: TurnActivitySummary) -> &'static str {
     value.kind().as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{history_prefix_digest, history_prefix_digest_matches};
+    use crate::task_lifecycle::TaskSession;
+
+    #[test]
+    fn saved_v2_cursor_rejects_invalid_digest_and_out_of_range_positions() {
+        let mut session = TaskSession::new();
+        let task_id = session.create_task("canonical cursor fixture").id();
+        session
+            .get_task_mut(task_id)
+            .unwrap()
+            .create_turn()
+            .unwrap();
+        let positions = (1, 0);
+
+        let current = history_prefix_digest(&session, task_id, positions).unwrap();
+        let mut tampered = current;
+        tampered[0] ^= 1;
+
+        assert!(history_prefix_digest_matches(
+            &session, task_id, positions, current
+        ));
+        assert!(!history_prefix_digest_matches(
+            &session, task_id, positions, tampered
+        ));
+        assert!(!history_prefix_digest_matches(
+            &session,
+            task_id,
+            (u64::MAX, 0),
+            current
+        ));
+    }
 }

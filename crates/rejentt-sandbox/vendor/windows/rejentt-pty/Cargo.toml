@@ -1,0 +1,33 @@
+# Modified by Rejentt: adapted from OpenAI Codex commit 68d847b07bcc38a7ca8cbf623f74bb0abefcf962 (Apache-2.0).
+[package]
+name = "rejentt-pty"
+version = "0.0.0-dev.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow = "=1.0.103"
+portable-pty = "=0.9.0"
+tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+pretty_assertions = "=1.4.1"
+tempfile = "=3.27.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ctor = "=0.6.3"
+
+[target.'cfg(windows)'.dependencies]
+filedescriptor = "=0.8.3"
+lazy_static = "1"
+log = "0.4"
+shared_library = "=0.1.9"
+winapi = { version = "=0.3.9", features = ["handleapi", "jobapi", "jobapi2", "libloaderapi", "minwinbase", "processthreadsapi", "synchapi", "winbase", "wincon", "winerror", "winnt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "=0.28.0", features = ["fs", "user"] }

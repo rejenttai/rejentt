@@ -166,6 +166,9 @@ fn verified_args(workspace: &Path, max_actions: &str, file: &str) -> Vec<OsStrin
 }
 
 fn run(args: &[OsString], input: &str, address: SocketAddr) -> (i32, String, String) {
+    // Unlike the explicit environment/CWD fixtures, these helper callers
+    // do not hold the process-state lock while they run their task.
+    let _environment = crate::test_support::lock_environment();
     let mut input = Cursor::new(input.as_bytes().to_vec());
     let mut output = Vec::new();
     let mut error = Vec::new();

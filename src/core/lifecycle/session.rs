@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod background;
 mod process_grant_installation;
 mod snapshot;
 mod workspace;
@@ -41,6 +42,16 @@ pub struct TaskSession {
     /// Ephemeral host-selected mode snapshots. They are never checkpointed or restored.
     pub(super) permission_modes:
         Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
+    /// Persistent subprocesses remain owned by the shared runtime until exit and cleanup.
+    pub(super) process_sessions: crate::tools::process::ProcessSessionRegistry,
+    /// A persistent chat cannot reuse prior task/turn-bound process grants.
+    pub(super) close_processes_on_turn_end: bool,
+    /// Historical uncertainty only. A restored record never restores a
+    /// process handle, approval, or ability to claim native cleanup.
+    pub(super) recovered_process_cleanup_pending: bool,
+    /// Host-selected live session background policy, never serialized.
+    pub(super) background_policy: Option<crate::tools::permission_policy::TaskExecutionPolicy>,
+    pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
     #[cfg(test)]
     pub(super) test_process_results: std::cell::RefCell<
         std::collections::HashMap<Uuid, std::collections::VecDeque<crate::ProcessResult>>,
@@ -50,14 +61,75 @@ pub struct TaskSession {
         std::cell::RefCell<std::collections::HashMap<Uuid, Vec<Option<String>>>>,
 }
 
+/// Preserve the owner-authority refusal at host admission without conflating
+/// policy/state failures with an authorization denial.
+#[derive(Debug, Clone, Copy)]
+enum TaskPolicyInstallError {
+    Other(&'static str),
+    AuthorityDenied(&'static str),
+}
+
+impl From<&'static str> for TaskPolicyInstallError {
+    fn from(message: &'static str) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl TaskPolicyInstallError {
+    #[cfg(test)]
+    fn message(self) -> &'static str {
+        match self {
+            Self::Other(message) | Self::AuthorityDenied(message) => message,
+        }
+    }
+
+    fn into_host_error(self) -> std::io::Error {
+        match self {
+            Self::Other(message) => std::io::Error::other(message),
+            Self::AuthorityDenied(message) => {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TaskPermissionSnapshot {
-    mode: crate::tools::permission_policy::PermissionMode,
-    full_access_confirmed: bool,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
     task_cancellation: Arc<AtomicBool>,
+    exec_command_grant: Option<ExecCommandGrant>,
     active_host_cancellation: Option<Arc<AtomicBool>>,
     host_process_recovery_hold: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExecCommandGrant {
+    turn_id: Uuid,
+    request: crate::tools::process::HostProcessRequest,
+    workspace_identity: crate::tools::FileIdentity,
+    workspace_revision: u64,
+    generation: u64,
+    expires_at: std::time::Instant,
+    consumed: bool,
+}
+
+impl TaskPermissionSnapshot {
+    /// A revoked in-flight host operation remains unsettled even during the
+    /// interval between the final spawn gate and registry insertion.
+    fn host_cleanup_pending(&self) -> bool {
+        self.host_process_recovery_hold
+            || self
+                .active_host_cancellation
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
+struct ConsumedExecAuthorization {
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    generation: u64,
+    cancellation: Arc<AtomicBool>,
 }
 
 struct ProcessGrantSpec {
@@ -80,6 +152,11 @@ impl TaskSession {
             restored_activity_positions: Default::default(),
             process_grants: Default::default(),
             permission_modes: Arc::new(Mutex::default()),
+            process_sessions: Default::default(),
+            close_processes_on_turn_end: false,
+            recovered_process_cleanup_pending: false,
+            background_policy: None,
+            background_interaction: Mutex::new(None),
             #[cfg(test)]
             test_process_results: Default::default(),
             #[cfg(test)]
@@ -136,6 +213,85 @@ impl TaskSession {
         self.history_epoch
     }
 
+    /// Enable the retained host lifecycle contract. This is not a permission
+    /// grant and is never serialized into a checkpoint.
+    pub(crate) fn close_processes_on_retained_turn_end(&mut self) {
+        self.close_processes_on_turn_end = true;
+    }
+
+    pub(crate) fn retained_process_cleanup_pending(&self) -> bool {
+        self.recovered_process_cleanup_pending
+            || (self.close_processes_on_turn_end
+                && (self.process_sessions.has_unsettled_nonbackground()
+                    || self.permission_modes.lock().map_or(true, |snapshots| {
+                        snapshots
+                            .values()
+                            .any(TaskPermissionSnapshot::host_cleanup_pending)
+                    })))
+    }
+
+    /// Historical marker only: a saved chat may have live retained processes
+    /// or unconfirmed cleanup. No native process capability is serialized.
+    pub(crate) fn unresolved_retained_process_lifetime(&self) -> bool {
+        self.recovered_process_cleanup_pending
+            || (self.close_processes_on_turn_end
+                && (self.process_sessions.has_unsettled()
+                    || self.permission_modes.lock().map_or(true, |snapshots| {
+                        snapshots
+                            .values()
+                            .any(TaskPermissionSnapshot::host_cleanup_pending)
+                    })))
+    }
+
+    pub(crate) fn mark_recovered_process_cleanup_pending(&mut self) {
+        self.recovered_process_cleanup_pending = true;
+    }
+
+    pub(crate) fn settle_retained_turn_processes(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<Vec<crate::ProcessResult>, &'static str> {
+        if !self.close_processes_on_turn_end {
+            return Ok(Vec::new());
+        }
+        let mut results = self.process_sessions.settle_turn(task_id, turn_id)?;
+        if results.is_empty() {
+            return Ok(results);
+        }
+        let task = self
+            .get_task(task_id)
+            .ok_or("task missing during process cleanup")?;
+        for result in &mut results {
+            if process_may_have_changed_workspace(&result.outcome)
+                && (!result.cleanup_confirmed
+                    || task
+                        .workspace_revision
+                        .record_terminal_process_effect()
+                        .is_err())
+            {
+                result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+                result.recovery_hold = true;
+                result.diagnostic = Some("closing retained turn could not advance workspace revision; session held for recovery".into());
+            }
+        }
+        let mut snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task permission state unavailable")?;
+        if let Some(snapshot) = snapshots.get_mut(&task_id) {
+            snapshot.exec_command_grant = None;
+            snapshot.active_host_cancellation = None;
+            if results
+                .iter()
+                .any(|result| result.recovery_hold || !result.cleanup_confirmed)
+            {
+                snapshot.host_process_recovery_hold = true;
+            }
+        }
+        Ok(results)
+    }
+
     /// Returns the stable session identifier.
     pub fn id(&self) -> Uuid {
         self.id
@@ -143,30 +299,91 @@ impl TaskSession {
 
     /// Installs the host-selected, task-local permission snapshot.
     ///
-    /// The Full Access confirmation is intentionally ephemeral and must be supplied by a
-    /// trusted host interaction for this task. Restored checkpoints have no snapshot and must
-    /// be configured again by the host.
+    /// Legacy approval presets do not configure sandbox access. Restored checkpoints have no
+    /// task policy snapshot and must be configured again by the host.
+    #[cfg(test)]
     pub(crate) fn set_task_permission_mode(
         &self,
         task_id: Uuid,
         mode: crate::tools::permission_policy::PermissionMode,
-        full_access_confirmed: bool,
     ) -> Result<(), &'static str> {
+        self.set_task_execution_policy(
+            task_id,
+            crate::tools::permission_policy::TaskExecutionPolicy::from_legacy_mode(mode),
+        )
+    }
+
+    /// Installs the shared task policy chosen by trusted host code. Sandbox, approval, network,
+    /// and resource controls stay independent; model actions cannot change this snapshot.
+    #[cfg(test)]
+    pub(crate) fn set_task_execution_policy(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    ) -> Result<(), &'static str> {
+        self.install_task_execution_policy(task_id, policy)
+            .map_err(TaskPolicyInstallError::message)
+    }
+
+    /// Host admission preserves explicit authority refusal as a typed I/O error.
+    pub(crate) fn set_task_execution_policy_for_host(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    ) -> std::io::Result<()> {
+        self.install_task_execution_policy(task_id, policy)
+            .map_err(TaskPolicyInstallError::into_host_error)
+    }
+
+    fn install_task_execution_policy(
+        &self,
+        task_id: Uuid,
+        policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    ) -> Result<(), TaskPolicyInstallError> {
         if self.get_task(task_id).is_none() {
-            return Err("task not found");
+            return Err("task not found".into());
         }
-        if (mode == crate::tools::permission_policy::PermissionMode::FullAccess)
-            != full_access_confirmed
+        policy.validate()?;
+        if matches!(
+            policy.sandbox,
+            crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                | crate::tools::permission_policy::SandboxMode::ExternalSandbox
+        ) {
+            let workspace = self.task_workspace_root(task_id)?;
+            crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
+                workspace,
+            )
+            .map_err(TaskPolicyInstallError::AuthorityDenied)?;
+        }
+        if self
+            .background_policy
+            .is_some_and(|selected| selected != policy)
         {
-            return Err("Full Access requires a trusted per-task confirmation");
+            return Err(
+                "close incompatible retained background processes before selecting this policy"
+                    .into(),
+            );
         }
         let mut snapshots = self
             .permission_modes
             .lock()
             .map_err(|_| "task permission state is unavailable")?;
-        let changed = snapshots.get(&task_id).is_none_or(|snapshot| {
-            snapshot.mode != mode || snapshot.full_access_confirmed != full_access_confirmed
-        });
+        // A retained host may replace an existing task policy to revoke it,
+        // but cannot install a new task while the preceding lifetime is
+        // unsettled. Match the existing retained chat admission contract.
+        if self.close_processes_on_turn_end
+            && !snapshots.contains_key(&task_id)
+            && (self.recovered_process_cleanup_pending
+                || self.process_sessions.has_unsettled_nonbackground()
+                || snapshots
+                    .values()
+                    .any(TaskPermissionSnapshot::host_cleanup_pending))
+        {
+            return Err("previous retained process cleanup is pending".into());
+        }
+        let changed = snapshots
+            .get(&task_id)
+            .is_none_or(|snapshot| snapshot.policy != policy);
         if changed {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
                 snapshot.task_cancellation.store(true, Ordering::SeqCst);
@@ -174,17 +391,17 @@ impl TaskSession {
                     cancellation.store(true, Ordering::SeqCst);
                 }
                 snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
-                snapshot.mode = mode;
-                snapshot.full_access_confirmed = full_access_confirmed;
+                snapshot.policy = policy;
                 snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
+                snapshot.exec_command_grant = None;
             } else {
                 snapshots.insert(
                     task_id,
                     TaskPermissionSnapshot {
-                        mode,
-                        full_access_confirmed,
+                        policy,
                         generation: 1,
                         task_cancellation: Arc::new(AtomicBool::new(false)),
+                        exec_command_grant: None,
                         active_host_cancellation: None,
                         host_process_recovery_hold: false,
                     },
@@ -193,6 +410,11 @@ impl TaskSession {
         }
         drop(snapshots);
         if changed {
+            // Revocation is not evidence of termination. All backends retain
+            // the original process owner, output and cleanup lease until the
+            // existing host settlement path confirms the actual lifetime.
+            self.process_sessions
+                .cancel_task_preserving_results(task_id)?;
             self.revoke_offline_cargo_tests(task_id)?;
         }
         Ok(())
@@ -237,13 +459,241 @@ impl TaskSession {
             .is_some_and(|cancellation| cancellation.load(Ordering::SeqCst))
     }
 
-    pub(crate) fn task_has_confirmed_full_access(&self, task_id: Uuid) -> bool {
-        self.permission_modes.lock().ok().is_some_and(|snapshots| {
-            snapshots.get(&task_id).is_some_and(|snapshot| {
-                snapshot.mode == crate::tools::permission_policy::PermissionMode::FullAccess
-                    && snapshot.full_access_confirmed
-            })
+    pub(crate) fn task_sandbox_mode(
+        &self,
+        task_id: Uuid,
+    ) -> Option<crate::tools::permission_policy::SandboxMode> {
+        self.permission_modes
+            .lock()
+            .ok()?
+            .get(&task_id)
+            .map(|snapshot| snapshot.policy.sandbox)
+    }
+
+    pub(crate) fn task_execution_policy(
+        &self,
+        task_id: Uuid,
+    ) -> Option<crate::tools::permission_policy::TaskExecutionPolicy> {
+        self.permission_modes
+            .lock()
+            .ok()?
+            .get(&task_id)
+            .map(|snapshot| snapshot.policy)
+    }
+
+    pub(crate) fn process_session_is_authorized(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+    ) -> bool {
+        let Ok(snapshots) = self.permission_modes.lock() else {
+            return false;
+        };
+        let Some(snapshot) = snapshots.get(&task_id) else {
+            return false;
+        };
+        let Some(cancellation) = snapshot.active_host_cancellation.as_ref() else {
+            return false;
+        };
+        if cancellation.load(Ordering::SeqCst) || snapshot.host_process_recovery_hold {
+            return false;
+        }
+        self.process_sessions.contains(
+            process_id,
+            crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation: snapshot.generation,
+            },
+        )
+    }
+
+    /// Bind one shell request to the current task, turn, workspace identity and revision.
+    pub(crate) fn authorize_exec_command_once(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: crate::tools::process::HostProcessRequest,
+        lifetime: Duration,
+    ) -> Result<(), &'static str> {
+        self.authorize_exec_command_once_inner(task_id, turn_id, request, lifetime)
+    }
+
+    fn authorize_exec_command_once_inner(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: crate::tools::process::HostProcessRequest,
+        lifetime: Duration,
+    ) -> Result<(), &'static str> {
+        if lifetime.is_zero() || lifetime > Duration::from_secs(60) {
+            return Err("exec command grant lifetime is outside the supported range");
+        }
+        let task = self
+            .running_workspace_task(task_id, turn_id)
+            .map_err(|_| "task turn is not available")?;
+        let root = task
+            .workspace_root
+            .as_ref()
+            .map_err(|_| "task workspace is unavailable")?;
+        if !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root) {
+            return Err("workspace revision state is unavailable");
+        }
+        let (_revision_guard, workspace_revision) = task
+            .workspace_revision
+            .begin_read()
+            .map_err(|_| "workspace revision state is unavailable")?;
+        let workspace_identity = root
+            .identity()
+            .map_err(|_| "workspace identity is unavailable")?;
+        let expires_at = std::time::Instant::now()
+            .checked_add(lifetime)
+            .ok_or("exec command grant expiry is out of range")?;
+        let mut snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task permission state is unavailable")?;
+        let snapshot = snapshots
+            .get_mut(&task_id)
+            .ok_or("task permission state is unavailable")?;
+        if snapshot.policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
+            || snapshot.task_cancellation.load(Ordering::SeqCst)
+            || snapshot.active_host_cancellation.is_some()
+            || snapshot.host_process_recovery_hold
+        {
+            return Err("exec command authorization is unavailable for this task state");
+        }
+        snapshot.exec_command_grant = Some(ExecCommandGrant {
+            turn_id,
+            request,
+            workspace_identity,
+            workspace_revision,
+            generation: snapshot.generation,
+            expires_at,
+            consumed: false,
+        });
+        Ok(())
+    }
+
+    /// Consume the exact shell request after validating its task, turn, workspace identity and
+    /// workspace revision. The caller holds a workspace read lease across process lifetime.
+    #[cfg(test)]
+    pub(crate) fn consume_exec_command_once(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        workspace_identity: crate::tools::FileIdentity,
+        workspace_revision: u64,
+    ) -> Result<(u64, Arc<AtomicBool>), &'static str> {
+        self.consume_exec_command_authorization(
+            task_id,
+            turn_id,
+            request,
+            workspace_identity,
+            workspace_revision,
+        )
+        .map(|grant| (grant.generation, grant.cancellation))
+    }
+
+    fn consume_exec_command_authorization(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        workspace_identity: crate::tools::FileIdentity,
+        workspace_revision: u64,
+    ) -> Result<ConsumedExecAuthorization, &'static str> {
+        let task = self
+            .running_workspace_task(task_id, turn_id)
+            .map_err(|_| "task turn is not available")?;
+        let root = task
+            .workspace_root
+            .as_ref()
+            .map_err(|_| "task workspace is unavailable")?;
+        let current_identity = root
+            .identity()
+            .map_err(|_| "workspace identity is unavailable")?;
+        if current_identity != workspace_identity
+            || !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root)
+            || task.workspace_revision.current_revision() != workspace_revision
+        {
+            return Err("workspace identity or revision changed after approval");
+        }
+
+        let mut snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task permission state is unavailable")?;
+        let snapshot = snapshots
+            .get_mut(&task_id)
+            .ok_or("task permission state is unavailable")?;
+        let now = std::time::Instant::now();
+        let generation = snapshot.generation;
+        if snapshot.policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
+            || snapshot.task_cancellation.load(Ordering::SeqCst)
+            || snapshot.active_host_cancellation.is_some()
+            || snapshot.host_process_recovery_hold
+        {
+            return Err("exec command authorization is unavailable for this task state");
+        }
+        let grant = snapshot
+            .exec_command_grant
+            .as_mut()
+            .ok_or("exec command authorization is unavailable")?;
+        if grant.turn_id != turn_id
+            || grant.request != *request
+            || grant.workspace_identity != workspace_identity
+            || grant.workspace_revision != workspace_revision
+            || grant.generation != generation
+            || grant.consumed
+            || now >= grant.expires_at
+        {
+            return Err("exec command authorization is stale, mismatched, or expired");
+        }
+        if matches!(
+            snapshot.policy.sandbox,
+            crate::tools::permission_policy::SandboxMode::WorkspaceWrite
+                | crate::tools::permission_policy::SandboxMode::ExternalSandbox
+        ) {
+            crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(
+                root,
+            )?;
+        }
+        grant.consumed = true;
+        let cancellation = Arc::clone(&snapshot.task_cancellation);
+        snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
+        Ok(ConsumedExecAuthorization {
+            policy: snapshot.policy,
+            generation,
+            cancellation,
         })
+    }
+
+    /// Return the task cancellation token only for the current unconsumed exec command grant.
+    pub(crate) fn exec_command_grant_cancellation(&self, task_id: Uuid) -> Option<Arc<AtomicBool>> {
+        let snapshots = self.permission_modes.lock().ok()?;
+        let snapshot = snapshots.get(&task_id)?;
+        let grant = snapshot.exec_command_grant.as_ref()?;
+        (snapshot.generation == grant.generation
+            && snapshot.policy.sandbox
+                != crate::tools::permission_policy::SandboxMode::DangerFullAccess
+            && !snapshot.task_cancellation.load(Ordering::SeqCst)
+            && !snapshot.host_process_recovery_hold
+            && snapshot.active_host_cancellation.is_none()
+            && !grant.consumed
+            && std::time::Instant::now() < grant.expires_at)
+            .then(|| Arc::clone(&snapshot.task_cancellation))
+    }
+
+    /// Revoke an unconsumed sandboxed shell grant after interrupt registration fails.
+    pub(crate) fn revoke_exec_command_grant(&self, task_id: Uuid) {
+        if let Ok(mut snapshots) = self.permission_modes.lock() {
+            if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                snapshot.exec_command_grant = None;
+            }
+        }
     }
 
     /// Creates and stores a pending task, returning it for immediate use.
@@ -335,7 +785,8 @@ impl TaskSession {
 
         self.get_task_mut(task_id)
             .ok_or(TurnCompletionError::TaskNotFound { task_id })?
-            .complete_turn_with_correlated_activity(turn_id, outcome, activity)
+            .complete_turn_with_correlated_activity(turn_id, outcome, activity)?;
+        Ok(())
     }
 
     /// Records metadata-only activity and cancels a running task-owned turn and its task.
@@ -412,7 +863,8 @@ impl TaskSession {
             }
         }
         task.record_activity(turn_index, activity);
-        task.cancel().map_err(TurnCompletionError::TaskTransition)
+        task.cancel().map_err(TurnCompletionError::TaskTransition)?;
+        Ok(())
     }
 
     /// Grants this task the fixed offline Cargo profile for the TaskSession lifetime.
@@ -686,8 +1138,21 @@ impl TaskSession {
                     message: "workspace revision state is unavailable".into(),
                 })?;
         let _revision_guard = revision_guard;
-        let Some(cancellation) = self.task_cancellation_flag(task_id) else {
-            return Ok(empty(ProcessOutcome::Denied));
+        let (generation, resources, cancellation) = {
+            let Ok(snapshots) = self.permission_modes.lock() else {
+                return Ok(empty(ProcessOutcome::Denied));
+            };
+            let Some(snapshot) = snapshots.get(&task_id) else {
+                return Ok(empty(ProcessOutcome::Denied));
+            };
+            if snapshot.host_cleanup_pending() {
+                return Ok(empty(ProcessOutcome::Denied));
+            }
+            (
+                snapshot.generation,
+                snapshot.policy.resources,
+                Arc::clone(&snapshot.task_cancellation),
+            )
         };
         if cancellation.load(Ordering::SeqCst) {
             return Ok(empty(ProcessOutcome::Cancelled));
@@ -699,6 +1164,7 @@ impl TaskSession {
         let cancelled_at_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate_cancelled = Arc::clone(&cancelled_at_gate);
         let gate_root = Arc::clone(&root);
+        let permission_modes = Arc::clone(&self.permission_modes);
         let spawn_gate: SpawnAuthorizationGate = Box::new(move |command, spawn_action| {
             if gate_root.identity().ok() != Some(expected_identity)
                 || !workspace_revision_fence_is_registered_for_root(&revision, &gate_root)
@@ -709,10 +1175,34 @@ impl TaskSession {
                 gate_cancelled.store(true, Ordering::SeqCst);
                 return Err(SpawnGateError::Denied);
             }
+            let Ok(snapshots) = permission_modes.lock() else {
+                return Err(SpawnGateError::Denied);
+            };
+            if gate_cancellation.load(Ordering::SeqCst) {
+                gate_cancelled.store(true, Ordering::SeqCst);
+                return Err(SpawnGateError::Denied);
+            }
+            if !snapshots.get(&task_id).is_some_and(|snapshot| {
+                snapshot.generation == generation
+                    && !snapshot.host_cleanup_pending()
+                    && Arc::ptr_eq(&snapshot.task_cancellation, &gate_cancellation)
+            }) {
+                return Err(SpawnGateError::Denied);
+            }
+            // The same host snapshot lock used by exec_command prevents a policy
+            // replacement between the final authorization check and spawn.
             spawn_action(command).map_err(SpawnGateError::Spawn)
         });
 
-        let mut result = crate::tools::process::run_git_status(&root, cancellation, spawn_gate);
+        let mut result =
+            crate::tools::process::run_git_status(&root, resources, cancellation, spawn_gate);
+        if result.recovery_hold || !result.cleanup_confirmed {
+            if let Ok(mut snapshots) = self.permission_modes.lock() {
+                if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                    snapshot.host_process_recovery_hold = true;
+                }
+            }
+        }
         result.outcome = git_status_gate_outcome(
             result.outcome,
             cancelled_at_gate.load(Ordering::SeqCst),
@@ -998,32 +1488,29 @@ impl TaskSession {
         ))
     }
 
-    /// Runs one direct-argv host process under the task's explicitly confirmed Full Access mode.
-    /// The task permission snapshot is checked before the runner and again at the spawn boundary.
-    pub fn run_full_access_host_process(
-        &self,
-        task_id: Uuid,
-        turn_id: Uuid,
-        request: &crate::tools::process::HostProcessRequest,
-    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        self.run_full_access_host_process_with_output_observer(
-            task_id,
-            turn_id,
-            request,
-            &mut crate::tools::process::discard_process_output,
-        )
-    }
-
-    /// Runs one Full Access process and synchronously forwards its bounded output chunks.
-    pub fn run_full_access_host_process_with_output_observer(
+    /// Runs one danger-full-access `exec_command` and synchronously forwards bounded output.
+    /// Host consent and task generation are checked before the runner and again at spawn.
+    fn run_danger_full_access_exec_command_with_output_observer(
         &self,
         task_id: Uuid,
         turn_id: Uuid,
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        self.running_workspace_task(task_id, turn_id)?;
-        let (generation, cancellation) = {
+        let task = self.running_workspace_task(task_id, turn_id)?;
+        let workspace = task
+            .workspace_root
+            .as_ref()
+            .map_err(|error| WorkspaceReadError::File {
+                message: format!("task workspace could not be resolved: {}", error.message()),
+            })?;
+        let request = request.resolve_working_directory(workspace.path());
+        let lease = match task.workspace_revision.begin_process_session() {
+            Ok(lease) => lease,
+            Err(()) => return Ok(crate::ProcessResult::denied_host_process()),
+        };
+        let (generation, cancellation, resources) = {
             let Ok(mut snapshots) = self.permission_modes.lock() else {
                 return Ok(crate::ProcessResult::denied_host_process());
             };
@@ -1038,7 +1525,7 @@ impl TaskSession {
             }
             let cancellation = Arc::clone(&snapshot.task_cancellation);
             snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
-            (snapshot.generation, cancellation)
+            (snapshot.generation, cancellation, snapshot.policy.resources)
         };
 
         let spawn_gate = full_access_host_spawn_gate(
@@ -1048,23 +1535,417 @@ impl TaskSession {
             Arc::clone(&cancellation),
         );
 
-        let result = crate::tools::process::run_host_process_observed(
-            request,
+        let session = crate::tools::process::ProcessSessionLaunch {
+            owner_wait,
+            registry: &self.process_sessions,
+            owner: crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation,
+            },
+            yield_time: Duration::from_millis(request.yield_time_ms()),
+            max_output_tokens: request.max_output_tokens(),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: Some(Box::new(lease)),
+        };
+
+        let mut result = crate::tools::process::run_host_process_with_session(
+            &request,
+            resources,
             Arc::clone(&cancellation),
             spawn_gate,
             observer,
+            Some(session),
         );
+        if result.outcome != crate::ProcessOutcome::Running
+            && process_may_have_changed_workspace(&result.outcome)
+            && (!result.cleanup_confirmed
+                || task
+                    .workspace_revision
+                    .record_terminal_process_effect()
+                    .is_err())
+        {
+            result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+            result.recovery_hold = true;
+            result.diagnostic = Some(
+                "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
+            );
+        }
         if let Ok(mut snapshots) = self.permission_modes.lock() {
             if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                if snapshot
-                    .active_host_cancellation
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
-                {
-                    snapshot.active_host_cancellation = None;
+                snapshot.exec_command_grant = None;
+                if result.outcome != crate::ProcessOutcome::Running {
+                    if snapshot
+                        .active_host_cancellation
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                    {
+                        snapshot.active_host_cancellation = None;
+                    }
+                    if result.recovery_hold
+                        || (process_may_have_changed_workspace(&result.outcome)
+                            && !result.cleanup_confirmed)
+                    {
+                        snapshot.host_process_recovery_hold = true;
+                    }
                 }
-                if result.recovery_hold {
-                    snapshot.host_process_recovery_hold = true;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Run `exec_command` through the shared task policy. Danger Full Access uses its
+    /// separately confirmed host backend; external-sandbox keeps its caller-owned boundary;
+    /// managed sandbox requests require an exact one-shot grant.
+    pub(crate) fn run_exec_command(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.run_exec_command_with_output_observer(
+            task_id,
+            turn_id,
+            request,
+            &mut crate::tools::process::discard_process_output,
+        )
+    }
+
+    pub(crate) fn run_exec_command_with_output_observer(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        observer: &mut dyn crate::ProcessOutputObserver,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.run_exec_command_with_owner_wait(task_id, turn_id, request, observer, None)
+    }
+
+    pub(crate) fn run_exec_command_with_owner_wait(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        observer: &mut dyn crate::ProcessOutputObserver,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        let Some(policy) = self.task_execution_policy(task_id) else {
+            return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+        };
+        if policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess {
+            return self.run_danger_full_access_exec_command_with_output_observer(
+                task_id, turn_id, request, observer, owner_wait,
+            );
+        }
+        let denied = || {
+            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+                crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::Denied,
+                    crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1,
+                )
+            } else {
+                crate::ProcessResult::denied_sandbox_exec_command()
+            }
+        };
+
+        let task = self.running_workspace_task(task_id, turn_id)?;
+        let root = task
+            .workspace_root
+            .as_ref()
+            .map_err(|error| WorkspaceReadError::File {
+                message: format!("task workspace could not be resolved: {}", error.message()),
+            })?;
+        if !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root) {
+            return Ok(denied());
+        }
+        let (revision_lease, workspace_revision) =
+            match task.workspace_revision.begin_process_read() {
+                Ok(lease) => lease,
+                Err(()) => return Ok(denied()),
+            };
+        let workspace_identity = match root.identity() {
+            Ok(identity) => identity,
+            Err(_) => return Ok(denied()),
+        };
+        let resolved_request = request.resolve_working_directory(root.path());
+        let ConsumedExecAuthorization {
+            policy,
+            generation,
+            cancellation,
+        } = match self.consume_exec_command_authorization(
+            task_id,
+            turn_id,
+            request,
+            workspace_identity,
+            workspace_revision,
+        ) {
+            Ok(grant) => grant,
+            Err(_) => return Ok(denied()),
+        };
+        let spawn_gate_context = ExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&self.permission_modes),
+            task_id,
+            turn_id,
+            generation,
+            expected_policy: policy,
+            request: request.clone(),
+            workspace_identity,
+            workspace_revision,
+            cancellation: Arc::clone(&cancellation),
+        };
+        let lease = revision_lease.process_lease();
+        let process_session = crate::tools::process::ProcessSessionLaunch {
+            owner_wait,
+            registry: &self.process_sessions,
+            owner: crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation,
+            },
+            yield_time: Duration::from_millis(request.yield_time_ms()),
+            max_output_tokens: request.max_output_tokens(),
+            cleanup_barrier: None,
+            finalizer: None,
+            sandbox_evidence: None,
+            guard: Some(Box::new(lease)),
+        };
+        let mut result =
+            if policy.sandbox == crate::tools::permission_policy::SandboxMode::ExternalSandbox {
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_external_sandbox_exec_command_with_session(
+                    &resolved_request,
+                    policy.resources,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                    Some(process_session),
+                )
+            } else {
+                let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
+                crate::tools::process::run_sandboxed_exec_command_with_session(
+                    &resolved_request,
+                    root,
+                    policy,
+                    Arc::clone(&cancellation),
+                    spawn_gate,
+                    observer,
+                    Some(process_session),
+                )
+            };
+        drop(revision_lease);
+
+        if result.outcome != crate::ProcessOutcome::Running
+            && process_may_have_changed_workspace(&result.outcome)
+            && (!result.cleanup_confirmed
+                || task
+                    .workspace_revision
+                    .record_terminal_process_effect()
+                    .is_err())
+        {
+            result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+            result.recovery_hold = true;
+            result.diagnostic = Some(
+                "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
+            );
+        }
+        if let Ok(mut snapshots) = self.permission_modes.lock() {
+            if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                snapshot.exec_command_grant = None;
+                if result.outcome != crate::ProcessOutcome::Running {
+                    if snapshot
+                        .active_host_cancellation
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                    {
+                        snapshot.active_host_cancellation = None;
+                    }
+                    if result.recovery_hold
+                        || (process_may_have_changed_workspace(&result.outcome)
+                            && !result.cleanup_confirmed)
+                    {
+                        snapshot.host_process_recovery_hold = true;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Continue one exact task and turn bound native sandbox process session.
+    pub(crate) fn write_stdin(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+        chars: &str,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.write_stdin_with_owner_wait(
+            task_id,
+            turn_id,
+            process_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_stdin_with_owner_wait(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+        chars: &str,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        let task = self.running_workspace_task(task_id, turn_id)?;
+        let background = self.consume_background_interaction(
+            task_id,
+            turn_id,
+            process_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+        );
+        let owner = if let Some((owner, _)) = &background {
+            *owner
+        } else {
+            let Ok(snapshots) = self.permission_modes.lock() else {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            };
+            let Some(snapshot) = snapshots.get(&task_id) else {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            };
+            let Some(cancellation) = snapshot.active_host_cancellation.as_ref() else {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            };
+            if cancellation.load(Ordering::SeqCst) || snapshot.host_process_recovery_hold {
+                return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+            }
+            crate::tools::process::ProcessSessionOwner {
+                task_id,
+                turn_id,
+                generation: snapshot.generation,
+            }
+        };
+        let inactive_session = || {
+            let profile = self.task_execution_policy(task_id).map_or(
+                crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                |policy| match policy.sandbox {
+                    crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+                        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                    }
+                    crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+                        crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                    }
+                    _ => crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                },
+            );
+            let mut denied =
+                crate::ProcessResult::empty_for_profile(crate::ProcessOutcome::Denied, profile);
+            denied.diagnostic = Some("process session is not active for this task and turn".into());
+            denied
+        };
+        if !self.process_sessions.contains(process_id, owner) {
+            return Ok(inactive_session());
+        }
+        let request = crate::tools::process::ProcessSessionPoll {
+            process_id,
+            owner,
+            input: Some(chars.as_bytes()),
+            close_stdin: false,
+            yield_time: Some(Duration::from_millis(yield_time_ms)),
+            max_output_tokens,
+            initial_exec: false,
+            empty_poll: chars.is_empty(),
+        };
+        let cancellation = background
+            .as_ref()
+            .map(|(_, cancellation)| cancellation.as_ref());
+        let result = match owner_wait {
+            Some(hook) => self.process_sessions.poll_with_owner_wait(
+                request,
+                &mut crate::tools::process::discard_process_output,
+                cancellation,
+                Some(hook),
+            ),
+            None => self.process_sessions.poll_with_interaction_cancellation(
+                request,
+                &mut crate::tools::process::discard_process_output,
+                cancellation,
+            ),
+        };
+        let mut result = match result {
+            Ok(result) => result,
+            // An earlier poll or revocation removed the exact entry while this
+            // request waited for its interaction lock; no process state is unknown.
+            Err(crate::ProcessOutcome::Denied) => return Ok(inactive_session()),
+            Err(outcome) => {
+                let profile = self.task_execution_policy(task_id).map_or(
+                    crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                    |policy| match policy.sandbox {
+                        crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+                            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                        }
+                        crate::tools::permission_policy::SandboxMode::ExternalSandbox => {
+                            crate::ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                        }
+                        _ => crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+                    },
+                );
+                self.process_sessions.terminate(
+                    process_id,
+                    owner,
+                    crate::ProcessOutcome::OutcomeUnknown,
+                );
+                let mut failed = crate::ProcessResult::empty_for_profile(
+                    crate::ProcessOutcome::OutcomeUnknown,
+                    profile,
+                );
+                failed.recovery_hold = true;
+                failed.diagnostic = Some(format!(
+                    "active process session could not be polled ({outcome:?}); termination was requested"
+                ));
+                failed
+            }
+        };
+
+        if result.outcome != crate::ProcessOutcome::Running
+            && process_may_have_changed_workspace(&result.outcome)
+            && (!result.cleanup_confirmed
+                || task
+                    .workspace_revision
+                    .record_terminal_process_effect()
+                    .is_err())
+        {
+            result.outcome = crate::ProcessOutcome::OutcomeUnknown;
+            result.recovery_hold = true;
+            result.diagnostic = Some(
+                "the command may have changed the workspace, but its revision could not be advanced; task execution is held for recovery".into(),
+            );
+        }
+        if result.outcome != crate::ProcessOutcome::Running {
+            if let Ok(mut snapshots) = self.permission_modes.lock() {
+                if let Some(snapshot) = snapshots.get_mut(&owner.task_id) {
+                    snapshot.active_host_cancellation = None;
+                    if result.recovery_hold
+                        || (process_may_have_changed_workspace(&result.outcome)
+                            && !result.cleanup_confirmed)
+                    {
+                        snapshot.host_process_recovery_hold = true;
+                    }
+                }
+                if result.recovery_hold || !result.cleanup_confirmed {
+                    if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                        snapshot.host_process_recovery_hold = true;
+                    }
                 }
             }
         }
@@ -1308,8 +2189,10 @@ fn full_access_host_spawn_gate(
         };
         let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
             snapshot.generation == generation
-                && snapshot.mode == crate::tools::permission_policy::PermissionMode::FullAccess
-                && snapshot.full_access_confirmed
+                && snapshot.policy.sandbox
+                    == crate::tools::permission_policy::SandboxMode::DangerFullAccess
+                && snapshot.policy.network
+                    == crate::tools::permission_policy::NetworkPolicy::Enabled
                 && snapshot
                     .active_host_cancellation
                     .as_ref()
@@ -1325,11 +2208,83 @@ fn full_access_host_spawn_gate(
     })
 }
 
+struct ExecCommandSpawnGateContext {
+    permission_modes: Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
+    task_id: Uuid,
+    turn_id: Uuid,
+    generation: u64,
+    expected_policy: crate::tools::permission_policy::TaskExecutionPolicy,
+
+    request: crate::tools::process::HostProcessRequest,
+    workspace_identity: crate::tools::FileIdentity,
+    workspace_revision: u64,
+    cancellation: Arc<AtomicBool>,
+}
+
+fn exec_command_spawn_gate<T: 'static>(
+    context: ExecCommandSpawnGateContext,
+) -> SpawnAuthorizationGate<T> {
+    let ExecCommandSpawnGateContext {
+        permission_modes,
+        task_id,
+        turn_id,
+        generation,
+        expected_policy,
+
+        request,
+        workspace_identity,
+        workspace_revision,
+        cancellation,
+    } = context;
+    Box::new(move |command, spawn_action| {
+        let Ok(snapshots) = permission_modes.lock() else {
+            return Err(SpawnGateError::Denied);
+        };
+        let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
+            snapshot.generation == generation
+                && snapshot.policy == expected_policy
+                && snapshot.policy.sandbox
+                    != crate::tools::permission_policy::SandboxMode::DangerFullAccess
+                && !snapshot.task_cancellation.load(Ordering::SeqCst)
+                && snapshot
+                    .active_host_cancellation
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                && !snapshot.host_process_recovery_hold
+                && snapshot.exec_command_grant.as_ref().is_some_and(|grant| {
+                    grant.turn_id == turn_id
+                        && grant.request == request
+                        && grant.workspace_identity == workspace_identity
+                        && grant.workspace_revision == workspace_revision
+                        && grant.generation == generation
+                        && grant.consumed
+                        && std::time::Instant::now() < grant.expires_at
+                })
+                && !cancellation.load(Ordering::SeqCst)
+        });
+        if !authorized {
+            return Err(SpawnGateError::Denied);
+        }
+        // Keep the snapshot locked through spawn so mode changes cannot race the final check.
+        spawn_action(command).map_err(SpawnGateError::Spawn)
+    })
+}
+
 fn full_access_host_start_available(snapshot: &TaskPermissionSnapshot) -> bool {
-    snapshot.mode == crate::tools::permission_policy::PermissionMode::FullAccess
-        && snapshot.full_access_confirmed
+    snapshot.policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
+        && snapshot.policy.network == crate::tools::permission_policy::NetworkPolicy::Enabled
         && !snapshot.host_process_recovery_hold
         && snapshot.active_host_cancellation.is_none()
+}
+
+fn process_may_have_changed_workspace(outcome: &crate::ProcessOutcome) -> bool {
+    !matches!(
+        outcome,
+        crate::ProcessOutcome::Denied
+            | crate::ProcessOutcome::SandboxUnavailable
+            | crate::ProcessOutcome::SandboxSetupFailed
+            | crate::ProcessOutcome::HostExecutionUnavailable
+    )
 }
 
 impl Default for TaskSession {

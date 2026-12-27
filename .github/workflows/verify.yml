@@ -4,10 +4,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       full_platforms:
         description: 'Run all three platforms (required for release qualification)'
+        type: boolean
+        default: false
+      measure_performance:
+        description: 'Opt-in Unix release-profile native wrapper timing (requires full platforms)'
+        type: boolean
+        default: false
+      qualify_managed_connect:
+        description: 'Attempt strict fixed Linux CONNECT qualification (requires a provisioned host)'
         type: boolean
         default: false
 # Supersede only runs for the same PR; preserve every main push, schedule,
@@ -26,6 +35,11 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       scope: ${{ steps.plan.outputs.scope }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - name: Select platform verification scope
         id: plan
         env:
@@ -33,6 +47,8 @@ jobs:
           # reviewed change once native macOS capacity is reliable again.
           MACOS_CI_PAUSED: 'true'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
+          MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
+          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -42,14 +58,26 @@ jobs:
             true|false) ;;
             *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
           esac
+          if [[ "$MEASURE_PERFORMANCE" == true && "$FULL_PLATFORMS" != true ]]; then
+            echo "::error::release-profile performance measurement requires full_platforms."
+            exit 1
+          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FULL_PLATFORMS" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
             echo 'scope=full' >> "$GITHUB_OUTPUT"
             echo '### Platform selection: full (explicit manual qualification)' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          # Draft PRs receive fast advisory checks only; exact-head native
+          # qualification is deferred until ready for review or manual dispatch.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "${DRAFT_PR:-false}" == true ]]; then
+            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true}]}' >> "$GITHUB_OUTPUT"
+            echo 'scope=draft-fast' >> "$GITHUB_OUTPUT"
+            echo '### Draft advisory only: full verification NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [[ "$MACOS_CI_PAUSED" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
             echo 'scope=macos-paused' >> "$GITHUB_OUTPUT"
             {
               echo '### Platform selection: Linux and Windows'
@@ -58,18 +86,94 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
           echo 'scope=full' >> "$GITHUB_OUTPUT"
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Fast draft formatting and patch checks
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+          python3 -B tests/test_verify_platform_plan.py
+  qualify-managed-connect:
+    name: First-party CONNECT / native Linux
+    if: github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.94.1
+      - name: Prepare pinned compiler and first-party fixed runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(rustc -V | cut -d' ' -f2)" = 1.94.1
+          # No change to systemd, namespaces, host controls or the system helper.
+          # Fixed-profile authorization requires the trusted /usr/bin/bwrap program;
+          # the general command path's bundled-helper qualification is a separate check.
+          if [[ "$(id -u)" == 0 || ! -x /usr/bin/bwrap ]]; then
+            echo 'CONNECT NOT_RUN: requires non-root execution with a trusted /usr/bin/bwrap.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          help="$(/usr/bin/bwrap --help)"
+          for flag in --ro-bind-fd --bind-fd --json-status-fd --unshare-net; do
+            if [[ "$help" != *"$flag"* ]]; then
+              echo "CONNECT NOT_RUN: system helper does not support $flag on this host." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          done
+          cargo build --locked -p rejentt --bin rejentt-sandbox-runner
+          cargo test --locked -p rejentt --lib --no-run
+          printf 'REJENTT_TEST_TOOLCHAIN=%s\n' "$(rustc --print sysroot)" >> "$GITHUB_ENV"
+          registry="$(realpath -e "${CARGO_HOME:-$HOME/.cargo}/registry")"
+          printf 'REJENTT_TEST_REGISTRY=%s\n' "$registry" >> "$GITHUB_ENV"
+      - name: Verify exact destination, active cancellation and cleanup
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: |
+          set -euo pipefail
+          status=0
+          for fixture in real_managed_connect_routes_one_public_destination_and_blocks_bypass real_managed_connect_cancels_an_active_tunnel_and_confirms_cleanup; do
+            if bash scripts/verify-native-test.sh cargo test --offline --locked -p rejentt --lib \
+                 "tools::process::host_fixtures::managed_connect::${fixture}" -- --ignored --exact --nocapture --test-threads=1; then
+              printf '%s: PASS (%s)\n' "$fixture" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '%s: NOT QUALIFIED (%s); see strict fixture result and host prerequisites.\n' "$fixture" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+              status=1
+            fi
+          done
+          exit "$status"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: 45
+    if: always() && !cancelled() && needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
+    # Full macOS runs the native Seatbelt fixtures on the exact PR head.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -82,7 +186,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Check Rust targets
@@ -93,45 +198,63 @@ jobs:
       - name: Lint Linux sandbox crate with Clippy
         if: runner.os == 'Linux'
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
-      - name: Build Rust targets
+      - name: Build the headless CLI for the OpenTUI runtime smoke
         if: runner.os != 'Windows'
-        run: cargo build --all-targets --locked
+        run: cargo build --locked --bin rejentt
+      - name: Prepare Linux Bubblewrap test helpers
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
       - name: Test Rust targets
         if: runner.os != 'Windows'
         run: cargo test --all-targets --locked
-      - name: Test connected provider profile settings on Windows
-        if: runner.os == 'Windows'
+      - name: Check the non-Linux Bubblewrap package target
+        if: runner.os != 'Linux'
+        run: cargo check --locked -p rejentt-bwrap --bin rejentt-bwrap
+      # Run real native sandbox checks before optional frontend and package smoke tests.
+      # A TUI packaging failure must not turn these required confinement checks into skips.
+      - name: Verify native macOS Seatbelt filesystem and network boundaries
+        if: runner.os == 'macOS'
         timeout-minutes: 5
-        run: >-
-          cargo test --locked --lib --
-          cli::setup::tests::interactive_profile_requires_explicit_scope_and_preserves_existing_routes
-          cli::setup::tests::profile_activation_is_exact_reversible_and_does_not_rebind_credentials
-          cli::setup::tests::profile_disable_preserves_a_confirmed_add_during_its_prompt
-      - name: Verify that TUI dependencies remain opt-in
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
-      - name: Preserve the default Linux CLI before enabling the TUI
-        if: runner.os == 'Linux'
-        run: cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
-      - name: Smoke-test optional App Server handshake
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
-          cargo build --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
-          cargo run --locked --no-default-features --features app-server --example app_server_probe
-      - name: Test the opt-in offline TUI adapter and renderer
         env:
-          REJENTT_TEST_HEADLESS_CLI: ${{ runner.os == 'Linux' && format('{0}/rejentt-headless', runner.temp) || '' }}
-        run: cargo test --features tui --bin rejentt-tui --test tui_checkpoint --locked -- --show-output
-      - name: Exercise the isolated model composer in a native Linux PTY
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+        run: >-
+          bash scripts/verify-native-test.sh cargo test --locked --lib
+          tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes
+          -- --ignored --exact --show-output
+      - name: Verify native macOS Seatbelt process session
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+        run: >-
+          bash scripts/verify-native-test.sh cargo test --locked --lib
+          tools::process::host::tests::real_macos_sandboxed_exec_session_yields_and_resumes_with_native_evidence
+          -- --ignored --exact --show-output
+      - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
-        timeout-minutes: 2
+        run: cargo test -p rejentt-sandbox --all-targets --locked
+      - name: Test the adapted Unix PTY substrate
+        if: runner.os != 'Windows'
+        run: cargo test -p rejentt-pty --lib --locked
+      - name: Test the native Windows MXC policy adapter
+        run: cargo test -p rejentt-windows-mxc-sandbox --lib --locked
+      - name: Prepare native exec fixture with the bundled Bubblewrap helper
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          artifacts=$(mktemp "$RUNNER_TEMP/rejentt-tui-artifacts.XXXXXX")
-          trap 'rm -f "$artifacts"' EXIT
-          cargo test --locked --features tui --bin rejentt-tui --no-run --message-format=json > "$artifacts"
+          artifacts="$RUNNER_TEMP/rejentt-native-test-artifacts.jsonl"
+          cargo test --locked --lib --no-run --message-format=json > "$artifacts"
           test_binary=$(python3 - "$artifacts" <<'PYTHON'
           import json
           import sys
@@ -141,41 +264,344 @@ jobs:
                   artifact["executable"]
                   for artifact in map(json.loads, artifacts)
                   if artifact.get("reason") == "compiler-artifact"
-                  and artifact.get("target", {}).get("name") == "rejentt-tui"
+                  and artifact.get("target", {}).get("name") == "rejentt"
+                  and "lib" in artifact.get("target", {}).get("kind", [])
                   and artifact.get("profile", {}).get("test") is True
                   and artifact.get("executable")
               }
           if len(paths) != 1:
-              raise SystemExit("expected one Cargo test executable for rejentt-tui")
+              raise SystemExit("expected one Cargo library test executable")
           print(paths.pop())
           PYTHON
           )
-          python3 -B scripts/smoke-tui-pty.py "$test_binary" --local-model-pilot-only
-      - name: Build CLI and TUI for native Unix tests
+          install -m 0755 target/debug/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
+          printf 'REJENTT_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
+      - name: Verify native Bubblewrap filesystem boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        run: >-
+          bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
+          tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
+          --ignored --exact --show-output
+      - name: Verify native Bubblewrap network boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        run: >-
+          bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
+          tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
+          --ignored --exact --show-output
+      - name: Verify native Bubblewrap process session
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        run: >-
+          bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
+          tools::process::host::tests::real_linux_sandboxed_exec_session_yields_and_resumes_with_native_evidence
+          --ignored --exact --show-output
+      - name: Exercise trusted system Bubblewrap selection without a bundled fallback
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 5
+        shell: bash
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: |
+          set -euo pipefail
+          # Present the pinned Bubblewrap build as a root-owned system helper on
+          # this disposable runner. The copied test executable has no adjacent
+          # bundled helper, so the two native probes require system selection.
+          system_helper=
+          fixture_dir=
+          cleanup() {
+            if [[ -n "$system_helper" ]]; then
+              sudo rm -f -- "$system_helper/bwrap"
+              sudo rmdir -- "$system_helper"
+            fi
+            if [[ -n "$fixture_dir" ]]; then
+              rm -f -- "$fixture_dir/fixture" "$fixture_dir/result"
+              rmdir -- "$fixture_dir"
+            fi
+          }
+          trap cleanup EXIT
+          system_helper=$(sudo mktemp -d /tmp/rejentt-system-bwrap-XXXXXX)
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/rejentt-system-fixture-XXXXXX")
+          sudo chmod 0755 "$system_helper"
+          sudo install -m 0755 -o root -g root target/debug/rejentt-bwrap "$system_helper/bwrap"
+          install -m 0755 "$REJENTT_NATIVE_TEST_BINARY" "$fixture_dir/fixture"
+          export PATH="$system_helper:$PATH"
+          unset REJENTT_FORCE_BUNDLED_BWRAP
+          for fixture in real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata \
+                         real_sandboxed_exec_enforces_restricted_network; do
+            "$fixture_dir/fixture" "tools::process::host::tests::$fixture" --ignored --exact --show-output \
+              | tee "$fixture_dir/result"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$fixture_dir/result"
+          done
+      - name: Test connected provider profile settings on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: >-
+          cargo test --locked --lib --
+          cli::setup::tests::interactive_profile_requires_explicit_scope_and_preserves_existing_routes
+          cli::setup::tests::profile_activation_is_exact_reversible_and_does_not_rebind_credentials
+          cli::setup::tests::profile_disable_preserves_a_confirmed_add_during_its_prompt
+      - name: Verify exact Windows workspace guidance handle boundaries
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          foreach ($fixture in @(
+            'windows_root_guidance_distinguishes_absence_regular_file_and_nonregular_entry',
+            'windows_root_guidance_never_reads_reparse_or_outside_target',
+            'windows_root_guidance_rejects_replaced_captured_workspace_identity'
+          )) {
+            $output = cargo test --locked --lib "tools::workspace_safety::syscalls::backend::tests::$fixture" -- --exact --nocapture
+            $testExit = $LASTEXITCODE
+            $output
+            if ($testExit -ne 0) { exit $testExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Native Windows workspace handle test did not execute exactly once: $fixture"
+            }
+          }
+      - name: Test native Full Access process lifecycle on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
+      - name: Verify Windows session output integrity and revocation
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $cases = @(
+            @{ package = 'rejentt-pty'; target = @('--lib'); name = 'tests::externally_spawned_pipe_burst_reaches_both_capture_streams' },
+            @{ package = 'rejentt-pty'; target = @('--lib'); name = 'tests::terminating_backpressured_driver_releases_the_producer' },
+            @{ target = @('--lib'); name = 'unified_exec::backends::windows_common::tests::runner_output_burst_preserves_both_streams_before_exit' },
+            @{ target = @('--lib'); name = 'unified_exec::tests::legacy_pipe_session_retains_job_after_root_exit_until_output_drains' },
+            @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_drain_revokes_live_descendants_after_leader_exit' },
+            @{ target = @('--bin', 'rejentt-command-runner'); name = 'win::input_loop_tests::elevated_unconfirmed_drain_never_reacquires_stalled_ipc_writer' }
+          )
+          foreach ($case in $cases) {
+            $package = $case.package ?? 'rejentt-windows-sandbox'
+            $target = $case.target
+            $fixture = $case.name
+            $output = cargo test --locked -p $package @target $fixture -- --exact --show-output
+            $testExit = $LASTEXITCODE
+            $output
+            if ($testExit -ne 0) { exit $testExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Native Windows session output fixture did not execute exactly once: $fixture"
+            }
+          }
+      - name: Verify complete native Windows write-denial ACL and inheritance
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          foreach ($fixture in @(
+            'concrete_write_deny_preserves_every_pinned_access_right',
+            'required_directory_write_deny_survives_inherited_parent_grant'
+          )) {
+            $output = cargo test --locked -p rejentt-windows-sandbox --lib "acl::tests::$fixture" -- --exact --show-output
+            $testExit = $LASTEXITCODE
+            $output
+            if ($testExit -ne 0) { exit $testExit }
+            if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Native Windows write-denial ACL fixture did not run exactly once: $fixture"
+            }
+          }
+      - name: Verify native unelevated sandbox and shared process session on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: |
+          $output = cargo test --locked --lib tools::process::host::windows::tests::real_windows_unelevated_sandbox_enforces_workspace_and_session_contract -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Native Windows unelevated sandbox fixture did not run exactly once and pass.'
+          }
+      - name: Verify Windows startup uncertainty cannot retry the payload
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $output = cargo test --locked -p rejentt-windows-sandbox --lib elevated::runner_client::tests::unacknowledged_launch_cannot_retry_or_report_a_setup_rejection -- --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Windows startup uncertainty regression test did not run'
+          }
+      - name: Verify explicit Full Access selection without a second console prompt
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        run: cargo test --locked --test full_access_windows_cli -- --show-output
+      - name: Verify explicitly selected Full Access public HTTPS egress
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 3
+        run: >-
+          cargo test --locked --test full_access_cli
+          exec_command_danger_full_access_reaches_public_https_when_explicitly_selected
+          -- --ignored --exact --show-output
+      - name: Verify external sandbox inherits a caller-owned Linux boundary
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 5
+        env:
+          REJENTT_EXTERNAL_SANDBOX_BWRAP: target/debug/rejentt-bwrap
+        run: bash scripts/verify-external-sandbox-outer-boundary.sh
+      - name: Verify that TUI dependencies remain opt-in
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
+      - name: Smoke-test optional App Server handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
+          cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
+          cargo run --locked --no-default-features --features app-server --example app_server_probe
+      - name: Test the renderer-independent interactive host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --features interactive-host --lib frontend::scripted_preview::tests
+          cargo test --locked --features interactive-host --test frontend_host -- --show-output
+      - name: Verify the shared runtime in the no-video OpenTUI companion
+        if: runner.os == 'Linux'
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_CLIPPY_OPENTUI=1
+          bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
+      - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         if: runner.os != 'Windows'
-        run: cargo build --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
+        timeout-minutes: 50
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          bash scripts/build-opentui-bundle.sh "$bundle" release
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bwrap_digest=$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)
+            printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+          fi
+      - name: Prepare release-profile native test with bundled Bubblewrap helper
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/rejentt-release-native-test-artifacts.jsonl"
+          cargo test --release --locked --lib --no-run --message-format=json > "$artifacts"
+          test_binary=$(python3 - "$artifacts" <<'PYTHON'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as artifacts:
+              paths = {
+                  artifact["executable"]
+                  for artifact in map(json.loads, artifacts)
+                  if artifact.get("reason") == "compiler-artifact"
+                  and artifact.get("target", {}).get("name") == "rejentt"
+                  and "lib" in artifact.get("target", {}).get("kind", [])
+                  and artifact.get("profile", {}).get("test") is True
+                  and artifact.get("executable")
+              }
+          if len(paths) != 1:
+              raise SystemExit("expected one Cargo release library test executable")
+          print(paths.pop())
+          PYTHON
+          )
+          install -m 0755 target/release/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
+          printf 'REJENTT_RELEASE_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
+      - name: Verify release-profile bundled Bubblewrap filesystem boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
+        run: >-
+          bash scripts/verify-native-test.sh "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
+          tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
+          --ignored --exact --show-output
+      - name: Verify release-profile bundled Bubblewrap network boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        run: >-
+          bash scripts/verify-native-test.sh "$REJENTT_RELEASE_NATIVE_TEST_BINARY"
+          tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
+          --ignored --exact --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
-        run: bash scripts/smoke-linux-binary-bundle.sh target/debug
-      - name: Exercise the opt-in TUI in a native Windows pseudoconsole
-        if: runner.os == 'Windows'
-        timeout-minutes: 3
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_MEASURE_PACKAGE: '1'
+          REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
+        run: bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-release-bundle"
+      - name: Verify installed sandbox with distribution Bubblewrap
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: 12
+        shell: bash
         run: |
-          cargo build --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --features tui --example tui_windows_key_probe --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/smoke-tui-conpty.py target/debug/rejentt-tui.exe --keyboard-probe target/debug/examples/tui_windows_key_probe.exe
-      - name: Smoke-test an extracted CLI/TUI ZIP on Windows
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          /usr/bin/bwrap --version
+          sha256sum "$(readlink -f /usr/bin/bwrap)"
+          system_dir=$(mktemp -d "$RUNNER_TEMP/native-system-bwrap.XXXXXXXX")
+          trap 'rm -rf -- "$system_dir"' EXIT
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
+          python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
+      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         if: runner.os == 'Windows'
-        timeout-minutes: 1
-        run: python scripts/smoke-portable-bundle.py target/debug/rejentt.exe target/debug/rejentt-tui.exe --check-workspace-unavailable
+        timeout-minutes: 50
+        run: |
+          rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
+        if: runner.os == 'Windows'
+        timeout-minutes: 50
+        env:
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
-        run: python3 scripts/smoke-portable-bundle.py target/debug/rejentt target/debug/rejentt-tui --native-pty
-      - name: Test Linux sandbox crate
-        if: runner.os == 'Linux'
-        run: cargo test -p rejentt-sandbox --all-targets --locked
+        env:
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          bundle="$RUNNER_TEMP/opentui-release-bundle"
+          python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
+      - name: Verify installed native macOS Seatbelt effects
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
+        timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
+        run: >-
+          python3 -B scripts/smoke-installed-native-sandbox.py
+          "${{ runner.temp }}/opentui-release-bundle/rejentt"
+          --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked
@@ -194,26 +620,151 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 -B tests/test_ci_completion_signal.py
       - name: Check patch whitespace
-        run: git show --check --format=oneline HEAD
+        shell: bash
+        run: |
+          # Preserve the pinned upstream license text verbatim, including its original spacing.
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+  verify-windows-native-mxc:
+    # Windows Server 2025 x64 does not expose the PSEC API used by the pinned
+    # MXC ProcessContainer backend. Keep actual native qualification on the
+    # supported Windows 11 ARM64 runner with x64 emulation; never count a
+    # preflight-unavailable result as a pass.
+    needs: plan-platforms
+    if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Record native qualification start time
+        shell: pwsh
+        run: '"REJENTT_NATIVE_JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+      - name: Install x64 Rust target for native Windows MXC qualification
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Build the CLI MXC wrapper and integrated x64 native fixture
+        timeout-minutes: 100
+        shell: pwsh
+        run: |
+          cargo build --locked --target x86_64-pc-windows-msvc --bin rejentt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc --lib --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testHarnessDirectories = @(
+            Get-ChildItem -LiteralPath 'target\x86_64-pc-windows-msvc\debug\build\rejentt' -Filter 'rejentt-*.exe' -File -Recurse |
+              ForEach-Object { $_.DirectoryName } |
+              Select-Object -Unique
+          )
+          if ($testHarnessDirectories.Count -ne 1) {
+            throw "Expected one integrated test-harness directory, found $($testHarnessDirectories.Count)."
+          }
+          $cli = 'target\x86_64-pc-windows-msvc\debug\rejentt.exe'
+          $harnessWrapper = Join-Path $testHarnessDirectories[0] 'rejentt.exe'
+          Copy-Item -LiteralPath $cli -Destination $harnessWrapper
+          if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath $harnessWrapper).Hash) {
+            throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
+          }
+      - name: Capture Windows host security state before native sandbox tests
+        id: host-state
+        timeout-minutes: 10
+        shell: pwsh
+        # Capture performs the stable WFP preflight and records the complete
+        # host baseline. The native fixture is the next step; a second full
+        # enumeration here creates a long race window with Windows policy churn.
+        run: |
+          pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native MXC through the integrated x64 exec path
+        id: native-mxc
+        timeout-minutes: 100
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_WFP_DIAGNOSTIC_CHECKPOINTS: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::real_windows_sandbox_enforces_filesystem_network_and_cleanup -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Native Windows MXC fixture did not run exactly once and pass.'
+          }
+      - name: Observe WFP state after integrated native execution
+        if: always() && steps.host-state.outcome == 'success'
+        # Diagnostic only; the original host-state Verify remains mandatory.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Checkpoint -Phase AfterIntegrated
+      - name: Clean exact temporary native Windows sandbox state
+        id: native-cleanup
+        if: always() && steps.host-state.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --target x86_64-pc-windows-msvc --lib tools::process::host::windows::tests::clean_up_native_windows_sandbox_test_state -- --ignored --exact --show-output
+          $testExit = $LASTEXITCODE
+          $output
+          if ($testExit -ne 0) { exit $testExit }
+          if (!($output -match '(?m)^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Temporary native Windows sandbox cleanup did not run exactly once and pass.'
+          }
+      - name: Verify native MXC cleanup and unchanged host state
+        id: host-state-verify
+        if: always() && steps.host-state.outcome == 'success'
+        timeout-minutes: 20
+        run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
   verify:
-    # Manual runs must not publish the PR's required/advisory check name.
-    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
+    # Manual and focused draft runs do not publish the PR's required check.
+    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (github.event_name == 'pull_request' && github.event.pull_request.draft && 'verify-draft' || 'verify') }}
     if: always()
-    needs: [plan-platforms, verify-platforms]
+    needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
+          RUN_EVENT: ${{ github.event_name }}
+          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
+          NATIVE_WINDOWS_RESULT: ${{ needs.verify-windows-native-mxc.result }}
+          MANAGED_CONNECT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect && 'true' || 'false' }}
+          MANAGED_CONNECT_RESULT: ${{ needs.qualify-managed-connect.result }}
         run: |
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
-            echo 'macOS: NOT_RUN. This gate certifies only Linux and Windows, not full platform readiness.' >> "$GITHUB_STEP_SUMMARY"
+          printf '### Windows native MXC verification: %s\n' "$NATIVE_WINDOWS_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$MANAGED_CONNECT_REQUESTED" = true ]; then
+            printf '### First-party CONNECT qualification: %s\n' "$MANAGED_CONNECT_RESULT" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$MANAGED_CONNECT_RESULT" != success ]; then
+              echo "::error::Requested first-party CONNECT qualification did not pass ($MANAGED_CONNECT_RESULT)."
+              exit 1
+            fi
           fi
-          if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
-            echo "::error::Selected platform checks did not all succeed ($PLATFORM_RESULT). Inspect individual jobs for test failures, cancellations, or runner provisioning problems. Rerun affected jobs only when appropriate."
+          if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
+            echo 'macOS: NOT_RUN. This check is not full three-platform qualification.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${DRAFT_PR:-false}" = true ] || [ "$PLATFORM_SCOPE" = draft-fast ]; then
+            echo 'Draft advisory only; native verification NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
+            if [ "$RUN_EVENT" = pull_request ] && [ "${DRAFT_PR:-false}" = true ] &&
+               [ "$PLAN_RESULT" = success ] && [ "$PLATFORM_SCOPE" = draft-fast ] &&
+               [ "$PLATFORM_RESULT" = skipped ] && [ "$NATIVE_WINDOWS_RESULT" = skipped ]; then
+              exit 0
+            fi
+            echo "::error::Invalid or unsuccessful draft advisory verification"
+            exit 1
+          fi
+          if [ "$PLAN_RESULT" != success ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
+            echo "::error::Selected platform checks did not all succeed (platform=$PLATFORM_RESULT, plan=$PLAN_RESULT)."
+            exit 1
+          fi
+          if [ "$NATIVE_WINDOWS_RESULT" != "success" ]; then
+            echo "::error::Native Windows MXC qualification did not pass ($NATIVE_WINDOWS_RESULT)."
             exit 1
           fi

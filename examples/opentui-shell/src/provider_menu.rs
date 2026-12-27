@@ -317,6 +317,8 @@ enum Target {
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
     WorkspacePermission(TuiWorkspacePermission),
+    #[cfg(windows)]
+    PreviewScroll(bool),
 }
 
 #[derive(Clone)]
@@ -352,6 +354,8 @@ impl Row {
             Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
             Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
             Target::Reasoning(TuiReasoning::Thinking) => "Enable model reasoning.",
+            #[cfg(windows)]
+            Target::PreviewScroll(_) => &self.description,
             Target::Provider(_) | Target::Model(_) => &self.description,
         }
     }
@@ -834,7 +838,7 @@ enum Page {
     Browse,
     Endpoint(String),
     AzureMapping(String),
-    Review(PendingCatalogProfile),
+    Review(Box<PendingCatalogProfile>),
     Info,
     BuildApproval,
     ReasoningWait,
@@ -1204,6 +1208,24 @@ impl ProviderMenu {
             message,
             "Enter / Esc to close",
         );
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_preview_viewport(&mut self, app: &App) {
+        self.history.clear();
+        let rows = [
+            ("Ctrl+Home", "Jump to first transcript row", false),
+            ("Ctrl+End", "Jump to latest transcript row", true),
+        ]
+        .into_iter()
+        .map(|(label, description, end)| Row {
+            label: label.into(),
+            description: description.into(),
+            category: String::new(),
+            target: Target::PreviewScroll(end),
+        })
+        .collect();
+        self.show_rows(app, BrowseView::Commands, rows);
     }
 
     pub(crate) fn open_commands(
@@ -1686,6 +1708,15 @@ impl ProviderMenu {
                     browser.selected(browser.selected_index)
                 };
                 match target {
+                    #[cfg(windows)]
+                    Some(Target::PreviewScroll(end)) => {
+                        if end {
+                            self.shell.transcript.scroll_to_bottom();
+                        } else {
+                            self.shell.transcript.scroll_to(0.0, 0.0);
+                        }
+                        return MenuAction::Close;
+                    }
                     Some(Target::Connect) => {
                         if !self.busy {
                             self.remember_browse();
@@ -1806,7 +1837,7 @@ impl ProviderMenu {
                 match pending {
                     Ok(pending) => self.show_form(
                         app,
-                        Page::Review(pending),
+                        Page::Review(Box::new(pending)),
                         "Trust this destination?",
                         "",
                         "Type YES and Enter to save",
@@ -1903,7 +1934,7 @@ impl ProviderMenu {
         match PendingCatalogProfile::prepare_fresh(catalog, endpoint) {
             Ok(pending) => self.show_form(
                 app,
-                Page::Review(pending),
+                Page::Review(Box::new(pending)),
                 "Trust this destination?",
                 "",
                 "Type YES and Enter to save",

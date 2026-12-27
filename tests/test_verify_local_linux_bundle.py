@@ -17,14 +17,41 @@ from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/verify-local-linux-bundle.py"
-DIRECTORIES = ["bin", "notices", "notices/crossterm", "notices/models-dev"]
+DIRECTORIES = [
+    "bin",
+    "notices",
+    "notices/bubblewrap",
+    "notices/bubblewrap/src",
+    "notices/bubblewrap/vendor",
+    "notices/bubblewrap/vendor/bubblewrap",
+    "notices/crossterm",
+    "notices/models-dev",
+]
+BUBBLEWRAP_BINARY = b"fixture"
 FILES = {
     "bin/rejentt": b"fixture",
     "bin/rejentt-tui": b"fixture",
     "bin/rejentt-sandbox-runner": b"fixture",
+    "bin/rejentt-bwrap": BUBBLEWRAP_BINARY,
     "LICENSE": b"fixture",
+    "NOTICE": b"source notice",
+    "notices/RUST-THIRD-PARTY.txt": b"Rust notice fixture",
     "VERSION": b"rejentt 0.1.0\n",
     "SOURCE_COMMIT": b"a" * 40 + b"\n",
+    "BWRAP_SHA256": hashlib.sha256(BUBBLEWRAP_BINARY).hexdigest().encode() + b"\n",
+    "notices/bubblewrap/COPYING": b"fixture",
+    "notices/bubblewrap/UPSTREAM.md": b"fixture",
+    "notices/bubblewrap/Cargo.toml": b"fixture",
+    "notices/bubblewrap/Cargo.lock": b"fixture",
+    "notices/bubblewrap/build.rs": b"fixture",
+    "notices/bubblewrap/src/main.rs": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/bubblewrap.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/bind-mount.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/bind-mount.h": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/network.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/network.h": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/utils.c": b"fixture",
+    "notices/bubblewrap/vendor/bubblewrap/utils.h": b"fixture",
     "notices/crossterm/LICENSE": b"fixture",
     "notices/models-dev/LICENSE": b"fixture",
     "notices/models-dev/metadata.json": b"{}\n",
@@ -39,9 +66,9 @@ class LocalLinuxBundleTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.archive = self.root / "local.tar.gz"
 
-    def write_archive(self, *, missing=None, extra=None, files=FILES):
+    def write_archive(self, *, missing=None, extra=None, files=FILES, directories=DIRECTORIES):
         with tarfile.open(self.archive, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-            for name in DIRECTORIES:
+            for name in directories:
                 info = tarfile.TarInfo(name)
                 info.type = tarfile.DIRTYPE
                 archive.addfile(info)
@@ -94,6 +121,10 @@ class LocalLinuxBundleTest(unittest.TestCase):
     def test_rejects_missing_duplicate_and_unexpected_members(self):
         for mode, options, expected in (
             ("missing", {"missing": "bin/rejentt-tui"}, "required bundle members are missing"),
+            ("missing notice", {"missing": "NOTICE"}, "required bundle members are missing"),
+            ("missing Rust notice", {"missing": "notices/RUST-THIRD-PARTY.txt"}, "required bundle members are missing"),
+            ("missing helper digest", {"missing": "BWRAP_SHA256"}, "required bundle members are missing"),
+            ("missing helper lock", {"missing": "notices/bubblewrap/Cargo.lock"}, "required bundle members are missing"),
             ("duplicate", {"extra": tarfile.TarInfo("VERSION")}, "duplicate bundle member"),
             ("unknown", {"extra": tarfile.TarInfo("other.txt")}, "unexpected bundle member"),
         ):
@@ -102,6 +133,18 @@ class LocalLinuxBundleTest(unittest.TestCase):
                 result = self.invoke()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(expected, result.stderr)
+
+    def test_rust_notice_member_is_bounded_and_checksummed(self):
+        self.write_archive(files={**FILES, "notices/RUST-THIRD-PARTY.txt": b"x" * (32 * 1024 * 1024 + 1)})
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("notices/RUST-THIRD-PARTY.txt", result.stderr)
+        self.write_archive()
+        original_digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.write_archive(files={**FILES, "notices/RUST-THIRD-PARTY.txt": b"tampered Rust notice"})
+        result = self.invoke(original_digest)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SHA-256 mismatch", result.stderr)
 
     def test_rejects_link_in_place_of_known_member(self):
         link = tarfile.TarInfo("bin/rejentt")
@@ -119,6 +162,13 @@ class LocalLinuxBundleTest(unittest.TestCase):
                 result = self.invoke()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(f"invalid {name}", result.stderr)
+
+    def test_rejects_a_bubblewrap_binary_that_disagrees_with_its_manifest(self):
+        files = {**FILES, "bin/rejentt-bwrap": b"tampered"}
+        self.write_archive(files=files)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Bubblewrap binary does not match its SHA-256 manifest", result.stderr)
 
     def test_rejects_symlink_archive(self):
         self.write_archive()
@@ -216,10 +266,33 @@ class LocalLinuxBundleTest(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(list(self.root.iterdir()), [self.archive])
 
+    def test_native_notice_layout_is_complete_and_not_mixed(self):
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            from opentui_notices import NATIVE_NOTICE_DIR, NATIVE_NOTICE_FILES
+        files = dict(FILES)
+        del files["notices/crossterm/LICENSE"]
+        files.update(dict.fromkeys(NATIVE_NOTICE_FILES, b"fixture"))
+        directories = [name for name in DIRECTORIES if name != "notices/crossterm"]
+        directories.append(NATIVE_NOTICE_DIR)
+        self.write_archive(files=files, directories=directories)
+        result = self.invoke(stage_under=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = Path(result.stdout.strip())
+        self.assertTrue((staged / "notices/opentui/LICENSE").is_file())
+        self.assertFalse((staged / "notices/crossterm").exists())
+        self.write_archive(files=files, directories=directories, missing="notices/opentui/LICENSE")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.write_archive(
+            files=files | {"notices/crossterm/LICENSE": b"fixture"},
+            directories=directories + ["notices/crossterm"],
+        )
+        self.assertNotEqual(self.invoke().returncode, 0)
+
     def test_stage_cleanup_on_write_failure(self):
         spec = importlib.util.spec_from_file_location("bundle_verifier", SCRIPT)
         verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            spec.loader.exec_module(verifier)
 
         def fail_after_writing(stream, staging):
             (staging / "bin" / "rejentt").write_bytes(b"partial")
@@ -294,9 +367,9 @@ class LocalLinuxBundleTest(unittest.TestCase):
         self.write_archive()
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         script_with_limit = (
-            "import resource, runpy, sys; "
+            "import pathlib, resource, runpy, sys; "
             "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); "
-            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+            "sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent)); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
         )
         report = self.root / "partial-report"
         with report.open("wb") as output:
@@ -320,13 +393,19 @@ class LocalLinuxBundleTest(unittest.TestCase):
             self.skipTest("requires an unprivileged native Linux package host")
         files = FILES.copy()
         for name in (
-            "bin/rejentt", "bin/rejentt-tui", "bin/rejentt-sandbox-runner",
+            "bin/rejentt",
+            "bin/rejentt-tui",
+            "bin/rejentt-sandbox-runner",
+            "bin/rejentt-bwrap",
         ):
             machine = (183 if native == 62 else 62) if wrong_target else native
             files[name] = struct.pack(
                 "<16sHHIQQQIHHHHHH",
                 b"\x7fELF\x02\x01\x01", 3, machine, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0,
             )
+        files["BWRAP_SHA256"] = (
+            hashlib.sha256(files["bin/rejentt-bwrap"]).hexdigest().encode() + b"\n"
+        )
         self.write_archive(files=files)
         return files
 
@@ -394,7 +473,8 @@ class LocalLinuxBundleTest(unittest.TestCase):
         self.install_fixture()
         spec = importlib.util.spec_from_file_location("bundle_verifier", SCRIPT)
         verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            spec.loader.exec_module(verifier)
         prefix = self.root / "installed"
         with self.archive.open("rb") as snapshot:
             with patch.object(verifier.shutil, "rmtree", wraps=verifier.shutil.rmtree) as cleanup:
@@ -407,7 +487,8 @@ class LocalLinuxBundleTest(unittest.TestCase):
     def test_cleanup_leaves_a_directory_with_a_different_identity_untouched(self):
         spec = importlib.util.spec_from_file_location("bundle_verifier", SCRIPT)
         verifier = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verifier)
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            spec.loader.exec_module(verifier)
         original = self.root / "completed install"
         original.mkdir()
         other = self.root / "unrelated directory"

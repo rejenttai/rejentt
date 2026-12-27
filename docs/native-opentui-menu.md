@@ -19,7 +19,7 @@ connection at selection and submission. No secret entry, live verification,
 or unsupported cloud authentication is claimed. No duplicate provider
 registry, credential store, or runtime is introduced.
 
-OpenTUI Rust 0.9.18 remains the only renderer for this experimental shell.
+OpenTUI Rust 0.9.19 remains the only renderer for the terminal companion.
 Exact-head CI, terminal evidence, provider integration and independent
 review are required before delivery. No release or live access is claimed.
 
@@ -31,6 +31,11 @@ Only selection applies a change. Back returns to the previous list, query
 and highlight.
 Committed modes, permissions and reasoning choices are marked separately from
 the highlight; configured model metadata is catalog information, not live
-verification. Workspace permissions and provider capabilities remain owned by
-the existing Runtime/host. The Full Access disclosure is shown only when Full
-Access is highlighted and must fit before that choice can be applied.
+verification. Runtime-owned `/permissions` selects Codex's `untrusted`,
+`on-request`, `granular`, or `never` approval policy. `/sandbox` independently
+selects `read-only`, `workspace-write`, or `danger-full-access`; Build/Plan
+changes only the effective sandbox scope for a turn. `never` does not remove
+sandbox restrictions. Workspace permissions and provider capabilities remain
+owned by the existing Runtime/host. The `danger-full-access` disclosure is
+shown only when that sandbox scope is highlighted and must fit before it can be
+applied.

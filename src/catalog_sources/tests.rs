@@ -197,6 +197,43 @@ fn models_dev_source_maps_provider_metadata_pricing_and_features() {
 }
 
 #[test]
+fn duplicate_key_guard_preserves_decimal_numbers_and_ordinary_object_keys() {
+    let value = super::adapters::parse_json_without_duplicate_keys(br#"{"price":0.2}"#)
+        .expect("decimal source value");
+    assert_eq!(
+        value["price"]
+            .as_number()
+            .and_then(serde_json::Number::as_f64),
+        Some(0.2)
+    );
+    assert!(
+        super::adapters::parse_json_without_duplicate_keys(br#"{"price":0.2,"price":0.3}"#)
+            .is_err()
+    );
+    for source in [
+        br#"{"$serde_json::private::Number":"0.2"}"#.as_slice(),
+        br#"{"\u0024serde_json::private::Number":"0.2"}"#.as_slice(),
+    ] {
+        let object = super::adapters::parse_json_without_duplicate_keys(source)
+            .expect("legal metadata key remains an object");
+        assert_eq!(object["$serde_json::private::Number"].as_str(), Some("0.2"));
+    }
+    assert!(super::adapters::parse_json_without_duplicate_keys(
+        br#"{"$serde_json::private::Number":"0.2","\u0024serde_json::private::Number":"0.3"}"#
+    )
+    .is_err());
+    assert_eq!(
+        super::adapters::parse_json_without_duplicate_keys(
+            br#"{"note":"$serde_json::private::Number","price":0.2}"#
+        )
+        .expect("private marker remains valid string data")["price"]
+            .as_number()
+            .and_then(serde_json::Number::as_f64),
+        Some(0.2)
+    );
+}
+
+#[test]
 fn catalog_display_text_strips_terminal_controls_and_ids_reject_them() {
     let bytes = br#"{"provider":{"name":"Provider\u001b[2J","models":{"model":{"name":"Model\u001b[31m name","status":"deprecated\u001b[0m"}}}}"#;
     let contribution = ModelsDevSource.parse(bytes, 10).unwrap();

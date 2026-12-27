@@ -23,7 +23,7 @@ fn title_at(mode: TitleMode, elapsed: Duration, animated: bool) -> String {
             )
         }
         TitleMode::Working => "Rejentt · Working".into(),
-        TitleMode::Paused if animated && (elapsed.as_secs() % 2 == 0) => {
+        TitleMode::Paused if animated && elapsed.as_secs().is_multiple_of(2) => {
             "[ ! ] Rejentt · Paused".into()
         }
         TitleMode::Paused => "Rejentt · Paused".into(),

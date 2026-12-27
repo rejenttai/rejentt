@@ -6,6 +6,7 @@ pub(crate) mod git_status;
 // The MCP transport is not wired into the CLI or harness yet; it is exercised by its tests.
 #[allow(dead_code, unused_imports)]
 pub mod mcp_transport;
+pub(crate) mod owner_settings;
 pub(crate) mod permission_policy;
 pub mod process;
 pub mod process_profile;

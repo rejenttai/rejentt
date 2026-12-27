@@ -6,20 +6,49 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - examples/opentui-shell/Cargo.toml
+      - examples/opentui-shell/Cargo.lock
+      - crates/**/Cargo.toml
+      - crates/**/Cargo.lock
+      - crates/**/vendor/**
+      - crates/**/UPSTREAM.md
+      - crates/**/LICENSE*
+      - crates/**/COPYING*
+      - crates/**/NOTICE*
+      - LICENSE
+      - NOTICE
+      - docs/third-party-licenses.md
       - deny.toml
       - .gitattributes
       - .github/workflows/audit.yml
       - scripts/check-crossterm-backport.py
+      - scripts/check-opentui-registry-advisories.py
+      - scripts/tests/test_opentui_registry_advisories.py
       - vendor/**
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - Cargo.toml
       - Cargo.lock
+      - examples/opentui-shell/Cargo.toml
+      - examples/opentui-shell/Cargo.lock
+      - crates/**/Cargo.toml
+      - crates/**/Cargo.lock
+      - crates/**/vendor/**
+      - crates/**/UPSTREAM.md
+      - crates/**/LICENSE*
+      - crates/**/COPYING*
+      - crates/**/NOTICE*
+      - LICENSE
+      - NOTICE
+      - docs/third-party-licenses.md
       - deny.toml
       - .gitattributes
       - .github/workflows/audit.yml
       - scripts/check-crossterm-backport.py
+      - scripts/check-opentui-registry-advisories.py
+      - scripts/tests/test_opentui_registry_advisories.py
       - vendor/**
   schedule:
     # Weekly, so new RustSec advisories surface without a code change.
@@ -47,13 +76,26 @@ jobs:
           command: check
           command-arguments: all
 
+      - name: Audit the shipped OpenTUI companion
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: examples/opentui-shell/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
+          command: check
+          command-arguments: all
+
       # A path dependency has no registry identity for RustSec/yank checks.
       # After auditing the actual build graph, audit the same locked upstream
       # version using the same policy in this disposable checkout.
       - name: Verify the localized backport and restore the registry audit view
         run: python3 scripts/check-crossterm-backport.py --registry-view
+      - name: Preserve upstream OpenTUI advisory and yank checks
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_opentui_registry_advisories.py
+          python3 scripts/check-opentui-registry-advisories.py
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          arguments: --all-features --locked
+          manifest-path: examples/opentui-shell/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
           command: check
           command-arguments: advisories

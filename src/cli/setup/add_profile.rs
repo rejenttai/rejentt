@@ -184,7 +184,7 @@ fn save_locked(
 
 /// A catalog-selected profile review. The frontend displays the exact
 /// destination before confirming; no credential is accepted or returned.
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 pub struct PendingCatalogProfile {
     deployment: Option<AzureDeployment>,
     paths: UserSettingsPaths,
@@ -193,7 +193,7 @@ pub struct PendingCatalogProfile {
     had_profiles: bool,
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "interactive-host")]
 impl PendingCatalogProfile {
     /// Prepare a trusted preset or explicit cloud destination without writing
     /// settings, accepting a secret, or contacting a provider.

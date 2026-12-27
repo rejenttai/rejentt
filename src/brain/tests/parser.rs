@@ -96,6 +96,44 @@ fn parser_maps_only_one_supported_tool_call() {
 }
 
 #[test]
+fn exec_command_parser_preserves_shell_and_optional_cwd_intent() {
+    let advertised_tools = all_advertised_tools();
+    let action = parse_model_response(
+        tool_response(
+            "exec_command",
+            json!({
+                "cmd":"printf 'codex-shell:%s' 'literal text'",
+                "shell":"/bin/sh",
+                "login":false,
+                "workdir":"nested/project"
+            }),
+        )
+        .as_bytes(),
+        &advertised_tools,
+    )
+    .expect("parse the registered shell command");
+
+    let expected_request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'codex-shell:%s' 'literal text'".into(),
+        Some("nested/project".into()),
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .expect("valid shell request");
+    assert_eq!(
+        action,
+        WorkspaceAction::ExecCommand {
+            request: expected_request
+        }
+    );
+    assert!(parse_model_response(
+        tool_response("exec_command", json!({"cmd":"true", "login":1})).as_bytes(),
+        &advertised_tools,
+    )
+    .is_err());
+}
+
+#[test]
 fn ollama_parser_preserves_only_valid_provider_tool_call_ids() {
     let advertised_tools = all_advertised_tools();
     let response = |id: Option<Value>| {

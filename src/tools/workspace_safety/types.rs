@@ -155,6 +155,24 @@ impl fmt::Display for RootGuidanceReadError {
 impl std::error::Error for RootGuidanceReadError {}
 
 impl WorkspaceRoot {
+    /// Resolve the workspace path only if it still names the directory captured by this root.
+    /// Native sandboxes that consume paths instead of directory handles must not silently follow
+    /// a replaced root or a changed reparse-point target.
+    #[cfg(windows)]
+    pub(crate) fn canonical_verified_path(&self) -> io::Result<PathBuf> {
+        let canonical = std::fs::canonicalize(&self.path)?;
+        let current = super::syscalls::open_directory_path(&canonical)?;
+        let captured = fstat_directory(&self.descriptor)?;
+        let resolved = fstat_directory(&current)?;
+        if captured.identity != resolved.identity || resolved.kind != FileKind::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the task workspace path no longer names its captured directory",
+            ));
+        }
+        super::syscalls::final_directory_path(&current)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn process_descriptor(&self) -> io::Result<File> {
         super::syscalls::duplicate_directory_file(&self.descriptor)
@@ -168,6 +186,14 @@ impl WorkspaceRoot {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn process_directory_descriptor(
+        &self,
+        relative: &std::ffi::OsStr,
+    ) -> io::Result<File> {
+        super::open_workspace_directory_at(self, relative)
     }
 
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {

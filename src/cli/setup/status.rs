@@ -102,8 +102,8 @@ fn show_status_with_readiness(
         .flatten()
         .as_ref()
         .map_or(0, |store| store.len());
-    let permission_mode = match load_permission_mode(&paths.permission_mode) {
-        Ok(mode) => mode,
+    let approval_policy = match load_permission_mode(&paths.permission_mode) {
+        Ok(policy) => policy,
         Err(cause) => {
             writeln!(output, "rejentt setup: {cause}")?;
             return Ok(2);
@@ -191,7 +191,7 @@ fn show_status_with_readiness(
                 }
                 item
             }).collect::<Vec<_>>(),
-            "permission_mode": permission_mode.as_str(),
+            "permission_mode": approval_policy.legacy_permission_mode(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
                 "available": cfg!(target_os = "linux"),
@@ -244,7 +244,11 @@ fn show_status_with_readiness(
     if isolated_unavailable {
         writeln!(output, "Saved NVIDIA NIM credentials: unavailable")?;
     }
-    writeln!(output, "Permission mode: {}", permission_mode.as_str())?;
+    writeln!(
+        output,
+        "Approval policy: {}",
+        approval_policy.setting_value()
+    )?;
     writeln!(
         output,
         "Offline process profile: {}",
@@ -264,7 +268,7 @@ fn show_status_with_readiness(
     )?;
     writeln!(
         output,
-        "Full Access: Linux direct-argv host process; per-task terminal confirmation required"
+        "danger-full-access: direct-argv and shell host process; requires explicit host selection"
     )?;
     match readiness {
         Some(readiness) => writeln!(

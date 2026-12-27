@@ -1,0 +1,9 @@
+Rejentt incorporates material adapted from OpenAI Codex.
+Source: https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962
+
+OpenAI Codex
+Copyright 2025 OpenAI
+
+This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers

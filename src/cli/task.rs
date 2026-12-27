@@ -89,6 +89,8 @@ where
         super::model_selection::ConfiguredModelSelectionError,
     >,
 {
+    #[cfg(test)]
+    let private_state = (!use_config).then(crate::test_support::TempDir::new);
     runner::run_task_impl(
         arguments,
         input,
@@ -97,11 +99,12 @@ where
         model_endpoint,
         TaskHost {
             use_config,
+            #[cfg(test)]
+            private_lifetime_directory: private_state.as_ref().map(|state| state.path()),
             workspace_reads_only: false,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: None,
             retained_chat: None,
@@ -146,6 +149,9 @@ type OnChatAdmission<'a> = dyn Fn(&super::ChatSession, &ModelDecisionSource) + '
 pub(super) struct RetainedChat<'a> {
     pub(super) chat: &'a mut super::ChatSession,
     pub(super) route: &'a crate::frontend::session_model::SessionModelRoute,
+    pub(super) plan_mode: bool,
+    pub(super) report_process_settlement: bool,
+    pub(super) allow_background: bool,
     pub(super) cancelled: &'a dyn Fn() -> bool,
     pub(super) report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
     pub(super) on_admission: &'a OnChatAdmission<'a>,
@@ -153,6 +159,8 @@ pub(super) struct RetainedChat<'a> {
 
 struct PendingChatContext<'a> {
     context: super::chat_context::ChatContext,
+    model_goal: String,
+    report_process_settlement: bool,
     path: std::path::PathBuf,
     cancelled: &'a dyn Fn() -> bool,
     report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
@@ -167,14 +175,16 @@ pub(super) fn answer_chars(result: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-struct TaskHost<'a> {
+struct TaskHost<'a, 'approval> {
     use_config: bool,
+    #[cfg(test)]
+    private_lifetime_directory: Option<&'a std::path::Path>,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
-    frontend_full_access_confirmed: bool,
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     reasoning: Option<bool>,
-    workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
+    workspace_build_prompt:
+        Option<&'approval mut crate::harness::execution::PermissionPrompt<'approval>>,
     pinned_session: Option<TaskSession>,
     retained_chat: Option<RetainedChat<'a>>,
     pinned_setup_source: Option<ModelDecisionSource>,
@@ -199,11 +209,12 @@ pub(super) fn run_pinned_setup_probe(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: false,
+            #[cfg(test)]
+            private_lifetime_directory: None,
             workspace_reads_only: true,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: None,
             retained_chat: None,
@@ -233,11 +244,12 @@ pub(super) fn run_pinned_local_task(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: false,
+            #[cfg(test)]
+            private_lifetime_directory: None,
             workspace_reads_only,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             reasoning: None,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: Some(session),
             retained_chat: None,
@@ -255,10 +267,9 @@ pub(super) struct PinnedFrontendOptions<'a> {
     pub(super) frontend_usage: bool,
     pub(super) frontend_answers: bool,
     pub(super) profile_source: Option<ModelDecisionSource>,
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub(super) reasoning: Option<bool>,
-    pub(super) auto_workspace_build: bool,
-    pub(super) frontend_full_access_confirmed: bool,
+    pub(super) workspace_reads_only: bool,
     pub(super) workspace_build_prompt:
         Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 }
@@ -279,10 +290,11 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
-            workspace_reads_only: !options.frontend_full_access_confirmed,
-            auto_workspace_build: options.auto_workspace_build,
-            frontend_full_access_confirmed: options.frontend_full_access_confirmed,
-            #[cfg(feature = "tui")]
+            #[cfg(test)]
+            private_lifetime_directory: None,
+            workspace_reads_only: options.workspace_reads_only,
+            auto_workspace_build: false,
+            #[cfg(feature = "interactive-host")]
             reasoning: options.reasoning,
             workspace_build_prompt: options.workspace_build_prompt,
             pinned_session: Some(session),
@@ -297,13 +309,23 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     )
 }
 
-pub(super) fn run_pinned_frontend_task_in_chat(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_pinned_frontend_task_in_chat<'a, 'approval>(
     arguments: &[OsString],
     output: &mut dyn Write,
-    retained: RetainedChat<'_>,
-    bind_cancellation: &BindCancellation<'_>,
-    on_answer: &DeliverAnswer<'_>,
+    retained: RetainedChat<'a>,
+    bind_cancellation: &'a BindCancellation<'a>,
+    on_answer: &'a DeliverAnswer<'a>,
+    workspace_reads_only: bool,
+    workspace_build_prompt: Option<
+        &'approval mut crate::harness::execution::PermissionPrompt<'approval>,
+    >,
+    profile_source: Option<ModelDecisionSource>,
+    reasoning: Option<bool>,
+    frontend_answers: bool,
 ) -> io::Result<i32> {
+    #[cfg(not(feature = "interactive-host"))]
+    let _ = reasoning;
     runner::run_task_impl(
         arguments,
         &mut io::empty(),
@@ -312,19 +334,20 @@ pub(super) fn run_pinned_frontend_task_in_chat(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
-            workspace_reads_only: true,
+            #[cfg(test)]
+            private_lifetime_directory: None,
+            workspace_reads_only,
             pinned_session: None,
-            workspace_build_prompt: None,
-            #[cfg(feature = "tui")]
-            reasoning: None,
+            workspace_build_prompt,
+            #[cfg(feature = "interactive-host")]
+            reasoning,
             auto_workspace_build: false,
-            frontend_full_access_confirmed: false,
             retained_chat: Some(retained),
-            pinned_setup_source: None,
+            pinned_setup_source: profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage: true,
-            frontend_answers: false,
+            frontend_answers,
         },
         |_| Ok(None),
     )

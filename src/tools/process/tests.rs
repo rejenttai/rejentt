@@ -134,9 +134,62 @@ fn fixture() -> TempDir {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+fn git_status_fails_closed_or_returns_the_fixed_read_only_snapshot() {
+    exercise_git_status(false);
+}
+
+// The host-independent check above is not evidence that the payload ran.
+// Explicit opt-in requires actual native execution; setup failure is not a pass.
+#[test]
+#[ignore = "opt-in actual native Git status qualification on a supported Linux host"]
+#[cfg(target_os = "linux")]
+fn real_git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects() {
+    assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
+    let missing = super::host_fixtures::host_prerequisites()
+        .into_iter()
+        .filter_map(|(name, available)| (!available).then_some(name))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "native Git status prerequisites missing: {missing:?}"
+    );
+    exercise_git_status(true);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_git_status(require_native: bool) {
+    use rejentt_sandbox::{SandboxControl, SandboxEvidenceStatus};
+
+    fn assert_native(result: &crate::ProcessResult) {
+        assert!(
+            result.cleanup_confirmed && !result.recovery_hold,
+            "native cleanup unconfirmed: {:?}",
+            result.outcome
+        );
+        let evidence = result
+            .sandbox_evidence
+            .as_ref()
+            .expect("native evidence missing");
+        for expected in [
+            SandboxControl::ReadOnlyWorkspace,
+            SandboxControl::NetworkNamespace,
+            SandboxControl::SeccompFilter,
+            SandboxControl::LandlockFilesystemWrites,
+            SandboxControl::MemoryLimit,
+            SandboxControl::ProcessLimit,
+            SandboxControl::CpuLimit,
+            SandboxControl::CgroupCleanup,
+        ] {
+            assert!(
+                evidence
+                    .controls()
+                    .iter()
+                    .any(|record| record.control == expected
+                        && record.status == SandboxEvidenceStatus::Applied),
+                "missing applied control {expected:?}: {evidence:?}"
+            );
+        }
+    }
 
     let workspace = TempDir::with_prefix("rejentt-git-status-");
     let run_git = |arguments: &[&str]| {
@@ -180,15 +233,32 @@ fn git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects
     run_git(&["add", "staged.txt"]);
     fs::write(workspace.path().join("new.txt"), "untracked\n").unwrap();
 
-    let root = capture_workspace_root_at(workspace.path()).expect("capture fixture workspace");
-    let result = run_git_status(
-        &root,
-        Arc::new(AtomicBool::new(false)),
-        allow_spawn_for_test(),
-    );
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect repository status").id();
+    let owner = session.get_task_mut(task_id).unwrap();
+    owner.transition(TaskState::Running).unwrap();
+    let turn_id = owner.create_turn().unwrap();
+    owner.transition_turn(turn_id, TurnState::Running).unwrap();
+    session
+        .set_task_execution_policy(
+            task_id,
+            crate::tools::permission_policy::TaskExecutionPolicy::default(),
+        )
+        .unwrap();
+    let result = session.run_git_status(task_id, turn_id).unwrap();
+    if require_native {
+        assert_eq!(
+            result.outcome,
+            crate::ProcessOutcome::Exited(0),
+            "Git status payload did not complete: {:?}",
+            result.diagnostic
+        );
+        assert_native(&result);
+    }
 
     assert_eq!(result.profile, crate::ProcessExecutionProfile::GitStatusV1);
     if result.succeeded() {
+        assert!(result.cleanup_confirmed && !result.recovery_hold);
         let status: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
         let entries = status["entries"].as_array().unwrap();
         assert!(entries.iter().any(|entry| {
@@ -221,19 +291,26 @@ fn git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects
     ]);
     run_git(&["config", "filter.marker.required", "true"]);
     fs::write(workspace.path().join("filter.txt"), "filtered change\n").unwrap();
-    let filtered = run_git_status(
-        &root,
-        Arc::new(AtomicBool::new(false)),
-        allow_spawn_for_test(),
-    );
+    let filtered = session.run_git_status(task_id, turn_id).unwrap();
+    if require_native {
+        assert!(
+            matches!(filtered.outcome, crate::ProcessOutcome::Exited(code) if code != 0),
+            "required filter denial did not execute Git: {:?}",
+            filtered.outcome
+        );
+        assert_native(&filtered);
+    }
     assert!(
         !workspace.path().join("filter-ran").exists(),
-        "repository-configured filter executed inside the Git status profile"
+        "repository-configured filter produced a workspace side effect"
     );
     assert!(!filtered.succeeded());
     assert_ne!(filtered.outcome, crate::ProcessOutcome::Exited(0));
     assert!(filtered.stdout.is_empty());
     assert!(filtered.stderr.is_empty());
+    if require_native {
+        eprintln!("native Git status: allowed status Exited(0), required filter {:?}, cleanup confirmed; no workspace side effect", filtered.outcome);
+    }
 }
 
 #[test]

@@ -11,6 +11,7 @@ import stat
 import struct
 import sys
 import tempfile
+from opentui_notices import NATIVE_NOTICE_DIR, NATIVE_NOTICE_FILES
 from zipfile import BadZipFile, ZipFile
 
 from portable_zip_verifier import verified_snapshot
@@ -85,11 +86,15 @@ def install(snapshot, prefix, architecture):
                 os.close(stage_fd)
             # Create parents before children and restore owner traversal even
             # when the inherited umask removes owner permission bits.
-            for directory in ("bin", "notices", "notices/crossterm", "notices/models-dev"):
-                child = staging / directory
-                child.mkdir(mode=0o700)
-                child.chmod(0o700)
             with ZipFile(snapshot) as bundle:
+                notice_dir = (
+                    NATIVE_NOTICE_DIR if NATIVE_NOTICE_FILES <= set(bundle.namelist())
+                    else "notices/crossterm"
+                )
+                for directory in ("bin", "notices", notice_dir, "notices/models-dev"):
+                    child = staging / directory
+                    child.mkdir(mode=0o700)
+                    child.chmod(0o700)
                 for member in bundle.infolist():
                     name = member.orig_filename
                     path = staging / name

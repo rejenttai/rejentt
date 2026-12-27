@@ -90,7 +90,7 @@ pub struct OllamaDecisionSource {
     pub(super) address: SocketAddr,
     profile_endpoint: Option<String>,
     streaming_enabled: bool,
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     think: Option<bool>,
     last_token_usage: Option<ModelTokenUsage>,
     pub(super) agent: Agent,
@@ -191,7 +191,7 @@ impl OllamaDecisionSource {
             address,
             profile_endpoint: None,
             streaming_enabled,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             think: None,
             last_token_usage: None,
             agent: model_agent(),
@@ -211,7 +211,7 @@ impl OllamaDecisionSource {
             address: OLLAMA_ADDRESS,
             profile_endpoint: Some(endpoint),
             streaming_enabled: false,
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "interactive-host")]
             think: None,
             last_token_usage: None,
             agent: hosted_model_agent(),
@@ -229,7 +229,7 @@ impl OllamaDecisionSource {
         self.repository_context = None;
     }
 
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "interactive-host")]
     pub(crate) fn select_thinking(&mut self, think: bool) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
         if !self.has_builtin_endpoint() || self.address != OLLAMA_ADDRESS {
@@ -650,7 +650,7 @@ impl OllamaDecisionSource {
                 &self.extension_declarations,
             )?
         };
-        #[cfg(feature = "tui")]
+        #[cfg(feature = "interactive-host")]
         let request = super::ollama_thinking::request_override(request, self.think)?;
         let advertised_tools = AdvertisedToolNames::from_request(&request)?;
         if streaming {

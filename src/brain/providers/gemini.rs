@@ -9,6 +9,14 @@ impl GeminiModelName {
     }
 }
 
+impl std::str::FromStr for GeminiModelName {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for GeminiModelName {
     type Error = &'static str;
 

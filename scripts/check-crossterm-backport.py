@@ -68,20 +68,19 @@ def verify_vendor(archive):
 
 def prepare_registry_view():
     """Restore just Crossterm's registry identity in the disposable Audit checkout."""
-    manifest = ROOT / "Cargo.toml"
-    lock = ROOT / "Cargo.lock"
+    manifest = ROOT / "examples/opentui-shell/Cargo.toml"
+    lock = manifest.with_name("Cargo.lock")
     manifest_text = manifest.read_text(encoding="utf-8")
     lock_text = lock.read_text(encoding="utf-8")
-    replacement = (
-        "\n[patch.crates-io]\n"
-        "# Remove after the registry release passes the native Windows input regression.\n"
-        f'crossterm = {{ path = "vendor/{PACKAGE}" }}\n'
-    )
+    replacement = f'crossterm = {{ version = "=0.29.0", path = "../../vendor/{PACKAGE}",'
     stanza = '[[package]]\nname = "crossterm"\nversion = "0.29.0"\ndependencies = ['
     identity = f'source = "{REGISTRY}"\nchecksum = "{CHECKSUM}"\n'
     if manifest_text.count(replacement) != 1 or lock_text.count(stanza) != 1:
         raise SystemExit("cannot restore the exact locked Crossterm registry package for auditing")
-    manifest.write_text(manifest_text.replace(replacement, ""), encoding="utf-8")
+    manifest.write_text(
+        manifest_text.replace(replacement, 'crossterm = { version = "=0.29.0",'),
+        encoding="utf-8",
+    )
     lock.write_text(
         lock_text.replace(stanza, stanza.replace("dependencies = [", identity + "dependencies = [")),
         encoding="utf-8",

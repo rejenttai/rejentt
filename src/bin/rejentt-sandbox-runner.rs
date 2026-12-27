@@ -321,7 +321,8 @@ mod linux {
             };
             let payload_arguments = arguments.get(cwd_index + 4..)?.to_vec();
             let arguments_valid = if profile_id == GIT_STATUS_PROFILE_ID {
-                is_valid_git_status_arguments(&payload_arguments)
+                arguments.get(cwd_index + 1).is_some_and(|cwd| cwd == ".")
+                    && is_valid_git_status_arguments(&payload_arguments)
             } else {
                 is_valid_read_only_exec_arguments(&payload_arguments)
             };
@@ -773,6 +774,12 @@ mod linux {
             *args.last_mut().unwrap() = "--ignored".to_owned();
             assert!(parse_invocation(&args).is_none());
             *args.last_mut().unwrap() = "-z".to_owned();
+            args[10] = "nested".to_owned();
+            assert!(parse_invocation(&args).is_none());
+            args[10] = ".".to_owned();
+            args[6] = "--optional".to_owned();
+            assert!(parse_invocation(&args).is_none());
+            args[6] = "--required".to_owned();
             args[12] = RUSTC_EXECUTABLE.to_owned();
             assert!(parse_invocation(&args).is_none());
         }

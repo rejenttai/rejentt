@@ -11,9 +11,12 @@ use serde_json::{json, Value};
 fn observation_size(observation: &WorkspaceObservation) -> usize {
     match observation {
         WorkspaceObservation::ProcessFinished { result } => result
-            .stdout
-            .len()
-            .saturating_add(result.stderr.len())
+            .combined_output
+            .as_ref()
+            .map_or_else(
+                || result.stdout.len().saturating_add(result.stderr.len()),
+                String::len,
+            )
             .saturating_add(result.test_filter.as_ref().map_or(0, String::len))
             .saturating_add(result.sandbox_evidence.as_ref().map_or(0, |evidence| {
                 serde_json::to_vec(evidence).map_or(usize::MAX, |encoded| encoded.len())
@@ -75,7 +78,16 @@ fn observation_size(observation: &WorkspaceObservation) -> usize {
 fn observation_value(observation: &WorkspaceObservation) -> Value {
     match observation {
         WorkspaceObservation::ProcessFinished { result } => {
-            json!({"type":"process_finished", "result":result})
+            let mut result_value = serde_json::to_value(result).unwrap_or(Value::Null);
+            if let Some(output) = result.combined_output.as_ref() {
+                if let Some(object) = result_value.as_object_mut() {
+                    object.remove("stdout");
+                    object.remove("stderr");
+                    object.remove("combined_output");
+                    object.insert("output".to_owned(), Value::String(output.clone()));
+                }
+            }
+            json!({"type":"process_finished", "result":result_value})
         }
         WorkspaceObservation::FileRead { path, contents } => {
             json!({"type":"file_read", "path":path.to_string_lossy(), "contents":contents})
@@ -205,8 +217,14 @@ impl crate::contracts::model_context::ModelObservation for WorkspaceObservation 
 
     fn compactable_text_count(&self) -> usize {
         match self {
-            WorkspaceObservation::ProcessFinished { .. }
-            | WorkspaceObservation::PatchApplied { .. } => 2,
+            WorkspaceObservation::ProcessFinished { result } => {
+                if result.combined_output.is_some() {
+                    1
+                } else {
+                    2
+                }
+            }
+            WorkspaceObservation::PatchApplied { .. } => 2,
             WorkspaceObservation::FileRead { .. }
             | WorkspaceObservation::FileRangeRead { .. }
             | WorkspaceObservation::ExtensionCompleted { .. } => 1,
@@ -228,11 +246,17 @@ impl crate::contracts::model_context::ModelObservation for WorkspaceObservation 
 
     fn compactable_text_at(&mut self, index: usize) -> Option<&mut String> {
         match self {
-            WorkspaceObservation::ProcessFinished { result } => match index {
-                0 => Some(&mut result.stdout),
-                1 => Some(&mut result.stderr),
-                _ => None,
-            },
+            WorkspaceObservation::ProcessFinished { result } => {
+                if let Some(output) = result.combined_output.as_mut() {
+                    (index == 0).then_some(output)
+                } else {
+                    match index {
+                        0 => Some(&mut result.stdout),
+                        1 => Some(&mut result.stderr),
+                        _ => None,
+                    }
+                }
+            }
             WorkspaceObservation::FileRead { contents, .. } if index == 0 => Some(contents),
             WorkspaceObservation::FileRangeRead { excerpt, .. } if index == 0 => Some(excerpt),
             WorkspaceObservation::PatchApplied {

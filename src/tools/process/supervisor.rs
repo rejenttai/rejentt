@@ -78,6 +78,7 @@ pub(crate) fn run_sandbox_direct_exec(
 /// Run the one fixed Git status action under the shared read-only sandbox.
 pub(crate) fn run_git_status(
     root: &WorkspaceRoot,
+    resources: crate::tools::permission_policy::ProcessResourcePolicy,
     cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
 ) -> ProcessResult {
@@ -105,7 +106,7 @@ pub(crate) fn run_git_status(
             Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
         };
         let directories = DirectoryDescriptors::new(workspace, toolchain, registry);
-        let limits = match requirements.profile_limits().to_run_limits() {
+        let limits = match git_status_run_limits(resources, requirements.profile_limits()) {
             Ok(limits) => limits,
             Err(_) => return denied(ProcessOutcome::Denied),
         };
@@ -172,8 +173,91 @@ pub(crate) fn run_git_status(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (root, cancellation, spawn_gate);
+        let _ = (root, resources, cancellation, spawn_gate);
         denied(ProcessOutcome::SandboxUnavailable)
+    }
+}
+
+// Preserve fixed Git ceilings and honor any tighter host-selected bound.
+#[cfg(any(target_os = "linux", test))]
+fn git_status_run_limits(
+    resources: crate::tools::permission_policy::ProcessResourcePolicy,
+    ceiling: rejentt_sandbox::ProfileLimits,
+) -> Result<RunLimits, &'static str> {
+    use crate::tools::permission_policy::ProcessResourcePolicy;
+    let default = ceiling.to_run_limits()?;
+    let ProcessResourcePolicy::HostSelected(limits) = resources else {
+        return Ok(default);
+    };
+    RunLimits::new(
+        limits
+            .timeout_ms
+            .unwrap_or(default.wall_millis)
+            .min(default.wall_millis),
+        limits
+            .cpu_ms
+            .map(|ms| ms.saturating_mul(1000))
+            .unwrap_or(default.cpu_budget_usec)
+            .min(default.cpu_budget_usec),
+        limits
+            .memory_bytes
+            .unwrap_or(default.memory_bytes)
+            .min(default.memory_bytes),
+        limits
+            .output_bytes
+            .unwrap_or(default.output_bytes)
+            .min(default.output_bytes),
+        limits
+            .process_count
+            .unwrap_or(default.processes)
+            .min(default.processes),
+    )
+}
+
+#[cfg(test)]
+mod git_status_limit_tests {
+    use super::*;
+    use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+
+    #[test]
+    fn git_status_preserves_fixed_ceilings_and_tighter_host_bounds() {
+        let ceiling = ValidatedExecutionRequirements::git_status_v1().profile_limits();
+        let fixed = ceiling.to_run_limits().unwrap();
+        let lower = git_status_run_limits(
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(1234),
+                cpu_ms: Some(234),
+                memory_bytes: Some(100_000_000),
+                output_bytes: Some(4096),
+                process_count: Some(4),
+            }),
+            ceiling,
+        )
+        .unwrap();
+        assert_eq!(
+            lower,
+            RunLimits::new(1234, 234_000, 100_000_000, 4096, 4).unwrap()
+        );
+        let higher = git_status_run_limits(
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(u64::MAX),
+                cpu_ms: Some(u64::MAX),
+                memory_bytes: Some(u64::MAX),
+                output_bytes: Some(usize::MAX),
+                process_count: Some(u64::MAX),
+            }),
+            ceiling,
+        )
+        .unwrap();
+        assert_eq!(higher, fixed);
+        assert!(git_status_run_limits(
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(0),
+                ..ProcessResourceLimits::default()
+            }),
+            ceiling
+        )
+        .is_err());
     }
 }
 

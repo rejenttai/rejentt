@@ -9,6 +9,7 @@ mod mount_info;
 mod outcome;
 mod policy;
 mod result;
+mod session;
 mod supervisor;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -17,12 +18,14 @@ mod host_fixtures;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-// Keep the historical module paths available to internal callers.
 pub use self::host::HostProcessRequest;
 #[allow(dead_code, unused_imports)]
 pub(crate) use self::host::{run as run_host_process, run_observed as run_host_process_observed};
 pub(crate) use self::host::{
-    MAX_HOST_EXEC_ARGUMENTS, MAX_HOST_EXEC_ARGUMENT_BYTES, MAX_HOST_EXEC_TEXT_BYTES,
+    run_external_sandbox_exec_command_with_session, run_sandboxed_exec_command_with_session,
+};
+pub(crate) use self::host::{
+    run_observed_with_session as run_host_process_with_session, ProcessSessionLaunch,
 };
 #[allow(unused_imports)]
 pub use self::outcome::{ProcessOutcome, ProcessResource};
@@ -30,6 +33,16 @@ pub(crate) use self::policy::{validate_test_filter, ProcessPolicyFacts, MAX_TEST
 pub use self::policy::{OfflineCargoPolicy, OfflineCargoPolicyError};
 #[allow(unused_imports)]
 pub use self::result::ProcessResult;
+pub(crate) use self::session::{
+    BackgroundProcessState, ProcessSessionFinalizer, ProcessSessionInsert, ProcessSessionOwner,
+    ProcessSessionPoll, ProcessSessionRegistry,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessSessionInsertError {
+    pub outcome: ProcessOutcome,
+    pub cleanup_confirmed: bool,
+}
 #[allow(dead_code, unused_imports)]
 pub(crate) use self::supervisor::{
     run, run_git_status, run_observed, run_sandbox_direct_exec, run_sandbox_direct_exec_observed,
@@ -63,6 +76,13 @@ pub(crate) fn paths_overlap_with_mounts(
     {
         Ok(left == right || left.starts_with(right) || right.starts_with(left))
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn contains_codex_mount_alias(
+    workspace: &std::path::Path,
+) -> Result<bool, &'static str> {
+    mount_info::contains_codex_mount_alias(workspace)
 }
 
 #[cfg(all(test, target_os = "linux"))]

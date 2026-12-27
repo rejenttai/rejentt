@@ -11,10 +11,14 @@ import stat
 import tempfile
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
+from opentui_notices import NATIVE_NOTICE_FILES, WINDOWS_NATIVE_NOTICE_FILES
+
 MIB = 1024 * 1024
 MAX_ARCHIVE = 384 * MIB
 COMMON_MEMBERS = {
     "LICENSE": MIB,
+    "NOTICE": 16 * 1024,
+    "notices/RUST-THIRD-PARTY.txt": 32 * MIB,
     "SOURCE_COMMIT": 41,
     "VERSION": 128,
     "notices/crossterm/LICENSE": MIB,
@@ -38,6 +42,14 @@ def verified_snapshot(archive, expected_digest, target):
         f"bin/{name}{suffix}": 192 * MIB
         for name in ("rejentt", "rejentt-tui")
     })
+    if target == "windows":
+        names.update({
+            "bin/rejentt-command-runner.exe": 192 * MIB,
+            "bin/rejentt-windows-sandbox-setup.exe": 192 * MIB,
+            "notices/windows-sandbox/LICENSE": MIB,
+            "notices/windows-sandbox/MXC-LICENSE-MIT": MIB,
+            "notices/windows-sandbox/UPSTREAM.md": 16 * 1024,
+        })
 
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     with tempfile.TemporaryFile() as snapshot:
@@ -59,7 +71,13 @@ def verified_snapshot(archive, expected_digest, target):
 
         with ZipFile(snapshot) as bundle:
             members = bundle.infolist()
-            if len(members) != len(names) or {m.orig_filename for m in members} != set(names):
+            actual = {m.orig_filename for m in members}
+            native_notices = WINDOWS_NATIVE_NOTICE_FILES if target == "windows" else NATIVE_NOTICE_FILES
+            if actual & WINDOWS_NATIVE_NOTICE_FILES:
+                if target == "macos":
+                    del names["notices/crossterm/LICENSE"]
+                names.update(dict.fromkeys(native_notices, MIB))
+            if len(members) != len(names) or actual != set(names):
                 raise ValueError("unexpected, duplicate or missing bundle members")
             for member in members:
                 name = member.orig_filename

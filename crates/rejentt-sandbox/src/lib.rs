@@ -5,6 +5,31 @@
 //! state. The runner accepts only the exact fixed Cargo contract and does not consume caller paths
 //! or environment values.
 
+#[cfg(target_os = "windows")]
+pub use rejentt_sandbox_permissions::config_types::{
+    WindowsSandboxLevel, WindowsSandboxProxySettingsMode,
+};
+#[cfg(target_os = "windows")]
+pub use rejentt_windows_sandbox::{
+    clean_up_packaged_windows_sandbox as clean_up_windows_sandbox,
+    run_windows_sandbox_capture_for_permission_profile_elevated,
+    spawn_windows_sandbox_session_elevated_for_permission_profile,
+    AbsolutePathBuf as WindowsSandboxAbsolutePathBuf,
+    CaptureOutputStream as WindowsSandboxCaptureOutputStream, ElevatedSandboxCaptureError,
+    ElevatedSandboxCaptureResult, ElevatedSandboxProfileCaptureRequest,
+    ElevatedSandboxRunnerTransport, ElevatedSandboxSpawnAction, ElevatedSandboxSpawnGate,
+    ElevatedSandboxSpawnGateError, NetworkSandboxPolicy as WindowsSandboxNetworkPolicy,
+    PermissionProfile as WindowsSandboxPermissionProfile, WindowsSandboxCancellationToken,
+    MAX_ELEVATED_CAPTURE_OUTPUT_BYTES,
+};
+#[cfg(target_os = "windows")]
+pub use rejentt_windows_sandbox::{
+    sandbox_setup_is_complete as windows_sandbox_setup_is_complete,
+    spawn_windows_sandbox_session_for_level,
+    ResolvedWindowsSandboxPermissions as WindowsSandboxResolvedPermissions,
+    WindowsSandboxSessionRequest,
+};
+
 use serde::Serialize;
 use std::fs::File;
 use std::io;
@@ -47,14 +72,37 @@ pub use crate::process_output::{
 
 #[cfg(target_os = "linux")]
 mod landlock;
+#[cfg(target_os = "linux")]
+mod linux_exec;
+#[cfg(target_os = "linux")]
+mod linux_metadata;
+mod macos_exec;
 mod managed_connect;
 mod process_output;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_exec::{
+    build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
+    LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
+};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_metadata::LinuxMetadataGuard;
+#[doc(hidden)]
+pub use macos_exec::{
+    build_macos_exec_arguments, build_macos_exec_arguments_with_protected_paths,
+    MACOS_SEATBELT_EXECUTABLE,
+};
 #[doc(hidden)]
 pub mod runner_contract;
 #[cfg(target_os = "linux")]
 mod runner_handshake;
 #[doc(hidden)]
 pub mod runner_protocol;
+
+#[cfg(test)]
+#[path = "macos_exec_tests.rs"]
+mod macos_exec_tests;
 
 /// Result of querying and applying the fixed filesystem-write restriction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1005,6 +1053,8 @@ fn valid_workspace_relative_path(value: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+mod bubblewrap_runtime;
+#[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -1180,11 +1230,14 @@ pub struct SandboxRunRequest {
 }
 
 /// The action supplied by Sandbox to start its already-constructed payload command.
-pub type SpawnAction = Box<dyn FnOnce(Command) -> io::Result<Child>>;
+///
+/// Most backends return a `std::process::Child`. Native session backends may return their own
+/// process handle while still using the same Rejentt authorization gate.
+pub type SpawnAction<T = Child> = Box<dyn FnOnce(Command) -> io::Result<T>>;
 
 /// Product-owned authority callback invoked at the final payload effect boundary.
-pub type SpawnAuthorizationGate =
-    Box<dyn FnOnce(Command, SpawnAction) -> Result<Child, SpawnGateError>>;
+pub type SpawnAuthorizationGate<T = Child> =
+    Box<dyn FnOnce(Command, SpawnAction<T>) -> Result<T, SpawnGateError>>;
 
 /// Distinguishes an authorization denial from a host spawn failure.
 pub enum SpawnGateError {
@@ -1400,6 +1453,10 @@ impl CgroupMemoryEventEvidence {
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackend {
     Bubblewrap,
+    Seatbelt,
+    WindowsElevated,
+    WindowsRestrictedToken,
+    WindowsMxc,
 }
 
 /// Typed controls used for backend negotiation and per-run sandbox evidence.
@@ -1409,6 +1466,13 @@ pub enum SandboxBackend {
 #[serde(rename_all = "snake_case")]
 pub enum SandboxControl {
     SandboxRuntime,
+    SeatbeltProfile,
+    WindowsSandboxIdentity,
+    WindowsProcessContainer,
+    WindowsRestrictedToken,
+    WindowsAclPermissions,
+    WindowsFilteringPlatform,
+    RestrictedNetwork,
     UserNamespace,
     PidNamespace,
     NetworkNamespace,
@@ -1424,6 +1488,9 @@ pub enum SandboxControl {
     CapabilityDrop,
     ReadOnlySystemMounts,
     ReadOnlyWorkspace,
+    WorkspaceWrite,
+    ProtectedWorkspaceMetadata,
+    RestrictedNetworkSyscalls,
     BoundedWorkspaceSnapshot,
     ReadOnlyToolchain,
     ReadOnlyRegistry,
@@ -1433,12 +1500,31 @@ pub enum SandboxControl {
     ReadOnlyRoot,
     ClearedEnvironment,
     ProcessLifecycle,
+    TemporaryDirectory,
     MemoryLimit,
     SwapLimit,
     ProcessLimit,
     CpuLimit,
     WallClockLimit,
     CgroupCleanup,
+}
+
+/// Filesystem authority shared by general command backends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecFilesystemAccess {
+    /// The task workspace is read-only.
+    ReadOnly,
+    /// The task workspace is writable while protected metadata remains read-only.
+    WorkspaceWrite,
+}
+
+/// Network authority shared by general command backends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecNetworkAccess {
+    /// External IP networking is denied.
+    Restricted,
+    /// The command inherits ordinary host network access.
+    Enabled,
 }
 
 // Keep the shared fixed-profile controls separate from per-run evidence and backend support so a
@@ -1521,7 +1607,7 @@ pub struct SandboxIsolationEvidence {
 }
 
 impl SandboxIsolationEvidence {
-    const MAX_CONTROL_RECORDS: usize = OFFLINE_CARGO_REQUIRED_CONTROLS.len() + 4;
+    const MAX_CONTROL_RECORDS: usize = OFFLINE_CARGO_REQUIRED_CONTROLS.len() + 8;
 
     /// Create an empty evidence value for serialization and result construction.
     pub fn new(backend: Option<SandboxBackend>) -> Self {
@@ -1539,6 +1625,188 @@ impl SandboxIsolationEvidence {
     /// Fixed control records in the order they were requested.
     pub fn controls(&self) -> &[SandboxControlEvidence] {
         &self.controls
+    }
+
+    /// Record the controls selected for a general Linux `exec_command` launch.
+    ///
+    /// These records stay `requested`; a caller must not promote them to `applied` without
+    /// independent evidence that Bubblewrap completed setup and entered the payload.
+    #[doc(hidden)]
+    pub fn requested_linux_exec(
+        workspace_write: bool,
+        network_restricted: bool,
+        protects_workspace_metadata: bool,
+    ) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::Bubblewrap));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::UserNamespace,
+            SandboxControl::PidNamespace,
+            SandboxControl::IpcNamespace,
+            SandboxControl::CapabilityDrop,
+            SandboxControl::ReadOnlySystemMounts,
+            SandboxControl::TemporaryFilesystems,
+            SandboxControl::DeviceMount,
+            SandboxControl::ProcMount,
+            SandboxControl::ClearedEnvironment,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::SeccompFilter,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if protects_workspace_metadata {
+            evidence.request(SandboxControl::ProtectedWorkspaceMetadata);
+        }
+        if network_restricted {
+            evidence.request(SandboxControl::NetworkNamespace);
+            evidence.request(SandboxControl::RestrictedNetworkSyscalls);
+        }
+        evidence
+    }
+
+    /// Mark every requested control unavailable when Bubblewrap reports a required setup error
+    /// before its exit-status channel confirms that the payload reached exec.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn mark_linux_exec_unavailable(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Unavailable;
+            }
+        }
+    }
+
+    /// Record the controls selected for a native macOS Seatbelt `exec_command` launch.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn requested_macos_exec(workspace_write: bool, network_restricted: bool) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::Seatbelt));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::SeatbeltProfile,
+            SandboxControl::ReadOnlySystemMounts,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::TemporaryDirectory,
+            SandboxControl::ProtectedWorkspaceMetadata,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if network_restricted {
+            evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        evidence
+    }
+
+    /// Record the native Windows controls selected for a general `exec_command` launch.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn requested_windows_native_exec(
+        backend: SandboxBackend,
+        workspace_write: bool,
+        network_restricted: bool,
+    ) -> Self {
+        debug_assert!(matches!(
+            backend,
+            SandboxBackend::WindowsElevated | SandboxBackend::WindowsRestrictedToken
+        ));
+        let mut evidence = Self::new(Some(backend));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::WindowsSandboxIdentity,
+            SandboxControl::WindowsRestrictedToken,
+            SandboxControl::WindowsAclPermissions,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::ClearedEnvironment,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if network_restricted {
+            evidence.request(SandboxControl::WindowsFilteringPlatform);
+            evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        evidence
+    }
+
+    /// Record the Windows ProcessContainer controls requested for a shared
+    /// `exec_command` launch through the adapted MXC backend.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn requested_windows_mxc_exec(
+        workspace_write: bool,
+        network_restricted: bool,
+        protects_workspace_metadata: bool,
+    ) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::WindowsMxc));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::WindowsSandboxIdentity,
+            SandboxControl::WindowsProcessContainer,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::ClearedEnvironment,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if protects_workspace_metadata {
+            evidence.request(SandboxControl::ProtectedWorkspaceMetadata);
+        }
+        if network_restricted {
+            evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        evidence
+    }
+
+    /// Mark Windows controls as applied after the elevated runner reports that it started the
+    /// payload under the selected native token and ACL policy.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn mark_windows_exec_applied(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Applied;
+            }
+        }
+    }
+
+    /// Mark MXC controls applied after native ProcessContainer process creation succeeds.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn mark_windows_mxc_exec_applied(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Applied;
+            }
+        }
+    }
+
+    /// Mark Seatbelt setup as applied after its in-profile payload marker arrives.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn mark_macos_exec_applied(&mut self) {
+        for record in &mut self.controls {
+            if record.status == SandboxEvidenceStatus::Requested {
+                record.status = SandboxEvidenceStatus::Applied;
+            }
+        }
     }
 
     pub(crate) fn request(&mut self, control: SandboxControl) {

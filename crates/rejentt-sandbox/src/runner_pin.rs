@@ -25,7 +25,7 @@ impl SandboxRunnerPin {
         let open_candidate = |directory: &std::path::Path| {
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .open(directory.join("rejentt-sandbox-runner"))
         };
         match open_candidate(parent) {
@@ -141,6 +141,26 @@ mod tests {
         }
     }
     const HOST: &str = "debug/build/rejentt/0123456789abcdef/out/rejentt-0123456789abcdef";
+
+    #[test]
+    fn fifo_sibling_fails_without_waiting_for_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = Fixture::new();
+        let host = fixture.host("installed/rejentt");
+        let runner = host.parent().unwrap().join("rejentt-sandbox-runner");
+        let path = std::ffi::CString::new(runner.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a valid NUL-terminated filename, mode is an ordinary FIFO mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o700) }, 0);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(SandboxRunnerPin::resolve_for_host(&host).is_err());
+        });
+        assert_eq!(
+            receive.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(true)
+        );
+        worker.join().unwrap();
+    }
 
     #[test]
     fn cargo_build_layout_opens_and_pins_runner() {

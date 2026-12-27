@@ -62,6 +62,19 @@ pub enum StreamEvent {
         stream: ProcessOutputStream,
         bytes: Vec<u8>,
     },
+    /// Actual bounded process settlement at a retained turn boundary. This
+    /// deliberately carries no command, raw output, diagnostic or workspace path.
+    TaskProcessSettled {
+        task_id: String,
+        turn_id: String,
+        run_id: String,
+        profile: crate::ProcessExecutionProfile,
+        outcome: crate::ProcessOutcome,
+        cleanup_confirmed: bool,
+        recovery_hold: bool,
+        retained_output_bytes: usize,
+        truncated: bool,
+    },
     ItemCompleted {
         item_id: String,
     },
@@ -154,6 +167,13 @@ impl FinalModelUsage<'_> {
 }
 
 impl StreamEvent {
+    /// Validate only the bounded, terminal process settlement metadata needed
+    /// by presentation consumers. This never grants tool authority.
+    pub fn is_valid_process_settlement(&self) -> bool {
+        matches!(self, Self::TaskProcessSettled { run_id, outcome, .. }
+            if *outcome != crate::ProcessOutcome::Running && uuid::Uuid::parse_str(run_id).is_ok())
+    }
+
     /// Read the existing usage event without copying route identifiers,
     /// adding counts, inferring context occupancy, or changing wire format.
     pub fn final_model_usage(&self) -> Option<FinalModelUsage<'_>> {
@@ -186,51 +206,6 @@ impl StreamEvent {
             cached_prompt_tokens: *cached_prompt_tokens,
             reasoning_completion_tokens: *reasoning_completion_tokens,
         })
-    }
-}
-
-#[cfg(test)]
-mod usage_tests {
-    use super::*;
-
-    #[test]
-    fn final_usage_preserves_route_attempt_and_unknown_counts() {
-        let mut event = StreamEvent::TaskModelUsageFinal {
-            task_id: "task".into(),
-            turn_id: "turn".into(),
-            decision: 2,
-            attempt: 3,
-            provider: "fixture".into(),
-            model: "model".into(),
-            prompt_tokens: None,
-            completion_tokens: None,
-            total_tokens: None,
-            cached_prompt_tokens: Some(4),
-            reasoning_completion_tokens: Some(2),
-        };
-        let usage = event.final_model_usage().unwrap();
-        assert_eq!((usage.task_id, usage.turn_id), ("task", "turn"));
-        assert_eq!((usage.provider, usage.model), ("fixture", "model"));
-        assert_eq!((usage.decision, usage.attempt), (2, 3));
-        assert_eq!(usage.cached_prompt_tokens, Some(4));
-        assert_eq!(usage.reasoning_completion_tokens, Some(2));
-        assert_eq!(usage.total_tokens, None);
-        assert!(!usage.has_aggregate_counts());
-
-        if let StreamEvent::TaskModelUsageFinal { prompt_tokens, .. } = &mut event {
-            *prompt_tokens = Some(0);
-        }
-        let usage = event.final_model_usage().unwrap();
-        assert!(usage.has_aggregate_counts());
-        assert_eq!(usage.prompt_tokens, Some(0));
-        assert_eq!(usage.total_tokens, None);
-        assert_eq!(
-            StreamEvent::StreamError {
-                code: "fixture".into()
-            }
-            .final_model_usage(),
-            None
-        );
     }
 }
 
@@ -278,4 +253,49 @@ pub enum TaskInvocationOutcome {
     Succeeded,
     Failed,
     Cancelled,
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn final_usage_preserves_route_attempt_and_unknown_counts() {
+        let mut event = StreamEvent::TaskModelUsageFinal {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 2,
+            attempt: 3,
+            provider: "fixture".into(),
+            model: "model".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_prompt_tokens: Some(4),
+            reasoning_completion_tokens: Some(2),
+        };
+        let usage = event.final_model_usage().unwrap();
+        assert_eq!((usage.task_id, usage.turn_id), ("task", "turn"));
+        assert_eq!((usage.provider, usage.model), ("fixture", "model"));
+        assert_eq!((usage.decision, usage.attempt), (2, 3));
+        assert_eq!(usage.cached_prompt_tokens, Some(4));
+        assert_eq!(usage.reasoning_completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, None);
+        assert!(!usage.has_aggregate_counts());
+
+        if let StreamEvent::TaskModelUsageFinal { prompt_tokens, .. } = &mut event {
+            *prompt_tokens = Some(0);
+        }
+        let usage = event.final_model_usage().unwrap();
+        assert!(usage.has_aggregate_counts());
+        assert_eq!(usage.prompt_tokens, Some(0));
+        assert_eq!(usage.total_tokens, None);
+        assert_eq!(
+            StreamEvent::StreamError {
+                code: "fixture".into()
+            }
+            .final_model_usage(),
+            None
+        );
+    }
 }

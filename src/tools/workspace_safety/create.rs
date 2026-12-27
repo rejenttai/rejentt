@@ -1,7 +1,7 @@
 //! Creation of files and directories inside a verified workspace parent.
 
 use super::paths::{
-    current_directory, move_to_parent_directory, open_workspace_parent,
+    current_directory, move_to_parent_directory, open_workspace_parent, validate_mutation_root,
     validate_workspace_mutation_path,
 };
 use super::syscalls::{
@@ -28,6 +28,7 @@ pub(crate) fn create_text_file_at(
     text: &str,
 ) -> Result<(), CliError> {
     let contents = validate_create_text_file(path, text)?;
+    validate_mutation_root(root.path())?;
     create_text_file_at_with_writer(&root.descriptor, path, contents, write_to_file)
 }
 

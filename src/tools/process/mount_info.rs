@@ -31,6 +31,28 @@ pub(super) fn paths_overlap_with_mounts(left: &Path, right: &Path) -> Result<boo
     paths_overlap_in_mountinfo(&contents, left, right)
 }
 
+/// Detect a workspace mount whose backing directory contains protected policy
+/// metadata even when its presentation path has another name.
+pub(super) fn contains_codex_mount_alias(workspace: &Path) -> Result<bool, &'static str> {
+    let contents = std::fs::read("/proc/self/mountinfo")
+        .map_err(|_| "Linux mount information is unavailable")?;
+    contains_codex_mount_alias_in_mountinfo(&contents, workspace)
+}
+
+fn contains_codex_mount_alias_in_mountinfo(
+    contents: &[u8],
+    workspace: &Path,
+) -> Result<bool, &'static str> {
+    let mounts = parse_mountinfo(contents)?;
+    for path in root_and_nested_mountpoints(workspace, &mounts) {
+        let backing = backing_path(&path, &mounts)?;
+        if crate::tools::owner_settings::inside_codex_metadata(&backing.path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn paths_overlap_in_mountinfo(
     contents: &[u8],
     left: &Path,
@@ -176,15 +198,12 @@ fn decode_mount_path(value: &[u8]) -> Result<PathBuf, &'static str> {
 }
 
 // Mount roots are kernel-reported filesystem-relative paths, not paths to open from this process.
-// A namespace boundary can legitimately expose parent components (for example, `/../../..` for
-// a cgroup2 mount). Preserve that spelling and reject it later only if a queried path actually
-// resolves through that mount; mountpoints themselves must remain canonical and absolute.
+// A namespace boundary can expose parent components (for example, `../../..` for a cgroup2 mount)
+// and some kernels omit the leading slash for that namespace-relative spelling. Preserve it and
+// reject it later only if a queried path actually resolves through that mount. Mountpoints
+// themselves must remain canonical and absolute.
 fn decode_mount_root(value: &[u8]) -> Result<PathBuf, &'static str> {
-    let path = decode_mount_path_bytes(value)?;
-    if !path.is_absolute() {
-        return Err("Linux mount information contains an invalid root path");
-    }
-    Ok(path)
+    decode_mount_path_bytes(value)
 }
 
 fn decode_mount_path_bytes(value: &[u8]) -> Result<PathBuf, &'static str> {
@@ -245,6 +264,16 @@ mod tests {
     }
 
     #[test]
+    fn relative_namespace_mount_roots_do_not_poison_unrelated_path_checks() {
+        let input = concat!(
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+            "2 1 0:28 ../../.. /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+        );
+        assert!(!paths_overlap_with_mounts_from(input, "/workspace", "/private").unwrap());
+        assert!(paths_overlap_with_mounts_from(input, "/sys/fs/cgroup/agent", "/private").is_err());
+    }
+
+    #[test]
     fn nested_bind_mount_alias_to_private_settings_overlaps_workspace() {
         let input = format!(
             "{ROOT_MOUNT}2 1 8:1 /home/alice/.config/rejentt /work/private rw - ext4 /dev/root rw\n"
@@ -286,10 +315,58 @@ mod tests {
     }
 
     #[test]
+    fn protected_project_metadata_mount_aliases_are_recognized() {
+        let input =
+            format!("{ROOT_MOUNT}2 1 8:1 /work/.codex/rules /work/alias rw - ext4 /dev/root rw\n");
+        assert!(super::contains_codex_mount_alias_in_mountinfo(
+            input.as_bytes(),
+            Path::new("/work")
+        )
+        .unwrap());
+        let input =
+            format!("{ROOT_MOUNT}2 1 8:1 /project/.codex/rules /work rw - ext4 /dev/root rw\n");
+        assert!(super::contains_codex_mount_alias_in_mountinfo(
+            input.as_bytes(),
+            Path::new("/work")
+        )
+        .unwrap());
+        assert!(!super::contains_codex_mount_alias_in_mountinfo(
+            ROOT_MOUNT.as_bytes(),
+            Path::new("/work")
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn malformed_mountinfo_fails_closed() {
         assert!(parse_mountinfo(b"not mount info\n").is_err());
         assert!(parse_mountinfo(b"1 0 8:1 /bad\\777 /mnt rw - ext4 /dev/root rw\n").is_err());
         assert!(paths_overlap_with_mounts_from("", "/work", "/private").is_err());
+    }
+
+    #[test]
+    fn managed_runner_file_detects_nested_bind_alias_of_installation() {
+        let input =
+            format!("{ROOT_MOUNT}21 1 8:1 /installed /workspace/bin rw - ext4 /dev/root rw");
+        assert!(paths_overlap_with_mounts_from(
+            &input,
+            "/workspace",
+            "/installed/rejentt-sandbox-runner"
+        )
+        .unwrap());
+        assert!(!paths_overlap_with_mounts_from(
+            ROOT_MOUNT,
+            "/workspace",
+            "/installed/rejentt-sandbox-runner"
+        )
+        .unwrap());
+        let file_alias = format!("{ROOT_MOUNT}21 1 8:1 /installed/rejentt-sandbox-runner /workspace/payload rw - ext4 /dev/root rw");
+        assert!(paths_overlap_with_mounts_from(
+            &file_alias,
+            "/workspace",
+            "/installed/rejentt-sandbox-runner"
+        )
+        .unwrap());
     }
 
     fn paths_overlap_with_mounts_from(

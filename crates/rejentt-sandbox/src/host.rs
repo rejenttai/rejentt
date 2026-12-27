@@ -1,5 +1,6 @@
 //! Fixed host environment for Linux sandbox helper processes.
 
+use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
 pub(super) fn effective_uid() -> u32 {
@@ -7,7 +8,7 @@ pub(super) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub(super) fn host_command(executable: &str) -> Command {
+pub(super) fn host_command(executable: impl AsRef<OsStr>) -> Command {
     // All helper commands use a fixed executable, bounded output and a hard wait.
     // No caller-provided command, bus address, environment, or shell is accepted.
     let mut command = Command::new(executable);

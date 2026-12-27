@@ -218,11 +218,13 @@ fn ollama_plan_source_uses_a_local_fixture_and_keeps_control_on_the_existing_pat
         .as_str()
         .expect("plan prompt")
         .contains("at most 3 ordered workspace operations"));
-    assert_eq!(
-        request_json(&requests[1])["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        16
-    );
+    let task_request = request_json(&requests[1]);
+    let tools = task_request["tools"].as_array().expect("runtime tools");
+    assert_eq!(tools.len(), 17);
+    assert!(tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "managed_connect_read_only_exec"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "git_status"));
 }
