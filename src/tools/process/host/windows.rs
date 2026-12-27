@@ -832,7 +832,9 @@ fn windows_sandbox_evidence(
 }
 
 fn apply_mxc_receipt(result: &mut ProcessResult, receipt: rejentt_windows_mxc_sandbox::MxcReceipt) {
-    use rejentt_windows_mxc_sandbox::MxcReceipt::*;
+    use rejentt_windows_mxc_sandbox::MxcReceipt::{
+        AwaitingWrapper, Exited, Preparing, Rejected, Started, UnverifiedMembership, WaitFailed,
+    };
     if matches!(receipt, Started | Exited(_) | WaitFailed) {
         if let Some(evidence) = result.sandbox_evidence.as_mut() {
             evidence.mark_windows_mxc_exec_applied();
