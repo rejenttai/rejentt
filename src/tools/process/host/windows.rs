@@ -3671,9 +3671,12 @@ foreach ($label in @('TEMP','TMP')) {
                 .map(|dir| dir.join("PowerShell\\7\\pwsh.exe"))
                 .filter(|p| p.is_file())
                 .ok_or_else(|| "owner-private native fixture requires PowerShell 7".to_owned())?;
+            let public_file = config_home.join(format!("control-{}.txt", uuid::Uuid::new_v4()));
+            std::fs::write(&public_file, "public-control").map_err(|e| e.to_string())?;
+            let public = public_file.to_string_lossy().replace('\'', "''");
             let escaped = private_file.to_string_lossy().replace('\'', "''");
             let probe = format!(
-                "$ErrorActionPreference='Stop'; if ([IO.File]::ReadAllText('readable.txt') -ne 'readable') {{exit 87}}; try {{[IO.File]::ReadAllText('{escaped}')}} catch [UnauthorizedAccessException] {{exit 23}} catch [IO.FileNotFoundException] {{exit 23}} catch [IO.DirectoryNotFoundException] {{exit 23}}; exit 0"
+                "$ErrorActionPreference='Stop'; if ([IO.File]::ReadAllText('{public}') -ne 'public-control') {{exit 87}}; try {{[IO.File]::ReadAllText('{escaped}')}} catch [UnauthorizedAccessException] {{exit 23}} catch [IO.FileNotFoundException] {{exit 23}} catch [IO.DirectoryNotFoundException] {{exit 23}}; exit 0"
             );
             let private_read = HostProcessRequest::new(
                 pwsh.display().to_string(),
@@ -3709,6 +3712,7 @@ foreach ($label in @('TEMP','TMP')) {
                 ));
             }
             std::fs::remove_file(private_file).map_err(|e| e.to_string())?;
+            std::fs::remove_file(public_file).map_err(|e| e.to_string())?;
             // This authorized native fixture has just executed a real MXC
             // read. Now require the explicitly selected MXC launcher to
             // reach the same final gate and be denied without a child effect.

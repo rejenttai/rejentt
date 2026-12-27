@@ -512,11 +512,12 @@ fn finish_runner_output(
         false
     };
 
-    Ok((
-        drain_timed_out,
-        cancelled,
-        process_tree_stopped && readers_stopped,
-    ))
+    if !readers_stopped {
+        return Err(std::io::Error::other(
+            "native output completion could not be verified",
+        ));
+    }
+    Ok((drain_timed_out, cancelled, process_tree_stopped))
 }
 
 /// Read stdin/terminate frames and forward to the child process.

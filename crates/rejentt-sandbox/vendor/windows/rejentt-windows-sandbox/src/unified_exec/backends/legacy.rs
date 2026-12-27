@@ -68,7 +68,7 @@ impl NonOwningProcessHandle {
 struct LegacyProcessHandles {
     process: PROCESS_INFORMATION,
     job: Arc<JobObject>,
-    output_join: std::thread::JoinHandle<()>,
+    output_joins: Vec<std::thread::JoinHandle<()>>,
     writer_handle: tokio::task::JoinHandle<()>,
     hpc: Option<HPCON>,
     conpty_owner: Option<ConptyInstance>,
@@ -106,7 +106,7 @@ fn spawn_legacy_process(
             logs_base_dir,
         )?,
     };
-    let (pi, job, output_join, writer_handle, hpc, conpty_owner, desktop) = if tty {
+    let (pi, job, output_joins, writer_handle, hpc, conpty_owner, desktop) = if tty {
         let (pi, mut conpty) =
             spawn_conpty_process_as_user(token, command, cwd, env_map, launch_desktop)?;
         let job = conpty
@@ -119,7 +119,15 @@ fn spawn_legacy_process(
             writer_rx,
             /*normalize_newlines*/ true,
         );
-        (pi, job, output_join, writer_handle, hpc, Some(conpty), None)
+        (
+            pi,
+            job,
+            vec![output_join],
+            writer_handle,
+            hpc,
+            Some(conpty),
+            None,
+        )
     } else {
         let pipe_handles = spawn_process_with_pipes(
             token,
@@ -144,10 +152,7 @@ fn spawn_legacy_process(
             anyhow::bail!("separate stderr channel should be present");
         };
         let stderr_join = spawn_output_reader(stderr_read, stderr_tx);
-        let output_join = std::thread::spawn(move || {
-            let _ = stdout_join.join();
-            let _ = stderr_join.join();
-        });
+        let output_joins = vec![stdout_join, stderr_join];
         let writer_handle = spawn_input_writer(
             pipe_handles.stdin_write,
             writer_rx,
@@ -156,7 +161,7 @@ fn spawn_legacy_process(
         (
             pipe_handles.process,
             pipe_handles.job(),
-            output_join,
+            output_joins,
             writer_handle,
             None,
             None,
@@ -166,7 +171,7 @@ fn spawn_legacy_process(
     Ok(LegacyProcessHandles {
         process: pi,
         job,
-        output_join,
+        output_joins,
         writer_handle,
         hpc,
         conpty_owner,
@@ -422,7 +427,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
     let LegacyProcessHandles {
         process: pi,
         job,
-        output_join,
+        output_joins,
         writer_handle,
         hpc,
         mut conpty_owner,
@@ -491,7 +496,11 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
                     let _ = guard.take();
                 }
                 drop(conpty_owner.take());
-                output_join.join().is_ok()
+                // Join both streams even when one failed; do not turn a reader panic
+                // into a successful output drain or normal descendant detach.
+                output_joins
+                    .into_iter()
+                    .fold(true, |complete, reader| reader.join().is_ok() && complete)
             }) {
                 Ok(result) => result,
                 Err(error) => {
@@ -502,6 +511,9 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
                     (false, false)
                 }
             };
+        if !readers_ok {
+            terminate_job_or_process(&job_for_wait, &wait_handle, wait_logs_base_dir.as_deref());
+        }
         let stopped = !root_exited
             || !readers_ok
             || drain_timed_out
