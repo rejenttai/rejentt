@@ -1738,59 +1738,21 @@ fn run_sandboxed_exec_command_with_session_hook(
         session,
     });
     drop(status_writer);
-    let payload_started = match read_macos_exec_status(status_reader) {
-        Ok(started) => started,
-        Err(error) => {
-            if !matches!(
-                result.outcome,
-                ProcessOutcome::Denied
-                    | ProcessOutcome::Cancelled
-                    | ProcessOutcome::SpawnFailed
-                    | ProcessOutcome::OutcomeUnknown
-            ) {
-                result.outcome = ProcessOutcome::SandboxSetupFailed;
-                result.diagnostic = Some(error.to_string());
+    let payload_started = apply_macos_startup_status(
+        &mut result,
+        read_macos_exec_status(status_reader),
+        |process_id| {
+            if let Some((registry, owner)) = session_registry_owner {
+                registry.terminate(process_id, owner, ProcessOutcome::OutcomeUnknown);
             }
-            false
-        }
-    };
+        },
+    );
     let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_macos_exec(
         filesystem == ExecFilesystemAccess::WorkspaceWrite,
         network == ExecNetworkAccess::Restricted,
     );
     if payload_started {
         evidence.mark_macos_exec_applied();
-    } else if !matches!(
-        result.outcome,
-        ProcessOutcome::Denied
-            | ProcessOutcome::Cancelled
-            | ProcessOutcome::SpawnFailed
-            | ProcessOutcome::OutcomeUnknown
-    ) {
-        result.outcome = ProcessOutcome::SandboxSetupFailed;
-        if result.diagnostic.is_none() {
-            result.diagnostic = Some(format!(
-                "Seatbelt did not start the payload under the requested profile{}",
-                if result.stderr.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", result.stderr.trim())
-                }
-            ));
-        }
-    }
-    if !payload_started && result.outcome == ProcessOutcome::Running {
-        if let (Some(process_id), Some((registry, owner))) =
-            (result.session_id, session_registry_owner)
-        {
-            registry.terminate(process_id, owner, ProcessOutcome::OutcomeUnknown);
-        }
-        result.outcome = ProcessOutcome::OutcomeUnknown;
-        result.session_id = None;
-        result.cleanup_confirmed = false;
-        result.recovery_hold = true;
-    }
-    if payload_started {
         if let (Some(process_id), Some((registry, owner))) =
             (result.session_id, session_registry_owner)
         {
@@ -1810,6 +1772,49 @@ fn run_sandboxed_exec_command_with_session_hook(
         });
     }
     result
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_startup_status(
+    result: &mut ProcessResult,
+    marker: io::Result<bool>,
+    terminate: impl FnOnce(i32),
+) -> bool {
+    let error = match marker {
+        Ok(true) => return true,
+        Ok(false) => None,
+        Err(error) => Some(error.to_string()),
+    };
+    // Inspect the original outcome before classifying startup failure. A yielded handle
+    // is live until the registry has actually revoked it and confirmed native cleanup.
+    match result.outcome {
+        ProcessOutcome::Running => {
+            if let Some(id) = result.session_id.take() {
+                terminate(id);
+            }
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.cleanup_confirmed = false;
+            result.recovery_hold = true;
+        }
+        ProcessOutcome::Denied
+        | ProcessOutcome::Cancelled
+        | ProcessOutcome::SpawnFailed
+        | ProcessOutcome::OutcomeUnknown => return false,
+        _ => result.outcome = ProcessOutcome::SandboxSetupFailed,
+    }
+    if let Some(error) = error {
+        result.diagnostic = Some(error);
+    } else if result.diagnostic.is_none() {
+        result.diagnostic = Some(format!(
+            "Seatbelt did not start the payload under the requested profile{}",
+            if result.stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", result.stderr.trim())
+            }
+        ));
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -4115,6 +4120,29 @@ mod tests {
         assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
         assert!(result.elapsed_ms >= Duration::from_millis(50).as_millis() as u64);
         assert!(result.cleanup_confirmed, "{result:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_seatbelt_marker_revokes_the_original_yielded_session() {
+        for marker in [Ok(false), Err(std::io::Error::other("marker unreadable"))] {
+            let mut result = crate::ProcessResult::empty_for_profile(
+                ProcessOutcome::Running,
+                crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+            );
+            result.session_id = Some(17);
+            let mut revoked = None;
+            assert!(!super::apply_macos_startup_status(
+                &mut result,
+                marker,
+                |id| revoked = Some(id)
+            ));
+            assert_eq!(revoked, Some(17));
+            assert_eq!(result.outcome, ProcessOutcome::OutcomeUnknown);
+            assert_eq!(result.session_id, None);
+            assert!(!result.cleanup_confirmed);
+            assert!(result.recovery_hold);
+        }
     }
 
     #[cfg(target_os = "macos")]
