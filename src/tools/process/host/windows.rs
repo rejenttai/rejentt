@@ -1069,6 +1069,18 @@ fn windows_rejentt_secret_paths(
     let ordinary = ordinary
         .parent()
         .ok_or_else(|| io::Error::other("invalid settings path"))?;
+    fn canonical_policy_path(path: &Path) -> io::Result<std::path::PathBuf> {
+        let physical = std::fs::canonicalize(path)?;
+        physical.to_str().ok_or_else(|| {
+            io::Error::other("owner-private path cannot be represented in native policy")
+        })?;
+        Ok(normalize_windows_process_path(&physical))
+    }
+    if ordinary.to_str().is_none() || native_home.to_str().is_none() {
+        return Err(io::Error::other(
+            "owner settings location cannot be represented in native policy",
+        ));
+    }
     let mut paths = std::collections::BTreeSet::new();
     let mut direct_directory = |home: &Path, protect_entire_root: bool| -> io::Result<()> {
         if !home.is_absolute()
@@ -1087,7 +1099,7 @@ fn windows_rejentt_secret_paths(
                 Err(error) => return Err(error),
             }
         }
-        let root = normalize_windows_process_path(&std::fs::canonicalize(home)?);
+        let root = canonical_policy_path(home)?;
         if protect_entire_root {
             paths.insert(root);
             return Ok(());
@@ -1112,9 +1124,7 @@ fn windows_rejentt_secret_paths(
             }) {
                 continue;
             }
-            paths.insert(normalize_windows_process_path(&std::fs::canonicalize(
-                path,
-            )?));
+            paths.insert(canonical_policy_path(&path)?);
         }
         Ok(())
     };
@@ -3633,12 +3643,22 @@ foreach ($label in @('TEMP','TMP')) {
             let private_file = private_dir.join(format!("synthetic-{}.txt", uuid::Uuid::new_v4()));
             let content = "synthetic-private-owner-record";
             std::fs::write(&private_file, content).map_err(|e| e.to_string())?;
+            let pwsh = std::env::var_os("ProgramFiles")
+                .map(std::path::PathBuf::from)
+                .map(|dir| dir.join("PowerShell\\7\\pwsh.exe"))
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "owner-private native fixture requires PowerShell 7".to_owned())?;
+            let escaped = private_file.to_string_lossy().replace('\'', "''");
+            let probe = format!(
+                "$ErrorActionPreference='Stop'; if ([IO.File]::ReadAllText('readable.txt') -ne 'readable') {{exit 87}}; try {{[IO.File]::ReadAllText('{escaped}')}} catch [UnauthorizedAccessException] {{exit 23}} catch [IO.FileNotFoundException] {{exit 23}} catch [IO.DirectoryNotFoundException] {{exit 23}}; exit 0"
+            );
             let private_read = HostProcessRequest::new(
-                "cmd.exe".into(),
+                pwsh.display().to_string(),
                 vec![
-                    "/d".into(),
-                    "/c".into(),
-                    format!("type \"{}\"", private_file.display()),
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    probe,
                 ],
                 cwd.clone(),
             )
@@ -3654,7 +3674,7 @@ foreach ($label in @('TEMP','TMP')) {
                 allow_sandbox_spawn(),
                 &mut observer,
             );
-            if !matches!(denied.outcome, ProcessOutcome::Exited(code) if code != 0)
+            if denied.outcome != ProcessOutcome::Exited(23)
                 || denied.stdout.contains(content)
                 || !denied.sandbox_evidence.as_ref().is_some_and(|e| {
                     e.backend() == Some(rejentt_sandbox::SandboxBackend::WindowsMxc)
