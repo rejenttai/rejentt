@@ -485,6 +485,40 @@ mod tests {
     }
 
     #[test]
+    fn quoted_hash_project_keys_preserve_trust_and_model_defaults() {
+        let root = if cfg!(windows) { "C:/work/" } else { "/work/" };
+        let text = format!(
+            "model = 'qwen3'\n[projects.\"{root}C#\"] # inline ]\ntrust_level = 'trusted'\n\
+             [projects.'{root}F#'] # another table\ntrust_level = 'untrusted'\n"
+        );
+        let parsed = parse_config(&text).unwrap();
+        assert_eq!(
+            parsed.project_trust.get(Path::new(&format!("{root}C#"))),
+            Some(&Some(true))
+        );
+        assert_eq!(
+            parsed.project_trust.get(Path::new(&format!("{root}F#"))),
+            Some(&Some(false))
+        );
+        let directory = TempDir::new();
+        let path = directory.write_file("config.toml", text.as_bytes());
+        assert_eq!(load_model_defaults(&path).unwrap().unwrap().model, "qwen3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_quote_does_not_end_project_key_before_hash() {
+        let parsed = parse_config(
+            "[projects.\"/work/quote\\\"#key\"] # comment\ntrust_level = 'untrusted'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.project_trust.get(Path::new("/work/quote\"#key")),
+            Some(&Some(false))
+        );
+    }
+
+    #[test]
     fn rejects_relative_or_unknown_project_trust_settings() {
         for text in [
             "[projects.\"relative\"]\ntrust_level = \"trusted\"\n",

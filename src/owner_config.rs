@@ -117,10 +117,9 @@ pub(crate) fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationE
             continue;
         }
         if line.starts_with('[') {
-            let header = line
-                .split_once('#')
-                .map_or(line, |(header, _)| header)
-                .trim();
+            let header = first_unquoted_delimiter(line, &['#'])
+                .map_or(line, |(index, _)| &line[..index])
+                .trim_end();
             if header == "[windows]" {
                 if !seen.insert(header.to_owned()) {
                     return Err(ConfigValidationError::TablesUnsupported);
@@ -299,9 +298,15 @@ pub(crate) fn parse_config(text: &str) -> Result<ParsedConfig, ConfigValidationE
 }
 
 fn toml_array_closes_on_line(value: &str) -> bool {
+    matches!(first_unquoted_delimiter(value, &['#', ']']), Some((_, ']')))
+}
+
+// This bounded preflight recognizes delimiters, not TOML values: the TOML
+// parser below the line scan still validates the complete, unmodified input.
+fn first_unquoted_delimiter(value: &str, delimiters: &[char]) -> Option<(usize, char)> {
     let mut quote = None;
     let mut escaped = false;
-    for character in value.chars() {
+    for (index, character) in value.char_indices() {
         if quote == Some('"') && escaped {
             escaped = false;
             continue;
@@ -318,12 +323,11 @@ fn toml_array_closes_on_line(value: &str) -> bool {
         }
         match character {
             '"' | '\'' => quote = Some(character),
-            '#' => return false,
-            ']' => return true,
+            c if delimiters.contains(&c) => return Some((index, c)),
             _ => {}
         }
     }
-    false
+    None
 }
 
 fn is_single_line_quoted_string(value: &str) -> bool {
