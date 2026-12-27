@@ -75,7 +75,7 @@ fn query(job: &rejentt_pty::JobObject) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_IN
         QueryInformationJobObject(
             job.as_raw_handle().cast(),
             JobObjectExtendedLimitInformation,
-            std::ptr::addr_of_mut!(limits).cast(),
+            (&raw mut limits).cast(),
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             std::ptr::null_mut(),
         )
@@ -116,7 +116,7 @@ impl JobLimits {
             SetInformationJobObject(
                 job.as_raw_handle().cast(),
                 JobObjectExtendedLimitInformation,
-                std::ptr::addr_of!(limits).cast(),
+                (&raw const limits).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         };
