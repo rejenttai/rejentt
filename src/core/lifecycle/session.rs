@@ -127,6 +127,7 @@ impl TaskPermissionSnapshot {
 }
 
 struct ConsumedExecAuthorization {
+    effective_policy: crate::tools::permission_policy::TaskExecutionPolicy,
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
     cancellation: Arc<AtomicBool>,
@@ -564,6 +565,10 @@ impl TaskSession {
         {
             return Err("exec command authorization is unavailable for this task state");
         }
+        // Some host-owned requests require a narrower native boundary than the task's.
+        // Do not leave a pending grant if this request cannot use the installed policy.
+        effective_exec_request_policy(&request, snapshot.policy)
+            .ok_or("the task policy cannot authorize this execution contract")?;
         snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
             request,
@@ -638,6 +643,10 @@ impl TaskSession {
         {
             return Err("exec command authorization is unavailable for this task state");
         }
+        // Select the actual launch policy under the same lock as the exact grant.
+        // A prior routing observation is not authorization to use its resource or filesystem limits.
+        let effective_policy = effective_exec_request_policy(request, snapshot.policy)
+            .ok_or("the task policy cannot authorize this execution contract")?;
         let grant = snapshot
             .exec_command_grant
             .as_mut()
@@ -665,6 +674,7 @@ impl TaskSession {
         let cancellation = Arc::clone(&snapshot.task_cancellation);
         snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
         Ok(ConsumedExecAuthorization {
+            effective_policy,
             policy: snapshot.policy,
             generation,
             cancellation,
@@ -1576,19 +1586,6 @@ impl TaskSession {
                 task_id, turn_id, request, observer, owner_wait,
             );
         }
-        // The fixed Git request can only narrow an already managed native policy. It never
-        // inherits workspace writes, network access, external-sandbox trust, or Full Access.
-        let policy = if is_bounded_git_status {
-            let Some(policy) = bounded_git_status_execution_policy(task_policy) else {
-                return Ok(crate::ProcessResult::empty_for_profile(
-                    crate::ProcessOutcome::Denied,
-                    crate::ProcessExecutionProfile::GitStatusV1,
-                ));
-            };
-            policy
-        } else {
-            task_policy
-        };
         let denied = || {
             if is_bounded_git_status {
                 crate::ProcessResult::empty_for_profile(
@@ -1626,6 +1623,7 @@ impl TaskSession {
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let ConsumedExecAuthorization {
+            effective_policy: policy,
             policy: authorized_policy,
             generation,
             cancellation,
@@ -2254,6 +2252,17 @@ fn process_may_have_changed_workspace(outcome: &crate::ProcessOutcome) -> bool {
             | crate::ProcessOutcome::SandboxSetupFailed
             | crate::ProcessOutcome::HostExecutionUnavailable
     )
+}
+
+fn effective_exec_request_policy(
+    request: &crate::tools::process::HostProcessRequest,
+    authorized: crate::tools::permission_policy::TaskExecutionPolicy,
+) -> Option<crate::tools::permission_policy::TaskExecutionPolicy> {
+    if request.is_bounded_git_status() {
+        bounded_git_status_execution_policy(authorized)
+    } else {
+        Some(authorized)
+    }
 }
 
 fn bounded_git_status_execution_policy(

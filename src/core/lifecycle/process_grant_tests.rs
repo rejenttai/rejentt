@@ -99,6 +99,49 @@ fn git_status_never_uses_the_unrestricted_full_access_executor() {
 }
 
 #[test]
+fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
+    use crate::tools::permission_policy::{
+        NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
+        TaskExecutionPolicy,
+    };
+    use crate::tools::process::HostProcessRequest;
+
+    let workspace = TempDir::with_prefix("consumed-exec-policy-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect current policy").id();
+    let turn_id = running_turn(&mut session, task_id);
+    let policy = TaskExecutionPolicy {
+        sandbox: SandboxMode::WorkspaceWrite,
+        network: NetworkPolicy::Enabled,
+        resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            output_bytes: Some(2048),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    session.set_task_execution_policy(task_id, policy).unwrap();
+    let request = HostProcessRequest::bounded_git_status();
+    session
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
+        .unwrap();
+    let task = session.get_task(task_id).unwrap();
+    let identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, rev) = task.workspace_revision.begin_read().unwrap();
+    let grant = session
+        .consume_exec_command_authorization(task_id, turn_id, &request, identity, rev)
+        .unwrap();
+    assert_eq!(grant.policy, policy);
+    assert_eq!(
+        grant.effective_policy,
+        TaskExecutionPolicy {
+            sandbox: SandboxMode::ReadOnly,
+            network: NetworkPolicy::Restricted,
+            ..policy
+        }
+    );
+}
+
+#[test]
 fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     let workspace = TempDir::with_prefix("process-observer-authority-workspace-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
