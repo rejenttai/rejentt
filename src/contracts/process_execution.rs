@@ -8,6 +8,15 @@ use rejentt_sandbox::{CgroupMemoryEventEvidence, SandboxIsolationEvidence};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// One interactive write is a bounded byte message, not a character count.
+pub(crate) fn validate_stdin_chunk(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() > 8_000 {
+        Err("chars must not exceed 8000 bytes")
+    } else {
+        Ok(())
+    }
+}
+
 /// Lifecycle state of one fixed-profile process attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -291,6 +291,7 @@ impl TaskSession {
         let (owner, generation, _) = self
             .background_interaction_owner(task_id, turn_id, process_id)
             .ok_or("retained background interaction is unavailable")?;
+        crate::contracts::process_execution::validate_stdin_chunk(chars.as_bytes())?;
         let mut grant = self
             .background_interaction
             .lock()

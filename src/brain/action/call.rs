@@ -288,11 +288,8 @@ pub(crate) fn action_from_call(
                     "session_id must be a positive 32-bit integer",
                 ))?;
             let chars = string_argument(arguments, "chars")?;
-            if chars.len() > 8_000 {
-                return Err(ModelError::InvalidArguments(
-                    "chars must not exceed 8000 bytes",
-                ));
-            }
+            crate::contracts::process_execution::validate_stdin_chunk(chars.as_bytes())
+                .map_err(ModelError::InvalidArguments)?;
             let yield_time_ms = arguments
                 .get("yield_time_ms")
                 .map(|value| {

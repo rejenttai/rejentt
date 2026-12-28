@@ -974,6 +974,18 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
     session.set_task_execution_policy(next, policy).unwrap();
     assert!(!session.process_session_is_authorized(next, next_turn, id));
     assert!(session.background_interaction_available(next, next_turn, id));
+    let oversized = "é".repeat(4_001);
+    assert_eq!(
+        session.authorize_background_interaction_once(next, next_turn, id, &oversized, 250, None),
+        Err("chars must not exceed 8000 bytes")
+    );
+    assert_eq!(
+        session
+            .write_stdin(next, next_turn, id, &oversized, 250, None)
+            .unwrap()
+            .outcome,
+        crate::ProcessOutcome::Denied
+    );
     assert_eq!(
         session
             .write_stdin(next, next_turn, id, "forbidden\n", 250, None)
