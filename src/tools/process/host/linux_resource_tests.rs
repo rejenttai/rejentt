@@ -169,21 +169,30 @@ fn real_linux_generic_exec_enforces_composed_soft_limits() {
     assert!(output.truncated, "{output:?}");
     assert_native_cleanup(&output, &[SandboxControl::ProcessLimit]);
 
-    // Fixture::start asks for longer than the host ceiling. Allow generous
-    // startup time but require a real start marker and no natural completion.
-    let fixture = Fixture::new(ProcessResourceLimits {
+    // Run the exact same payload twice. Its five-second workload fits
+    // within the outer eight-second host ceiling, but not the composed
+    // three-second ceiling. The model request is longer in both cases.
+    // The positive control makes losing the tighter bound observable.
+    let payload = [
+        "-c",
+        "printf 'started\n'; /bin/sleep 5; printf 'completed\n'",
+    ];
+    let outer = Fixture::new(ProcessResourceLimits {
+        process_count: Some(8),
+        ..Default::default()
+    });
+    let allowed = outer.finish(outer.start("/bin/sh", &payload, WALL_MS));
+    assert_eq!(allowed.outcome, ProcessOutcome::Exited(0), "{allowed:?}");
+    assert!(allowed.stdout.contains("started"), "{allowed:?}");
+    assert!(allowed.stdout.contains("completed"), "{allowed:?}");
+    assert_native_cleanup(&allowed, &[SandboxControl::ProcessLimit]);
+
+    let tighter = Fixture::new(ProcessResourceLimits {
         timeout_ms: Some(3_000),
         process_count: Some(8),
         ..Default::default()
     });
-    let timed_out = fixture.finish(fixture.start(
-        "/bin/sh",
-        &[
-            "-c",
-            "printf 'started\n'; /bin/sleep 10; printf 'completed\n'",
-        ],
-        WALL_MS,
-    ));
+    let timed_out = tighter.finish(tighter.start("/bin/sh", &payload, WALL_MS));
     assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
     assert!(timed_out.stdout.contains("started"), "{timed_out:?}");
     assert!(!timed_out.stdout.contains("completed"), "{timed_out:?}");
