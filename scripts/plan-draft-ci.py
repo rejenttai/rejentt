@@ -1,73 +1,497 @@
 #!/usr/bin/env python3
-"""Select advisory Draft PR checks from a verified incremental Git diff."""
+"""Plan CI from the verified changed paths in an exact pull-request diff."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 
 
-FULL = "full"
 DOCS = {"README.md", "CONTRIBUTING.md", "DEVELOPMENT.md"}
-LINUX = {
+LINUX_PATHS = (
     "crates/rejentt-sandbox/src/linux.rs",
     "crates/rejentt-sandbox/src/linux_exec.rs",
     "crates/rejentt-sandbox/src/linux_metadata.rs",
     "src/tools/process/host/linux_spawn_parent.rs",
+)
+WINDOWS_PREFIXES = (
+    "src/tools/process/host/windows/",
+    "crates/rejentt-sandbox/vendor/windows/rejentt-windows-sandbox/src/",
+    "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox/src/",
+)
+WINDOWS_PATHS = {
+    "src/tools/process/host/windows.rs",
+    "src/tools/workspace_safety/platform/windows.rs",
 }
-WINDOWS = {"src/tools/process/host/windows.rs"}
+MACOS_PREFIXES = (
+    "crates/rejentt-sandbox/src/macos/",
+    "src/tools/process/host/macos/",
+    "src/tools/workspace_safety/platform/macos/",
+)
+MACOS_PATHS = {
+    "crates/rejentt-sandbox/src/macos_exec.rs",
+    "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+}
+TUI_PATHS = (
+    "src/frontend/",
+    "examples/opentui-shell/",
+    "vendor/opentui-no-video-",
+)
+DEPENDENCY_PATHS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "deny.toml",
+    ".cargo/",
+    "vendor/",
+)
 
 
-def classify(paths):
-    groups = set()
+def _safe_path(path: str) -> bool:
+    if not path or path.startswith("/") or "\\" in path:
+        return False
+    parts = PurePosixPath(path).parts
+    return bool(parts) and all(part not in ("", ".", "..") for part in parts)
+
+
+def _component(path: str) -> tuple[str, str | None] | None:
+    """Return a conservative component and optional platform for one path."""
+    if not _safe_path(path):
+        return None
+    if path in DOCS or (
+        path.startswith("docs/") and path.endswith(".md")
+        and path != "docs/third-party-licenses.md"
+    ):
+        return "docs", None
+    if (
+        path == "docs/third-party-licenses.md"
+        or path.startswith(DEPENDENCY_PATHS)
+        or path.endswith("/Cargo.toml")
+        or path.endswith("/Cargo.lock")
+        or PurePosixPath(path).name in {
+            "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain", "rust-toolchain.toml",
+            "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "COPYING", "NOTICE", "UPSTREAM.md",
+        }
+        or path.startswith(("schemas/", "schema/", ".cargo/"))
+        or path.endswith((".proto", ".jsonschema"))
+    ):
+        return "dependencies", None
+    if path.startswith(".github/"):
+        return "ci", None
+    if path in LINUX_PATHS or path.startswith((
+        "crates/rejentt-sandbox/src/linux/",
+        "src/tools/workspace_safety/platform/linux/",
+    )):
+        return "sandbox", "linux"
+    if path in WINDOWS_PATHS or path.startswith(WINDOWS_PREFIXES):
+        return "sandbox", "windows"
+    if path in MACOS_PATHS or path.startswith(MACOS_PREFIXES):
+        return "sandbox", "macos"
+    if path.startswith(TUI_PATHS) or path in {
+        "src/frontend.rs",
+        "src/cli/tui_reasoning.rs",
+        "tests/frontend_host.rs",
+        "tests/headless_frontend.rs",
+    } or path.startswith(("tests/test_opentui_", "tests/test_smoke_tui_")):
+        return "tui", None
+    if path.startswith(("src/bin/rejentt-app-server/", "src/app_server/")) or path in {
+        "tests/app_server.rs",
+        "tests/app_server_history_fixture.rs",
+        "tests/app_server_snapshot_fixture.rs",
+        "examples/app_server_probe.rs",
+    } or path.startswith(("examples/app_server_probe/", "tests/app_server_support/")):
+        return "app-server", None
+    if path in {
+        "src/brain/providers.rs",
+        "src/brain/provider_bridge.rs",
+        "src/catalog_sources.rs",
+        "src/routing.rs",
+    } or path.startswith((
+        "src/brain/providers/",
+        "src/brain/provider_bridge/",
+        "src/brain/tests/providers/",
+        "src/catalog_sources/",
+        "src/routing/",
+    )) or path.startswith(
+        "snapshots/models-dev/"
+    ):
+        return "providers", None
+    # CLI owns the trusted session host, permission settings, checkpoint/resume
+    # and execution entrypoints. Keep unknown CLI paths conservative rather
+    # than assuming a new authority-bearing module is presentation-only.
+    if path in {"src/cli/help.rs", "src/cli/thread_title.rs"}:
+        return "cli", None
+    if path.startswith(("src/cli/", "tests/cli")) or path in {
+        "src/main.rs", "src/cli.rs", "tests/full_access_cli.rs",
+        "tests/full_access_windows_cli.rs",
+    }:
+        return "sandbox", None
+    if path.startswith(("crates/rejentt-sandbox/", "crates/rejentt-bwrap/")) or path.startswith(
+        (
+            "src/tools/process/",
+            "src/tools/workspace_safety/",
+            "src/tools/mcp_transport/",
+            "src/tools/skills/",
+            "src/tools/capability_policy/",
+            "src/tools/permission_policy/",
+            "src/tools/owner_settings/",
+        )
+    ) or path == "src/bin/rejentt-sandbox-runner.rs" or path in {
+        "src/tools/permission_policy.rs",
+        "src/tools/capability_policy.rs",
+        "src/tools/owner_settings/exec_policy.rs",
+        "scripts/verify-native-test.sh",
+        "scripts/check-windows-native-mxc-host-state.ps1",
+        "scripts/stage-windows-native-fixture.ps1",
+        "tests/native_explicit_proxy_fixture.rs",
+        "tests/test_installed_native_sandbox.py",
+    }:
+        return "sandbox", None
+    if path in {
+        "scripts/plan-draft-ci.py",
+        "scripts/check-ci-step-selection.py",
+        "tests/test_ci_impact_plan.py",
+        "tests/test_verify_platform_plan.py",
+        "tests/test_ci_completion_signal.py",
+    } or path.startswith(".github/"):
+        return "ci", None
+    if path.startswith("scripts/build-opentui-") or path.startswith(
+        ("scripts/opentui_", "scripts/smoke-tui-", "scripts/smoke-portable-bundle.py")
+    ):
+        return "tui", None
+    if path.startswith("tests/") and path.endswith(".py"):
+        return "ci", None
+    if path.startswith(("src/core/", "src/harness/", "src/contracts/", "src/brain/", "src/tools/")) or path in {
+        "src/core.rs", "src/harness.rs", "src/contracts.rs", "src/brain.rs",
+        "src/tools.rs", "src/lib.rs",
+    }:
+        return "sandbox", None
+    if path.startswith("src/streaming/") or path == "src/streaming.rs":
+        return "runtime", None
+    return None
+
+
+def classify_paths(paths):
+    paths = list(paths)
+    components: set[str] = set()
+    platforms: set[str] = set()
     for path in paths:
-        if path in DOCS or (path.startswith("docs/") and path.endswith(".md")
-                            and path != "docs/third-party-licenses.md"):
-            groups.add("docs")
-        elif path in LINUX or (path.startswith("crates/rejentt-sandbox/src/linux/")
-                              and path.endswith(".rs")):
-            groups.add("linux")
-        elif path in WINDOWS or (path.endswith(".rs") and path.startswith((
-            "src/tools/process/host/windows/",
-            "crates/rejentt-sandbox/vendor/windows/rejentt-windows-sandbox/src/",
-            "crates/rejentt-sandbox/vendor/windows/rejentt-windows-mxc-sandbox/src/",
-        ))):
-            groups.add("windows")
+        classified = _component(path)
+        if classified is None:
+            return full_plan("unknown or unsupported changed path")
+        component, platform = classified
+        components.add(component)
+        if platform:
+            platforms.add(platform)
+    if not paths:
+        return full_plan("empty change set")
+
+    docs_only = components == {"docs"}
+    # Documentation alongside a known component does not broaden that component.
+    code_components = components - {"docs"}
+    platform_only = bool(platforms) and all(
+        _component(path)[1] is not None or _component(path)[0] == "docs"
+        for path in paths
+    )
+    if docs_only:
+        scope = "docs"
+        selected_platforms: list[str] = []
+    elif platform_only and platforms == {"linux"}:
+        scope, selected_platforms = "linux-only", ["ubuntu-22.04"]
+    elif platform_only and platforms == {"windows"}:
+        scope, selected_platforms = "windows-only", ["windows-latest"]
+    else:
+        if len(code_components) == 1 and not code_components.intersection(
+            {"dependencies", "ci", "sandbox"}
+        ):
+            scope = next(iter(code_components))
         else:
-            return FULL
-    if groups == {"docs"}:
-        return "draft-docs"
-    groups.discard("docs")
-    if groups == {"linux"}:
-        return "draft-linux"
-    if groups == {"windows"}:
-        return "draft-windows"
-    return FULL
+            scope = "full"
+        selected_platforms = ["ubuntu-22.04", "windows-latest"]
+
+    windows_sandbox_affected = bool(components.intersection({"sandbox", "app-server"})) and (
+        not platform_only or "windows" in platforms
+    )
+    native_mxc = bool(components.intersection({"dependencies", "ci"})) or windows_sandbox_affected
+    run_tui = bool(components.intersection({
+        "tui",
+        "dependencies",
+        "ci",
+        "sandbox",
+        "providers",
+        "cli",
+        "runtime",
+        "app-server",
+    })) or any(
+        path in {"Cargo.toml", "Cargo.lock"} or path.startswith("vendor/")
+        for path in paths
+    )
+    run_release = bool(components.intersection({"sandbox", "app-server", "dependencies", "tui", "ci"}))
+    if "macos" in platforms:
+        selected_platforms = ["ubuntu-22.04", "windows-latest"]
+    # Full means full coverage, not an ambiguous label for partial flags.
+    # The current macOS pause remains represented separately.
+    if scope == "full":
+        native_mxc = run_tui = run_release = True
+
+    return {
+        "scope": scope,
+        "components": sorted(components),
+        "platforms": selected_platforms,
+        "native_mxc": native_mxc,
+        "run_tui": run_tui,
+        "run_release": run_release,
+        "unverified_platforms": ["macos"] if "macos" in platforms else [],
+        "fallback": False,
+        "reason": "classified changed paths",
+    }
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
+def full_plan(reason: str) -> dict:
+    return {
+        "scope": "full",
+        "components": ["unknown"],
+        "platforms": ["ubuntu-22.04", "windows-latest"],
+        "native_mxc": True,
+        "run_tui": True,
+        "run_release": True,
+        "unverified_platforms": ["macos"],
+        "fallback": True,
+        "reason": reason,
+    }
 
 
-def select(before, head, base):
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (before, head, base)):
-        return FULL
+def parse_name_status_z(data: bytes) -> list[str] | None:
+    """Return both names for renames and all names for simple file changes."""
+    tokens = data.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: list[str] = []
+    index = 0
     try:
-        # Only admit the exact PR merge checkout and a non-rewritten head delta.
-        parents = git("rev-list", "--parents", "-n", "1", "HEAD").decode().split()
-        if parents[1:] != [base, head] or before == head:
-            return FULL
-        git("merge-base", "--is-ancestor", before, head)
-        changed = git("diff", "--name-only", "--no-renames", "-z", before, head)
-        paths = [p.decode("utf-8") for p in changed.split(b"\0") if p]
-    except (subprocess.CalledProcessError, OSError, UnicodeError):
-        return FULL
-    scope = classify(paths)
-    if scope == "draft-docs":
-        # The docs-only advisory gate must perform a real check, not a no-op.
-        subprocess.run(["git", "diff", "--check", before, head], check=True)
-    return scope
+        while index < len(tokens):
+            status = tokens[index].decode("ascii")
+            index += 1
+            count = 2 if status.startswith("R") and status[1:].isdigit() else 1
+            if status not in {"A", "M", "D"} and count != 2:
+                return None
+            changed = tokens[index:index + count]
+            if len(changed) != count:
+                return None
+            paths.extend(item.decode("utf-8") for item in changed)
+            index += count
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return paths
+
+
+def _git(repo_root: Path, *arguments: str) -> bytes:
+    return subprocess.check_output(
+        ["git", *arguments], cwd=repo_root, stderr=subprocess.DEVNULL
+    )
+
+
+def cargo_affected_packages(metadata: list[dict], paths: list[str], repo_root: Path) -> list[str]:
+    """Compute transitive consumers of changed local Cargo packages.
+
+    Cargo's no-deps metadata includes declared path dependencies regardless of
+    target/feature activation. Conservatively include all of those edges. An
+    unrecognized package path is not evidence that a suite is unaffected.
+    """
+    roots: dict[str, str] = {}
+    consumers: dict[str, set[str]] = {}
+    root = repo_root.resolve()
+    for document in metadata:
+        for package in document["packages"]:
+            directory = Path(package["manifest_path"]).parent.resolve()
+            relative = directory.relative_to(root).as_posix()
+            package_name = package["name"]
+            if relative in roots and roots[relative] != package_name:
+                raise ValueError("ambiguous Cargo package ownership")
+            roots[relative] = package_name
+            for dependency in package["dependencies"]:
+                if dependency.get("path"):
+                    dep_root = Path(dependency["path"]).resolve().relative_to(root).as_posix()
+                    consumers.setdefault(dep_root, set()).add(relative)
+                    roots.setdefault(dep_root, dependency["name"])
+    affected = set()
+    for path in paths:
+        matches = [
+            directory for directory in roots
+            if directory == "." or path == directory or path.startswith(directory + "/")
+        ]
+        if not matches:
+            raise ValueError(f"missing Cargo ownership for {path}")
+        owner = max(matches, key=len)
+        if owner == "." and path.startswith(("crates/", "vendor/", "examples/opentui-shell/")):
+            raise ValueError(f"unrecognized nested Cargo package: {path}")
+        affected.add(owner)
+    pending = list(affected)
+    while pending:
+        for consumer in consumers.get(pending.pop(), ()):
+            if consumer not in affected:
+                affected.add(consumer)
+                pending.append(consumer)
+    return sorted(affected)
+
+
+def cargo_impact(repo_root: Path, paths: list[str]) -> list[str]:
+    # No dependency downloads, executable-specific assumptions or build execution.
+    # A metadata failure widens verification rather than accepting an incomplete graph.
+    documents = []
+    for manifest in ("Cargo.toml", "examples/opentui-shell/Cargo.toml"):
+        if not (repo_root / manifest).is_file():
+            continue
+        output = subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--locked", "--offline",
+             "--format-version", "1", "--manifest-path", manifest],
+            cwd=repo_root, stderr=subprocess.DEVNULL, timeout=60,
+        )
+        documents.append(json.loads(output))
+    if not documents:
+        raise ValueError("no Cargo workspace metadata")
+    return cargo_affected_packages(documents, paths, repo_root)
+
+
+def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) -> dict:
+    """Classify the actual tested merge tree against its exact base parent."""
+    repo_root = Path(repo_root or Path.cwd())
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)) or base == head:
+        return full_plan("invalid or empty pull-request revisions")
+    try:
+        _git(repo_root, "cat-file", "-e", f"{base}^{{commit}}")
+        _git(repo_root, "cat-file", "-e", f"{head}^{{commit}}")
+        parents = _git(repo_root, "rev-list", "--parents", "-n", "1", "HEAD").decode().split()
+        if parents[1:] != [base, head]:
+            return full_plan("checkout is not the exact base/head pull-request merge")
+        changed = _git(
+            repo_root, "diff", "--name-status", "-z", "--find-renames",
+            base, "HEAD",
+        )
+        paths = parse_name_status_z(changed)
+    except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
+        return full_plan("required Git history or diff is unavailable")
+    if paths is None:
+        return full_plan("Git reported an unsupported or malformed change status")
+    plan = classify_paths(paths)
+    # Documentation and already comprehensive plans need no Cargo invocation.
+    # The exact tested merge is used for metadata as well as Git evidence.
+    if not plan["fallback"] and plan["scope"] != "docs" and (repo_root / "Cargo.toml").is_file():
+        try:
+            plan["affected_cargo_packages"] = cargo_impact(repo_root, paths)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            plan = full_plan("Cargo metadata unavailable or ambiguous")
+    return plan
+
+
+def build_plan(
+    *, event: str, draft: bool = False, base: str | None = None,
+    head: str | None = None, full_platforms: bool = False,
+    macos_paused: bool = True, repo_root: Path | None = None,
+) -> dict:
+    """Apply draft, blocking, post-merge and manual qualification policy."""
+    if event == "pull_request" and draft:
+        return {
+            "scope": "draft-fast",
+            "components": [],
+            "platforms": [],
+            "matrix": [],
+            "native_mxc": False,
+            "run_tui": False,
+            "run_release": False,
+            "unverified_platforms": ["linux", "macos", "windows"],
+            "fallback": False,
+            "reason": "draft advisory checks only",
+            "release_qualification": False,
+        }
+    if event == "pull_request":
+        plan = plan_pull_request(base or "", head or "", repo_root=repo_root)
+    else:
+        plan = full_plan("main push or manual verification")
+
+    is_manual_full = event == "workflow_dispatch" and full_platforms
+    if not macos_paused or is_manual_full:
+        if plan["scope"] != "docs":
+            plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]
+        plan["unverified_platforms"] = []
+    elif "macos" not in plan["unverified_platforms"]:
+        plan["unverified_platforms"] = ["macos"]
+    if event != "pull_request":
+        plan["run_tui"] = True
+        plan["run_release"] = True
+        plan["native_mxc"] = True
+    plan["matrix"] = [
+        {"os": platform, "run_catalog": platform == "ubuntu-22.04"}
+        for platform in plan["platforms"]
+    ]
+    plan["release_qualification"] = event == "workflow_dispatch" and full_platforms
+    return plan
+
+
+def workflow_contract(repo_root: Path) -> dict:
+    """Check the complete workflow inventory without changing any workflow trigger.
+
+    Future workflows must declare ownership and their verification or operational
+    responsibility. The inventory itself cannot grant privileges or run jobs.
+    """
+    manifest = json.loads((repo_root / ".github/ci-workflows.json").read_text(encoding="utf-8"))
+    if manifest.get("version") != 1 or not isinstance(manifest.get("workflows"), dict):
+        raise ValueError("invalid CI workflow contract")
+    entries = manifest["workflows"]
+    actual = {p.name for p in (repo_root / ".github/workflows").iterdir()
+              if p.suffix in {".yml", ".yaml"} and p.is_file()}
+    if actual != set(entries):
+        raise ValueError(f"unregistered/missing workflows: {sorted(actual ^ set(entries))}")
+    for name, entry in entries.items():
+        if not isinstance(entry, dict) or set(entry) != {"owner", "tier", "selection"}:
+            raise ValueError(f"invalid contract entry for {name}")
+        if not isinstance(entry["owner"], str) or not entry["owner"].strip():
+            raise ValueError(f"missing workflow owner: {name}")
+        if entry["tier"] == "verification":
+            allowed = {"platforms", "always", "existing-trigger"}
+        elif entry["tier"] in {"operational", "explicit"}:
+            allowed = {"existing-trigger"}
+        else:
+            raise ValueError(f"invalid workflow tier: {name}")
+        if entry["selection"] not in allowed:
+            raise ValueError(f"invalid workflow selection: {name}")
+    if entries.get("verify.yml", {}).get("selection") != "platforms":
+        raise ValueError("the existing Verify impact gate must remain registered")
+    return entries
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--event", required=True)
+    parser.add_argument("--validate-contract", action="store_true")
+    parser.add_argument("--base")
+    parser.add_argument("--head")
+    parser.add_argument("--draft", action="store_true")
+    parser.add_argument("--full-platforms", action="store_true")
+    parser.add_argument("--macos-paused", choices=("true", "false"), default="true")
+    arguments = parser.parse_args(argv)
+    entries = None
+    if arguments.validate_contract:
+        try:
+            entries = workflow_contract(Path.cwd())
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    plan = build_plan(
+        event=arguments.event,
+        draft=arguments.draft,
+        base=arguments.base,
+        head=arguments.head,
+        full_platforms=arguments.full_platforms,
+        macos_paused=arguments.macos_paused == "true",
+    )
+    if entries is not None:
+        plan["workflow_contract"] = entries
+    print(json.dumps(plan, sort_keys=True, separators=(",", ":")))
+    return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit("usage: plan-draft-ci.py BEFORE HEAD BASE")
-    print(select(*sys.argv[1:]))
+    sys.exit(main())

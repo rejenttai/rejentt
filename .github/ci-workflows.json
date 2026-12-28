@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "workflows": {
+    "verify.yml": {
+      "tier": "verification",
+      "selection": "platforms",
+      "owner": "runtime and packaging"
+    },
+    "msrv.yml": {
+      "tier": "verification",
+      "selection": "always",
+      "owner": "Rust compatibility"
+    },
+    "coverage.yml": {
+      "tier": "verification",
+      "selection": "always",
+      "owner": "test coverage"
+    },
+    "codeql.yml": {
+      "tier": "verification",
+      "selection": "always",
+      "owner": "security analysis"
+    },
+    "audit.yml": {
+      "tier": "verification",
+      "selection": "existing-trigger",
+      "owner": "dependency and license audit"
+    },
+    "ubuntu-local-install.yml": {
+      "tier": "verification",
+      "selection": "existing-trigger",
+      "owner": "installation"
+    },
+    "opentui-no-video-qualification.yml": {
+      "tier": "explicit",
+      "selection": "existing-trigger",
+      "owner": "renderer qualification"
+    },
+    "ci-completion-signal.yml": {
+      "tier": "operational",
+      "selection": "existing-trigger",
+      "owner": "CI completion reporting"
+    },
+    "verify-runner-recovery.yml": {
+      "tier": "operational",
+      "selection": "existing-trigger",
+      "owner": "CI runner recovery"
+    }
+  }
+}

@@ -33,12 +33,19 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      platforms: ${{ steps.plan.outputs.platforms }}
       scope: ${{ steps.plan.outputs.scope }}
+      platforms_required: ${{ steps.plan.outputs.platforms_required }}
+      native_mxc_required: ${{ steps.plan.outputs.native_mxc_required }}
+      run_tui: ${{ steps.plan.outputs.run_tui }}
+      run_release: ${{ steps.plan.outputs.run_release }}
+      unverified_platforms: ${{ steps.plan.outputs.unverified_platforms }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft
         with:
-          fetch-depth: 2
+          ref: ${{ github.sha }}
+          # The exact merge checkout exposes its base/head parent trees at depth 2.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
       - name: Select platform verification scope
         id: plan
@@ -49,11 +56,11 @@ jobs:
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
           DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
         shell: bash
         run: |
           set -euo pipefail
-          # An explicit manual qualification overrides the temporary pause.
-          # Ordinary PRs and main pushes still require Linux and Windows.
           case "$MACOS_CI_PAUSED" in
             true|false) ;;
             *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
@@ -62,49 +69,77 @@ jobs:
             echo "::error::release-profile performance measurement requires full_platforms."
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FULL_PLATFORMS" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
-            echo 'scope=full' >> "$GITHUB_OUTPUT"
-            echo '### Platform selection: full (explicit manual qualification)' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          arguments=(--event "$GITHUB_EVENT_NAME" --macos-paused "$MACOS_CI_PAUSED" --validate-contract)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            arguments+=(--base "$BASE_SHA" --head "$HEAD_SHA")
           fi
-          # Draft PRs receive fast advisory checks only; exact-head native
-          # qualification is deferred until ready for review or manual dispatch.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "${DRAFT_PR:-false}" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true}]}' >> "$GITHUB_OUTPUT"
-            echo 'scope=draft-fast' >> "$GITHUB_OUTPUT"
-            echo '### Draft advisory only: full verification NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "$MACOS_CI_PAUSED" == true ]]; then
-            echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
-            echo 'scope=macos-paused' >> "$GITHUB_OUTPUT"
-            {
-              echo '### Platform selection: Linux and Windows'
-              echo 'macOS: NOT_RUN (temporary maintainer-approved CI pause; not a pass).'
-              echo 'Full native qualification is required before release.'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          echo 'matrix={"include":[{"os":"ubuntu-22.04","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
-          echo 'scope=full' >> "$GITHUB_OUTPUT"
-          echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DRAFT_PR" == true ]]; then arguments+=(--draft); fi
+          if [[ "$FULL_PLATFORMS" == true ]]; then arguments+=(--full-platforms); fi
+          plan_json=$(python3 -B scripts/plan-draft-ci.py "${arguments[@]}")
+          PLAN_JSON="$plan_json" python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          plan = json.loads(os.environ["PLAN_JSON"])
+          matrix = plan["matrix"]
+          if not matrix:
+              # Keep the matrix expression valid; the job-level condition below
+              # prevents this placeholder from starting for documentation-only changes.
+              matrix = [{"os": "ubuntu-22.04", "run_catalog": False}]
+          outputs = {
+              "matrix": json.dumps({"include": matrix}, separators=(",", ":")),
+              "platforms": json.dumps(plan["platforms"], separators=(",", ":")),
+              "scope": plan["scope"],
+              "platforms_required": str(bool(plan["platforms"])).lower(),
+              "native_mxc_required": str(plan["native_mxc"]).lower(),
+              "run_tui": str(plan["run_tui"]).lower(),
+              "run_release": str(plan["run_release"]).lower(),
+              "unverified_platforms": json.dumps(plan["unverified_platforms"], separators=(",", ":")),
+          }
+          for name, value in outputs.items():
+              print(f"{name}={value}")
+          print("plan=" + json.dumps(plan, sort_keys=True, separators=(",", ":")))
+          PYTHON
+          scope_label=impact-aware
+          if [[ "$DRAFT_PR" == true ]]; then scope_label='draft advisory'; fi
+          echo "### Verification scope: $scope_label" >> "$GITHUB_STEP_SUMMARY"
+          PLAN_JSON="$plan_json" python3 - <<'PYTHON' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+
+          plan = json.loads(os.environ["PLAN_JSON"])
+          print(f"Scope: `{plan['scope']}`")
+          print("Affected areas: " + (", ".join(plan["components"]) or "none (draft advisory)"))
+          print("Selected platforms: " + (", ".join(plan["platforms"]) or "none"))
+          print("Windows native MXC: " + ("required" if plan["native_mxc"] else "NOT_RUN"))
+          print("OpenTUI checks: " + ("required" if plan["run_tui"] else "NOT_RUN"))
+          print("Release profile and bundle: " + ("required" if plan["run_release"] else "NOT_RUN"))
+          if plan["unverified_platforms"]:
+              print("Unverified platforms: " + ", ".join(plan["unverified_platforms"]) + " (NOT_RUN)")
+          print("Planner fallback: " + ("yes: " + plan["reason"] if plan["fallback"] else "no"))
+          PYTHON
+      - name: Test the actual impact planner and check gate
+        run: |
+          python3 -B tests/test_ci_impact_plan.py
+          python3 -B tests/test_ci_step_selection.py
+          python3 -B tests/test_verify_platform_plan.py
+          python3 -B tests/test_ci_completion_signal.py
+      - name: Check PR patch whitespace
+        if: github.event_name == 'pull_request' && steps.plan.outputs.platforms_required == 'false'
+        shell: bash
+        run: |
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
         with:
           toolchain: stable
           components: rustfmt
-      - name: Fast draft formatting and patch checks
+      - name: Fast draft formatting
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
-          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
-            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
-          git show --check --format=oneline HEAD -- . \
-            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
-          python3 -B tests/test_verify_platform_plan.py
+        run: cargo fmt --all -- --check
   qualify-managed-connect:
     name: First-party CONNECT / native Linux
     if: github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect
@@ -162,7 +197,9 @@ jobs:
           exit "$status"
   verify-platforms:
     needs: plan-platforms
-    if: always() && !cancelled() && needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platforms_required == 'true'
     # Full macOS runs the native Seatbelt fixtures on the exact PR head.
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
@@ -199,7 +236,8 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
       - name: Build the headless CLI for the OpenTUI runtime smoke
-        if: runner.os != 'Windows'
+        id: tui_headless_cli_build
+        if: runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true'
         run: cargo build --locked --bin rejentt
       - name: Prepare Linux Bubblewrap test helpers
         if: runner.os == 'Linux'
@@ -468,13 +506,16 @@ jobs:
           cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
           cargo run --locked --no-default-features --features app-server --example app_server_probe
       - name: Test the renderer-independent interactive host
+        id: tui_interactive_host
+        if: needs.plan-platforms.outputs.run_tui == 'true'
         shell: bash
         run: |
           set -euo pipefail
           cargo test --locked --features interactive-host --lib frontend::scripted_preview::tests
           cargo test --locked --features interactive-host --test frontend_host -- --show-output
       - name: Verify the shared runtime in the no-video OpenTUI companion
-        if: runner.os == 'Linux'
+        id: linux_tui_runtime
+        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_tui == 'true'
         timeout-minutes: 45
         shell: bash
         run: |
@@ -484,7 +525,8 @@ jobs:
           export REJENTT_CLIPPY_OPENTUI=1
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
-        if: runner.os != 'Windows'
+        id: unix_release_bundle
+        if: runner.os != 'Windows' && needs.plan-platforms.outputs.run_release == 'true'
         timeout-minutes: 50
         shell: bash
         run: |
@@ -496,7 +538,8 @@ jobs:
             printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
           fi
       - name: Prepare release-profile native test with bundled Bubblewrap helper
-        if: runner.os == 'Linux'
+        id: linux_release_native_prepare
+        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -524,7 +567,8 @@ jobs:
           install -m 0755 target/release/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
           printf 'REJENTT_RELEASE_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify release-profile bundled Bubblewrap filesystem boundaries
-        if: runner.os == 'Linux'
+        id: linux_release_native_fs
+        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -535,7 +579,8 @@ jobs:
           tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
           --ignored --exact --show-output
       - name: Verify release-profile bundled Bubblewrap network boundaries
-        if: runner.os == 'Linux'
+        id: linux_release_native_network
+        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
@@ -545,13 +590,15 @@ jobs:
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
-        if: runner.os == 'Linux'
+        id: linux_release_package_smoke
+        if: runner.os == 'Linux' && needs.plan-platforms.outputs.run_release == 'true'
         env:
           REJENTT_REAL_SANDBOX: '1'
           REJENTT_MEASURE_PACKAGE: '1'
           REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-release-bundle"
       - name: Verify installed sandbox with distribution Bubblewrap
+        id: linux_system_bwrap
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: 12
         shell: bash
@@ -565,37 +612,59 @@ jobs:
           bundle="$RUNNER_TEMP/opentui-release-bundle"
           cp "$bundle/rejentt" "$bundle/rejentt-sandbox-runner" "$system_dir/"
           python3 -B scripts/smoke-installed-native-sandbox.py "$system_dir/rejentt"
-      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
-        if: runner.os == 'Windows'
-        timeout-minutes: 50
+      - name: Build selected Windows OpenTUI bundles from one qualified native source build
+        id: windows_bundle_build
+        if: runner.os == 'Windows' && (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true')
+        timeout-minutes: 60
+        env:
+          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
+          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
         run: |
           rustup toolchain install 1.94.1-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $debug = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
+          $release = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
+          if ($env:RUN_TUI -eq 'true' -and $env:RUN_RELEASE -eq 'true') {
+            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug -ReleaseOutputDirectory $release
+          } elseif ($env:RUN_TUI -eq 'true') {
+            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $debug
+          } elseif ($env:RUN_RELEASE -eq 'true') {
+            ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $release -Profile release
+          } else {
+            throw 'No Windows bundle selected.'
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
+        id: windows_tui_preview
+        if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_tui == 'true'
+        timeout-minutes: 50
+        run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-debug-bundle'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
           $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
           python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and smoke-test release-profile native Windows sandbox and OpenTUI bundle
-        if: runner.os == 'Windows'
+      - name: Smoke-test release-profile native Windows sandbox and OpenTUI bundle
+        id: windows_release_bundle
+        if: runner.os == 'Windows' && needs.plan-platforms.outputs.run_release == 'true'
         timeout-minutes: 50
         env:
           REJENTT_MEASURE_PACKAGE: '1'
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-release-bundle'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
-          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle -Profile release
           python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --windows-command-runner "$bundle/rejentt-command-runner.exe" --windows-sandbox-setup "$bundle/rejentt-windows-sandbox-setup.exe" --check-workspace-unavailable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
-        if: runner.os == 'macOS'
+        id: macos_release_package_smoke
+        if: runner.os == 'macOS' && needs.plan-platforms.outputs.run_release == 'true'
         env:
           REJENTT_MEASURE_PACKAGE: '1'
         run: |
           bundle="$RUNNER_TEMP/opentui-release-bundle"
           python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" --opentui-notices "$bundle/notices/opentui" --native-pty
       - name: Verify installed native macOS Seatbelt effects
+        id: macos_installed_sandbox
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.full_platforms
         timeout-minutes: ${{ inputs.measure_performance && 45 || 15 }}
         run: >-
@@ -627,13 +696,36 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+      - name: Verify selected TUI and release checks executed
+        if: always()
+        env:
+          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
+          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
+          RELEASE_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 'true' || 'false' }}
+          UNVERIFIED_PLATFORMS: ${{ needs.plan-platforms.outputs.unverified_platforms }}
+          STEP_OUTCOMES: >-
+            {"tui_headless_cli_build":"${{ steps.tui_headless_cli_build.outcome }}",
+             "tui_interactive_host":"${{ steps.tui_interactive_host.outcome }}",
+             "linux_tui_runtime":"${{ steps.linux_tui_runtime.outcome }}",
+             "unix_release_bundle":"${{ steps.unix_release_bundle.outcome }}",
+             "linux_release_native_prepare":"${{ steps.linux_release_native_prepare.outcome }}",
+             "linux_release_native_fs":"${{ steps.linux_release_native_fs.outcome }}",
+             "linux_release_native_network":"${{ steps.linux_release_native_network.outcome }}",
+             "linux_release_package_smoke":"${{ steps.linux_release_package_smoke.outcome }}",
+             "linux_system_bwrap":"${{ steps.linux_system_bwrap.outcome }}",
+             "windows_bundle_build":"${{ steps.windows_bundle_build.outcome }}",
+             "windows_tui_preview":"${{ steps.windows_tui_preview.outcome }}",
+             "windows_release_bundle":"${{ steps.windows_release_bundle.outcome }}",
+             "macos_release_package_smoke":"${{ steps.macos_release_package_smoke.outcome }}",
+             "macos_installed_sandbox":"${{ steps.macos_installed_sandbox.outcome }}"}
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
   verify-windows-native-mxc:
     # Windows Server 2025 x64 does not expose the PSEC API used by the pinned
     # MXC ProcessContainer backend. Keep actual native qualification on the
     # supported Windows 11 ARM64 runner with x64 emulation; never count a
     # preflight-unavailable result as a pass.
     needs: plan-platforms
-    if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.scope != 'draft-fast'
+    if: needs.plan-platforms.result == 'success' && needs.plan-platforms.outputs.native_mxc_required == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 180
     steps:
@@ -733,8 +825,16 @@ jobs:
           RUN_EVENT: ${{ github.event_name }}
           DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
+          SELECTED_PLATFORMS: ${{ needs.plan-platforms.outputs.platforms }}
+          PLATFORM_MATRIX: ${{ needs.plan-platforms.outputs.matrix }}
+          PLATFORMS_REQUIRED: ${{ needs.plan-platforms.outputs.platforms_required }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
+          NATIVE_MXC_REQUIRED: ${{ needs.plan-platforms.outputs.native_mxc_required }}
           NATIVE_WINDOWS_RESULT: ${{ needs.verify-windows-native-mxc.result }}
+          RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
+          RUN_RELEASE: ${{ needs.plan-platforms.outputs.run_release }}
+          RELEASE_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 'true' || 'false' }}
+          UNVERIFIED_PLATFORMS: ${{ needs.plan-platforms.outputs.unverified_platforms }}
           MANAGED_CONNECT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect && 'true' || 'false' }}
           MANAGED_CONNECT_RESULT: ${{ needs.qualify-managed-connect.result }}
         run: |
@@ -747,24 +847,136 @@ jobs:
               exit 1
             fi
           fi
-          if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
-            echo 'macOS: NOT_RUN. This check is not full three-platform qualification.' >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$PLATFORM_SCOPE" ]; then
+            echo '::error::The impact planner did not provide a verification scope.'
+            exit 1
           fi
-          if [ "${DRAFT_PR:-false}" = true ] || [ "$PLATFORM_SCOPE" = draft-fast ]; then
+          case "$PLATFORMS_REQUIRED:$NATIVE_MXC_REQUIRED" in
+            true:true|true:false|false:true|false:false) ;;
+            *) echo '::error::The impact planner returned invalid selected-check requirements.'; exit 1 ;;
+          esac
+          case "$RUN_TUI:$RUN_RELEASE:$RELEASE_QUALIFICATION" in
+            true:true:true|true:true:false|true:false:false|false:true:false|false:false:false) ;;
+            *) echo '::error::The impact planner returned invalid TUI or release requirements.'; exit 1 ;;
+          esac
+          if [ "$PLAN_RESULT" != success ]; then
+            echo "::error::The impact planner did not succeed (plan=$PLAN_RESULT)."
+            exit 1
+          fi
+          if ! python3 - "$SELECTED_PLATFORMS" "$PLATFORM_MATRIX" "$PLATFORMS_REQUIRED" "$PLATFORM_SCOPE" "$NATIVE_MXC_REQUIRED" "$RUN_TUI" "$RUN_RELEASE" "$UNVERIFIED_PLATFORMS" "$RUN_EVENT" "$DRAFT_PR" "$RELEASE_QUALIFICATION" <<'PYTHON'
+          import json
+          import sys
+
+          selected = json.loads(sys.argv[1])
+          matrix = json.loads(sys.argv[2])
+          required, scope, native, tui, release, unverified, event, draft, qualification = sys.argv[3:]
+          unverified = json.loads(unverified)
+          linux, macos, windows = "ubuntu-22.04", "macos-15", "windows-latest"
+          known = {linux, macos, windows}
+          if (not isinstance(selected, list)
+              or any(type(platform) is not str or platform not in known for platform in selected)
+              or len(set(selected)) != len(selected)):
+              raise SystemExit("invalid selected platform array")
+          expected = (
+              [{"os": platform, "run_catalog": platform == linux} for platform in selected]
+              if selected else [{"os": linux, "run_catalog": False}]
+          )
+          if (not isinstance(matrix, dict) or set(matrix) != {"include"}
+              or not isinstance(matrix["include"], list)
+              or any(not isinstance(entry, dict) or type(entry.get("run_catalog")) is not bool
+                     for entry in matrix["include"])
+              or matrix["include"] != expected
+              or bool(selected) != (required == "true")):
+              raise SystemExit("planner platform list and expanded matrix do not match")
+
+          rules = {
+              "docs": ([], "false", "false", "false"),
+              "draft-fast": ([], "false", "false", "false"),
+              "linux-only": ([linux], "false", "true", "true"),
+              "windows-only": ([windows], "true", "true", "true"),
+              "cli": ([linux, windows], "false", "true", "false"),
+              "providers": ([linux, windows], "false", "true", "false"),
+              "runtime": ([linux, windows], "false", "true", "false"),
+              "tui": ([linux, windows], "false", "true", "true"),
+              "app-server": ([linux, windows], "true", "true", "true"),
+              "full": ([linux, windows], "true", "true", "true"),
+          }
+          if scope not in rules or event not in {"pull_request", "push", "workflow_dispatch"} or draft not in {"true", "false"}:
+              raise SystemExit("unknown verification scope or event")
+          platforms, *flags = rules[scope]
+          if [native, tui, release] != flags:
+              raise SystemExit("verification scope and required checks disagree")
+          if scope == "draft-fast":
+              if event != "pull_request" or draft != "true" or qualification != "false" or unverified != ["linux", "macos", "windows"]:
+                  raise SystemExit("invalid draft advisory scope")
+          else:
+              if draft != "false" or unverified not in ([], ["macos"]):
+                  raise SystemExit("invalid non-draft platform evidence")
+              if event != "pull_request" and scope != "full":
+                  raise SystemExit("non-PR verification requires full scope")
+              if qualification == "true" and (event != "workflow_dispatch" or unverified != []):
+                  raise SystemExit("invalid manual release qualification")
+              if platforms and unverified == []:
+                  platforms = [linux, macos, windows]
+          if selected != platforms:
+              raise SystemExit("verification scope and selected platforms disagree")
+          PYTHON
+          then
+            echo '::error::Invalid verification scope, platform matrix or required-check evidence.'
+            exit 1
+          fi
+          if [ "$PLATFORM_SCOPE" = draft-fast ]; then
             echo 'Draft advisory only; native verification NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
-            if [ "$RUN_EVENT" = pull_request ] && [ "${DRAFT_PR:-false}" = true ] &&
-               [ "$PLAN_RESULT" = success ] && [ "$PLATFORM_SCOPE" = draft-fast ] &&
-               [ "$PLATFORM_RESULT" = skipped ] && [ "$NATIVE_WINDOWS_RESULT" = skipped ]; then
-              exit 0
+          fi
+          if [ "$RUN_EVENT" != pull_request ]; then
+            if [ "$PLATFORMS_REQUIRED" != true ] || [ "$NATIVE_MXC_REQUIRED" != true ] ||
+               [ "$RUN_TUI" != true ] || [ "$RUN_RELEASE" != true ]; then
+              echo '::error::Main and manual runs must retain broad native, TUI, and release verification.'
+              exit 1
             fi
-            echo "::error::Invalid or unsuccessful draft advisory verification"
+            if ! python3 - "$SELECTED_PLATFORMS" "$RELEASE_QUALIFICATION" "$RUN_EVENT" "$UNVERIFIED_PLATFORMS" <<'PYTHON'
+          import json
+          import sys
+
+          platforms = set(json.loads(sys.argv[1]))
+          qualification, event, unverified = sys.argv[2:]
+          required = {"ubuntu-22.04", "windows-latest"}
+          if not required.issubset(platforms):
+              raise SystemExit("main and default manual runs require Linux and Windows")
+          if qualification == "true" and (
+              event != "workflow_dispatch"
+              or platforms != required | {"macos-15"}
+              or json.loads(unverified) != []
+          ):
+              raise SystemExit("manual release qualification must select Linux, macOS, and Windows")
+          PYTHON
+            then
+              echo '::error::The non-PR platform selection does not satisfy its verification policy.'
+              exit 1
+            fi
+          fi
+          if [ "$PLATFORMS_REQUIRED" = true ] && [ "$PLATFORM_RESULT" != success ]; then
+            echo "::error::Selected platform checks did not all succeed (platform=$PLATFORM_RESULT)."
             exit 1
           fi
-          if [ "$PLAN_RESULT" != success ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
-            echo "::error::Selected platform checks did not all succeed (platform=$PLATFORM_RESULT, plan=$PLAN_RESULT)."
+          if [ "$PLATFORMS_REQUIRED" = false ] && [ "$PLATFORM_RESULT" != skipped ]; then
+            echo "::error::Unselected platform job had an unexpected result ($PLATFORM_RESULT)."
             exit 1
           fi
-          if [ "$NATIVE_WINDOWS_RESULT" != "success" ]; then
+          if [ "$NATIVE_MXC_REQUIRED" = true ] && [ "$NATIVE_WINDOWS_RESULT" != success ]; then
             echo "::error::Native Windows MXC qualification did not pass ($NATIVE_WINDOWS_RESULT)."
             exit 1
+          fi
+          if [ "$NATIVE_MXC_REQUIRED" = false ] && [ "$NATIVE_WINDOWS_RESULT" != skipped ]; then
+            echo "::error::Unselected Windows native MXC job had an unexpected result ($NATIVE_WINDOWS_RESULT)."
+            exit 1
+          fi
+          if [ "$PLATFORM_SCOPE" = docs ]; then
+            echo 'Documentation-only Verify plan: product, native and release qualification are NOT_RUN.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$UNVERIFIED_PLATFORMS" = '["macos"]' ]; then
+            echo 'macOS native qualification: NOT_RUN under the current temporary CI pause; full-platform manual qualification remains required before release.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$RUN_RELEASE" = false ]; then
+            echo 'Release-profile and package qualification: NOT_RUN in this PR scope; main-push and explicit manual qualification retain these checks.' >> "$GITHUB_STEP_SUMMARY"
           fi
