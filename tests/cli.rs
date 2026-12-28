@@ -138,13 +138,105 @@ fn run_with_input_before_deadline(cwd: &Path, args: &[&str], input: &[u8]) -> Ou
     }
 }
 
-struct KillOnDrop(Child);
+struct KillOnDrop {
+    child: Child,
+    _config_root: TempDir,
+}
+
+impl TestCommand {
+    fn spawn_live(mut self) -> std::io::Result<KillOnDrop> {
+        let child = self
+            .command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(KillOnDrop {
+            child,
+            _config_root: self._config_root,
+        })
+    }
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if thread::panicking() {
+            eprintln!(
+                "live CLI child status at panic: {:?}",
+                self.child.try_wait()
+            );
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The isolated owner configuration stays available until the child
+        // has been reaped. Dropping it earlier races its authority checks.
     }
+}
+
+#[test]
+fn live_command_retains_isolated_configuration_until_reaped() {
+    let workspace = TempDir::new();
+    let command = command(
+        Some(workspace.path()),
+        &[
+            "task",
+            "--no-config",
+            "--goal",
+            "live fixture lifetime",
+            "--max-actions",
+            "6",
+        ],
+    );
+    let config_root = command._config_root.path().to_owned();
+    let mut live = command.spawn_live().expect("start live Rejentt");
+    let mut input = live.child.stdin.take().expect("piped stdin");
+    let (receiver, readers) = spawn_task_cli_output_readers(&mut live.child);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    read_task_cli_until_prompt(&receiver, &mut stdout, &mut stderr, 1, 0);
+    let markers: Vec<_> = fs::read_dir(config_root.join("home/.config/rejentt/sessions"))
+        .expect("live child acquired its workspace lifetime")
+        .map(|entry| entry.expect("read lifetime entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "process-workspace")
+        })
+        .collect();
+    assert_eq!(markers.len(), 1);
+    let marker = &markers[0];
+    assert!(fs::read_to_string(marker)
+        .unwrap()
+        .starts_with("REJENTT_WORKSPACE_PROCESS_PENDING_V1 "));
+    input.write_all(b"create first.txt marker\n").unwrap();
+    input.flush().unwrap();
+    read_task_cli_until_prompt(&receiver, &mut stdout, &mut stderr, 2, 2);
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("first.txt")).unwrap(),
+        "marker"
+    );
+    input.write_all(b"complete done\n").unwrap();
+    drop(input);
+    let status = live.child.wait().expect("reap live Rejentt");
+    for message in receiver {
+        match message {
+            TaskCliOutput::Stdout(bytes) => stdout.extend(bytes),
+            TaskCliOutput::Stderr(bytes) => stderr.extend(bytes),
+        }
+    }
+    for reader in readers {
+        reader.join().expect("join CLI output reader");
+    }
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "REJENTT_PROCESS_LIFETIME_CLEAR_V1\n"
+    );
+    drop(live);
+    assert!(!config_root.exists());
+}
+
+fn output_tail(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +263,13 @@ fn read_task_cli_until_prompt(
     {
         let message = receiver
             .recv_timeout(Duration::from_secs(10))
-            .expect("receive CLI output before the next action prompt");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "receive CLI output before action {action} prompt: {error}; stdout tail: {:?}; stderr tail: {:?}",
+                    output_tail(stdout),
+                    output_tail(stderr)
+                )
+            });
         match message {
             TaskCliOutput::Stdout(bytes) => stdout.extend(bytes),
             TaskCliOutput::Stderr(bytes) => stderr.extend(bytes),
@@ -193,7 +291,13 @@ fn read_task_cli_until_stdout_contains(
     while !String::from_utf8_lossy(stdout).contains(expected) {
         let message = receiver
             .recv_timeout(Duration::from_secs(10))
-            .expect("receive expected CLI output");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "receive expected CLI output {expected:?}: {error}; stdout tail: {:?}; stderr tail: {:?}",
+                    output_tail(stdout),
+                    output_tail(stderr)
+                )
+            });
         match message {
             TaskCliOutput::Stdout(bytes) => stdout.extend(bytes),
             TaskCliOutput::Stderr(bytes) => stderr.extend(bytes),
