@@ -15,6 +15,17 @@ impl TaskSession {
             direct_exec,
             source_grant_id,
         } = spec;
+        if self
+            .permission_modes
+            .lock()
+            .map_err(|_| "task permission state is unavailable")?
+            .get(&task_id)
+            .is_some_and(|snapshot| snapshot.policy.resources.has_explicit_limits())
+        {
+            return Err(
+                "fixed offline process profiles cannot compose explicit host process ceilings",
+            );
+        }
         let task = self.get_task(task_id).ok_or("task not found")?;
         let root = task
             .workspace_root

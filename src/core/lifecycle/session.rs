@@ -1246,6 +1246,7 @@ impl TaskSession {
         }
         let policy = Arc::clone(&grant.policy);
         let spawn_gate = process_spawn_gate(ProcessSpawnGateContext {
+            permission_modes: Arc::clone(&self.permission_modes),
             state,
             expected: grant,
             expected_intent: intent,
@@ -1407,6 +1408,7 @@ impl TaskSession {
             return Ok(result);
         }
         let spawn_gate = process_spawn_gate(ProcessSpawnGateContext {
+            permission_modes: Arc::clone(&self.permission_modes),
             state,
             expected: grant.clone(),
             expected_intent: intent,
@@ -2053,6 +2055,7 @@ fn workspace_revision_fence_is_registered_for_root(
 }
 
 struct ProcessSpawnGateContext {
+    permission_modes: Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
     state: Arc<Mutex<ProcessGrantState>>,
     expected: ProcessGrant,
     expected_intent: ProcessIntent,
@@ -2065,6 +2068,7 @@ struct ProcessSpawnGateContext {
 
 fn process_spawn_gate(context: ProcessSpawnGateContext) -> SpawnAuthorizationGate {
     let ProcessSpawnGateContext {
+        permission_modes,
         state,
         expected,
         expected_intent,
@@ -2076,6 +2080,18 @@ fn process_spawn_gate(context: ProcessSpawnGateContext) -> SpawnAuthorizationGat
     } = context;
     Box::new(move |command, spawn_action| {
         if !workspace_revision_fence_is_registered_for_root(&revision, &root) {
+            return Err(SpawnGateError::Denied);
+        }
+        // A fixed profile cannot apply generic host ceilings. Hold the
+        // authority snapshot through the existing final spawn gate, so a
+        // concurrent policy change cannot make this a silent exception.
+        let Ok(snapshots) = permission_modes.lock() else {
+            return Err(SpawnGateError::Denied);
+        };
+        if snapshots
+            .get(&expected.task_id)
+            .is_some_and(|snapshot| snapshot.policy.resources.has_explicit_limits())
+        {
             return Err(SpawnGateError::Denied);
         }
         let Ok(mut state) = state.lock() else {
