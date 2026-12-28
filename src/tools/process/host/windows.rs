@@ -712,6 +712,11 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         result.output_bytes = output_bytes;
         result.truncated = truncated;
     }
+    if !caller_session && !result.cleanup_confirmed {
+        result = session
+            .registry
+            .settle_unconfirmed_one_shot(process_id, session.owner, result);
+    }
     result.run_id = run_id;
     result
 }
