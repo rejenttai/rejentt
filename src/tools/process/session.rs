@@ -40,20 +40,26 @@ fn queue_stdin_input(
     writer: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
     input: Option<&[u8]>,
 ) -> (Option<bool>, Option<&'static str>) {
-    match input.filter(|input| !input.is_empty()) {
-        Some(input) => match writer {
-            Some(writer) => match writer.try_send(input.to_vec()) {
-                Ok(()) => (Some(true), None),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
-                }
-            },
-            None => (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC)),
-        },
-        None => (None, None),
+    let Some(input) = input.filter(|bytes| !bytes.is_empty()) else {
+        return (None, None);
+    };
+    if let Err(reason) = crate::contracts::process_execution::validate_stdin_chunk(input) {
+        return (Some(false), Some(reason));
+    }
+    let Some(writer) = writer else {
+        return (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC));
+    };
+    match writer.try_reserve() {
+        Ok(permit) => {
+            permit.send(input.to_vec());
+            (Some(true), None)
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            (Some(false), Some(STDIN_BACKPRESSURE_DIAGNOSTIC))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            (Some(false), Some(STDIN_CLOSED_DIAGNOSTIC))
+        }
     }
 }
 
@@ -411,7 +417,8 @@ impl ProcessSessionRegistry {
         } else {
             queue_stdin_input(stdin_writer.as_ref(), input)
         };
-        if close_stdin && !interaction_interrupted {
+        // EOF follows an accepted write, never a rejected write that the caller can retry.
+        if close_stdin && !interaction_interrupted && stdin_write_queued != Some(false) {
             process.handle.close_stdin();
             stdin_writer.take();
         }
@@ -1394,6 +1401,22 @@ mod tests {
     }
 
     #[test]
+    fn stdin_queue_enforces_the_byte_limit_without_truncating_or_occupying_a_slot() {
+        let (writer, mut receiver) = tokio::sync::mpsc::channel(1);
+        let accepted = "é".repeat(4_000);
+        let oversized = format!("{accepted}x");
+        assert_eq!(
+            queue_stdin_input(Some(&writer), Some(oversized.as_bytes())),
+            (Some(false), Some("chars must not exceed 8000 bytes"))
+        );
+        assert_eq!(
+            queue_stdin_input(Some(&writer), Some(accepted.as_bytes())),
+            (Some(true), None)
+        );
+        assert_eq!(receiver.try_recv().unwrap(), accepted.as_bytes());
+    }
+
+    #[test]
     fn stdin_queue_reports_accepted_backpressured_and_closed_writes() {
         let (writer, receiver) = tokio::sync::mpsc::channel(1);
         assert_eq!(
@@ -1777,6 +1800,26 @@ mod tests {
             ProcessOutcome::Denied
         );
 
+        let oversized = vec![b'x'; 8_001];
+        let rejected = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id,
+                    owner,
+                    input: Some(&oversized),
+                    close_stdin: true,
+                    yield_time: Some(Duration::from_millis(250)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("reject the whole input without sending EOF or ending the process");
+        assert_eq!(rejected.outcome, ProcessOutcome::Running, "{rejected:?}");
+        assert_eq!(rejected.stdin_write_queued, Some(false));
+        assert!(!rejected.stdout.contains("xxxx"), "{rejected:?}");
+
         let second = registry
             .poll(
                 ProcessSessionPoll {
@@ -1795,7 +1838,11 @@ mod tests {
         assert_eq!(second.outcome, ProcessOutcome::Exited(0));
         assert_eq!(
             *observed.lock().unwrap(),
-            [ProcessOutcome::Running, ProcessOutcome::Exited(0)]
+            [
+                ProcessOutcome::Running,
+                ProcessOutcome::Running,
+                ProcessOutcome::Exited(0)
+            ]
         );
         assert_eq!(second.stdin_write_queued, Some(true));
         assert!(second.cleanup_confirmed);

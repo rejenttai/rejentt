@@ -643,6 +643,27 @@ mod full_access_exec_command_contract_tests {
     }
 
     #[test]
+    fn write_stdin_limits_utf8_bytes_not_character_count() {
+        let accepted = "é".repeat(4_000);
+        assert!(action_from_call(
+            "write_stdin",
+            &json!({"session_id": 1, "chars": accepted}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .is_ok());
+        assert!(matches!(
+            action_from_call(
+                "write_stdin",
+                &json!({"session_id": 1, "chars": format!("{accepted}x")}),
+                &AdvertisedToolNames::all_builtins(),
+            ),
+            Err(ModelError::InvalidArguments(
+                "chars must not exceed 8000 bytes"
+            ))
+        ));
+    }
+
+    #[test]
     fn exec_command_rejects_non_integer_timeout_ms() {
         for timeout_ms in [json!(-1), json!(1.5), json!("250"), json!(null)] {
             assert!(action_from_call(

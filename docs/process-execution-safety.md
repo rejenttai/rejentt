@@ -397,8 +397,10 @@ no additional Rejentt wall-clock limit. Output beyond the capture cap is drained
 and marked truncated while preserving the process exit status. Windows uses a
 Job Object to terminate the process tree and applies the caller-supplied timeout
 through the same bounded-output supervisor. `write_stdin` reports whether bytes
-were queued; backpressure leaves the session available and rejects that input
-without blocking the yield or implying delivery. The fixed byte capture and
+were queued, not whether the child consumed them. Each write accepts up to 8,000
+UTF-8 bytes. Larger writes are rejected in full, not truncated; split them at
+character boundaries. A rejected or backpressured write does not close stdin
+or consume a queue slot. Empty input still polls without writing. The fixed byte capture and
 subsequent token budget remain distinct from Codex's output behavior, and
 platform process-tree cleanup has the limits described below.
 Cancellation, explicit timeout, or unconfirmed cleanup cannot be reported as
