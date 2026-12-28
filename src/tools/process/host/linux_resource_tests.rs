@@ -44,19 +44,29 @@ impl Fixture {
         owner.transition(TaskState::Running).unwrap();
         let turn = owner.create_turn().unwrap();
         owner.transition_turn(turn, TurnState::Running).unwrap();
-        session
-            .set_task_execution_policy(
-                task,
-                TaskExecutionPolicy {
-                    resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
-                        timeout_ms: Some(WALL_MS),
-                        output_bytes: Some(8 * 1024),
-                        ..limits
-                    }),
-                    ..TaskExecutionPolicy::default()
-                },
-            )
+        // Simulate independent trusted host constraint sources. The stricter
+        // selection must survive the actual snapshot and native spawn.
+        let outer = ProcessResourceLimits {
+            timeout_ms: Some(WALL_MS),
+            output_bytes: Some(8 * 1024),
+            cpu_ms: limits.cpu_ms.map(|ms| ms * 2),
+            memory_bytes: limits.memory_bytes.map(|bytes| bytes * 2),
+            process_count: limits.process_count.map(|count| count * 2),
+        };
+        let policy = TaskExecutionPolicy::default()
+            .with_resource_ceiling(outer)
+            .unwrap()
+            .with_resource_ceiling(limits)
             .unwrap();
+        assert_eq!(
+            policy.resources,
+            ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                timeout_ms: Some(limits.timeout_ms.unwrap_or(WALL_MS).min(WALL_MS)),
+                output_bytes: Some(limits.output_bytes.unwrap_or(8 * 1024).min(8 * 1024)),
+                ..limits
+            }),
+        );
+        session.set_task_execution_policy(task, policy).unwrap();
         Self {
             workspace,
             session,
@@ -72,7 +82,7 @@ impl Fixture {
             Some(self.workspace.path().display().to_string()),
         )
         .unwrap()
-        .with_timeout_ms(Some(WALL_MS))
+        .with_timeout_ms(Some(WALL_MS * 2))
         .with_yield_time_ms(yield_ms);
         self.session
             .authorize_exec_command_once(
@@ -141,6 +151,52 @@ fn assert_native_cleanup(result: &ProcessResult, controls: &[SandboxControl]) {
             "missing applied {control:?}: {result:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "strict native generic composed soft limits on a provisioned Linux host"]
+fn real_linux_generic_exec_enforces_composed_soft_limits() {
+    require_native_host();
+    let output = Fixture::new(ProcessResourceLimits {
+        output_bytes: Some(4),
+        process_count: Some(8),
+        ..Default::default()
+    })
+    .python("print('abcdefgh', end='', flush=True)");
+    assert_eq!(output.outcome, ProcessOutcome::Exited(0), "{output:?}");
+    assert_eq!(output.output_limit, 4, "{output:?}");
+    assert_eq!(output.output_bytes, 4, "{output:?}");
+    assert!(output.truncated, "{output:?}");
+    assert_native_cleanup(&output, &[SandboxControl::ProcessLimit]);
+
+    // Run the exact same payload twice. Its five-second workload fits
+    // within the outer eight-second host ceiling, but not the composed
+    // three-second ceiling. The model request is longer in both cases.
+    // The positive control makes losing the tighter bound observable.
+    let payload = [
+        "-c",
+        "printf 'started\n'; /bin/sleep 5; printf 'completed\n'",
+    ];
+    let outer = Fixture::new(ProcessResourceLimits {
+        process_count: Some(8),
+        ..Default::default()
+    });
+    let allowed = outer.finish(outer.start("/bin/sh", &payload, WALL_MS));
+    assert_eq!(allowed.outcome, ProcessOutcome::Exited(0), "{allowed:?}");
+    assert!(allowed.stdout.contains("started"), "{allowed:?}");
+    assert!(allowed.stdout.contains("completed"), "{allowed:?}");
+    assert_native_cleanup(&allowed, &[SandboxControl::ProcessLimit]);
+
+    let tighter = Fixture::new(ProcessResourceLimits {
+        timeout_ms: Some(3_000),
+        process_count: Some(8),
+        ..Default::default()
+    });
+    let timed_out = tighter.finish(tighter.start("/bin/sh", &payload, WALL_MS));
+    assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
+    assert!(timed_out.stdout.contains("started"), "{timed_out:?}");
+    assert!(!timed_out.stdout.contains("completed"), "{timed_out:?}");
+    assert_native_cleanup(&timed_out, &[SandboxControl::ProcessLimit]);
 }
 
 #[test]

@@ -291,11 +291,60 @@ pub(crate) struct ProcessResourceLimits {
     pub(crate) process_count: Option<u64>,
 }
 
+impl ProcessResourceLimits {
+    pub(crate) fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        fn tighter<T: Ord + Copy>(left: Option<T>, right: Option<T>) -> Option<T> {
+            match (left, right) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            }
+        }
+        Self {
+            timeout_ms: tighter(self.timeout_ms, other.timeout_ms),
+            output_bytes: tighter(self.output_bytes, other.output_bytes),
+            cpu_ms: tighter(self.cpu_ms, other.cpu_ms),
+            memory_bytes: tighter(self.memory_bytes, other.memory_bytes),
+            process_count: tighter(self.process_count, other.process_count),
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), &'static str> {
+        if self.timeout_ms == Some(0)
+            || self.output_bytes == Some(0)
+            || self.cpu_ms == Some(0)
+            || self.memory_bytes == Some(0)
+            || self.process_count == Some(0)
+        {
+            return Err("explicit process resource limits must be greater than zero");
+        }
+        if self.timeout_ms.is_some_and(|ms| {
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(ms))
+                .is_none()
+        }) {
+            return Err("explicit process timeout exceeds the supported clock range");
+        }
+        Ok(())
+    }
+}
+
+/// Hard resource axes that the already-selected backend can establish.
+/// This is a contract check, not proof of native setup or capability availability.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProcessResourceSupport {
+    pub(crate) cpu: bool,
+    pub(crate) memory: bool,
+    pub(crate) processes: bool,
+}
+
 /// Resource policy is independent from approval and sandbox policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProcessResourcePolicy {
     ReferenceDefaults,
-    #[allow(dead_code)] // Host-selected limits will use the shared native process contract.
     HostSelected(ProcessResourceLimits),
 }
 
@@ -303,6 +352,58 @@ pub(crate) enum ProcessResourcePolicy {
 impl Default for ProcessResourcePolicy {
     fn default() -> Self {
         Self::ReferenceDefaults
+    }
+}
+
+impl ProcessResourcePolicy {
+    pub(crate) fn has_explicit_limits(self) -> bool {
+        matches!(self, Self::HostSelected(limits) if !limits.is_empty())
+    }
+
+    /// Resolve one authorized resource envelope for the selected backend. A
+    /// missing host value keeps the reference behavior; a model timeout can
+    /// tighten but never enlarge the host ceiling. Output is always bounded
+    /// by the backend ceiling. Native setup still has to prove every hard
+    /// axis; unsupported axes are refused, never silently omitted.
+    pub(crate) fn resolve(
+        self,
+        request_timeout: Option<std::time::Duration>,
+        output_ceiling: usize,
+        support: ProcessResourceSupport,
+    ) -> Result<(Option<std::time::Duration>, usize, ProcessResourceLimits), &'static str> {
+        let limits = match self {
+            Self::ReferenceDefaults => ProcessResourceLimits::default(),
+            Self::HostSelected(limits) => limits,
+        };
+        limits.validate()?;
+        if (limits.cpu_ms.is_some() && !support.cpu)
+            || (limits.memory_bytes.is_some() && !support.memory)
+            || (limits.process_count.is_some() && !support.processes)
+        {
+            return Err("selected execution backend cannot enforce all required CPU, memory, or process-count limits");
+        }
+        let host_timeout = limits.timeout_ms.map(std::time::Duration::from_millis);
+        let wall_limit = match (request_timeout, host_timeout) {
+            (Some(requested), Some(host)) => Some(requested.min(host)),
+            (requested, host) => requested.or(host),
+        };
+        if wall_limit
+            .is_some_and(|timeout| std::time::Instant::now().checked_add(timeout).is_none())
+        {
+            return Err("effective process timeout exceeds the supported clock range");
+        }
+        Ok((
+            wall_limit,
+            limits
+                .output_bytes
+                .unwrap_or(output_ceiling)
+                .min(output_ceiling),
+            ProcessResourceLimits {
+                timeout_ms: None,
+                output_bytes: None,
+                ..limits
+            },
+        ))
     }
 }
 
@@ -378,19 +479,34 @@ impl TaskExecutionPolicy {
         }
     }
 
+    /// Tighten the existing authorization snapshot with constraints supplied
+    /// by a trusted host adapter. Neither absent axes nor larger ceilings may
+    /// replace stricter constraints already selected by the host.
+    pub(crate) fn with_resource_ceiling(
+        mut self,
+        ceiling: ProcessResourceLimits,
+    ) -> Result<Self, &'static str> {
+        ceiling.validate()?;
+        let existing = match self.resources {
+            ProcessResourcePolicy::ReferenceDefaults => ProcessResourceLimits::default(),
+            ProcessResourcePolicy::HostSelected(limits) => limits,
+        };
+        existing.validate()?;
+        let combined = existing.intersect(ceiling);
+        self.resources = if combined.is_empty() {
+            ProcessResourcePolicy::ReferenceDefaults
+        } else {
+            ProcessResourcePolicy::HostSelected(combined)
+        };
+        Ok(self)
+    }
+
     pub(crate) fn validate(self) -> Result<(), &'static str> {
         match self.network {
             NetworkPolicy::Restricted | NetworkPolicy::Enabled => {}
         }
         if let ProcessResourcePolicy::HostSelected(limits) = self.resources {
-            if limits.timeout_ms == Some(0)
-                || limits.output_bytes == Some(0)
-                || limits.cpu_ms == Some(0)
-                || limits.memory_bytes == Some(0)
-                || limits.process_count == Some(0)
-            {
-                return Err("explicit process resource limits must be greater than zero");
-            }
+            limits.validate()?;
         }
         if self.windows_sandbox == WindowsSandboxMode::Mxc && !self.windows_mxc_allowed {
             return Err("MXC is disabled by the Windows sandbox policy");
@@ -587,6 +703,132 @@ mod tests {
         NetworkPolicy, PermissionDecision, PermissionMode, ProcessResourcePolicy, SandboxMode,
         TaskExecutionPolicy,
     };
+
+    #[test]
+    fn host_resource_ceilings_are_monotonic_and_do_not_change_permission_axes() {
+        use super::ProcessResourceLimits;
+        for sandbox in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::ExternalSandbox,
+            SandboxMode::DangerFullAccess,
+        ] {
+            for approval in ApprovalPolicy::ALL {
+                for network in [NetworkPolicy::Restricted, NetworkPolicy::Enabled] {
+                    let initial = TaskExecutionPolicy {
+                        sandbox,
+                        approval,
+                        network,
+                        ..Default::default()
+                    };
+                    let first = initial
+                        .with_resource_ceiling(ProcessResourceLimits {
+                            timeout_ms: Some(200),
+                            memory_bytes: Some(1000),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let second = first
+                        .with_resource_ceiling(ProcessResourceLimits {
+                            timeout_ms: Some(1000),
+                            output_bytes: Some(50),
+                            memory_bytes: Some(500),
+                            process_count: Some(3),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        second,
+                        TaskExecutionPolicy {
+                            resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                                timeout_ms: Some(200),
+                                output_bytes: Some(50),
+                                memory_bytes: Some(500),
+                                process_count: Some(3),
+                                ..Default::default()
+                            }),
+                            ..initial
+                        }
+                    );
+                    assert_eq!(
+                        second
+                            .with_resource_ceiling(ProcessResourceLimits::default())
+                            .unwrap(),
+                        second
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_resource_contract_denies_unsupported_axes_and_preserves_tighter_bounds() {
+        use super::{ProcessResourceLimits, ProcessResourceSupport};
+        use std::time::Duration;
+        let resources = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            timeout_ms: Some(100),
+            output_bytes: Some(20),
+            cpu_ms: Some(9),
+            memory_bytes: Some(500),
+            process_count: Some(2),
+        });
+        let support = ProcessResourceSupport {
+            cpu: true,
+            memory: true,
+            processes: true,
+        };
+        for rejected in [
+            ProcessResourceSupport {
+                cpu: false,
+                ..support
+            },
+            ProcessResourceSupport {
+                memory: false,
+                ..support
+            },
+            ProcessResourceSupport {
+                processes: false,
+                ..support
+            },
+        ] {
+            assert!(resources
+                .resolve(Some(Duration::from_secs(1)), 10, rejected)
+                .is_err());
+        }
+        let (wall, output, hard) = resources
+            .resolve(Some(Duration::from_secs(1)), 10, support)
+            .unwrap();
+        assert_eq!(wall, Some(Duration::from_millis(100)));
+        assert_eq!(output, 10);
+        assert_eq!(
+            hard,
+            ProcessResourceLimits {
+                cpu_ms: Some(9),
+                memory_bytes: Some(500),
+                process_count: Some(2),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            resources
+                .resolve(Some(Duration::from_millis(1)), 100, support)
+                .unwrap()
+                .0,
+            Some(Duration::from_millis(1))
+        );
+        assert!(ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            memory_bytes: Some(0),
+            ..Default::default()
+        })
+        .resolve(None, 100, support)
+        .is_err());
+        assert_eq!(
+            ProcessResourcePolicy::ReferenceDefaults
+                .resolve(None, 100, ProcessResourceSupport::default())
+                .unwrap(),
+            (None, 100, ProcessResourceLimits::default())
+        );
+    }
 
     #[test]
     fn unclassified_shell_is_not_an_actual_dangerous_match() {

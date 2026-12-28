@@ -337,6 +337,34 @@ Compatibility with other coding agents is a measurement question, not evidence o
 
 Revisit this note before implementation if the supported OS set changes, a new command profile needs network or credentials, the sandbox backend cannot meet a contract, process output becomes a structured tool protocol, or observed development workloads require changing limits. Any contract relaxation requires a new threat review and explicit policy decision.
 
+## Optional general-process host ceilings
+
+The existing host-selected task policy composes independent approval, sandbox,
+network, platform selection, and resource ceilings. Ordinary invocations need no
+resource configuration. Trusted hosts may tighten the existing policy; the CLI
+provides optional repeatable `--process-limit AXIS=VALUE` arguments with positive
+integer values: `timeout-ms`, `output-bytes`, `cpu-ms`, `memory-bytes`, and
+`process-count`. Each axis may appear once. These are host settings, not model
+tool arguments. They do not grant execution, change permissions, or remove
+existing profile ceilings. A model timeout can only tighten the host limit.
+A backend with no matching required hard resource control rejects the request
+before spawn; native setup and accounting still need actual enforcement evidence.
+Linux generic native execution supports optional aggregate CPU, memory, and
+process count when required delegated controls are available. Windows ordinary
+host execution supports aggregate Job memory and active process count, not total
+CPU; native Windows sandbox and macOS do not currently accept those hard axes.
+A caller-owned external sandbox does not itself prove Rejentt-enforced resource limits; on Windows the existing host-side Job can still apply memory/count limits, while other external paths reject hard axes.
+Wall and output limits use the existing process supervisor. Output is retained
+within the effective byte ceiling; truncation is explicit and is not a network or
+filesystem restriction.
+
+Bounded Git continues to intersect every limit with its fixed profile ceilings.
+Other specialized offline profiles preserve their current fixed resource contract:
+combining explicit generic ceilings with the offline profile is rejected rather
+than silently pretending those controls apply. Host admission and the existing
+fixed-profile spawn gate reject that incompatible combination. No configuration
+file, new permission or fallback executor is needed.
+
 ## Danger Full Access command execution
 
 `exec_command` is the single provider operation for general command execution and

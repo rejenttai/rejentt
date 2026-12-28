@@ -99,6 +99,27 @@ fn git_status_never_uses_the_unrestricted_full_access_executor() {
 }
 
 #[test]
+fn explicit_host_limits_do_not_admit_incompatible_fixed_offline_grants() {
+    use crate::tools::permission_policy::{ProcessResourceLimits, TaskExecutionPolicy};
+    let workspace = TempDir::with_prefix("fixed-profile-host-ceiling-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("fixed profile compatibility").id();
+    let (_runtime, policy) = policy_fixture();
+    let selected = TaskExecutionPolicy::default()
+        .with_resource_ceiling(ProcessResourceLimits {
+            output_bytes: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    session
+        .set_task_execution_policy(task_id, selected)
+        .unwrap();
+    assert!(session
+        .authorize_offline_cargo_tests(task_id, policy)
+        .is_err());
+}
+
+#[test]
 fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
     use crate::tools::permission_policy::{
         NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
@@ -1315,6 +1336,7 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
         current: Some(grant.clone()),
     }));
     let gate = process_spawn_gate(ProcessSpawnGateContext {
+        permission_modes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         state: Arc::clone(&state),
         expected: grant.clone(),
         expected_intent: intent.clone(),
@@ -1343,6 +1365,7 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
         &root
     ));
     let fence_gate = process_spawn_gate(ProcessSpawnGateContext {
+        permission_modes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         state: Arc::clone(&state),
         expected: grant.clone(),
         expected_intent: intent.clone(),
@@ -1364,7 +1387,42 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
     assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
     assert!(!state.lock().unwrap().current.as_ref().unwrap().consumed);
 
+    let active_host_ceiling = crate::tools::permission_policy::TaskExecutionPolicy::default()
+        .with_resource_ceiling(crate::tools::permission_policy::ProcessResourceLimits {
+            output_bytes: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let capped_gate = process_spawn_gate(ProcessSpawnGateContext {
+        permission_modes: Arc::new(Mutex::new(std::collections::HashMap::from([(
+            grant.task_id,
+            TaskPermissionSnapshot {
+                policy: active_host_ceiling,
+                generation: 1,
+                task_cancellation: Arc::new(AtomicBool::new(false)),
+                exec_command_grant: None,
+                active_host_cancellation: None,
+                host_process_recovery_hold: false,
+            },
+        )]))),
+        state: Arc::clone(&state),
+        expected: grant.clone(),
+        expected_intent: intent.clone(),
+        expected_digest: digest,
+        revision: Arc::clone(&revision),
+        root: Arc::clone(&root),
+        session_id,
+        test_filter: Some("selected_case".into()),
+    });
+    let denied = capped_gate(
+        command_for_intent(&intent),
+        Box::new(|_| panic!("incompatible host ceiling must deny before the fixed profile spawn")),
+    );
+    assert!(matches!(denied, Err(SpawnGateError::Denied)));
+    assert!(!state.lock().unwrap().current.as_ref().unwrap().consumed);
+
     let gate = process_spawn_gate(ProcessSpawnGateContext {
+        permission_modes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         state: Arc::clone(&state),
         expected: grant,
         expected_intent: intent.clone(),

@@ -81,26 +81,12 @@ fn command_resource_limits(
     resources: ProcessResourcePolicy,
     output_ceiling: usize,
 ) -> Result<(Option<Duration>, usize), &'static str> {
-    let request_timeout = request.wall_limit();
-    let ProcessResourcePolicy::HostSelected(limits) = resources else {
-        return Ok((request_timeout, output_ceiling));
-    };
-    if limits.cpu_ms.is_some() || limits.memory_bytes.is_some() || limits.process_count.is_some() {
-        return Err("this exec_command backend cannot enforce the selected CPU, memory, or process-count limit");
-    }
-    if limits.timeout_ms == Some(0) || limits.output_bytes == Some(0) {
-        return Err("explicit host resource limits must be greater than zero");
-    }
-    let host_timeout = limits.timeout_ms.map(Duration::from_millis);
-    let wall_limit = match (request_timeout, host_timeout) {
-        (Some(requested), Some(host)) => Some(requested.min(host)),
-        (requested, host) => requested.or(host),
-    };
-    let output_limit = limits
-        .output_bytes
-        .unwrap_or(output_ceiling)
-        .min(output_ceiling);
-    Ok((wall_limit, output_limit))
+    let (wall, output, _) = resources.resolve(
+        request.wall_limit(),
+        output_ceiling,
+        crate::tools::permission_policy::ProcessResourceSupport::default(),
+    )?;
+    Ok((wall, output))
 }
 #[cfg(unix)]
 const MAX_PIPE_DRAIN_READS_PER_POLL: usize = 8;
@@ -1017,12 +1003,23 @@ fn run_linux_sandboxed_exec_command(
     if cancelled.load(Ordering::SeqCst) {
         return empty_sandbox_result(ProcessOutcome::Cancelled);
     }
-    let (soft_resources, hard_resources) = linux_native_resource_axes(policy.resources);
-    let (wall_limit, output_limit) =
-        match command_resource_limits(request, soft_resources, HOST_EXEC_OUTPUT_LIMIT) {
-            Ok(limits) => limits,
-            Err(error) => return setup_failed(error.into()),
-        };
+    let (wall_limit, output_limit, hard) = match policy.resources.resolve(
+        request.wall_limit(),
+        HOST_EXEC_OUTPUT_LIMIT,
+        crate::tools::permission_policy::ProcessResourceSupport {
+            cpu: true,
+            memory: true,
+            processes: true,
+        },
+    ) {
+        Ok(limits) => limits,
+        Err(error) => return setup_failed(error.into()),
+    };
+    let hard_resources = (!hard.is_empty()).then_some(rejentt_sandbox::LinuxExecResourceLimits {
+        cpu_ms: hard.cpu_ms,
+        memory_bytes: hard.memory_bytes,
+        process_count: hard.process_count,
+    });
     let filesystem = match policy.sandbox {
         crate::tools::permission_policy::SandboxMode::ReadOnly => {
             LinuxExecFilesystemAccess::ReadOnly
@@ -1355,27 +1352,6 @@ fn run_linux_sandboxed_exec_command(
     }
     let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
     finish_metadata(result, process_cleaned)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_native_resource_axes(
-    resources: ProcessResourcePolicy,
-) -> (
-    ProcessResourcePolicy,
-    Option<rejentt_sandbox::LinuxExecResourceLimits>,
-) {
-    let ProcessResourcePolicy::HostSelected(mut limits) = resources else {
-        return (resources, None);
-    };
-    let hard = rejentt_sandbox::LinuxExecResourceLimits {
-        cpu_ms: limits.cpu_ms.take(),
-        memory_bytes: limits.memory_bytes.take(),
-        process_count: limits.process_count.take(),
-    };
-    (
-        ProcessResourcePolicy::HostSelected(limits),
-        (hard != Default::default()).then_some(hard),
-    )
 }
 
 #[cfg(target_os = "linux")]

@@ -186,33 +186,36 @@ fn bounded_native_run_limits(
     resources: crate::tools::permission_policy::ProcessResourcePolicy,
     ceiling: rejentt_sandbox::ProfileLimits,
 ) -> Result<RunLimits, &'static str> {
-    use crate::tools::permission_policy::ProcessResourcePolicy;
+    use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
     let default = ceiling.to_run_limits()?;
     let ProcessResourcePolicy::HostSelected(limits) = resources else {
         return Ok(default);
     };
+    // Profile CPU ceilings are in milliseconds and convert exactly to the
+    // native runner's microseconds. Keep every fixed ceiling in the common
+    // intersection; an omitted or larger host value cannot enlarge one.
+    let combined = limits.intersect(ProcessResourceLimits {
+        timeout_ms: Some(default.wall_millis),
+        cpu_ms: Some(default.cpu_budget_usec / 1000),
+        memory_bytes: Some(default.memory_bytes),
+        output_bytes: Some(default.output_bytes),
+        process_count: Some(default.processes),
+    });
     RunLimits::new(
-        limits
-            .timeout_ms
-            .unwrap_or(default.wall_millis)
-            .min(default.wall_millis),
-        limits
+        combined.timeout_ms.ok_or("missing bounded wall limit")?,
+        combined
             .cpu_ms
-            .map(|ms| ms.saturating_mul(1000))
-            .unwrap_or(default.cpu_budget_usec)
-            .min(default.cpu_budget_usec),
-        limits
+            .and_then(|ms| ms.checked_mul(1000))
+            .ok_or("invalid bounded CPU limit")?,
+        combined
             .memory_bytes
-            .unwrap_or(default.memory_bytes)
-            .min(default.memory_bytes),
-        limits
+            .ok_or("missing bounded memory limit")?,
+        combined
             .output_bytes
-            .unwrap_or(default.output_bytes)
-            .min(default.output_bytes),
-        limits
+            .ok_or("missing bounded output limit")?,
+        combined
             .process_count
-            .unwrap_or(default.processes)
-            .min(default.processes),
+            .ok_or("missing bounded process limit")?,
     )
 }
 

@@ -71,6 +71,13 @@ pub(super) fn resolve_task_options<F>(
 where
     F: FnMut(&mut dyn Write) -> Result<Option<ModelDefaults>, ConfiguredModelSelectionError>,
 {
+    // The existing specialized profiles retain their exact resource contract.
+    // Do not accept an additional host ceiling until that route composes it.
+    if arguments.sandbox_profile_offline && !arguments.process_resource_limits.is_empty() {
+        return Err(TaskOptionError::usage(
+            "--process-limit is not supported with --sandbox-profile offline",
+        ));
+    }
     let (offline_process_configuration, offline_process_settings_path) = if arguments
         .sandbox_profile_offline
     {
@@ -163,6 +170,9 @@ where
     if let Some(network) = arguments.requested_network_policy {
         execution_policy.network = network;
     }
+    execution_policy = execution_policy
+        .with_resource_ceiling(arguments.process_resource_limits)
+        .map_err(TaskOptionError::usage)?;
     execution_policy
         .validate()
         .map_err(TaskOptionError::usage)?;
@@ -415,6 +425,73 @@ mod execution_policy_tests {
         )
         .expect("task arguments parse");
         resolve_task_options(args, false, &mut Vec::new(), |_| Ok(None))
+    }
+
+    #[test]
+    fn explicit_host_process_ceilings_compose_with_existing_preset() {
+        use crate::tools::permission_policy::{ProcessResourceLimits, ProcessResourcePolicy};
+        let args = [
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "read-only",
+            "--network-policy",
+            "restricted",
+            "--approval-policy",
+            "never",
+            "--process-limit",
+            "timeout-ms=200",
+            "--process-limit",
+            "output-bytes=50",
+        ];
+        let selected = resolve(&args).unwrap();
+        assert_eq!(
+            selected.execution_policy,
+            TaskExecutionPolicy {
+                sandbox: SandboxMode::ReadOnly,
+                network: NetworkPolicy::Restricted,
+                approval: ApprovalPolicy::Never,
+                resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                    timeout_ms: Some(200),
+                    output_bytes: Some(50),
+                    ..Default::default()
+                }),
+                ..TaskExecutionPolicy::default()
+            }
+        );
+        assert!(resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--process-limit",
+            "cpu-ms=1",
+            "--sandbox-profile",
+            "offline"
+        ])
+        .is_err());
+        for invalid in [
+            ["cpu-ms=0", "timeout-ms=1"],
+            ["cpu-ms=1", "cpu-ms=2"],
+            ["unknown=1", "timeout-ms=1"],
+        ] {
+            let argv = [
+                "--goal",
+                "review",
+                "--max-actions",
+                "1",
+                "--process-limit",
+                invalid[0],
+                "--process-limit",
+                invalid[1],
+            ];
+            assert!(super::super::options::parse_task_arguments(
+                &argv.iter().map(OsString::from).collect::<Vec<_>>()
+            )
+            .is_err());
+        }
     }
 
     #[test]

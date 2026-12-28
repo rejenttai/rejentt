@@ -148,6 +148,101 @@ fn real_git_status_uses_the_fixed_profile_and_ignores_hostile_repository_configu
     exercise_git_status(true);
 }
 
+#[test]
+#[ignore = "strict actual bounded Git host-selected output ceiling on a supported Linux host"]
+#[cfg(target_os = "linux")]
+fn real_git_status_composes_explicit_host_ceiling_without_partial_status() {
+    use crate::tools::permission_policy::{ProcessResourceLimits, TaskExecutionPolicy};
+    require_native_git_status_host();
+    let workspace = TempDir::with_prefix("rejentt-git-host-ceiling-");
+    let run_git = |arguments: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", workspace.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(arguments)
+            .current_dir(workspace.path())
+            .output()
+            .expect("run fixture Git command");
+        assert!(
+            output.status.success(),
+            "fixture Git command failed: {:?}",
+            output
+        );
+    };
+    run_git(&["init", "-q"]);
+    fs::write(workspace.path().join("staged.txt"), "staged data\n").unwrap();
+    run_git(&["add", "staged.txt"]);
+    fs::write(workspace.path().join("untracked.txt"), "untracked data\n").unwrap();
+    let index_before = fs::read(workspace.path().join(".git/index")).unwrap();
+    let config_before = fs::read(workspace.path().join(".git/config")).unwrap();
+
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("qualify bounded Git ceiling").id();
+    let owner = session.get_task_mut(task_id).unwrap();
+    owner.transition(TaskState::Running).unwrap();
+    let turn_id = owner.create_turn().unwrap();
+    owner.transition_turn(turn_id, TurnState::Running).unwrap();
+
+    let outer = TaskExecutionPolicy::default()
+        .with_resource_ceiling(ProcessResourceLimits {
+            output_bytes: Some(16 * 1024),
+            ..Default::default()
+        })
+        .unwrap();
+    session.set_task_execution_policy(task_id, outer).unwrap();
+    let allowed = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(
+        allowed.outcome,
+        crate::ProcessOutcome::Exited(0),
+        "{allowed:?}"
+    );
+    assert_native_git_status(&allowed);
+    let snapshot: serde_json::Value = serde_json::from_str(&allowed.stdout).unwrap();
+    let entries = snapshot["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| entry["path"] == "staged.txt"));
+    assert!(entries.iter().any(|entry| entry["path"] == "untracked.txt"));
+
+    let bounded = outer
+        .with_resource_ceiling(ProcessResourceLimits {
+            output_bytes: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    session.set_task_execution_policy(task_id, bounded).unwrap();
+    let denied = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(denied.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    assert_eq!(
+        denied.outcome,
+        crate::ProcessOutcome::OutputLimitExceeded,
+        "{denied:?}"
+    );
+    assert_eq!(denied.output_limit, 1, "{denied:?}");
+    assert!(denied.truncated && !denied.succeeded(), "{denied:?}");
+    assert_native_git_status(&denied);
+    assert!(
+        denied.stdout.is_empty() && denied.stderr.is_empty() && denied.output_bytes == 0,
+        "bounded status must never expose partial inspection data: {denied:?}"
+    );
+    assert_eq!(
+        fs::read(workspace.path().join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_eq!(
+        fs::read(workspace.path().join(".git/config")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        fs::read(workspace.path().join("staged.txt")).unwrap(),
+        b"staged data\n"
+    );
+    assert_eq!(
+        fs::read(workspace.path().join("untracked.txt")).unwrap(),
+        b"untracked data\n"
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn require_native_git_status_host() {
     assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));

@@ -4,7 +4,8 @@ use crate::brain::{provider_descriptor, ModelProvider, OpenAiCompatibleProvider}
 use crate::harness::context::MAX_OBSERVATION_BYTES;
 use crate::harness::verification::MAX_COMPLETION_CHECKS;
 use crate::tools::permission_policy::{
-    ApprovalPolicy, NetworkPolicy, PermissionMode, SandboxMode, WindowsSandboxMode,
+    ApprovalPolicy, NetworkPolicy, PermissionMode, ProcessResourceLimits, SandboxMode,
+    WindowsSandboxMode,
 };
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -21,6 +22,7 @@ pub(super) struct TaskArguments {
     pub(super) requested_windows_sandbox_mode: Option<WindowsSandboxMode>,
     pub(super) requested_windows_mxc_allowed: Option<bool>,
     pub(super) requested_network_policy: Option<NetworkPolicy>,
+    pub(super) process_resource_limits: ProcessResourceLimits,
     pub(super) sandbox_profile_offline: bool,
     pub(super) workspace: Option<PathBuf>,
     pub(super) checkpoint_out: Option<PathBuf>,
@@ -109,6 +111,7 @@ pub(super) fn parse_task_arguments(
     let mut requested_windows_sandbox_mode = None;
     let mut requested_windows_mxc_allowed = None;
     let mut requested_network_policy = None;
+    let mut process_resource_limits = ProcessResourceLimits::default();
     let mut sandbox_profile_offline = false;
     let mut workspace = None;
     let mut checkpoint_out = None;
@@ -172,6 +175,36 @@ pub(super) fn parse_task_arguments(
                     ));
                 };
                 requested_sandbox_mode = Some(SandboxMode::parse(value).map_err(Cow::Borrowed)?);
+                position += 1;
+            }
+            "--process-limit" => {
+                let value = arguments
+                    .get(position)
+                    .and_then(|value| value.to_str())
+                    .ok_or(Cow::Borrowed("--process-limit needs AXIS=VALUE"))?;
+                let (axis, value) = value
+                    .split_once('=')
+                    .ok_or(Cow::Borrowed("--process-limit needs AXIS=VALUE"))?;
+                let value = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or(Cow::Borrowed("--process-limit needs a positive integer"))?;
+                let already_set = match axis {
+                    "timeout-ms" => process_resource_limits.timeout_ms.replace(value).is_some(),
+                    "output-bytes" => process_resource_limits.output_bytes.replace(
+                        usize::try_from(value).map_err(|_| Cow::Borrowed("--process-limit output-bytes exceeds platform range"))?
+                    ).is_some(),
+                    "cpu-ms" => process_resource_limits.cpu_ms.replace(value).is_some(),
+                    "memory-bytes" => process_resource_limits.memory_bytes.replace(value).is_some(),
+                    "process-count" => process_resource_limits.process_count.replace(value).is_some(),
+                    _ => return Err(Cow::Borrowed("--process-limit axis must be timeout-ms, output-bytes, cpu-ms, memory-bytes, or process-count")),
+                };
+                if already_set {
+                    return Err(Cow::Borrowed(
+                        "--process-limit may select each axis only once",
+                    ));
+                }
                 position += 1;
             }
             "--network-policy" => {
@@ -561,6 +594,7 @@ pub(super) fn parse_task_arguments(
         requested_windows_sandbox_mode,
         requested_windows_mxc_allowed,
         requested_network_policy,
+        process_resource_limits,
         sandbox_profile_offline,
         workspace,
         checkpoint_out,

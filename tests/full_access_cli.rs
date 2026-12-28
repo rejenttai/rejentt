@@ -328,6 +328,87 @@ fn configured_full_access_cli(fixture: &FullAccessCliFixture<'_>, goal: &str) ->
 }
 
 #[test]
+fn host_process_ceiling_reaches_cli_dispatch_without_model_authority() {
+    for (axis, action, expected) in [
+        (
+            "output-bytes=4",
+            json!({"executable":"/bin/sh","argv":["-c","printf abcdefgh"]}),
+            "truncated=true",
+        ),
+        (
+            "timeout-ms=50",
+            json!({"executable":"/bin/sleep","argv":["1"],"timeout_ms":5000,"yield_time_ms":2000}),
+            "TimedOut",
+        ),
+        (
+            "cpu-ms=1",
+            json!({"executable":"/usr/bin/touch","argv":["must-not-start"]}),
+            "HostExecutionUnavailable",
+        ),
+    ] {
+        let fixture = FullAccessCliWorkspaceFixture::new(b"unused");
+        let network =
+            FullAccessCliNetworkFixture::with_action(&fixture.config_home, "exec_command", action);
+        let result = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+            .args([
+                "task",
+                "--goal",
+                "Exercise host process ceiling",
+                "--max-actions",
+                "2",
+                "--workspace",
+            ])
+            .arg(&fixture.workspace)
+            .args([
+                "--model",
+                "fixture-model",
+                "--provider",
+                "fixture",
+                "--approval-policy",
+                "never",
+                "--sandbox-mode",
+                "external-sandbox",
+                "--no-config",
+                "--process-limit",
+                axis,
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", fixture.root.path().join("home"))
+            .env("USERPROFILE", fixture.root.path().join("home"))
+            .env("XDG_CONFIG_HOME", &fixture.config_home)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run CLI fixture");
+        network
+            .provider
+            .control
+            .send(ProviderCommand::Stop)
+            .expect("stop provider");
+        let requests = network.provider.server.join().expect("join provider");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(output.contains(expected), "{axis}: {output}");
+        assert!(!fixture.workspace.join("must-not-start").exists());
+        assert!(output.contains("cleanup=true"), "{axis}: {output}");
+        if axis == "output-bytes=4" {
+            assert!(
+                output.contains("output_bytes: 4")
+                    && output.contains("4 bytes omitted")
+                    && output.contains("Exited(0)"),
+                "{axis}: {output}"
+            );
+        }
+        assert!(!requests.is_empty(), "{axis} did not reach model");
+        // ExternalSandbox declares the caller boundary, so this test verifies shared
+        // host ceilings and denial at dispatch, not native sandbox confinement.
+    }
+}
+
+#[test]
 fn declining_full_access_action_does_not_start_host_process() {
     let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-decline-canary");
     let root = &task_fixture.root;

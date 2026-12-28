@@ -2,8 +2,8 @@
 //! The caller establishes and verifies these limits before spawning the suspended child.
 //! This does not establish filesystem or network isolation or change outer-sandbox authority.
 
-use super::super::{command_resource_limits, HostProcessRequest};
-use crate::tools::permission_policy::ProcessResourcePolicy;
+use super::super::HostProcessRequest;
+use crate::tools::permission_policy::{ProcessResourcePolicy, ProcessResourceSupport};
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
@@ -28,43 +28,35 @@ pub(in crate::tools::process::host) fn host_command_limits(
     resources: ProcessResourcePolicy,
     output_ceiling: usize,
 ) -> Result<(Option<Duration>, usize, JobLimits), &'static str> {
-    let (resources, job_limits) = match resources {
-        ProcessResourcePolicy::ReferenceDefaults => (resources, JobLimits::default()),
-        ProcessResourcePolicy::HostSelected(mut limits) => {
-            if limits.cpu_ms.is_some() {
-                return Err("this Windows host execution backend cannot enforce the selected total CPU budget");
-            }
-            let committed_bytes = limits
-                .memory_bytes
-                .take()
-                .map(|bytes| {
-                    usize::try_from(bytes)
-                        .ok()
-                        .filter(|bytes| *bytes != 0)
-                        .ok_or("invalid explicit Windows job memory limit")
-                })
-                .transpose()?;
-            let active_processes = limits
-                .process_count
-                .take()
-                .map(|count| {
-                    u32::try_from(count)
-                        .ok()
-                        .filter(|count| *count != 0)
-                        .ok_or("invalid explicit Windows job process-count limit")
-                })
-                .transpose()?;
-            (
-                ProcessResourcePolicy::HostSelected(limits),
-                JobLimits {
-                    committed_bytes,
-                    active_processes,
-                },
-            )
-        }
-    };
-    let (wall, output) = command_resource_limits(request, resources, output_ceiling)?;
-    Ok((wall, output, job_limits))
+    let (wall, output, hard) = resources.resolve(
+        request.wall_limit(),
+        output_ceiling,
+        ProcessResourceSupport {
+            cpu: false,
+            memory: true,
+            processes: true,
+        },
+    )?;
+    let committed_bytes = hard
+        .memory_bytes
+        .map(|bytes| {
+            usize::try_from(bytes).map_err(|_| "invalid explicit Windows job memory limit")
+        })
+        .transpose()?;
+    let active_processes = hard
+        .process_count
+        .map(|count| {
+            u32::try_from(count).map_err(|_| "invalid explicit Windows job process-count limit")
+        })
+        .transpose()?;
+    Ok((
+        wall,
+        output,
+        JobLimits {
+            committed_bytes,
+            active_processes,
+        },
+    ))
 }
 
 fn query(job: &rejentt_pty::JobObject) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
