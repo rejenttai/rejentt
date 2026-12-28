@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Retry only an unstarted macOS job
+      - name: Retry only a proven runner admission failure
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -71,7 +71,72 @@ jobs:
           esac
 
           jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100")
-          job=$(jq -r '
+          job=
+          kind=
+          # WFP recovery is deliberately main-push only. Same-repository PR
+          # code and workflows can manipulate step outputs and job names.
+          # The trusted current main workflow has a dedicated failure step
+          # selected only by the typed pre-effect timeout status. Use API
+          # job/step metadata, not logs, artifacts or PR-originated markers.
+          if [[ "$event" == push && "$head" =~ ^[0-9a-f]{40}$ ]] &&
+             jq -e '[.jobs[] | select(.name == "verify-windows-native-mxc" and .conclusion == "failure")] | length == 1' <<< "$jobs" >/dev/null; then
+            verify_id=$(gh api "repos/$GH_REPO/actions/workflows/verify.yml" --jq '.id')
+            if [[ "$verify_id" =~ ^[0-9]+$ ]] &&
+               jq -e --argjson workflow "$verify_id" '.workflow_id == $workflow' <<< "$run" >/dev/null; then
+              first_attempt_jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100")
+              job=$(jq -r --argjson run "$RUN_ID" --arg head "$head" '
+                def one($name; $result):
+                  [.jobs[] | select(.name == $name and .status == "completed" and .conclusion == $result)] | length == 1;
+                def timeout_steps:
+                  [
+                    ["Set up job", "success"],
+                    ["Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "success"],
+                    ["Run dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31", "success"],
+                    ["Record native qualification start time", "success"],
+                    ["Install x64 Rust target for native Windows MXC qualification", "success"],
+                    ["Build the CLI MXC wrapper and integrated x64 native fixture", "success"],
+                    ["Capture Windows host security state before native sandbox tests", "success"],
+                    ["Reject confirmed pre-effect WFP stability timeout", "failure"],
+                    ["Require admitted native MXC baseline", "skipped"],
+                    ["Verify native MXC through the integrated x64 exec path", "skipped"],
+                    ["Observe WFP state after integrated native execution", "skipped"],
+                    ["Clean exact temporary native Windows sandbox state", "skipped"],
+                    ["Verify native MXC cleanup and unchanged host state", "skipped"],
+                    ["Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "success"],
+                    ["Complete job", "success"]
+                  ] as $expected |
+                  (.steps | type == "array") and
+                  (.steps | length == ($expected | length)) and
+                  (all(.steps[]; .status == "completed" and (.number | type == "number") and .number > 0 and .number == (.number | floor))) and
+                  ([.steps[].number] as $numbers |
+                    $numbers == ($numbers | sort | unique) and
+                    $numbers[0:13] == [range(1; 14)]) and
+                  ([.steps[] | [.name, .conclusion]] == $expected);
+                if (.jobs | type == "array") and
+                   .total_count == (.jobs | length) and
+                   ((.total_count == 6) or (.total_count == 7 and one("verify-platforms (macos-15, false)"; "success"))) and
+                   (all(.jobs[]; .run_id == $run and (if has("run_attempt") then .run_attempt == 1 else true end) and .head_sha == $head and
+                       (.id | type == "number") and .id > 0 and .id == (.id | floor))) and
+                   ([.jobs[].id] | unique | length) == .total_count and
+                   one("plan-platforms"; "success") and
+                   one("First-party CONNECT / native Linux"; "skipped") and
+                   one("verify-platforms (ubuntu-22.04, true)"; "success") and
+                   one("verify-platforms (windows-latest, false)"; "success") and
+                   one("verify"; "failure") and
+                   one("verify-windows-native-mxc"; "failure")
+                then [.jobs[] | select(.name == "verify-windows-native-mxc" and timeout_steps) | .id] |
+                  if length == 1 then .[0] else empty end
+                else empty end
+              ' <<< "$first_attempt_jobs")
+              if [[ "$job" =~ ^[0-9]+$ ]]; then
+                kind="Windows MXC pre-effect stability timeout"
+              fi
+            fi
+          fi
+
+          # Preserve the existing isolated, unstarted macOS recovery policy.
+          if [[ ! "$job" =~ ^[0-9]+$ ]]; then
+            job=$(jq -r '
             def one($name; $result):
               [.jobs[] | select(.name == $name and .status == "completed" and .conclusion == $result)] | length == 1;
             # Accept the legacy full matrix or the new full matrix with a
@@ -92,13 +157,24 @@ jobs:
             else empty end
           ' <<< "$jobs")
 
+            if [[ "$job" =~ ^[0-9]+$ ]]; then
+              kind=macOS
+            fi
+          fi
+
           if [[ ! "$job" =~ ^[0-9]+$ ]]; then
-            echo "No isolated, unstarted macOS cancellation; leaving the original result unchanged."
+            echo "No proven isolated runner admission failure; leaving the original result unchanged."
             exit 0
           fi
-          # Recheck attempt before mutation; a manual rerun may have begun.
+          # Revalidate the trusted branch before requesting the Windows retry.
+          if [[ "$kind" != macOS ]]; then
+            current=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
+            [[ "$current" == "$head" ]] || exit 0
+          fi
+          # Recheck attempt immediately before mutation; a manual rerun may
+          # have begun. An ambiguous or rejected POST is never retried here.
           if ! gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '[.status, .conclusion, .run_attempt] | @tsv' | grep -Fxq $'completed\tfailure\t1'; then
             exit 0
           fi
           gh api --method POST "repos/$GH_REPO/actions/jobs/$job/rerun"
-          echo "Requested one targeted macOS rerun; the original verify gate still requires actual success."
+          echo "Requested one targeted $kind rerun; the original verify gate still requires actual success."

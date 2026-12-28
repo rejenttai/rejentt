@@ -11,6 +11,12 @@ $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
 $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
 $script:WfpPreflightStableSeconds = 300
 $script:WfpPreflightTimeoutSeconds = 600
+$script:WfpPreflightDiagnosticLimit = 8
+
+# Only deliberate pre-effect stability exhaustion carries the retryable code.
+class WfpPreflightStabilityTimeout : System.Exception {
+    WfpPreflightStabilityTimeout([string]$message) : base($message) {}
+}
 
 function Get-WfpNodeCanonical {
     param(
@@ -568,7 +574,20 @@ function Test-WfpPreflightWindowReady {
         ($ElapsedSeconds - $Window.StableSince) -ge $script:WfpPreflightStableSeconds)
 }
 
+function New-WfpPreflightExhaustionException {
+    param([int]$SampleCount, [int]$TransitionCount)
+    if ($SampleCount -lt 3 -or $TransitionCount -le 0) {
+        return [System.InvalidOperationException]::new('WFP preflight samples were insufficient to establish a stability timeout; native qualification was not started.')
+    }
+    return [WfpPreflightStabilityTimeout]::new('WFP inventory did not sustain matching samples spanning 300 seconds within the 600-second preflight deadline; native qualification was not started.')
+}
+
 function Test-WfpPreflightStability {
+    if ((New-WfpPreflightExhaustionException -SampleCount 3 -TransitionCount 1) -isnot [WfpPreflightStabilityTimeout] -or
+        (New-WfpPreflightExhaustionException -SampleCount 2 -TransitionCount 1) -is [WfpPreflightStabilityTimeout] -or
+        (New-WfpPreflightExhaustionException -SampleCount 5 -TransitionCount 0) -is [WfpPreflightStabilityTimeout]) {
+        throw 'WFP preflight exhaustion classification accepted insufficient stability evidence.'
+    }
     # A quiet first minute does not establish a stable native-test baseline.
     $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds 0
     $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds 0.5 -Previous $window
@@ -628,6 +647,8 @@ function Get-WfpPreflightCandidate {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $window = $null
     $attempt = 0
+    $previous = $null
+    $transitions = 0
     while ($clock.Elapsed.TotalSeconds -lt $script:WfpPreflightTimeoutSeconds) {
         $attempt++
         $samplePath = Join-Path $stateDir "wfp-preflight-$attempt.xml"
@@ -638,9 +659,19 @@ function Get-WfpPreflightCandidate {
             }
             $fingerprint = Get-WfpPolicyFingerprint -Path $samplePath
             $elapsed = $clock.Elapsed.TotalSeconds
+            if ($null -ne $previous -and $previous.Hash -cne $fingerprint.Hash) {
+                $transitions++
+                if ($transitions -le $script:WfpPreflightDiagnosticLimit) {
+                    # Only the existing fixed category/owner labels, counts and
+                    # fingerprint prefixes reach the public diagnostic.
+                    $message = Get-WfpDiagnosticMessage -Phase PreflightTransition -Evidence PointInTime -BeforeHash $previous.Hash -ObservedHash $fingerprint.Hash -ObjectCount $fingerprint.ObjectCount -Baseline $previous.Identities -Observed $fingerprint.Identities
+                    Write-Host ("WFP preflight sample {0}, elapsed {1:F1}s: {2}" -f $attempt, $elapsed, $message)
+                }
+            }
+            $previous = $fingerprint
             $window = Update-WfpPreflightWindow -Hash $fingerprint.Hash -ElapsedSeconds $elapsed -Previous $window
             if (Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds $elapsed) {
-                Write-Host ("WFP preflight admitted matching inventory samples spanning {0:F1}s across {1} samples (elapsed {2:F1}s)." -f ($elapsed - $window.StableSince), $window.Count, $elapsed)
+                Write-Host ("WFP preflight admitted matching inventory samples spanning {0:F1}s across {1} samples (elapsed {2:F1}s, total samples {3}, transitions {4})." -f ($elapsed - $window.StableSince), $window.Count, $elapsed, $attempt, $transitions)
                 return $fingerprint
             }
         } finally {
@@ -650,7 +681,11 @@ function Get-WfpPreflightCandidate {
         }
         Start-Sleep -Seconds 5
     }
-    throw 'WFP inventory did not sustain matching samples spanning 300 seconds within the 600-second preflight deadline; native qualification was not started.'
+    # A malformed snapshot, unavailable sampling or failed command is not a
+    # proven stability timeout. Only a meaningful set of valid samples enters
+    # the dedicated failure classification.
+    Write-Host ("WFP preflight exhausted: samples {0}, elapsed {1:F1}s, transitions {2} (at most {3} transition records emitted)." -f $attempt, $clock.Elapsed.TotalSeconds, $transitions, $script:WfpPreflightDiagnosticLimit)
+    throw (New-WfpPreflightExhaustionException -SampleCount $attempt -TransitionCount $transitions)
 }
 
 function Save-StableWfpHostState {
@@ -1282,7 +1317,7 @@ function Get-WfpDiagnosticMessage {
     # even the persisted identity records before forming printable buckets.
     $categories = @('providers', 'sublayers', 'layers', 'callouts', 'providerContexts', 'filters')
     $owners = @('rejentt', 'codex', 'mxc', 'windows', 'other')
-    if ($Phase -cnotin @('PreEffectCollection', 'IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterHostNetworkControl', 'AfterReferenceNetwork', 'AfterRestrictedNetwork', 'AfterEnabledTcp', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated', 'AfterCleanup') -or
+    if ($Phase -cnotin @('PreEffectCollection', 'PreflightTransition', 'IdleControl', 'BeforeNativeEffects', 'AfterAppServer', 'AfterFilesystem', 'AfterHostNetworkControl', 'AfterReferenceNetwork', 'AfterRestrictedNetwork', 'AfterEnabledTcp', 'AfterNetwork', 'BeforeControllerCrash', 'AfterControllerCrash', 'AfterIntegrated', 'AfterCleanup') -or
         $BeforeHash -cnotmatch '^[0-9A-F]{64}$' -or $ObservedHash -cnotmatch '^[0-9A-F]{64}$' -or
         $ObjectCount -lt 0 -or $ObjectCount -ne $Observed.Count) {
         throw 'Invalid WFP diagnostic comparison metadata.'
@@ -1350,6 +1385,11 @@ function Test-WfpDiagnosticMessage {
     $final = Get-WfpDiagnosticMessage -Phase AfterCleanup -Evidence PointInTime -BeforeHash $before -ObservedHash $observed -ObjectCount 3 -Baseline @($first, $first, $second) -Observed @($second, $second, $second)
     $finalExpected = 'WFP diagnostic AfterCleanup (point-in-time, not stability or cleanup evidence): objects=3, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=added/filters/windows=2, removed/filters/mxc=2'
     if ($final -cne $finalExpected) { throw 'Final WFP diagnostic multiplicity or redaction regression.' }
+    $transition = Get-WfpDiagnosticMessage -Phase PreflightTransition -Evidence PointInTime -BeforeHash $before -ObservedHash $observed -ObjectCount 3 -Baseline @($first, $first) -Observed @($second, $first, $second)
+    $transitionExpected = 'WFP diagnostic PreflightTransition (point-in-time, not stability or cleanup evidence): objects=3, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=added/filters/windows=2, removed/filters/mxc=1'
+    if ($transition -cne $transitionExpected -or $transition.Contains($privateCanary) -or $transition.Contains($before) -or $transition.Contains($observed)) {
+        throw 'WFP preflight transition diagnostic redaction or multiplicity regression.'
+    }
     $preflight = Get-WfpDiagnosticMessage -Phase PreEffectCollection -Evidence PointInTime -BeforeHash $before -ObservedHash $observed -ObjectCount 0 -Baseline @($first) -Observed @()
     if ($preflight -cne 'WFP diagnostic PreEffectCollection (point-in-time, not stability or cleanup evidence): objects=0, fingerprint=BBBBBBBBBBBB, baseline=AAAAAAAAAAAA, deltas=removed/filters/mxc=1') {
         throw 'Pre-effect WFP diagnostic phase or empty-inventory regression.'
@@ -1454,6 +1494,15 @@ if ($Action -eq 'Capture') {
         "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
         "REJENTT_WINDOWS_SANDBOX_STATE_DIR=$stateDir" >> $env:GITHUB_ENV
         'Native x64 Windows MXC run is isolated; account, ACL, firewall, and WFP policy state were captured.' >> $env:GITHUB_STEP_SUMMARY
+    } catch [WfpPreflightStabilityTimeout] {
+        # Do not report the specialized outcome if admission left any native
+        # fixture or snapshot state behind. No workload has been authorized.
+        Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction Stop
+        if ((Test-Path -LiteralPath $stateDir) -or (Test-Path -LiteralPath $testRoot)) {
+            throw 'WFP stability timeout could not be isolated to pre-effect admission.'
+        }
+        Write-Warning $_.Exception.Message
+        exit 42
     } catch {
         Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
         throw

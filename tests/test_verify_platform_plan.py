@@ -16,8 +16,8 @@ WORKFLOW = ROOT / ".github/workflows/verify.yml"
 PLANNER_PATH = ROOT / "scripts/plan-draft-ci.py"
 
 
-def workflow_run(step_name):
-    source = WORKFLOW.read_text(encoding="utf-8").splitlines(keepends=True)
+def workflow_run(step_name, workflow=WORKFLOW):
+    source = workflow.read_text(encoding="utf-8").splitlines(keepends=True)
     header = f"      - name: {step_name}\n"
     positions = [index for index, line in enumerate(source) if line == header]
     if len(positions) != 1:
@@ -601,6 +601,231 @@ class WorkflowPlannerTests(unittest.TestCase):
                         self.assertNotIn("NOT_RUN", summary)
                     else:
                         self.assertIn("NOT_RUN", summary)
+
+
+class RunnerRecoveryTests(unittest.TestCase):
+    recovery = ROOT / ".github/workflows/verify-runner-recovery.yml"
+    head = "a" * 40
+    repo = "owner/product"
+    run_id = 123
+    step_outcomes = (
+        ("Set up job", "success"),
+        ("Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "success"),
+        ("Run dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31", "success"),
+        ("Record native qualification start time", "success"),
+        ("Install x64 Rust target for native Windows MXC qualification", "success"),
+        ("Build the CLI MXC wrapper and integrated x64 native fixture", "success"),
+        ("Capture Windows host security state before native sandbox tests", "success"),
+        ("Reject confirmed pre-effect WFP stability timeout", "failure"),
+        ("Require admitted native MXC baseline", "skipped"),
+        ("Verify native MXC through the integrated x64 exec path", "skipped"),
+        ("Observe WFP state after integrated native execution", "skipped"),
+        ("Clean exact temporary native Windows sandbox state", "skipped"),
+        ("Verify native MXC cleanup and unchanged host state", "skipped"),
+        ("Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "success"),
+        ("Complete job", "success"),
+    )
+
+    def run_data(self, **changes):
+        return {
+            "path": ".github/workflows/verify.yml",
+            "head_repository": {"full_name": self.repo},
+            "head_branch": "main", "head_sha": self.head,
+            "workflow_id": 314, "status": "completed", "conclusion": "failure",
+            "run_attempt": 1, "event": "push",
+            "pull_requests": [{"number": 18}], **changes,
+        }
+
+    def jobs_data(self):
+        jobs = [
+            {"id": 101 + index, "name": name, "conclusion": conclusion,
+             "status": "completed", "run_id": self.run_id, "run_attempt": 1,
+             "head_sha": self.head, "steps": []}
+            for index, (name, conclusion) in enumerate((
+                ("plan-platforms", "success"),
+                ("First-party CONNECT / native Linux", "skipped"),
+                ("verify-platforms (ubuntu-22.04, true)", "success"),
+                ("verify-platforms (windows-latest, false)", "success"),
+                ("verify", "failure"),
+                ("verify-windows-native-mxc", "failure"),
+            ))
+        ]
+        jobs[-1]["steps"] = [
+            {"number": index, "name": name, "conclusion": status,
+             "status": "completed"}
+            for index, (name, status) in zip(
+                (*range(1, 14), 26, 27), self.step_outcomes
+            )
+        ]
+        return {"total_count": len(jobs), "jobs": jobs}
+
+    def recover(self, jobs=None, run=None, **overrides):
+        # Exercise the actual trusted workflow shell with a fake API, never
+        # launch GitHub requests or expose a real token in the test process.
+        if not shutil.which("jq"):
+            self.fail("runner recovery policy tests require jq")
+        if jobs is None:
+            jobs = self.jobs_data()
+        if run is None:
+            run = self.run_data()
+        fake = r'''
+gh() {
+  if [[ "$*" == "api --method POST repos/$GH_REPO/actions/jobs/"*"/rerun" ]]; then
+    printf 'FAKE_POST %s\n' "$4"
+    return "${POST_STATUS:-0}"
+  fi
+  [[ "$1" == api ]] || return 97
+  case "$2" in
+    repos/"$GH_REPO"/actions/runs/"$RUN_ID")
+      if [[ "${3:-}" == --jq ]]; then printf '%s\n' "$FINAL_RUN"; else printf '%s\n' "$RUN_JSON"; fi ;;
+    repos/"$GH_REPO"/actions/runs/"$RUN_ID"/jobs\?filter=latest\&per_page=100) printf '%s\n' "$JOBS_JSON" ;;
+    repos/"$GH_REPO"/actions/runs/"$RUN_ID"/attempts/1/jobs\?per_page=100) printf '%s\n' "$JOBS_JSON" ;;
+    repos/"$GH_REPO"/branches/main) printf '%s\n' "$INITIAL_HEAD" ;;
+    repos/"$GH_REPO"/git/ref/heads/main) printf '%s\n' "$FINAL_HEAD" ;;
+    repos/"$GH_REPO"/actions/workflows/verify.yml) printf '%s\n' "$WORKFLOW_ID" ;;
+    repos/"$GH_REPO"/pulls/18) printf '%s\n' "$PR_JSON" ;;
+    *) printf 'unexpected fake API request\n' >&2; return 97 ;;
+  esac
+}
+'''
+        env = {
+            "PATH": os.environ["PATH"], "GH_REPO": self.repo,
+            "RUN_ID": str(self.run_id), "RUN_JSON": json.dumps(run),
+            "JOBS_JSON": json.dumps(jobs), "INITIAL_HEAD": self.head,
+            "FINAL_HEAD": self.head, "WORKFLOW_ID": "314",
+            "FINAL_RUN": "completed\tfailure\t1",
+            "PR_JSON": json.dumps({
+                "state": "open", "base": {"ref": "main"},
+                "head": {"repo": {"full_name": self.repo}, "sha": self.head},
+            }),
+            **overrides,
+        }
+        shell = workflow_run("Retry only a proven runner admission failure", self.recovery)
+        result = subprocess.run(["bash", "-c", fake + "\n" + shell], env=env,
+                                capture_output=True, text=True, timeout=20)
+        posts = [line for line in result.stdout.splitlines() if line.startswith("FAKE_POST ")]
+        return result, posts
+
+    def test_main_timeout_recovers_only_mxc_once(self):
+        result, posts = self.recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        jobs = self.jobs_data()
+        # The authenticated attempt endpoint binds attempt 1 even when the
+        # optional per-job run_attempt field is absent.
+        for job in jobs["jobs"]:
+            del job["run_attempt"]
+        result, posts = self.recover(jobs=jobs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+        jobs = self.jobs_data()
+        jobs["jobs"].append({
+            **jobs["jobs"][2], "name": "verify-platforms (macos-15, false)", "id": 107,
+        })
+        jobs["total_count"] += 1
+        result, posts = self.recover(jobs=jobs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+
+    def test_wfp_recovery_rejects_untrusted_stale_or_other_attempts(self):
+        for changes in (
+            {"head_repository": {"full_name": "fork/product"}},
+            {"event": "pull_request"}, {"event": "workflow_dispatch"},
+            {"head_branch": "other"}, {"run_attempt": 2},
+            {"workflow_id": 999}, {"path": ".github/workflows/other.yml"},
+            {"conclusion": "cancelled"},
+        ):
+            with self.subTest(changes=changes):
+                result, posts = self.recover(run=self.run_data(**changes))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(posts, [])
+        for overrides in (
+            {"INITIAL_HEAD": "b" * 40}, {"FINAL_HEAD": "b" * 40},
+            {"FINAL_RUN": "in_progress\t\t2"}, {"FINAL_RUN": "completed\tfailure\t2"},
+            {"WORKFLOW_ID": "999"},
+        ):
+            with self.subTest(overrides=overrides):
+                result, posts = self.recover(**overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(posts, [])
+
+    def test_other_native_failures_or_ambiguous_steps_never_recover(self):
+        for index, conclusion in (
+            (6, "failure"), (7, "skipped"), (8, "success"),
+            (9, "failure"), (10, "success"), (11, "failure"), (12, "failure"),
+            (13, "failure"),
+        ):
+            with self.subTest(index=index, conclusion=conclusion):
+                jobs = self.jobs_data()
+                jobs["jobs"][-1]["steps"][index]["conclusion"] = conclusion
+                result, posts = self.recover(jobs=jobs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(posts, [])
+        for mutation in ("missing", "duplicate", "reordered", "wrong_number", "wrong_name"):
+            with self.subTest(mutation=mutation):
+                jobs = self.jobs_data()
+                steps = jobs["jobs"][-1]["steps"]
+                if mutation == "missing":
+                    steps.pop()
+                elif mutation == "duplicate":
+                    steps.append(steps[7])
+                elif mutation == "reordered":
+                    steps[7], steps[8] = steps[8], steps[7]
+                elif mutation == "wrong_number":
+                    steps[7]["number"] = 7
+                else:
+                    steps[7]["name"] = "Ambiguous failure"
+                result, posts = self.recover(jobs=jobs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(posts, [])
+
+    def test_other_jobs_or_malformed_membership_never_recover(self):
+        for mutation in ("other_failure", "unexpected_connect", "duplicate_id", "wrong_attempt",
+                         "missing_head", "partial_page", "duplicate_job"):
+            with self.subTest(mutation=mutation):
+                jobs = self.jobs_data()
+                if mutation == "other_failure":
+                    jobs["jobs"][2]["conclusion"] = "failure"
+                elif mutation == "unexpected_connect":
+                    jobs["jobs"][1]["conclusion"] = "success"
+                elif mutation == "duplicate_id":
+                    jobs["jobs"][0]["id"] = jobs["jobs"][1]["id"]
+                elif mutation == "wrong_attempt":
+                    jobs["jobs"][-1]["run_attempt"] = 2
+                elif mutation == "missing_head":
+                    del jobs["jobs"][-1]["head_sha"]
+                elif mutation == "partial_page":
+                    jobs["total_count"] += 1
+                else:
+                    jobs["jobs"].append(jobs["jobs"][-1])
+                    jobs["total_count"] += 1
+                result, posts = self.recover(jobs=jobs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(posts, [])
+
+    def test_post_failure_is_not_retried(self):
+        result, posts = self.recover(POST_STATUS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/106/rerun"])
+
+    def test_existing_unstarted_mac_recovery_is_unchanged(self):
+        jobs = self.jobs_data()
+        jobs["jobs"] = [job for job in jobs["jobs"] if job["name"] not in (
+            "First-party CONNECT / native Linux", "verify-windows-native-mxc",
+        )]
+        jobs["jobs"].append({
+            **jobs["jobs"][2], "name": "verify-platforms (macos-15, false)",
+            "id": 107, "conclusion": "cancelled", "steps": [],
+        })
+        jobs["total_count"] = len(jobs["jobs"])
+        for event in ("push", "pull_request"):
+            result, posts = self.recover(jobs=jobs, run=self.run_data(event=event))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(posts, ["FAKE_POST repos/owner/product/actions/jobs/107/rerun"])
+        jobs["jobs"][-1]["steps"] = [{"name": "Started"}]
+        result, posts = self.recover(jobs=jobs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(posts, [])
 
 
 if __name__ == "__main__":

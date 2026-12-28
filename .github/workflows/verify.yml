@@ -761,15 +761,38 @@ jobs:
             throw 'The integrated test harness did not receive the built Rejentt CLI wrapper.'
           }
       - name: Capture Windows host security state before native sandbox tests
-        id: host-state
+        id: host-state-capture
         timeout-minutes: 15
         shell: pwsh
-        # Capture performs the stable WFP preflight and records the complete
-        # host baseline. The native fixture is the next step; a second full
-        # enumeration here creates a long race window with Windows policy churn.
+        # A dedicated script status distinguishes a typed, pre-effect stability
+        # timeout from malformed snapshots or other failures. The following
+        # gate must fail on absent/unknown status, never count it as a pass.
         run: |
           pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = $LASTEXITCODE
+          if ($result -eq 42) {
+            'result=stability-timeout' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($result -ne 0) { exit $result }
+          'result=admitted' >> $env:GITHUB_OUTPUT
+      - name: Reject confirmed pre-effect WFP stability timeout
+        if: steps.host-state-capture.outputs.result == 'stability-timeout'
+        shell: pwsh
+        run: throw 'Native MXC was not started; WFP preflight stability timed out.'
+      - name: Require admitted native MXC baseline
+        id: host-state
+        env:
+          ADMISSION: ${{ steps.host-state-capture.outputs.result }}
+        shell: pwsh
+        run: |
+          if ($env:ADMISSION -cne 'admitted' -or
+              $env:REJENTT_WINDOWS_SANDBOX_STATE_DIR -cne (Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state') -or
+              $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT -cne (Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox') -or
+              !(Test-Path -LiteralPath (Join-Path $env:REJENTT_WINDOWS_SANDBOX_STATE_DIR 'wfp-policy-before.sha256') -PathType Leaf) -or
+              (Test-Path -LiteralPath $env:REJENTT_WINDOWS_SANDBOX_TEST_ROOT)) {
+            throw 'Native MXC baseline admission was absent or invalid.'
+          }
       - name: Verify native MXC through the integrated x64 exec path
         id: native-mxc
         timeout-minutes: 100
