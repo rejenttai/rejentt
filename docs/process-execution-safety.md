@@ -390,11 +390,13 @@ only to exact approved private or loopback IP/port, not link-local, known
 infrastructure/metadata addresses (including documented AWS and Google Cloud
 IPv6 metadata endpoints) or broad private CIDRs. A permitted service may
 itself expose sensitive application data; this transport does not authenticate
-a service, approve credentials or enforce HTTP method, URL or TLS identity.
+a service or approve credentials. Opaque tunnels do not enforce application
+HTTP method, URL or TLS identity. The optional HTTP forward mode below
+enforces its narrow request grammar only.
 
-Broker capacity is bounded to 8 KiB and 32 CONNECT headers, four ready
+Broker capacity is bounded to 8 KiB and 32 HTTP headers, four ready
 workers and queue of four, up to 64 accepted connections, 3-second connect
-timeout, 5-second header I/O timeout, 30-second tunnel I/O idle timeout and a
+timeout, 5-second absolute framing deadline, 30-second tunnel I/O idle timeout and a
 combined 32 MiB relay budget across both directions/connections. The broker
 and helper count against explicitly selected aggregate hard resource limits.
 These limits are not throughput guarantees. The scoped route needs the
@@ -409,9 +411,21 @@ readiness, changed scope, cancellation or absent broker cannot release the
 payload. Termination and recovery retain the exact cleanup owner; no direct
 spawn fallback. Generic scope does not assert payload Landlock.
 
-Unsupported: transparent arbitrary TCP, UDP/DNS/SOCKS/QUIC, forward HTTP,
-proxy chaining, host ingress, credentials and TLS inspection, macOS/Windows
-scoped routes. Existing fixed Managed CONNECT remains independently supported.
+Optional protocols are selected only by immutable host scope tokens
+`http-forward` and `socks5-tcp`. Both use the same deny-first pinned TCP
+authority and exact connected peer check. HTTP forwarding accepts one
+absolute-form plain HTTP GET/HEAD, canonicalizes Host, rejects proxy
+credentials, request bodies and ambiguous framing, forces connection close,
+and sends only the canonical request (no additional client bytes). SOCKS5
+allows no-auth TCP CONNECT only; the isolated broker reports an unspecified
+bound address rather than host interface details. Neither is a destination
+grant. Existing CONNECT and optional protocols share the aggregate limits;
+framing is capped by an absolute five-second deadline. No credential
+injection, redirect following or additional listener is introduced.
+
+Unsupported: transparent arbitrary TCP, UDP/DNS/QUIC, SOCKS BIND/UDP,
+arbitrary HTTP methods/bodies, proxy chaining, host ingress, credentials and
+TLS inspection, macOS/Windows scoped routes. Existing fixed Managed CONNECT remains independently supported.
 App Server task execution is still unsupported. Actual qualification requires
 strict native Linux effects and cleanup proof; compile/filter/fixture results
 are not native evidence. No Host Security Policy changes.

@@ -12,6 +12,8 @@ const MAX_RULE_BYTES: usize = 300;
 pub struct ScopedTcpPolicy {
     rules: Vec<Rule>,
     isolated_loopback: bool,
+    http_forward: bool,
+    socks5_tcp: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,13 +222,28 @@ impl ScopedTcpPolicy {
     /// Parse bounded exact DNS/IP/CIDR permits and denies with explicit TCP ports.
     /// At least one permit is required. The independent isolated-loopback token selects
     /// private listeners; it never grants host-local network services.
+    /// HTTP forward and SOCKS5 TCP are explicit independent host protocol options;
+    /// neither changes destination permissions.
     pub fn parse<'a>(rules: impl IntoIterator<Item = &'a str>) -> Result<Self, &'static str> {
         let mut parsed = Vec::new();
         let mut isolated_loopback = false;
+        let mut http_forward = false;
+        let mut socks5_tcp = false;
         for input in rules {
             if input == "isolated-loopback" {
                 if std::mem::replace(&mut isolated_loopback, true) {
                     return Err("duplicate loopback option");
+                }
+                continue;
+            }
+            if input == "http-forward" || input == "socks5-tcp" {
+                let selected = if input == "http-forward" {
+                    &mut http_forward
+                } else {
+                    &mut socks5_tcp
+                };
+                if std::mem::replace(selected, true) {
+                    return Err("duplicate transport option");
                 }
                 continue;
             }
@@ -245,20 +262,36 @@ impl ScopedTcpPolicy {
         Ok(Self {
             rules: parsed,
             isolated_loopback,
+            http_forward,
+            socks5_tcp,
         })
     }
 
     /// Canonical serialization of the validated finite rule set.
     pub fn encoded_rules(&self) -> impl Iterator<Item = String> + '_ {
-        self.rules.iter().map(Rule::encode).chain(
-            self.isolated_loopback
-                .then(|| "isolated-loopback".to_owned()),
-        )
+        self.rules
+            .iter()
+            .map(Rule::encode)
+            .chain(
+                self.isolated_loopback
+                    .then(|| "isolated-loopback".to_owned()),
+            )
+            .chain(self.http_forward.then(|| "http-forward".to_owned()))
+            .chain(self.socks5_tcp.then(|| "socks5-tcp".to_owned()))
     }
 
     /// Whether private namespace listeners are selected.
     pub fn isolated_loopback_listeners(&self) -> bool {
         self.isolated_loopback
+    }
+
+    /// Explicit host-selected protocol options; neither option grants any destination.
+    pub fn http_forward_enabled(&self) -> bool {
+        self.http_forward
+    }
+
+    pub fn socks5_tcp_enabled(&self) -> bool {
+        self.socks5_tcp
     }
 
     fn matches(&self, decision: Decision, target: &TcpDestination, port: u16) -> bool {
@@ -321,6 +354,30 @@ mod tests {
     use super::*;
     fn endpoint(ip: &str, port: u16) -> SocketAddr {
         SocketAddr::new(ip.parse().unwrap(), port)
+    }
+
+    #[test]
+    fn transport_options_are_explicit_immutable_and_never_grant_a_destination() {
+        let base = ScopedTcpPolicy::parse(["allow-local:127.0.0.1:80"]).unwrap();
+        assert!(!base.http_forward_enabled() && !base.socks5_tcp_enabled());
+        let selected =
+            ScopedTcpPolicy::parse(["allow-local:127.0.0.1:80", "http-forward", "socks5-tcp"])
+                .unwrap();
+        assert!(selected.http_forward_enabled() && selected.socks5_tcp_enabled());
+        assert_ne!(base, selected);
+        let encoded = selected.encoded_rules().collect::<Vec<_>>();
+        assert_eq!(
+            ScopedTcpPolicy::parse(encoded.iter().map(String::as_str)).unwrap(),
+            selected
+        );
+        let target = TcpDestination::parse("127.0.0.1").unwrap();
+        assert!(selected.permits_request(&target, 80));
+        assert!(!selected.permits_request(&target, 81));
+        assert!(ScopedTcpPolicy::parse(["http-forward", "socks5-tcp"]).is_err());
+        assert!(
+            ScopedTcpPolicy::parse(["allow:example.com:80", "http-forward", "http-forward"])
+                .is_err()
+        );
     }
 
     #[test]

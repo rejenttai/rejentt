@@ -125,9 +125,13 @@ Quote the semicolon-separated rules as one argument. Supported rules are
 `allow:TARGET:PORT`, `deny:TARGET:PORT`, and `allow-local:IP:PORT`. Targets
 are exact DNS names, canonical IP addresses, or CIDRs; bracket IPv6. The
 independent `isolated-loopback` token permits private sandbox-local TCP
-listeners. The route is finite TCP HTTP CONNECT only: no transparent raw TCP,
-arbitrary DNS, UDP/SOCKS/QUIC, HTTP forward, TLS identity or credential
-authorization. Model tool arguments cannot alter the host scope. Full Access,
+listeners. The finite TCP route defaults to HTTP CONNECT. A trusted host may
+add `http-forward` (one plain HTTP GET/HEAD request) or `socks5-tcp` (no-auth
+TCP CONNECT on the same isolated broker port); neither token grants any new
+destination. The HTTP proxy environment remains compatible with existing
+clients; SOCKS clients can explicitly use that isolated port with SOCKS5.
+No transparent raw TCP, arbitrary DNS, UDP/QUIC, SOCKS BIND/UDP, TLS identity
+or credential authorization. Model tool arguments cannot alter the host scope. Full Access,
 external sandbox, the independent fixed offline profile, and unsupported
 platforms refuse the scoped modes. See [process execution safety](process-execution-safety.md).
 

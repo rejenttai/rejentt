@@ -158,6 +158,45 @@ fn changed_host_scope_revokes_exact_old_grant_before_spawn() {
 }
 
 #[test]
+fn changed_host_transport_options_revoke_exact_old_grant_before_spawn() {
+    let fixture = Fixture::with_policy(policy(
+        "scoped:allow:example.com:443;http-forward;socks5-tcp",
+        Default::default(),
+    ));
+    let request = HostProcessRequest::new_direct_argv(
+        "/usr/bin/printf".into(),
+        vec!["unexpected".into()],
+        Some(fixture.workspace.path().display().to_string()),
+    )
+    .unwrap();
+    fixture
+        .session
+        .authorize_exec_command_once(
+            fixture.task,
+            fixture.turn,
+            request.clone(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    fixture
+        .session
+        .set_task_execution_policy(
+            fixture.task,
+            policy(
+                "scoped:allow:example.com:443;http-forward",
+                Default::default(),
+            ),
+        )
+        .unwrap();
+    let result = fixture
+        .session
+        .run_exec_command(fixture.task, fixture.turn, &request)
+        .unwrap();
+    assert_eq!(result.outcome, ProcessOutcome::Denied);
+    assert!(result.stdout.is_empty() && result.session_id.is_none());
+}
+
+#[test]
 #[ignore = "strict real private IPv4/IPv6 loopback qualification"]
 fn real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners() {
     require_native_host();
@@ -310,8 +349,108 @@ print('finite-scope-native-controls',flush=True)
 }
 
 #[test]
+#[ignore = "strict actual native optional HTTP and SOCKS transport proof"]
+fn real_linux_scoped_opt_in_transports_relay_and_block_without_bypass() {
+    require_native_host();
+    let allowed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let denied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = allowed.local_addr().unwrap().port();
+    let denied_port = denied.local_addr().unwrap().port();
+    for listener in [&allowed, &denied] {
+        TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        listener.accept().unwrap();
+    }
+    let service = std::thread::spawn(move || {
+        for method in ["GET", "HEAD"] {
+            let mut stream = accept_before(&allowed, Instant::now() + Duration::from_secs(25));
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert_eq!(request, format!("{method} /approved HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        }
+        let mut stream = accept_before(&allowed, Instant::now() + Duration::from_secs(25));
+        let mut message = [0; 4];
+        stream.read_exact(&mut message).unwrap();
+        assert_eq!(&message, b"ping");
+        stream.write_all(b"pong").unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        allowed
+    });
+    let fixture = Fixture::with_policy(policy(
+        &format!("scoped:allow-local:127.0.0.1:{port};allow-local:127.0.0.1:{denied_port};deny:127.0.0.0/8:{denied_port};http-forward;socks5-tcp"),
+        Default::default(),
+    ));
+    let source = r#"
+import os,socket,sys,struct
+allowed,denied=map(int,sys.argv[1:3]); proxy=int(os.environ['HTTP_PROXY'].rsplit(':',1)[1])
+def connect():return socket.create_connection(('127.0.0.1',proxy),timeout=4)
+def http(method,target,host,status):
+    with connect() as c:
+        c.sendall(f'{method} http://127.0.0.1:{target}/approved HTTP/1.1\r\nHost: 127.0.0.1:{host}\r\n\r\n'.encode())
+        head=b''
+        while not head.endswith(b'\r\n\r\n'):
+            byte=c.recv(1);assert byte;head+=byte;assert len(head)<8192
+        assert head.startswith(('HTTP/1.1 '+str(status)).encode()),head
+for method in ('GET','HEAD'):http(method,allowed,allowed,200)
+http('GET',denied,denied,403);http('GET',allowed,denied,400)
+for command,port,code in ((1,denied,2),(2,allowed,7),(3,allowed,7),(1,allowed,0)):
+    with connect() as c:
+        c.sendall(b'\x05\x01\x00');reader=c.makefile('rb')
+        assert reader.read(2)==b'\x05\x00'
+        c.sendall(bytes([5,command,0,1,127,0,0,1])+struct.pack('!H',port)+(b'ping' if code==0 else b''))
+        reply=reader.read(10);assert len(reply)==10 and reply[:2]==bytes([5,code]),reply
+        if code==0:
+            assert reader.read(4)==b'pong';c.shutdown(socket.SHUT_WR);assert reader.read()==b''
+for key in list(os.environ):
+    if key.lower().endswith('_proxy'):del os.environ[key]
+for port in (allowed,denied):
+    try:socket.create_connection(('127.0.0.1',port),timeout=0.5).close()
+    except OSError:pass
+    else:raise AssertionError('direct host bypass')
+print('optional-native-transports',flush=True)
+"#;
+    let result = fixture.finish(fixture.start(
+        "/usr/bin/python3",
+        &[
+            "-I",
+            "-c",
+            source,
+            &port.to_string(),
+            &denied_port.to_string(),
+        ],
+        WALL_MS,
+    ));
+    assert_settled(&result, ProcessOutcome::Exited(0), true, false);
+    assert!(
+        result.stdout.contains("optional-native-transports"),
+        "{result:?}"
+    );
+    let accepted = service.join().unwrap();
+    for listener in [accepted, denied] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
 #[ignore = "strict native owner cancellation and aggregate broker process proof"]
 fn real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels() {
+    scoped_tunnel_until_owner_cancels(false);
+}
+
+#[test]
+#[ignore = "strict native SOCKS TCP cancellation and aggregate broker proof"]
+fn real_linux_scoped_socks_tcp_retains_tunnel_until_owner_cancels() {
+    scoped_tunnel_until_owner_cancels(true);
+}
+
+fn scoped_tunnel_until_owner_cancels(socks: bool) {
     require_native_host();
     let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = host.local_addr().unwrap().port();
@@ -328,7 +467,10 @@ fn real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels() {
         };
     });
     let fixture = Fixture::with_policy(policy(
-        &format!("scoped:allow-local:127.0.0.1:{port};isolated-loopback"),
+        &format!(
+            "scoped:allow-local:127.0.0.1:{port};isolated-loopback{}",
+            if socks { ";socks5-tcp" } else { "" }
+        ),
         ProcessResourceLimits {
             process_count: Some(32),
             ..Default::default()
@@ -342,18 +484,32 @@ with socket.socket() as server:
         peer,_=server.accept();peer.close()
 proxy_port=int(os.environ['HTTPS_PROXY'].rsplit(':',1)[1]);target='127.0.0.1:'+sys.argv[1]
 with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as tunnel:
-    tunnel.sendall(('CONNECT '+target+' HTTP/1.1\r\nHost: '+target+'\r\n\r\n').encode());head=b''
-    while not head.endswith(b'\r\n\r\n'):
-        byte=tunnel.recv(1);assert byte;head+=byte;assert len(head)<8192
-    assert head.startswith(b'HTTP/1.1 200'),head
-    tunnel.sendall(b'hello');assert tunnel.recv(5)==b'ready'
+    if sys.argv[2]=='socks':
+        import struct
+        tunnel.sendall(b'\x05\x01\x00');reader=tunnel.makefile('rb')
+        assert reader.read(2)==b'\x05\x00'
+        tunnel.sendall(b'\x05\x01\x00\x01\x7f\x00\x00\x01'+struct.pack('!H',int(sys.argv[1])))
+        assert reader.read(10)[:2]==b'\x05\x00'
+        tunnel.sendall(b'hello');assert reader.read(5)==b'ready'
+    else:
+        tunnel.sendall(('CONNECT '+target+' HTTP/1.1\r\nHost: '+target+'\r\n\r\n').encode());head=b''
+        while not head.endswith(b'\r\n\r\n'):
+            byte=tunnel.recv(1);assert byte;head+=byte;assert len(head)<8192
+        assert head.startswith(b'HTTP/1.1 200'),head
+        tunnel.sendall(b'hello');assert tunnel.recv(5)==b'ready'
     print('tunnel-ready',flush=True)
     assert sys.stdin.readline().strip()=='resume';print('tunnel-resumed',flush=True)
     sys.stdin.readline();raise AssertionError('cancelled workload resumed')
 "#;
     let mut result = fixture.start(
         "/usr/bin/python3",
-        &["-I", "-c", source, &port.to_string()],
+        &[
+            "-I",
+            "-c",
+            source,
+            &port.to_string(),
+            if socks { "socks" } else { "connect" },
+        ],
         250,
     );
     let mut output = result.stdout.clone();

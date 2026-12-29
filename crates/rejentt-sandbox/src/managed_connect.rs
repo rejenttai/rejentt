@@ -660,6 +660,14 @@ enum PinnedConnectRoutes {
 
 #[cfg(target_os = "linux")]
 impl PinnedConnectRoutes {
+    fn http_forward_enabled(&self) -> bool {
+        matches!(self, Self::Scoped { policy, .. } if policy.http_forward_enabled())
+    }
+
+    fn socks5_tcp_enabled(&self) -> bool {
+        matches!(self, Self::Scoped { policy, .. } if policy.socks5_tcp_enabled())
+    }
+
     fn parse_request(&self, bytes: &[u8]) -> Result<ConnectRequest, ()> {
         match self {
             Self::Fixed { .. } => parse_connect_request(bytes),
@@ -781,7 +789,15 @@ impl ConnectBackend for SystemConnector {
                 break;
             }
             match TcpStream::connect_timeout(address, remaining) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    let peer = stream.peer_addr()?;
+                    if peer.ip().to_canonical() != address.ip().to_canonical()
+                        || peer.port() != address.port()
+                    {
+                        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                    }
+                    return Ok(stream);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -832,6 +848,147 @@ fn handle_connect_with(
 }
 
 #[cfg(target_os = "linux")]
+enum BrokerRequest {
+    HttpConnect(ConnectRequest),
+    HttpForward(crate::network_transport::ForwardRequest),
+    SocksConnect(crate::network_transport::TransportDestination),
+}
+
+#[cfg(target_os = "linux")]
+impl BrokerRequest {
+    fn authority(&self) -> ConnectRequest {
+        let destination = match self {
+            Self::HttpConnect(request) => return request.clone(),
+            Self::HttpForward(request) => &request.destination,
+            Self::SocksConnect(destination) => destination,
+        };
+        ConnectRequest {
+            hostname: match &destination.target {
+                crate::TcpDestination::Dns(name) => name.clone(),
+                crate::TcpDestination::Address(ip) => ip.to_string(),
+            },
+            port: destination.port.get(),
+        }
+    }
+
+    fn failure(&self, client: &mut std::net::TcpStream, denied: bool) {
+        use std::io::Write;
+        let response: &[u8] = match self {
+            Self::SocksConnect(_) => {
+                if denied {
+                    &[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
+                } else {
+                    &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
+                }
+            }
+            _ => {
+                if denied {
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                }
+            }
+        };
+        let _ = client.write_all(response);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct HeaderReader<'a> {
+    stream: &'a mut std::net::TcpStream,
+    deadline: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl HeaderReader<'_> {
+    fn remaining(&self) -> std::io::Result<std::time::Duration> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "proxy framing deadline",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write_all(bytes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Read for HeaderReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(bytes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_broker_request(
+    client: &mut std::net::TcpStream,
+    routes: &PinnedConnectRoutes,
+    deadline: std::time::Instant,
+) -> std::io::Result<BrokerRequest> {
+    use crate::network_transport::{
+        parse_http_forward_request, read_socks5_no_auth_greeting, read_socks5_tcp_destination,
+    };
+    let mut reader = HeaderReader {
+        stream: client,
+        deadline,
+    };
+    // The fixed Managed CONNECT profile keeps its original HTTP-only framing.
+    if matches!(routes, PinnedConnectRoutes::Scoped { .. }) {
+        let mut prefix = [0];
+        reader.stream.set_read_timeout(Some(reader.remaining()?))?;
+        if reader.stream.peek(&mut prefix)? == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        if prefix[0] == 5 {
+            if !routes.socks5_tcp_enabled() || !read_socks5_no_auth_greeting(&mut reader)? {
+                reader.write_all(&[5, 255])?;
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            reader.write_all(&[5, 0])?;
+            return match read_socks5_tcp_destination(&mut reader) {
+                Ok(destination) => Ok(BrokerRequest::SocksConnect(destination)),
+                Err(error) => {
+                    let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        7
+                    } else {
+                        1
+                    };
+                    let _ = reader.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    Err(error)
+                }
+            };
+        }
+    }
+    let header = read_connect_header(&mut reader).and_then(|header| {
+        if routes.http_forward_enabled() && !header.starts_with(b"CONNECT ") {
+            parse_http_forward_request(&header).map(BrokerRequest::HttpForward)
+        } else {
+            routes
+                .parse_request(&header)
+                .map(BrokerRequest::HttpConnect)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+        }
+    });
+    if header.is_err() {
+        let _ = reader.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+    }
+    header
+}
+
+#[cfg(target_os = "linux")]
 fn handle_connect_routes(
     mut client: std::net::TcpStream,
     routes: &PinnedConnectRoutes,
@@ -839,48 +996,68 @@ fn handle_connect_routes(
     backend: &impl ConnectBackend,
 ) {
     use std::io::Write;
-    use std::time::Duration;
+    use std::net::Shutdown;
+    use std::time::{Duration, Instant};
 
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
     const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-    let _ = client.set_read_timeout(Some(HEADER_TIMEOUT));
-    let _ = client.set_write_timeout(Some(HEADER_TIMEOUT));
-    let request = match read_connect_request(&mut client, routes) {
+    if client.set_write_timeout(Some(HEADER_TIMEOUT)).is_err() {
+        return;
+    }
+    let request = match read_broker_request(&mut client, routes, Instant::now() + HEADER_TIMEOUT) {
         Ok(request) => request,
-        Err(()) => {
-            let _ = client.write_all(
-                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            );
-            return;
-        }
+        Err(_) => return,
     };
-    let Some(addresses) = routes.addresses(&request) else {
-        let _ = client
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    // All protocols use precisely the same pinned endpoint resolver and deny-first authority.
+    let Some(addresses) = routes.addresses(&request.authority()) else {
+        request.failure(&mut client, true);
         return;
     };
-    let upstream = match backend.connect(&addresses, CONNECT_TIMEOUT) {
+    let mut upstream = match backend.connect(&addresses, CONNECT_TIMEOUT) {
         Ok(upstream) => upstream,
         Err(_) => {
-            let _ = client.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            );
+            request.failure(&mut client, false);
             return;
         }
     };
     let _ = upstream.set_nodelay(true);
     let _ = client.set_nodelay(true);
-    let _ = client.set_read_timeout(Some(IDLE_TIMEOUT));
-    let _ = client.set_write_timeout(Some(IDLE_TIMEOUT));
-    let _ = upstream.set_read_timeout(Some(IDLE_TIMEOUT));
-    let _ = upstream.set_write_timeout(Some(IDLE_TIMEOUT));
-    if client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .is_err()
+    if client.set_read_timeout(Some(IDLE_TIMEOUT)).is_err()
+        || client.set_write_timeout(Some(IDLE_TIMEOUT)).is_err()
+        || upstream.set_read_timeout(Some(IDLE_TIMEOUT)).is_err()
+        || upstream.set_write_timeout(Some(IDLE_TIMEOUT)).is_err()
     {
         return;
+    }
+
+    match request {
+        BrokerRequest::HttpForward(request) => {
+            // Only this single rewritten request is sent; subsequent client bytes are never
+            // relayed. No CONNECT, redirect following, bodies, upgrade or proxy credentials.
+            if !reserve_relay_bytes(bytes, request.origin_request().len(), MAX_RELAY_BYTES)
+                || upstream.write_all(request.origin_request()).is_err()
+                || upstream.shutdown(Shutdown::Write).is_err()
+            {
+                return;
+            }
+            let _ = relay_direction(upstream, client, bytes);
+            return;
+        }
+        BrokerRequest::HttpConnect(_) => {
+            if client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+        }
+        BrokerRequest::SocksConnect(_) => {
+            // Return an unspecified bound address rather than exposing host interface details.
+            if client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
+                return;
+            }
+        }
     }
     let client_reader = match client.try_clone() {
         Ok(stream) => stream,
@@ -900,33 +1077,31 @@ fn handle_connect_routes(
 }
 
 #[cfg(target_os = "linux")]
-fn read_connect_request(
-    stream: &mut std::net::TcpStream,
-    routes: &PinnedConnectRoutes,
-) -> Result<ConnectRequest, ()> {
-    use std::io::Read;
+fn read_connect_header(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(MAX_CONNECT_HEADER_BYTES.min(1024));
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            let end = end + 4;
-            if end != bytes.len() {
-                return Err(());
+            if end + 4 != bytes.len() {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
             }
-            return routes.parse_request(&bytes);
+            return Ok(bytes);
         }
         if bytes.len() >= MAX_CONNECT_HEADER_BYTES {
-            return Err(());
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
         }
         let remaining = MAX_CONNECT_HEADER_BYTES - bytes.len();
         let read_capacity = remaining.min(chunk.len());
-        let count = stream.read(&mut chunk[..read_capacity]).map_err(|_| ())?;
+        let count = stream.read(&mut chunk[..read_capacity])?;
         if count == 0 {
-            return Err(());
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
         }
         bytes.extend_from_slice(&chunk[..count]);
     }
 }
+
+#[cfg(target_os = "linux")]
+const MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 fn relay_direction(
@@ -936,7 +1111,6 @@ fn relay_direction(
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
     use std::net::Shutdown;
-    const MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
     let mut buffer = [0u8; 16 * 1024];
     loop {
         let count = source.read(&mut buffer)?;
@@ -1070,6 +1244,256 @@ mod tests {
             assert!(pin_scoped_domains(&policy, &backend).is_err(), "{bad}");
             backend.answers.pop();
         }
+    }
+
+    struct ExactLocalConnector {
+        expected: SocketAddr,
+        dials: AtomicUsize,
+    }
+
+    impl ConnectBackend for ExactLocalConnector {
+        fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> {
+            panic!("literal route must not resolve DNS");
+        }
+
+        fn connect(
+            &self,
+            addresses: &[SocketAddr],
+            timeout: Duration,
+        ) -> std::io::Result<TcpStream> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(addresses, &[self.expected]);
+            super::SystemConnector.connect(addresses, timeout)
+        }
+    }
+
+    fn scoped_fixture(target: SocketAddr, options: &[&str]) -> super::PinnedConnectRoutes {
+        let allowed = format!("allow-local:{target}");
+        let policy = crate::ScopedTcpPolicy::parse(
+            std::iter::once(allowed.as_str()).chain(options.iter().copied()),
+        )
+        .unwrap();
+        super::PinnedConnectRoutes::Scoped {
+            policy,
+            domains: vec![],
+        }
+    }
+
+    fn spawn_scoped_fixture(
+        routes: super::PinnedConnectRoutes,
+        target: SocketAddr,
+    ) -> (
+        TcpStream,
+        Arc<ExactLocalConnector>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let connector = Arc::new(ExactLocalConnector {
+            expected: target,
+            dials: AtomicUsize::new(0),
+        });
+        let handler = std::thread::spawn({
+            let connector = Arc::clone(&connector);
+            move || super::handle_connect_routes(server, &routes, &AtomicUsize::new(0), &*connector)
+        });
+        (client, connector, handler)
+    }
+
+    #[test]
+    fn scoped_http_forward_relays_only_one_canonical_request() {
+        for method in ["GET", "HEAD"] {
+            let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let target = origin.local_addr().unwrap();
+            let routes = scoped_fixture(target, &["http-forward"]);
+            let (mut client, connector, handler) = spawn_scoped_fixture(routes, target);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = origin.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).unwrap();
+                assert_eq!(received, format!("{method} /a?q=1 HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\nAccept: text/plain\r\n\r\n").as_bytes());
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            client.write_all(format!("{method} http://{target}/a?q=1 HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\nAccept: text/plain\r\n\r\n").as_bytes()).unwrap();
+            // The origin must see EOF after the one canonical header without waiting for
+            // client EOF, so later bytes cannot become a second request.
+            assert!(read_response_head(&mut client).starts_with(b"HTTP/1.1 200"));
+            let _ = client.write_all(b"GET /later HTTP/1.1\r\n\r\n");
+            handler.join().unwrap();
+            server.join().unwrap();
+            assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn scoped_optional_protocols_deny_bad_authority_framing_and_unselected_transport_before_dial() {
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = origin.local_addr().unwrap();
+        let wrong_port = if target.port() == 1 { 2 } else { 1 };
+        let wrong = SocketAddr::new(target.ip(), wrong_port);
+        for (options, request, status) in [
+            (&[][..], format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\r\n"), b"HTTP/1.1 400".as_slice()),
+            (&["http-forward"][..], format!("GET http://{wrong}/ HTTP/1.1\r\nHost: {wrong}\r\n\r\n"), b"HTTP/1.1 403".as_slice()),
+            (&["http-forward"][..], format!("GET http://{target}/ HTTP/1.1\r\nHost: {wrong}\r\n\r\n"), b"HTTP/1.1 400".as_slice()),
+            (&["http-forward"][..], format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: secret\r\n\r\n"), b"HTTP/1.1 400".as_slice()),
+        ] {
+            let (mut client, connector, handler) = spawn_scoped_fixture(scoped_fixture(target, options), target);
+            client.write_all(request.as_bytes()).unwrap();
+            assert!(read_response_head(&mut client).starts_with(status));
+            handler.join().unwrap();
+            assert_eq!(connector.dials.load(Ordering::SeqCst), 0);
+        }
+        // No authentication alternatives are negotiated and no denied destination is dialed.
+        for (options, methods, expected) in [
+            (&[][..], &[5, 1, 0][..], [5, 255]),
+            (&["socks5-tcp"][..], &[5, 1, 2][..], [5, 255]),
+        ] {
+            let (mut client, connector, handler) =
+                spawn_scoped_fixture(scoped_fixture(target, options), target);
+            client.write_all(methods).unwrap();
+            let mut response = [0; 2];
+            client.read_exact(&mut response).unwrap();
+            assert_eq!(response, expected);
+            handler.join().unwrap();
+            assert_eq!(connector.dials.load(Ordering::SeqCst), 0);
+        }
+        for (command, port, expected_code) in [
+            (1, wrong_port, 2),
+            (2, target.port(), 7),
+            (3, target.port(), 7),
+        ] {
+            let (mut client, connector, handler) =
+                spawn_scoped_fixture(scoped_fixture(target, &["socks5-tcp"]), target);
+            client.write_all(&[5, 1, 0]).unwrap();
+            let mut method = [0; 2];
+            client.read_exact(&mut method).unwrap();
+            assert_eq!(method, [5, 0]);
+            let mut request = vec![5, command, 0, 1, 127, 0, 0, 1];
+            request.extend_from_slice(&port.to_be_bytes());
+            client.write_all(&request).unwrap();
+            let mut response = [0; 10];
+            client.read_exact(&mut response).unwrap();
+            assert_eq!(response[..2], [5, expected_code]);
+            handler.join().unwrap();
+            assert_eq!(connector.dials.load(Ordering::SeqCst), 0);
+        }
+        origin.set_nonblocking(true).unwrap();
+        assert_eq!(
+            origin.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn scoped_connect_remains_available_with_optional_transport_flags() {
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = origin.local_addr().unwrap();
+        let (mut client, connector, handler) = spawn_scoped_fixture(
+            scoped_fixture(target, &["http-forward", "socks5-tcp"]),
+            target,
+        );
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"ping");
+            stream.write_all(b"pong").unwrap();
+            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .unwrap();
+        assert!(read_response_head(&mut client).starts_with(b"HTTP/1.1 200"));
+        client.write_all(b"ping").unwrap();
+        let mut pong = [0; 4];
+        client.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+        handler.join().unwrap();
+        service.join().unwrap();
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_fragmented_socks_handshake_cannot_extend_framing_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let routes = scoped_fixture(listener.local_addr().unwrap(), &["socks5-tcp"]);
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            assert!(super::read_broker_request(
+                &mut server,
+                &routes,
+                started + Duration::from_millis(100)
+            )
+            .is_err());
+            assert!(started.elapsed() >= Duration::from_millis(50));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        });
+        client.write_all(&[5, 2, 0]).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_socks_tcp_reuses_exact_endpoint_and_relays_fragmented_payload_until_eof() {
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = origin.local_addr().unwrap();
+        let (mut client, connector, handler) =
+            spawn_scoped_fixture(scoped_fixture(target, &["socks5-tcp"]), target);
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut received = [0; 4];
+            stream.read_exact(&mut received).unwrap();
+            assert_eq!(&received, b"ping");
+            stream.write_all(b"pong").unwrap();
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        for byte in [5, 1, 0] {
+            client.write_all(&[byte]).unwrap();
+        }
+        let mut method = [0; 2];
+        client.read_exact(&mut method).unwrap();
+        assert_eq!(method, [5, 0]);
+        let mut frame = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        frame.extend_from_slice(&target.port().to_be_bytes());
+        frame.extend_from_slice(b"ping");
+        client.write_all(&frame).unwrap();
+        let mut result = [0; 10];
+        client.read_exact(&mut result).unwrap();
+        assert_eq!(result, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut pong = [0; 4];
+        client.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        handler.join().unwrap();
+        service.join().unwrap();
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
     }
 
     #[test]
