@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import shutil
 from pathlib import Path
 import subprocess
@@ -55,6 +56,81 @@ class PathPlanTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
                 self.assertNotIn("PASS ", result.stdout)
+
+    def test_native_resource_cleanup_rejects_generic_units_and_cgroups(self):
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manager, runtime = root / "manager", root / "runtime"
+            manager.mkdir()
+            runtime.mkdir()
+            # Actual directory entries exercise the real find expression. The
+            # offline systemctl response models a native unit inventory; this
+            # does not provision or make claims about native execution.
+            command = r"""
+                source "$1"
+                systemctl() {
+                    for pattern in "$@"; do
+                        if [[ "$pattern" == 'rejentt-exec-*.service' && "$RESIDUE" == unit ]]; then
+                            printf 'rejentt-exec-orphan.service loaded active running\n'
+                        fi
+                    done
+                    [[ "$RESIDUE" != unavailable ]]
+                }
+                assert_no_native_residue "$2" "$3"
+            """
+            def probe(kind):
+                env = dict(os.environ, RESIDUE=kind)
+                return subprocess.run(
+                    ["bash", "-c", command, "cleanup-regression", str(script),
+                     str(manager), str(runtime)], capture_output=True, text=True, env=env,
+                )
+            self.assertEqual(probe("clean").returncode, 0)
+            for kind, message in [("unit", "native unit, cgroup or receipt remains"),
+                                  ("unavailable", "cannot inspect native services")]:
+                with self.subTest(kind=kind):
+                    result = probe(kind)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+            group = manager / "rejentt-exec-orphan.service"
+            group.mkdir()
+            result = probe("clean")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("native unit, cgroup or receipt remains", result.stderr)
+            group.rmdir()
+            self.assertEqual(probe("clean").returncode, 0)
+            registry = runtime / "rejentt-exec-cgroups"
+            registry.mkdir()
+            receipt = registry / "orphan.receipt"
+            receipt.write_text("fixture", encoding="utf-8")
+            result = probe("clean")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("native unit, cgroup or receipt remains", result.stderr)
+            receipt.unlink()
+            manager.rmdir()
+            result = probe("clean")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot inspect native cgroups", result.stderr)
+
+    def test_native_resource_revision_rejects_corrupt_git_index(self):
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"],
+                check=True,
+            )
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=root, text=True).strip()
+            command = 'source "$1"; sha="$2"; tree="$3"; assert_revision'
+            args = ["bash", "-c", command, "revision-regression", str(script), sha, tree]
+            self.assertEqual(subprocess.run(args, cwd=root, capture_output=True).returncode, 0)
+            (root / ".git/index").write_bytes(b"invalid index")
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot inspect candidate tracked files", result.stderr)
 
     def test_cargo_reverse_graph_includes_all_transitive_local_consumers(self):
         with tempfile.TemporaryDirectory() as directory:
