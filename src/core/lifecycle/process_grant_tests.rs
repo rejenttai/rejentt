@@ -178,22 +178,15 @@ fn failed_adaptive_admission_releases_the_consumed_exec_grant_for_retry() {
         .unwrap();
     let request = HostProcessRequest::bounded_git_status();
     session
+        .process_sessions
+        .fail_next_adaptive_resource_admission("injected adaptive resource backpressure");
+    session
         .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
         .unwrap();
 
-    let task = session.get_task(task_id).unwrap();
-    let identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
-    let (_lease, revision) = task.workspace_revision.begin_read().unwrap();
-    let consumed = session
-        .consume_exec_command_authorization(task_id, turn_id, &request, identity, revision)
-        .unwrap();
-    let unavailable = session.failed_exec_command_admission(
-        task_id,
-        consumed.generation,
-        &consumed.cancellation,
-        crate::ProcessExecutionProfile::GitStatusV1,
-        "injected adaptive resource backpressure".into(),
-    );
+    let unavailable = session
+        .run_exec_command(task_id, turn_id, &request)
+        .expect("an admission refusal is reported in the process result");
     assert_eq!(
         unavailable.outcome,
         crate::ProcessOutcome::HostExecutionUnavailable
@@ -202,10 +195,12 @@ fn failed_adaptive_admission_releases_the_consumed_exec_grant_for_retry() {
     session
         .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
         .expect("a rejected admission releases the task execution slot");
-    let retry = session
+    let task = session.get_task(task_id).unwrap();
+    let identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, revision) = task.workspace_revision.begin_read().unwrap();
+    session
         .consume_exec_command_authorization(task_id, turn_id, &request, identity, revision)
         .expect("the next approved attempt can consume its new grant");
-    assert_eq!(retry.generation, consumed.generation);
 }
 
 #[test]

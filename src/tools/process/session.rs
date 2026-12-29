@@ -109,6 +109,8 @@ pub(crate) struct ProcessSessionRegistry {
     reserved: AtomicUsize,
     #[cfg(test)]
     registration_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    adaptive_resource_admission_failure: Mutex<Option<&'static str>>,
 }
 
 /// A host-owned slot obtained immediately before the final spawn gate. It
@@ -160,6 +162,12 @@ impl ProcessSessionRegistry {
         user_policy: ProcessResourcePolicy,
         support: ProcessResourceSupport,
     ) -> Result<AdaptiveResourceReservation, &'static str> {
+        #[cfg(test)]
+        if let Ok(mut failure) = self.adaptive_resource_admission_failure.lock() {
+            if let Some(message) = failure.take() {
+                return Err(message);
+            }
+        }
         crate::tools::adaptive_resources::runtime_pool().reserve(
             workload,
             user_policy,
@@ -171,6 +179,11 @@ impl ProcessSessionRegistry {
     #[cfg(test)]
     pub(crate) fn fail_next_worker_start(&self, before_failure: impl FnOnce() + Send + 'static) {
         *self.registration_failure.lock().unwrap() = Some(Box::new(before_failure));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_adaptive_resource_admission(&self, message: &'static str) {
+        *self.adaptive_resource_admission_failure.lock().unwrap() = Some(message);
     }
 
     fn spawn_worker(
