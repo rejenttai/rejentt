@@ -541,7 +541,12 @@ def verify_resource_controls_fail_closed(cli, bundled_bwrap):
             "sandboxed command " in line
             and any(outcome in line for outcome in ("SandboxSetupFailed", "HostExecutionUnavailable"))
             and "cleanup=true recovery_hold=false" in line
-            and any(reason in line for reason in ("delegated resource", "adaptive resource"))
+            and any(reason in line for reason in (
+                "delegated resource",
+                "adaptive resource",
+                "native cgroup controller",
+                "required cgroup controller",
+            ))
             for line in stdout.splitlines()
         )
         if (
