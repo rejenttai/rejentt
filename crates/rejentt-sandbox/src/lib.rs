@@ -1694,6 +1694,35 @@ impl SandboxIsolationEvidence {
         evidence
     }
 
+    /// Record the exact optional network controls, independently of payload Landlock.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn request_general_network_scope(&mut self, scoped: bool) {
+        self.request(SandboxControl::IsolatedLoopbackNetwork);
+        if scoped {
+            self.request(SandboxControl::ManagedConnectProxy);
+            self.request(SandboxControl::ManagedBrokerSeccompFilter);
+            self.request(SandboxControl::ManagedBrokerNoFilesystemAccess);
+            self.request(SandboxControl::CgroupCleanup);
+        }
+    }
+
+    /// Only the trusted native readiness/ACK path calls this.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn general_network_scope_ready(&mut self, scoped: bool) {
+        for control in [
+            SandboxControl::NetworkNamespace,
+            SandboxControl::RestrictedNetworkSyscalls,
+            SandboxControl::IsolatedLoopbackNetwork,
+        ] {
+            self.set_status(control, SandboxEvidenceStatus::Applied);
+        }
+        if scoped {
+            self.managed_connect_applied();
+        }
+    }
+
     /// Mark every requested control unavailable when Bubblewrap reports a required setup error
     /// before its exit-status channel confirms that the payload reached exec.
     #[cfg(target_os = "linux")]

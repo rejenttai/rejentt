@@ -7,10 +7,14 @@
 //! and reaches any selected executor only through TaskSession's task-bound authorization.
 
 mod command_safety;
+#[cfg(target_os = "linux")]
+mod linux_network_route;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_resource_tests;
 #[cfg(target_os = "linux")]
 mod linux_spawn_parent;
+#[cfg(target_os = "linux")]
+use linux_network_route::{reap_scoped_broker, settle_scoped_broker, LinuxRouteLaunch};
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -56,7 +60,13 @@ const SESSION_CAPACITY_DIAGNOSTIC: &str =
 
 /// Product-owned authorization and workspace revision state transferred to a
 /// yielded process session at its final spawn boundary.
+#[cfg(target_os = "linux")]
+type NetworkAcknowledgement =
+    Box<dyn FnOnce(&mut dyn FnMut() -> io::Result<()>) -> Result<(), SpawnGateError>>;
+
 pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
+    #[cfg(target_os = "linux")]
+    pub network_acknowledgement: Option<NetworkAcknowledgement>,
     /// Optional host callback is borrowed only until this initial poll completes.
     pub owner_wait: Option<&'hook mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'hook)>,
     pub registry: &'a super::ProcessSessionRegistry,
@@ -1036,15 +1046,32 @@ fn run_linux_sandboxed_exec_command(
             );
         }
     };
-    let network = match policy.network {
-        crate::tools::permission_policy::NetworkPolicy::Restricted => {
-            LinuxExecNetworkAccess::Restricted
+    use crate::tools::permission_policy::NetworkPolicy;
+    let route_required = policy.network.requires_native_scope();
+    let scoped = matches!(policy.network, NetworkPolicy::Scoped(_));
+    if route_required
+        && session
+            .as_ref()
+            .is_none_or(|launch| launch.network_acknowledgement.is_none())
+    {
+        return setup_failed("native scoped networking requires the original task owner".into());
+    }
+    let network = if policy.network == NetworkPolicy::Enabled {
+        LinuxExecNetworkAccess::Enabled
+    } else {
+        LinuxExecNetworkAccess::Restricted
+    };
+    let mut route = if route_required {
+        let scope = match &policy.network {
+            NetworkPolicy::Scoped(scope) => Some(Arc::clone(scope)),
+            _ => None,
+        };
+        match rejentt_sandbox::LinuxNetworkRoute::prepare(scope) {
+            Ok(route) => Some(route),
+            Err(error) => return setup_failed(error.to_string()),
         }
-        crate::tools::permission_policy::NetworkPolicy::Enabled => LinuxExecNetworkAccess::Enabled,
-        crate::tools::permission_policy::NetworkPolicy::IsolatedLoopback
-        | crate::tools::permission_policy::NetworkPolicy::Scoped(_) => {
-            return setup_failed("native scoped networking startup is not yet integrated".into());
-        }
+    } else {
+        None
     };
     let Some(working_directory) = request.working_directory.as_deref() else {
         return setup_failed("task workspace is unavailable for sandboxed execution".into());
@@ -1150,7 +1177,7 @@ fn run_linux_sandboxed_exec_command(
         .get_args()
         .map(OsStr::to_os_string)
         .collect::<Vec<_>>();
-    let resource_workspace = if hard_resources.is_some() {
+    let resource_workspace = if hard_resources.is_some() || scoped {
         // A recursively bound workspace or cwd can expose a host control mount
         // through a nested bind even when its presentation path is disjoint.
         let runtime = PathBuf::from(format!("/run/user/{}", super::effective_uid()));
@@ -1192,7 +1219,12 @@ fn run_linux_sandboxed_exec_command(
         network,
     };
     let run_id = uuid::Uuid::new_v4();
-    let built = rejentt_sandbox::build_linux_exec_command(spec);
+    let built = match &route {
+        Some(route) => route.bootstrap().and_then(|bootstrap| {
+            rejentt_sandbox::build_linux_exec_command_with_route(spec, bootstrap)
+        }),
+        None => rejentt_sandbox::build_linux_exec_command(spec),
+    };
     let command = match built {
         Ok(command) => command,
         Err(error) => {
@@ -1238,23 +1270,84 @@ fn run_linux_sandboxed_exec_command(
     };
     // Optional controllers are provisioned only for explicit host limits. The
     // ordinary Bubblewrap path must not acquire a systemd/cgroup dependency.
-    let resource_guard = match hard_resources.zip(resource_workspace.as_ref()) {
-        Some((limits, pinned_workspace)) => match rejentt_sandbox::LinuxExecResourceGuard::prepare(
-            run_id,
-            limits,
-            pinned_workspace,
-            &mut command,
-        ) {
-            Ok(guard) => Some(Arc::new(guard)),
-            Err(error) => {
-                drop(command);
-                let mut result = setup_failed(error.error.to_string());
-                result.cleanup_confirmed = !error.recovery_hold;
-                result.recovery_hold = error.recovery_hold;
-                return finish_metadata(result, true);
+    let resource_guard = match resource_workspace.as_ref() {
+        Some(pinned_workspace) => {
+            let limits = hard_resources.unwrap_or_default();
+            let prepared = if scoped {
+                rejentt_sandbox::LinuxExecResourceGuard::prepare_managed_route(
+                    run_id,
+                    limits,
+                    pinned_workspace,
+                    &mut command,
+                )
+            } else {
+                rejentt_sandbox::LinuxExecResourceGuard::prepare(
+                    run_id,
+                    limits,
+                    pinned_workspace,
+                    &mut command,
+                )
+            };
+            match prepared {
+                Ok(guard) => Some(Arc::new(guard)),
+                Err(error) => {
+                    drop(command);
+                    let mut result = setup_failed(error.error.to_string());
+                    result.cleanup_confirmed = !error.recovery_hold;
+                    result.recovery_hold = error.recovery_hold;
+                    result.run_id = run_id;
+                    return finish_metadata(result, true);
+                }
             }
-        },
+        }
         None => None,
+    };
+    let broker_slot = Arc::new(std::sync::Mutex::new(None));
+    let route_ready = Arc::new(AtomicBool::new(false));
+    let network_launch = if let Some(mut route) = route.take() {
+        let broker_command = if scoped {
+            match resource_guard
+                .as_ref()
+                .expect("scoped route requires lease")
+                .prepare_route_broker(&mut route)
+            {
+                Ok(command) => Some(command),
+                Err(error) => {
+                    drop(command);
+                    let mut result = setup_failed(error.to_string());
+                    result.run_id = run_id;
+                    result.cleanup_confirmed =
+                        resource_guard.as_ref().is_some_and(|guard| guard.finish());
+                    result.recovery_hold = !result.cleanup_confirmed;
+                    if result.recovery_hold {
+                        result.outcome = ProcessOutcome::OutcomeUnknown;
+                    }
+                    let cleaned = result.cleanup_confirmed;
+                    return finish_metadata(result, cleaned);
+                }
+            }
+        } else {
+            None
+        };
+        Some(LinuxRouteLaunch {
+            route,
+            broker_command,
+            broker_slot: Arc::clone(&broker_slot),
+            ready: Arc::clone(&route_ready),
+        })
+    } else {
+        None
+    };
+    let make_evidence = |protects_workspace_metadata| {
+        let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
+            filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
+            network == LinuxExecNetworkAccess::Restricted,
+            protects_workspace_metadata,
+        );
+        if route_required {
+            evidence.request_general_network_scope(scoped);
+        }
+        evidence
     };
     let mut regular_status_monitor = Some(status_monitor);
     let session = match session {
@@ -1262,19 +1355,14 @@ fn run_linux_sandboxed_exec_command(
             let status_monitor = regular_status_monitor
                 .take()
                 .expect("Bubblewrap status monitor is available before process launch");
-            launch.sandbox_evidence = Some(
-                rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
-                    filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
-                    network == LinuxExecNetworkAccess::Restricted,
-                    protects_workspace_metadata,
-                ),
-            );
+            launch.sandbox_evidence = Some(make_evidence(protects_workspace_metadata));
             if let (Some(guard), Some(evidence)) =
                 (&resource_guard, launch.sandbox_evidence.as_mut())
             {
                 guard.record_evidence(evidence);
             }
             let resource_for_barrier = resource_guard.clone();
+            let broker_for_barrier = Arc::clone(&broker_slot);
             let status_for_barrier = Arc::clone(&status_handle);
             let existing_barrier = launch.cleanup_barrier.take();
             launch.cleanup_barrier = Some(Arc::new(move || {
@@ -1286,8 +1374,10 @@ fn run_linux_sandboxed_exec_command(
                     && resource_for_barrier
                         .as_ref()
                         .is_none_or(|guard| guard.finish())
+                    && reap_scoped_broker(&broker_for_barrier)
             }));
             let resource_for_finalizer = resource_guard.clone();
+            let ready_for_finalizer = Arc::clone(&route_ready);
             let status_for_finalizer = Arc::clone(&status_handle);
             let existing_finalizer = launch.finalizer.take();
             launch.finalizer = Some(Arc::new(move |result| {
@@ -1299,6 +1389,11 @@ fn run_linux_sandboxed_exec_command(
                 }
                 if let Some(guard) = &resource_for_finalizer {
                     apply_linux_exec_resource_outcome(result, guard);
+                }
+                if ready_for_finalizer.load(Ordering::Acquire) {
+                    if let Some(evidence) = &mut result.sandbox_evidence {
+                        evidence.general_network_scope_ready(scoped);
+                    }
                 }
             }));
             launch.guard = Some(Box::new((launch.guard.take(), status_monitor)));
@@ -1322,11 +1417,19 @@ fn run_linux_sandboxed_exec_command(
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
         nested_process_group: Some(nested_process_group),
         metadata_guard: metadata_guard.clone(),
-        result_observer: resource_guard.clone().map(|guard| {
+        network_launch,
+        result_observer: (route_required || resource_guard.is_some()).then(|| {
+            let guard = resource_guard.clone();
+            let ready = Arc::clone(&route_ready);
             let observe: super::ProcessSessionFinalizer = Arc::new(move |result| {
-                if result.outcome == ProcessOutcome::Running {
-                    if let Some(evidence) = &mut result.sandbox_evidence {
-                        guard.record_live_evidence(evidence);
+                if let Some(evidence) = &mut result.sandbox_evidence {
+                    if result.outcome == ProcessOutcome::Running {
+                        if let Some(guard) = &guard {
+                            guard.record_live_evidence(evidence);
+                        }
+                    }
+                    if ready.load(Ordering::Acquire) {
+                        evidence.general_network_scope_ready(scoped);
                     }
                 }
             });
@@ -1335,13 +1438,10 @@ fn run_linux_sandboxed_exec_command(
         session,
     });
     let bubblewrap_status = regular_status_monitor.map(BubblewrapStatusMonitor::finish);
-    result.sandbox_evidence = Some(
-        rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
-            filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
-            network == LinuxExecNetworkAccess::Restricted,
-            protects_workspace_metadata,
-        ),
-    );
+    if route_required {
+        result.run_id = run_id;
+    }
+    result.sandbox_evidence = Some(make_evidence(protects_workspace_metadata));
     if let Some(status) = bubblewrap_status {
         apply_bubblewrap_startup_diagnostic(&mut result, status);
     }
@@ -1353,6 +1453,17 @@ fn run_linux_sandboxed_exec_command(
             result.diagnostic = Some("native resource cleanup could not be confirmed".into());
         }
         apply_linux_exec_resource_outcome(&mut result, guard);
+    }
+    if result.outcome != ProcessOutcome::Running && !settle_scoped_broker(&broker_slot) {
+        result.cleanup_confirmed = false;
+        result.recovery_hold = true;
+        result.outcome = ProcessOutcome::OutcomeUnknown;
+        result.diagnostic = Some("native scoped broker cleanup could not be confirmed".into());
+    }
+    if route_ready.load(Ordering::Acquire) {
+        if let Some(evidence) = &mut result.sandbox_evidence {
+            evidence.general_network_scope_ready(scoped);
+        }
     }
     let process_cleaned = result.outcome != ProcessOutcome::Running && result.cleanup_confirmed;
     finish_metadata(result, process_cleaned)
@@ -2461,6 +2572,8 @@ fn run_with_profile_and_observer(
         #[cfg(target_os = "linux")]
         metadata_guard: None,
         #[cfg(target_os = "linux")]
+        network_launch: None,
+        #[cfg(target_os = "linux")]
         result_observer: None,
         session,
     })
@@ -2481,6 +2594,8 @@ struct PreparedHostProcess<'a, 'hook> {
     nested_process_group: Option<NestedProcessGroup>,
     #[cfg(target_os = "linux")]
     metadata_guard: Option<Arc<rejentt_sandbox::LinuxMetadataGuard>>,
+    #[cfg(target_os = "linux")]
+    network_launch: Option<LinuxRouteLaunch>,
     #[cfg(target_os = "linux")]
     result_observer: Option<super::ProcessSessionFinalizer>,
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
@@ -2568,6 +2683,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         #[cfg(target_os = "linux")]
         metadata_guard,
         #[cfg(target_os = "linux")]
+        mut network_launch,
+        #[cfg(target_os = "linux")]
         result_observer,
         session,
     } = prepared;
@@ -2579,6 +2696,12 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 let slot = match result_observer {
                     Some(observer) => slot.observe_results(observer),
                     None => slot,
+                };
+                #[cfg(target_os = "linux")]
+                let slot = if network_launch.is_some() {
+                    slot.defer_startup()
+                } else {
+                    slot
                 };
                 Some(slot)
             }
@@ -2607,6 +2730,12 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
     #[cfg(target_os = "linux")]
     let (spawn, spawn_parent): (SpawnAction, _) = {
         let (parent, receive_parent) = std::sync::mpsc::sync_channel(1);
+        let broker = network_launch.as_mut().and_then(|launch| {
+            launch
+                .broker_command
+                .take()
+                .map(|command| (command, Arc::clone(&launch.broker_slot)))
+        });
         (
             Box::new(move |mut command| {
                 if !resumable_native {
@@ -2614,7 +2743,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 }
                 // The original gate stays locked until this actual native spawn
                 // reports its result; the worker captures no permission grant.
-                let (mut child, owner) = linux_spawn_parent::LinuxSpawnParent::spawn(command)?;
+                let (mut child, owner) =
+                    linux_spawn_parent::LinuxSpawnParent::spawn_with_broker(command, broker)?;
                 if parent.send(owner).is_err() {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -2693,6 +2823,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         nested_process_group.set_supervisor_pid(process_group);
     }
     if let Some(session) = session {
+        #[cfg(target_os = "linux")]
+        let mut session = session;
         let nested_for_termination = nested_process_group.clone();
         let terminator = Box::new(move || {
             let _ = signal_process_group(process_group, libc::SIGKILL);
@@ -2787,7 +2919,15 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                     profile,
                     run_id,
                     output_limit,
-                    timeout: wall_limit,
+                    timeout: {
+                        #[cfg(target_os = "linux")]
+                        let wall_limit = if network_launch.is_some() {
+                            wall_limit.map(|limit| limit.saturating_sub(started.elapsed()))
+                        } else {
+                            wall_limit
+                        };
+                        wall_limit
+                    },
                     cancelled: Arc::clone(&cancelled),
                     cleanup_probe,
                     finalizer: session.finalizer,
@@ -2814,6 +2954,143 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 return result;
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(launch) = &mut network_launch {
+            let timeout = wall_limit
+                .map(|limit| limit.saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_secs(15))
+                .min(Duration::from_secs(15));
+            let mut authority_denied = false;
+            let mut ack_sent = false;
+            let setup = launch.route.confirm(&cancelled, timeout).and_then(|()| {
+                // The original host wait callback can observe cancellation or revoke policy
+                // once genuine readiness arrives, before releasing the untrusted payload.
+                if session
+                    .owner_wait
+                    .as_deref_mut()
+                    .is_some_and(|wait| wait().is_break())
+                {
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "native route cancelled",
+                    ));
+                }
+                if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "native route startup deadline",
+                    ));
+                }
+                if launch.route.is_scoped() {
+                    let mut slot = launch
+                        .broker_slot
+                        .lock()
+                        .map_err(|_| io::Error::other("broker owner unavailable"))?;
+                    if slot
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("broker unavailable"))?
+                        .try_wait()?
+                        .is_some()
+                    {
+                        return Err(io::Error::other(
+                            "broker exited before payload acknowledgement",
+                        ));
+                    }
+                }
+                let gate = session.network_acknowledgement.take().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "missing native route authority",
+                    )
+                })?;
+                gate(&mut || {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "native route cancelled",
+                        ));
+                    }
+                    if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "native route startup deadline",
+                        ));
+                    }
+                    launch.route.acknowledge()?;
+                    ack_sent = true;
+                    if !session.registry.confirm_startup(process_id, session.owner) {
+                        return Err(io::Error::other(
+                            "verified native startup owner unavailable",
+                        ));
+                    }
+                    Ok(())
+                })
+                .map_err(|error| match error {
+                    SpawnGateError::Denied => {
+                        authority_denied = true;
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "native route authority changed before ACK",
+                        )
+                    }
+                    SpawnGateError::Spawn(error) => error,
+                })
+            });
+            if let Err(error) = setup {
+                let outcome = if ack_sent {
+                    ProcessOutcome::OutcomeUnknown
+                } else if cancelled.load(Ordering::SeqCst) {
+                    ProcessOutcome::Cancelled
+                } else if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
+                    ProcessOutcome::TimedOut
+                } else if authority_denied {
+                    ProcessOutcome::Denied
+                } else {
+                    ProcessOutcome::SandboxSetupFailed
+                };
+                drop(network_launch.take());
+                let mut result = session
+                    .registry
+                    .settle_failed_network_startup(process_id, session.owner)
+                    .unwrap_or_else(|| {
+                        let mut result = host_result_for_profile(
+                            HostResultDetails::empty(
+                                ProcessOutcome::OutcomeUnknown,
+                                output_limit,
+                                started.elapsed().as_millis() as u64,
+                            ),
+                            profile,
+                        );
+                        result.cleanup_confirmed = false;
+                        result.recovery_hold = true;
+                        result.run_id = run_id;
+                        result
+                    });
+                result.session_id = None;
+                if result.cleanup_confirmed {
+                    result.outcome = if outcome == ProcessOutcome::SandboxSetupFailed
+                        && is_bubblewrap_namespace_unavailable(&result.stderr)
+                    {
+                        ProcessOutcome::SandboxUnavailable
+                    } else {
+                        outcome
+                    };
+                    result.diagnostic = Some(format!("native network setup failed: {error}"));
+                } else {
+                    result.outcome = ProcessOutcome::OutcomeUnknown;
+                    result.recovery_hold = true;
+                    result.diagnostic = Some(format!(
+                        "native network setup failed; cleanup unconfirmed: {error}"
+                    ));
+                }
+                return result;
+            }
+            launch.ready.store(true, Ordering::Release);
+        }
         let request = super::ProcessSessionPoll {
             process_id,
             owner: session.owner,
@@ -3605,8 +3882,11 @@ mod tests {
                 profile,
                 nested_process_group: None,
                 metadata_guard: None,
+                network_launch: None,
                 result_observer: None,
                 session: Some(super::ProcessSessionLaunch {
+                    #[cfg(target_os = "linux")]
+                    network_acknowledgement: None,
                     owner_wait: None,
                     registry: &test_registry,
                     owner,
@@ -3675,6 +3955,8 @@ mod tests {
             generation: 1,
         };
         let launch = || super::ProcessSessionLaunch {
+            #[cfg(target_os = "linux")]
+            network_acknowledgement: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -3805,6 +4087,8 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            #[cfg(target_os = "linux")]
+            network_acknowledgement: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -3887,6 +4171,8 @@ mod tests {
                 }),
                 &mut crate::tools::process::discard_process_output,
                 Some(super::ProcessSessionLaunch {
+                    #[cfg(target_os = "linux")]
+                    network_acknowledgement: None,
                     owner_wait: None,
                     registry: &registry,
                     owner: ProcessSessionOwner {
@@ -3942,6 +4228,8 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            #[cfg(target_os = "linux")]
+            network_acknowledgement: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -4639,6 +4927,8 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = || super::ProcessSessionLaunch {
+            #[cfg(target_os = "linux")]
+            network_acknowledgement: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -5486,6 +5776,8 @@ mod tests {
             };
             let registry = ProcessSessionRegistry::default();
             let launch = super::ProcessSessionLaunch {
+                #[cfg(target_os = "linux")]
+                network_acknowledgement: None,
                 owner_wait: None,
                 registry: &registry,
                 owner,
