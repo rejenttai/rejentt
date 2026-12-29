@@ -2,8 +2,10 @@
 
 mod manifest;
 pub use manifest::{
-    capture_workspace_stage_manifest, export_workspace_stage_changes, hand_workspace_stage_to_host,
-    WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind, WorkspaceStageManifest,
+    capture_workspace_source_snapshot, capture_workspace_stage_manifest,
+    export_workspace_stage_changes, hand_workspace_stage_to_host, WorkspaceSourceSnapshot,
+    WorkspaceStageArtifact, WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind,
+    WorkspaceStageManifest,
 };
 
 #[cfg(feature = "bounded-workspace-host-fixture")]
@@ -88,6 +90,14 @@ impl Budget {
 
 #[derive(Clone, Copy)]
 struct Stamp(Stat, u64);
+
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(other)
+    }
+}
+
+impl Eq for Stamp {}
 
 impl Stamp {
     fn kind(&self) -> FileType {

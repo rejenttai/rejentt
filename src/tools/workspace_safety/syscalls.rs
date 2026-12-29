@@ -48,6 +48,11 @@ pub(super) use backend::{
     sync_file, try_lock_file_exclusive, unlink_at, unlink_created_file, DirectoryStream,
 };
 
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(super) use backend::{
+    exchange_file_at, file_has_extended_metadata, promotion_mount_identity, sync_directory,
+};
+
 pub(crate) fn encode_workspace_path(path: &OsStr) -> Vec<u8> {
     backend::encode_workspace_path(path)
 }

@@ -243,6 +243,7 @@ fn real_bounded_workspace_exports_only_after_confirmed_cleanup() {
         cancel: bool,
         output: Vec<u8>,
         reached: bool,
+        concurrent_source_edit: Option<PathBuf>,
     }
     impl ProcessOutputObserver for Observer {
         fn on_output(&mut self, chunk: ProcessOutputChunk<'_>) -> ControlFlow<()> {
@@ -254,6 +255,9 @@ fn real_bounded_workspace_exports_only_after_confirmed_cleanup() {
                 .any(|bytes| bytes == marker)
             {
                 self.reached = true;
+                if let Some(path) = self.concurrent_source_edit.take() {
+                    fs::write(path, "concurrent host edit").unwrap();
+                }
                 if self.cancel {
                     return ControlFlow::Break(());
                 }
@@ -268,7 +272,7 @@ fn real_bounded_workspace_exports_only_after_confirmed_cleanup() {
 
     // Successful export, unsupported stage changes, and cancellation after
     // actual payload execution all exercise the same detached-stage path.
-    for case in 0..3 {
+    for case in 0..4 {
         let root = super::workspace();
         fs::write(root.join("canary.txt"), "original").unwrap();
         fs::create_dir_all(root.join(".cargo")).unwrap();
@@ -281,6 +285,7 @@ fn real_bounded_workspace_exports_only_after_confirmed_cleanup() {
             0 => "",
             1 => r#"std::os::unix::fs::symlink("canary.txt", "unsupported-link").unwrap();"#,
             2 => "std::thread::sleep(std::time::Duration::from_secs(20));",
+            3 => "std::thread::sleep(std::time::Duration::from_millis(100));",
             _ => unreachable!(),
         };
         fs::write(
@@ -351,6 +356,7 @@ fn stage_payload() {{
             cancel: case == 2,
             output: Vec::new(),
             reached: false,
+            concurrent_source_edit: (case == 3).then(|| root.join("canary.txt")),
         };
         let result = rejentt_sandbox::run_process_with_output_observer(request, &mut observer);
         assert!(
@@ -388,7 +394,12 @@ fn stage_payload() {{
             .take()
             .expect("explicit fixture export outcome");
         if case == 0 {
-            let changes = exported.expect("bounded detached-stage export");
+            let artifact = exported.expect("bounded detached-stage export");
+            artifact
+                .source
+                .verify_current(&captured.process_descriptor().unwrap())
+                .unwrap();
+            let changes = artifact.changes;
             assert_eq!(changes.len(), 2);
             assert!(changes.iter().any(|change| matches!(
                 change,
@@ -408,7 +419,11 @@ fn stage_payload() {{
         }
         assert_eq!(
             fs::read_to_string(root.join("canary.txt")).unwrap(),
-            "original"
+            if case == 3 {
+                "concurrent host edit"
+            } else {
+                "original"
+            }
         );
         assert!(!root.join("new.txt").exists());
         assert!(!root.join("unsupported-link").exists());
