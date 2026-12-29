@@ -334,29 +334,6 @@ jobs:
           bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY"
           tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
           --ignored --exact --show-output
-      - name: Verify native generic scoped TCP effects and cleanup
-        if: runner.os == 'Linux'
-        timeout-minutes: 20
-        env:
-          REJENTT_REAL_SANDBOX: '1'
-          REJENTT_FORCE_BUNDLED_BWRAP: '1'
-        shell: bash
-        run: |
-          set -euo pipefail
-          uid="$(id -u)"
-          export XDG_RUNTIME_DIR="/run/user/$uid"
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          [[ -S "$XDG_RUNTIME_DIR/bus" && -S "$XDG_RUNTIME_DIR/systemd/private" ]]
-          for fixture in \
-            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners \
-            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials \
-            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker \
-            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels \
-            tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper; do
-            systemd-run --user --scope --collect \
-              bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY" \
-              "$fixture" --ignored --exact --show-output --test-threads=1
-          done
       - name: Verify native Bubblewrap process session
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -742,6 +719,84 @@ jobs:
              "macos_release_package_smoke":"${{ steps.macos_release_package_smoke.outcome }}",
              "macos_installed_sandbox":"${{ steps.macos_installed_sandbox.outcome }}"}
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
+  verify-scoped-network-native:
+    needs: plan-platforms
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platforms_required == 'true' &&
+      contains(needs.plan-platforms.outputs.platforms, 'ubuntu-22.04')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Prepare Linux delegated cgroup and Bubblewrap native fixture
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          systemd_version="$(systemd --version | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')"
+          [[ "$systemd_version" =~ ^[0-9]+$ ]]
+          if (( systemd_version < 254 )); then
+            echo "::error::Scoped TCP native qualification requires systemd 254+ (found $systemd_version)."
+            exit 1
+          fi
+          uid="$(id -u)"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          [[ -S "$XDG_RUNTIME_DIR/bus" && -S "$XDG_RUNTIME_DIR/systemd/private" ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          artifacts="$RUNNER_TEMP/rejentt-native-test-artifacts.jsonl"
+          cargo test --locked --lib --no-run --message-format=json > "$artifacts"
+          test_binary=$(python3 - "$artifacts" <<'PYTHON'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as artifacts:
+              paths = {
+                  artifact["executable"]
+                  for artifact in map(json.loads, artifacts)
+                  if artifact.get("reason") == "compiler-artifact"
+                  and artifact.get("target", {}).get("name") == "rejentt"
+                  and "lib" in artifact.get("target", {}).get("kind", [])
+                  and artifact.get("profile", {}).get("test") is True
+                  and artifact.get("executable")
+              }
+          if len(paths) != 1:
+              raise SystemExit("expected one Cargo library test executable")
+          print(paths.pop())
+          PYTHON
+          )
+          install -m 0755 target/debug/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
+          printf 'systemd=%s\nhead=%s\n' "$systemd_version" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'REJENTT_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
+      - name: Verify native generic scoped TCP effects and cleanup
+        timeout-minutes: 20
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+          REJENTT_FORCE_BUNDLED_BWRAP: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uid="$(id -u)"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for fixture in \
+            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners \
+            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials \
+            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker \
+            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels \
+            tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper; do
+            systemd-run --user --scope --collect \
+              bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY" \
+              "$fixture" --ignored --exact --show-output --test-threads=1
+          done
   verify-windows-native-mxc:
     # Windows Server 2025 x64 does not expose the PSEC API used by the pinned
     # MXC ProcessContainer backend. Keep actual native qualification on the
@@ -863,7 +918,7 @@ jobs:
     # Manual and focused draft runs do not publish the PR's required check.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (github.event_name == 'pull_request' && github.event.pull_request.draft && 'verify-draft' || 'verify') }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, qualify-managed-connect]
+    needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -877,6 +932,7 @@ jobs:
           PLATFORM_MATRIX: ${{ needs.plan-platforms.outputs.matrix }}
           PLATFORMS_REQUIRED: ${{ needs.plan-platforms.outputs.platforms_required }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
+          SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}
           NATIVE_MXC_REQUIRED: ${{ needs.plan-platforms.outputs.native_mxc_required }}
           NATIVE_WINDOWS_RESULT: ${{ needs.verify-windows-native-mxc.result }}
           RUN_TUI: ${{ needs.plan-platforms.outputs.run_tui }}
@@ -1009,6 +1065,15 @@ jobs:
           fi
           if [ "$PLATFORMS_REQUIRED" = false ] && [ "$PLATFORM_RESULT" != skipped ]; then
             echo "::error::Unselected platform job had an unexpected result ($PLATFORM_RESULT)."
+            exit 1
+          fi
+          if [[ "$SELECTED_PLATFORMS" == *ubuntu-22.04* ]]; then
+            if [ "$SCOPED_NETWORK_NATIVE_RESULT" != success ]; then
+              echo "::error::Required native scoped-network Linux qualification did not pass ($SCOPED_NETWORK_NATIVE_RESULT)."
+              exit 1
+            fi
+          elif [ "$SCOPED_NETWORK_NATIVE_RESULT" != skipped ]; then
+            echo "::error::Unselected native scoped-network Linux job had an unexpected result ($SCOPED_NETWORK_NATIVE_RESULT)."
             exit 1
           fi
           if [ "$NATIVE_MXC_REQUIRED" = true ] && [ "$NATIVE_WINDOWS_RESULT" != success ]; then
