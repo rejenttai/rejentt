@@ -313,6 +313,17 @@ fn confirm_runner_status(active: &mut ActiveRun, payload: &mut SpawnedPayload) -
         evidence,
         landlock_requirement,
         requirements,
+        #[cfg(all(
+            feature = "bounded-workspace-host-fixture",
+            target_os = "linux",
+            target_endian = "little",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        directories,
         cancelled,
         ..
     } = &mut active.prepared;
@@ -439,7 +450,16 @@ fn confirm_runner_status(active: &mut ActiveRun, payload: &mut SpawnedPayload) -
             )
         ))]
         {
-            match crate::bounded_workspace::receive_workspace_stage(receiver) {
+            let retained = crate::bounded_workspace::receive_workspace_stage(receiver).and_then(
+                |(stage, baseline)| {
+                    let source = crate::capture_workspace_source_snapshot(
+                        directories.for_resource(crate::PinnedResourceId::Workspace),
+                    )?;
+                    source.verify_stage_baseline(&baseline)?;
+                    Ok((stage, baseline, source))
+                },
+            );
+            match retained {
                 Ok(stage) => active.retained_stage = Some(stage),
                 Err(error) => {
                     result.outcome = SandboxOutcome::SandboxSetupFailed;

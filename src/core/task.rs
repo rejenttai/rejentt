@@ -847,13 +847,32 @@ impl WorkspaceRevisionFence {
     }
 
     pub(super) fn begin_mutation(&self) -> Result<RwLockWriteGuard<'_, ()>, ()> {
+        self.begin_mutation_with_expected_revision(None)
+    }
+
+    /// An exact host-approved workspace artifact must still match the
+    /// captured managed revision when the exclusive mutation lease begins.
+    #[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+    pub(super) fn begin_mutation_at_revision(
+        &self,
+        expected: u64,
+    ) -> Result<RwLockWriteGuard<'_, ()>, ()> {
+        self.begin_mutation_with_expected_revision(Some(expected))
+    }
+
+    fn begin_mutation_with_expected_revision(
+        &self,
+        expected: Option<u64>,
+    ) -> Result<RwLockWriteGuard<'_, ()>, ()> {
         #[cfg(test)]
         self.pending_mutations.fetch_add(1, Ordering::SeqCst);
         let result = self.lock.write();
         #[cfg(test)]
         self.pending_mutations.fetch_sub(1, Ordering::SeqCst);
         let guard = result.map_err(|_| ())?;
-        if self.active_process_sessions.load(Ordering::Acquire) != 0 {
+        if self.active_process_sessions.load(Ordering::Acquire) != 0
+            || expected.is_some_and(|revision| self.revision.load(Ordering::Acquire) != revision)
+        {
             return Err(());
         }
         self.advance_revision()?;

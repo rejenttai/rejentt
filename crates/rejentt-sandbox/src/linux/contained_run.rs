@@ -268,7 +268,11 @@ pub(super) struct ActiveRun {
             target_arch = "riscv64"
         )
     ))]
-    retained_stage: Option<(std::fs::File, crate::WorkspaceStageManifest)>,
+    retained_stage: Option<(
+        std::fs::File,
+        crate::WorkspaceStageManifest,
+        crate::WorkspaceSourceSnapshot,
+    )>,
 }
 
 impl ActiveRun {
@@ -367,13 +371,20 @@ impl ActiveRun {
         ))]
         if let Some(consumer) = self.prepared.workspace_stage_export.take() {
             let export = match self.retained_stage.take() {
-                Some((stage, baseline))
+                Some((stage, baseline, source))
                     if self.prepared.result.outcome == SandboxOutcome::Exited(0)
                         && self.prepared.result.cleanup_confirmed
                         && !self.prepared.result.recovery_hold
                         && !self.prepared.cancelled.load(Ordering::SeqCst) =>
                 {
-                    crate::export_workspace_stage_changes(&stage, &baseline)
+                    source
+                        .verify_current(
+                            self.prepared
+                                .directories
+                                .for_resource(crate::PinnedResourceId::Workspace),
+                        )
+                        .and_then(|()| crate::export_workspace_stage_changes(&stage, &baseline))
+                        .map(|changes| crate::WorkspaceStageArtifact { source, changes })
                 }
                 _ => Err(io::Error::other(
                     "workspace stage discarded without successful payload and confirmed cleanup",

@@ -456,6 +456,153 @@ impl TaskSession {
     }
 }
 
+// Strict host fixture only. A production transactional mode must still bind
+// its durable recovery marker to the existing host admission/release path
+// and obtain explicit promotion authorization through the shared Runtime.
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) struct WorkspacePromotionFixturePermit {
+    session: Uuid,
+    task: Uuid,
+    turn: Uuid,
+    workspace: FileIdentity,
+    revision: u64,
+    generation: u64,
+    expires_at: std::time::Instant,
+    intent: crate::tools::WorkspacePromotionFixtureIntent,
+}
+
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+impl TaskSession {
+    /// The strict fixture's trusted host makes a separate promotion decision
+    /// by passing an immutable artifact or exact rollback journal. This
+    /// non-clone permit is consumed by value; no parallel grant map exists.
+    pub(crate) fn authorize_workspace_promotion_fixture(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        intent: crate::tools::WorkspacePromotionFixtureIntent,
+    ) -> std::io::Result<WorkspacePromotionFixturePermit> {
+        use crate::tools::permission_policy::SandboxMode;
+        use std::sync::atomic::Ordering;
+        let task = self
+            .running_workspace_task(task_id, turn_id)
+            .map_err(std::io::Error::other)?;
+        let root = task
+            .workspace_root
+            .as_ref()
+            .map_err(|_| std::io::Error::other("workspace is unavailable"))?;
+        let workspace = capture_workspace_read_snapshot(task).map_err(std::io::Error::other)?;
+        if let crate::tools::WorkspacePromotionFixtureIntent::Apply(artifact) = &intent {
+            artifact
+                .source
+                .verify_current(&root.process_descriptor()?)?;
+        }
+        let snapshots = self
+            .permission_modes
+            .lock()
+            .map_err(|_| std::io::Error::other("task permission state is unavailable"))?;
+        let snapshot = snapshots
+            .get(&task_id)
+            .ok_or_else(|| std::io::Error::other("task execution policy is unavailable"))?;
+        if snapshot.policy.sandbox != SandboxMode::WorkspaceWrite
+            || snapshot.task_cancellation.load(Ordering::SeqCst)
+            || snapshot.active_host_cancellation.is_some()
+            || snapshot.host_process_recovery_hold
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "workspace promotion fixture requires a live writable task with settled process state",
+            ));
+        }
+        Ok(WorkspacePromotionFixturePermit {
+            session: self.id(),
+            task: task_id,
+            turn: turn_id,
+            workspace: workspace.identity,
+            revision: workspace.revision,
+            generation: snapshot.generation,
+            expires_at: std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(60))
+                .ok_or_else(|| {
+                    std::io::Error::other("workspace promotion expiry is unavailable")
+                })?,
+            intent,
+        })
+    }
+
+    pub(crate) fn execute_workspace_promotion_fixture(
+        &self,
+        permit: WorkspacePromotionFixturePermit,
+        backup: &WorkspaceRoot,
+        write_journal: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<crate::tools::PromotionOutcome> {
+        use crate::tools::permission_policy::SandboxMode;
+        use std::sync::atomic::Ordering;
+        let denied = || {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "workspace promotion fixture authorization changed",
+            )
+        };
+        if permit.session != self.id() || std::time::Instant::now() >= permit.expires_at {
+            return Err(denied());
+        }
+        let task = self
+            .running_workspace_task(permit.task, permit.turn)
+            .map_err(std::io::Error::other)?;
+        let root = task
+            .workspace_root
+            .as_ref()
+            .map_err(|_| std::io::Error::other("workspace is unavailable"))?;
+        if root.identity()? != permit.workspace
+            || !super::workspace_revision_fence_is_registered_for_root(
+                &task.workspace_revision,
+                root,
+            )
+        {
+            return Err(denied());
+        }
+        // The existing write lease refuses any live process lease across
+        // tasks/sessions sharing this captured workspace, and compares the
+        // exact authorized revision before advancing it.
+        let _mutation = task
+            .workspace_revision
+            .begin_mutation_at_revision(permit.revision)
+            .map_err(|_| denied())?;
+        crate::tools::owner_settings::authority::verify_writable_workspace_owner_authority(root)
+            .map_err(std::io::Error::other)?;
+        // Same lock ordering as the existing execution authority: revision
+        // first, permission snapshot second. Keep the generation current
+        // for the synchronous bounded effect; the cancellation token is
+        // additionally checked at every atomic filesystem exchange.
+        let snapshots = self.permission_modes.lock().map_err(|_| denied())?;
+        let snapshot = snapshots.get(&permit.task).ok_or_else(denied)?;
+        if snapshot.generation != permit.generation
+            || snapshot.policy.sandbox != SandboxMode::WorkspaceWrite
+            || snapshot.task_cancellation.load(Ordering::SeqCst)
+            || snapshot.active_host_cancellation.is_some()
+            || snapshot.host_process_recovery_hold
+        {
+            return Err(denied());
+        }
+        crate::tools::execute_workspace_promotion_fixture(
+            root,
+            backup,
+            permit.intent,
+            write_journal,
+            || {
+                if snapshot.task_cancellation.load(Ordering::SeqCst)
+                    || std::time::Instant::now() >= permit.expires_at
+                {
+                    Err(denied())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+}
+
 struct WorkspaceReadSnapshot<'a> {
     _lease: RwLockReadGuard<'a, ()>,
     identity: FileIdentity,
