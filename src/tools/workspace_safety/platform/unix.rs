@@ -135,9 +135,36 @@ pub(crate) fn link_unnamed_file_at(
         )
     } != 0
     {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        // ENOENT can describe either the source descriptor path or a removed
+        // destination parent. Probe the procfs source before typing it as an
+        // unavailable publication backend.
+        if linkat_error_indicates_unavailable_procfs(&error, &source) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "procfs descriptor path is unavailable",
+            ));
+        }
+        return Err(error);
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linkat_error_indicates_unavailable_procfs(error: &io::Error, source: &CStr) -> bool {
+    error.raw_os_error() == Some(libc::ENOENT) && procfs_descriptor_path_unavailable(source)
+}
+
+#[cfg(target_os = "linux")]
+fn procfs_descriptor_path_unavailable(source: &CStr) -> bool {
+    // SAFETY: `libc::stat` is a plain C output struct that is fully written by fstatat.
+    let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: `source` is a live NUL-terminated path and `status` is writable.
+    if unsafe { libc::fstatat(libc::AT_FDCWD, source.as_ptr(), &mut status, 0) } == 0 {
+        false
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+    }
 }
 
 #[allow(clippy::unnecessary_cast)] // Native stat field widths differ on macOS.
@@ -640,5 +667,37 @@ mod rename_tests {
 
         assert_eq!(result, Err(RenameFileError::CommittedButUnverified));
         assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linkat_enoent_is_platform_unavailable_only_when_procfs_source_is_missing() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+
+        let directory = TempDir::with_prefix("rejentt-linkat-procfs-");
+        let file_path = directory.join("source");
+        fs::write(&file_path, b"source").unwrap();
+        let file = fs::File::open(file_path).unwrap();
+        let live_source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let missing_source = CString::new("/proc/self/fd/2147483647").unwrap();
+        let link_missing = io::Error::from_raw_os_error(libc::ENOENT);
+        let link_denied = io::Error::from_raw_os_error(libc::EACCES);
+        assert!(super::procfs_descriptor_path_unavailable(&missing_source));
+        assert!(super::linkat_error_indicates_unavailable_procfs(
+            &link_missing,
+            &missing_source
+        ));
+        if super::procfs_descriptor_path_unavailable(&live_source) {
+            return;
+        }
+        assert!(!super::linkat_error_indicates_unavailable_procfs(
+            &link_missing,
+            &live_source
+        ));
+        assert!(!super::linkat_error_indicates_unavailable_procfs(
+            &link_denied,
+            &missing_source
+        ));
     }
 }

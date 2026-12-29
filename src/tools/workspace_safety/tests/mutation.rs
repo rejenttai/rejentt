@@ -217,6 +217,14 @@ fn file_addition_never_clobbers_an_existing_target() {
 fn concurrent_file_additions_have_one_complete_winner() {
     let directory = temp_dir("rejentt-atomic-add-race-");
     let root_path = directory.path().to_path_buf();
+    #[cfg(target_os = "linux")]
+    if !atomic_workspace_creation_available(
+        &workspace_root(&root_path),
+        OsStr::new("availability-probe.txt"),
+    ) {
+        assert!(!root_path.join("raced.txt").exists());
+        return;
+    }
     let barrier = Arc::new(Barrier::new(3));
     let launch = |contents: String| {
         let root_path = root_path.clone();
@@ -334,19 +342,17 @@ fn unnamed_inode_unavailability_is_reported_without_a_visible_fallback() {
 
 #[cfg(target_os = "linux")]
 fn atomic_workspace_creation_available(root: &WorkspaceRoot, path: &OsStr) -> bool {
-    match create_unnamed_file_at(&root.descriptor, 0o600) {
-        Ok(file) => {
-            drop(file);
+    let target = root.path.join(path);
+    match create_text_file_at(root, path, "") {
+        Ok(()) => {
+            fs::remove_file(target).expect("remove workspace capability probe file");
             true
         }
-        Err(error) if atomic_workspace_create_unavailable(&error) => {
-            assert!(matches!(
-                create_text_file_at(root, path, "contents"),
-                Err(CliError::PlatformUnavailable)
-            ));
+        Err(CliError::PlatformUnavailable) => {
+            assert!(!target.exists());
             false
         }
-        Err(error) => panic!("unexpected O_TMPFILE probe error: {error}"),
+        Err(error) => panic!("unexpected workspace capability probe error: {error:?}"),
     }
 }
 
@@ -359,12 +365,15 @@ fn o_tmpfile_eisdir_is_treated_as_an_unsupported_creation_mechanism() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn link_access_errors_are_not_called_platform_unavailable() {
+fn link_access_and_missing_path_errors_are_not_called_platform_unavailable() {
     let directory = temp_dir("rejentt-atomic-add-link-errors-");
     let root = workspace_root(directory.path());
+    if !atomic_workspace_creation_available(&root, OsStr::new("availability-probe.txt")) {
+        return;
+    }
     let staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
     let staged_status = fstat_file(&staged).unwrap();
-    for errno in [libc::EACCES, libc::EPERM] {
+    for errno in [libc::EACCES, libc::EPERM, libc::ENOENT] {
         let error = std::io::Error::from_raw_os_error(errno);
         let result = reconcile_unnamed_link_error(
             &error,
@@ -378,23 +387,26 @@ fn link_access_errors_are_not_called_platform_unavailable() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn missing_proc_descriptor_path_is_reported_as_platform_unavailable() {
-    let directory = temp_dir("rejentt-atomic-add-missing-proc-");
+fn removed_destination_parent_is_not_reported_as_platform_unavailable() {
+    let directory = temp_dir("rejentt-atomic-add-removed-parent-");
     let root = workspace_root(directory.path());
-    let staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
+    if !atomic_workspace_creation_available(&root, OsStr::new("availability-probe.txt")) {
+        return;
+    }
+    let target_name = OsStr::new("unpublished.txt");
+    let mut staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
+    staged.write_all(b"contents").unwrap();
+    sync_file(&staged).unwrap();
     let staged_status = fstat_file(&staged).unwrap();
-    let error = std::io::Error::from_raw_os_error(libc::ENOENT);
 
-    assert!(matches!(
-        reconcile_unnamed_link_error(
-            &error,
-            &root.descriptor,
-            OsStr::new("unpublished.txt"),
-            &staged_status,
-        ),
-        CliError::PlatformUnavailable
-    ));
-    assert!(!directory.path().join("unpublished.txt").exists());
+    fs::remove_dir(directory.path()).unwrap();
+    let link_error = link_unnamed_file_at(&staged, &root.descriptor, target_name)
+        .expect_err("a removed destination parent cannot accept a new link");
+    let result =
+        reconcile_unnamed_link_error(&link_error, &root.descriptor, target_name, &staged_status);
+
+    assert!(!matches!(result, CliError::PlatformUnavailable));
+    assert_eq!(result.message(), "unable to create file");
 }
 
 #[cfg(target_os = "linux")]
@@ -402,6 +414,9 @@ fn missing_proc_descriptor_path_is_reported_as_platform_unavailable() {
 fn ambiguous_link_error_reconciles_a_published_staged_inode() {
     let directory = temp_dir("rejentt-atomic-add-ambiguous-");
     let root = workspace_root(directory.path());
+    if !atomic_workspace_creation_available(&root, OsStr::new("availability-probe.txt")) {
+        return;
+    }
     let target_name = OsStr::new("published.txt");
     let contents = b"published before the simulated transport error";
     let mut staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
