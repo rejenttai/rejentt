@@ -120,7 +120,8 @@ fn real_batch_exchange_retains_original_inodes_and_explicit_rollback_restores_th
     assert!(record
         .entries
         .iter()
-        .all(|entry| inspect(&f.root, &f.backup, entry) == ObservedState::Applied));
+        .enumerate()
+        .all(|(index, _)| inspect(&f.root, &f.backup, &record, index) == ObservedState::Applied));
 
     let (outcome, record) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
         f.write_journal(bytes)
@@ -142,12 +143,13 @@ fn real_batch_exchange_retains_original_inodes_and_explicit_rollback_restores_th
     assert!(record
         .entries
         .iter()
-        .all(|entry| inspect(&f.root, &f.backup, entry) == ObservedState::Restored));
+        .enumerate()
+        .all(|(index, _)| inspect(&f.root, &f.backup, &record, index) == ObservedState::Restored));
     assert_eq!(f.backup_text(&record.entries[0]), "updated first");
 }
 
 #[test]
-fn source_conflicts_hardlinks_and_unsupported_additions_fail_before_first_effect() {
+fn source_conflicts_hardlinks_and_conflicting_additions_fail_before_first_effect() {
     for case in 0..3 {
         let f = Fixture::new();
         if case == 1 {
@@ -159,8 +161,8 @@ fn source_conflicts_hardlinks_and_unsupported_additions_fail_before_first_effect
         }
         if case == 2 {
             artifact.changes.push(WorkspaceStageChange::CreateText {
-                path: "new".into(),
-                contents: "unsupported".into(),
+                path: "second".into(),
+                contents: "conflicting".into(),
             });
         }
         assert!(apply(&f.root, &f.backup, &artifact, |bytes| f
@@ -231,7 +233,7 @@ fn explicit_recovery_recognizes_exchange_before_applied_journal_write() {
     let persisted = Journal::decode(&f.journal(), &f.root, &f.backup).unwrap();
     assert_eq!(persisted.entries[0].state, IntentState::Staged);
     assert_eq!(
-        inspect(&f.root, &f.backup, &persisted.entries[0]),
+        inspect(&f.root, &f.backup, &persisted, 0),
         ObservedState::Applied
     );
     let (status, _) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
@@ -256,7 +258,7 @@ fn direct_write_through_open_fd_in_exchange_gap_is_retained_and_never_replayed()
         &f.backup,
         &artifact,
         |bytes| f.write_journal(bytes),
-        |left, left_name, right, right_name| {
+        |action, left, left_name, right, right_name| {
             // This writer ignores flock. Its last-minute data is the actual
             // displaced inode and must still exist after the exchange.
             noncooperative.set_len(0).unwrap();
@@ -264,7 +266,7 @@ fn direct_write_through_open_fd_in_exchange_gap_is_retained_and_never_replayed()
                 .write_all(b"user edit in exchange gap")
                 .unwrap();
             noncooperative.sync_all().unwrap();
-            exchange_file_at(left, left_name, right, right_name)
+            action.execute(left, left_name, right, right_name)
         },
     )
     .unwrap();
@@ -419,11 +421,21 @@ fn shared_task_authority_applies_exact_stage_then_separately_authorizes_rollback
         &f,
         TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
     );
+    let mut artifact = f.artifact();
+    artifact.changes.extend([
+        WorkspaceStageChange::CreateDirectory {
+            path: "authorized-dir".into(),
+        },
+        WorkspaceStageChange::CreateText {
+            path: "authorized-dir/new".into(),
+            contents: "authorized creation".into(),
+        },
+    ]);
     let permit = session
         .authorize_workspace_promotion_fixture(
             task,
             turn,
-            WorkspacePromotionFixtureIntent::Apply(f.artifact()),
+            WorkspacePromotionFixtureIntent::Apply(artifact),
         )
         .unwrap();
     let outcome = session
@@ -432,6 +444,7 @@ fn shared_task_authority_applies_exact_stage_then_separately_authorizes_rollback
     assert_eq!(outcome, PromotionOutcome::AppliedRetained);
     assert_eq!(f.text("nested/first"), "updated first");
     assert_eq!(f.text("second"), "updated second");
+    assert_eq!(f.text("authorized-dir/new"), "authorized creation");
 
     let rollback = session
         .authorize_workspace_promotion_fixture(
@@ -446,6 +459,7 @@ fn shared_task_authority_applies_exact_stage_then_separately_authorizes_rollback
     assert_eq!(outcome, PromotionOutcome::RestoredRetained);
     assert_eq!(f.text("nested/first"), "original first");
     assert_eq!(f.text("second"), "original second");
+    assert!(!f.root_path.join("authorized-dir").exists());
 }
 
 #[test]
@@ -586,5 +600,208 @@ fn shared_task_authority_rejects_unsupported_modes_and_live_descendants() {
     assert!(!runner.unresolved_retained_process_lifetime());
     assert_eq!(f.text("nested/first"), "original first");
     assert_eq!(f.text("second"), "original second");
+    assert!(fs::read_dir(&f.backup_path).unwrap().next().is_none());
+}
+
+#[test]
+fn real_mixed_additions_and_replacements_rollback_in_reverse_parent_order() {
+    let f = Fixture::new();
+    let mut artifact = f.artifact();
+    artifact.changes.extend([
+        WorkspaceStageChange::CreateDirectory {
+            path: "newdir".into(),
+        },
+        WorkspaceStageChange::CreateDirectory {
+            path: "newdir/child".into(),
+        },
+        WorkspaceStageChange::CreateText {
+            path: "newdir/child/file".into(),
+            contents: "new nested".into(),
+        },
+        WorkspaceStageChange::CreateText {
+            path: "rootfile".into(),
+            contents: "new root".into(),
+        },
+    ]);
+    let (outcome, record) = apply(&f.root, &f.backup, &artifact, |bytes| {
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+    assert_eq!(f.text("newdir/child/file"), "new nested");
+    assert_eq!(f.text("rootfile"), "new root");
+    assert!((0..record.entries.len())
+        .all(|i| inspect(&f.root, &f.backup, &record, i) == ObservedState::Applied));
+    let (outcome, record) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::RestoredRetained);
+    assert_eq!(f.text("nested/first"), "original first");
+    assert_eq!(f.text("second"), "original second");
+    assert!(!f.root_path.join("newdir").exists());
+    assert!(!f.root_path.join("rootfile").exists());
+    assert_eq!(f.backup_text(&record.entries[4]), "new nested");
+    assert_eq!(f.backup_text(&record.entries[5]), "new root");
+    assert!((0..record.entries.len())
+        .all(|i| inspect(&f.root, &f.backup, &record, i) == ObservedState::Restored));
+}
+
+#[test]
+fn atomic_addition_never_clobbers_concurrent_creation() {
+    let f = Fixture::new();
+    let mut artifact = f.artifact();
+    artifact.changes = vec![WorkspaceStageChange::CreateText {
+        path: "new".into(),
+        contents: "candidate".into(),
+    }];
+    let (outcome, record) = apply_with_exchange(
+        &f.root,
+        &f.backup,
+        &artifact,
+        |bytes| f.write_journal(bytes),
+        |action, left, left_name, right, right_name| {
+            fs::write(f.root_path.join("new"), "concurrent user creation").unwrap();
+            action.execute(left, left_name, right, right_name)
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+    assert_eq!(f.text("new"), "concurrent user creation");
+    assert_eq!(f.backup_text(&record.entries[0]), "candidate");
+}
+
+#[test]
+fn rollback_preserves_unplanned_children_and_racing_directory_edits() {
+    for race in [false, true] {
+        let f = Fixture::new();
+        let mut artifact = f.artifact();
+        artifact.changes = vec![
+            WorkspaceStageChange::CreateDirectory {
+                path: "newdir".into(),
+            },
+            WorkspaceStageChange::CreateText {
+                path: "newdir/child".into(),
+                contents: "candidate".into(),
+            },
+        ];
+        let (outcome, _) = apply(&f.root, &f.backup, &artifact, |bytes| {
+            f.write_journal(bytes)
+        })
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+        if !race {
+            fs::write(f.root_path.join("newdir/user"), "user data").unwrap();
+        }
+        let (outcome, record) = rollback_with_exchange(
+            &f.root,
+            &f.backup,
+            &f.journal(),
+            |bytes| f.write_journal(bytes),
+            |action, left, left_name, right, right_name| {
+                if race && left_name == OsStr::new("newdir") {
+                    fs::write(f.root_path.join("newdir/user"), "user data").unwrap();
+                }
+                action.execute(left, left_name, right, right_name)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+        let retained_user = if race {
+            f.backup_path.join(&record.entries[0].backup).join("user")
+        } else {
+            f.root_path.join("newdir/user")
+        };
+        assert_eq!(fs::read_to_string(retained_user).unwrap(), "user data");
+        assert_eq!(f.backup_text(&record.entries[1]), "candidate");
+    }
+}
+
+#[test]
+fn addition_after_rename_before_receipt_is_reconciled_without_replay() {
+    let f = Fixture::new();
+    let mut artifact = f.artifact();
+    artifact.changes = vec![WorkspaceStageChange::CreateText {
+        path: "new".into(),
+        contents: "candidate".into(),
+    }];
+    let mut failed = false;
+    let (outcome, _) = apply(&f.root, &f.backup, &artifact, |bytes| {
+        let record = Journal::decode(bytes, &f.root, &f.backup)?;
+        if failed || record.entries[0].state == IntentState::Applied {
+            failed = true;
+            return Err(io::Error::other("interrupted receipt"));
+        }
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+    assert_eq!(f.text("new"), "candidate");
+    let record = Journal::decode(&f.journal(), &f.root, &f.backup).unwrap();
+    assert_eq!(record.entries[0].state, IntentState::Staged);
+    assert_eq!(
+        inspect(&f.root, &f.backup, &record, 0),
+        ObservedState::Applied
+    );
+    let (outcome, record) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::RestoredRetained);
+    assert!(!f.root_path.join("new").exists());
+    assert_eq!(f.backup_text(&record.entries[0]), "candidate");
+}
+
+#[test]
+fn substituted_created_parent_stops_recovery_before_mutation() {
+    let f = Fixture::new();
+    let mut artifact = f.artifact();
+    artifact.changes = vec![
+        WorkspaceStageChange::CreateDirectory {
+            path: "newdir".into(),
+        },
+        WorkspaceStageChange::CreateText {
+            path: "newdir/child".into(),
+            contents: "candidate".into(),
+        },
+    ];
+    let (outcome, _) = apply(&f.root, &f.backup, &artifact, |bytes| {
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+    fs::rename(f.root_path.join("newdir"), f.root_path.join("original-dir")).unwrap();
+    fs::create_dir(f.root_path.join("newdir")).unwrap();
+    fs::rename(
+        f.root_path.join("original-dir/child"),
+        f.root_path.join("newdir/child"),
+    )
+    .unwrap();
+    let (outcome, _) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+    assert_eq!(f.text("newdir/child"), "candidate");
+    assert!(f.root_path.join("original-dir").is_dir());
+}
+
+#[test]
+fn unsupported_inherited_directory_metadata_rejects_creation_before_effect() {
+    let f = Fixture::new();
+    fs::set_permissions(
+        f.root_path.join("nested"),
+        fs::Permissions::from_mode(0o2775),
+    )
+    .unwrap();
+    let mut artifact = f.artifact();
+    artifact.changes = vec![WorkspaceStageChange::CreateText {
+        path: "nested/new".into(),
+        contents: "candidate".into(),
+    }];
+    assert!(apply(&f.root, &f.backup, &artifact, |bytes| f
+        .write_journal(bytes))
+    .is_err());
+    assert!(!f.root_path.join("nested/new").exists());
     assert!(fs::read_dir(&f.backup_path).unwrap().next().is_none());
 }
