@@ -210,7 +210,7 @@ fn cgroup_path_for_mount(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cgroup_path() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+fn linux_cgroup_path() -> Option<(std::path::PathBuf, std::path::PathBuf, bool)> {
     use std::path::{Component, Path, PathBuf};
 
     fn decode_mount_path(encoded: &str) -> Option<PathBuf> {
@@ -271,7 +271,7 @@ fn linux_cgroup_path() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         processes
             .split_whitespace()
             .any(|pid| pid == current_pid)
-            .then_some((mount_point, current))
+            .then_some((mount_point, current, mount_root != Path::new("/")))
     })
 }
 
@@ -280,25 +280,27 @@ fn linux_cpu_slots(observed: Option<usize>) -> Option<usize> {
     let mut slots = observed
         .filter(|slots| *slots > 0)
         .unwrap_or(FALLBACK_CPU_SLOTS);
-    let (root, mut path) = linux_cgroup_path()?;
+    let (root, mut path, include_mount_root) = linux_cgroup_path()?;
     if !path.starts_with(&root) {
         return None;
     }
     loop {
-        let value = std::fs::read_to_string(path.join("cpu.max")).ok()?;
-        let mut fields = value.split_whitespace();
-        let quota = fields.next()?;
-        let period = fields.next()?.parse::<u64>().ok()?;
-        if fields.next().is_some() || period == 0 {
-            return None;
-        }
-        if quota != "max" {
-            let quota = quota.parse::<u64>().ok()?;
-            if quota == 0 {
+        if path != root || include_mount_root {
+            let value = std::fs::read_to_string(path.join("cpu.max")).ok()?;
+            let mut fields = value.split_whitespace();
+            let quota = fields.next()?;
+            let period = fields.next()?.parse::<u64>().ok()?;
+            if fields.next().is_some() || period == 0 {
                 return None;
             }
-            let quota_slots = usize::try_from(quota.div_ceil(period)).unwrap_or(usize::MAX);
-            slots = slots.min(quota_slots);
+            if quota != "max" {
+                let quota = quota.parse::<u64>().ok()?;
+                if quota == 0 {
+                    return None;
+                }
+                let quota_slots = usize::try_from(quota.div_ceil(period)).unwrap_or(usize::MAX);
+                slots = slots.min(quota_slots);
+            }
         }
         if path == root || !path.pop() {
             break;
@@ -312,14 +314,17 @@ fn constrain_available_by_cgroups(
     mut available: u64,
     mut path: std::path::PathBuf,
     root: &std::path::Path,
+    include_mount_root: bool,
     mut remaining_at: impl FnMut(&std::path::Path) -> Option<Option<u64>>,
 ) -> Option<u64> {
     if !path.starts_with(root) {
         return None;
     }
     loop {
-        if let Some(remaining) = remaining_at(&path)? {
-            available = available.min(remaining);
+        if path != root || include_mount_root {
+            if let Some(remaining) = remaining_at(&path)? {
+                available = available.min(remaining);
+            }
         }
         if path == root {
             return Some(available);
@@ -365,8 +370,14 @@ fn linux_memory_available_bytes() -> Option<u64> {
     // Host MemAvailable alone cannot establish the remaining capacity of a nested cgroup.
     // Missing membership, a mismatched mount, or unreadable controller files therefore makes
     // the resource plan unavailable instead of using a potentially optimistic host value.
-    let (root, path) = linux_cgroup_path()?;
-    constrain_available_by_cgroups(available, path, &root, available_under_cgroup)
+    let (root, path, include_mount_root) = linux_cgroup_path()?;
+    constrain_available_by_cgroups(
+        available,
+        path,
+        &root,
+        include_mount_root,
+        available_under_cgroup,
+    )
 }
 
 #[cfg(test)]
@@ -421,10 +432,31 @@ mod tests {
         let root_remaining = 128 * MIB;
         let observations =
             BTreeMap::from([(root.clone(), Some(root_remaining)), (child.clone(), None)]);
-        let constrained = constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, |path| {
-            observations.get(path).copied()
-        });
+        let constrained =
+            constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, true, |path| {
+                observations.get(path).copied()
+            });
         assert_eq!(constrained, Some(root_remaining));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn normal_mount_root_is_unbounded_but_parent_limits_still_apply() {
+        use std::{collections::BTreeMap, path::PathBuf};
+
+        let root = PathBuf::from("/fixture/cgroup");
+        let parent = root.join("slice");
+        let child = parent.join("task");
+        let parent_remaining = 128 * MIB;
+        let observations = BTreeMap::from([
+            (parent.clone(), Some(parent_remaining)),
+            (child.clone(), None),
+        ]);
+        let constrained =
+            constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, false, |path| {
+                observations.get(path).copied()
+            });
+        assert_eq!(constrained, Some(parent_remaining));
     }
 
     #[cfg(target_os = "linux")]
@@ -436,7 +468,7 @@ mod tests {
         let child = root.join("task");
         let observations = BTreeMap::from([(child.clone(), None)]);
         assert_eq!(
-            constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, |path| {
+            constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, true, |path| {
                 observations.get(path).copied()
             }),
             None
