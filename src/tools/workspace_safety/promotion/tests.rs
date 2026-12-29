@@ -892,3 +892,177 @@ fn rollback_rejects_special_mode_acquired_by_created_directory() {
         );
     }
 }
+
+fn deletion(f: &Fixture) -> WorkspaceStageArtifact {
+    let mut a = f.artifact();
+    a.changes = vec![WorkspaceStageChange::DeleteText {
+        path: "nested/first".into(),
+        before_sha256: digest(b"original first"),
+    }];
+    a
+}
+
+#[test]
+fn deletion_relocates_exact_inode_and_rolls_back_without_overwrite() {
+    let f = Fixture::new();
+    let path = f.root_path.join("nested/first");
+    let original = fs::metadata(&path).unwrap();
+    let (outcome, record) =
+        apply(&f.root, &f.backup, &deletion(&f), |b| f.write_journal(b)).unwrap();
+    assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+    assert!(!path.exists());
+    let retained = f.backup_path.join(&record.entries[0].backup);
+    assert_eq!(fs::metadata(&retained).unwrap().ino(), original.ino());
+    assert_eq!(fs::read_to_string(&retained).unwrap(), "original first");
+    let (outcome, _) = rollback(&f.root, &f.backup, &f.journal(), |b| f.write_journal(b)).unwrap();
+    assert_eq!(outcome, PromotionOutcome::RestoredRetained);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), original.ino());
+    assert_eq!(f.text("nested/first"), "original first");
+    assert!(!retained.exists());
+    let (outcome, _) = rollback(&f.root, &f.backup, &f.journal(), |b| f.write_journal(b)).unwrap();
+    assert_eq!(outcome, PromotionOutcome::RestoredRetained);
+}
+
+#[test]
+fn deletion_recovery_holds_concurrent_recreation_and_changed_backup() {
+    for changed_backup in [false, true] {
+        let f = Fixture::new();
+        let (outcome, record) =
+            apply(&f.root, &f.backup, &deletion(&f), |b| f.write_journal(b)).unwrap();
+        assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+        let retained = f.backup_path.join(&record.entries[0].backup);
+        let path = f.root_path.join("nested/first");
+        if changed_backup {
+            fs::write(&retained, "concurrently edited original").unwrap();
+        } else {
+            fs::write(&path, "concurrent new file").unwrap();
+        }
+        let journal = f.journal();
+        let (outcome, _) = rollback(&f.root, &f.backup, &journal, |b| f.write_journal(b)).unwrap();
+        assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+        assert_eq!(f.journal(), journal);
+        if changed_backup {
+            assert!(!path.exists());
+            assert_eq!(
+                fs::read_to_string(&retained).unwrap(),
+                "concurrently edited original"
+            );
+        } else {
+            assert_eq!(fs::read_to_string(&path).unwrap(), "concurrent new file");
+            assert_eq!(fs::read_to_string(&retained).unwrap(), "original first");
+        }
+    }
+}
+
+#[test]
+fn deletion_denies_changed_baseline_before_effect() {
+    let f = Fixture::new();
+    let artifact = deletion(&f);
+    fs::write(f.root_path.join("nested/first"), "user changed source").unwrap();
+    assert!(apply(&f.root, &f.backup, &artifact, |b| f.write_journal(b)).is_err());
+    assert_eq!(f.text("nested/first"), "user changed source");
+    assert_eq!(fs::read_dir(&f.backup_path).unwrap().count(), 0);
+}
+
+#[test]
+fn deletion_after_move_before_receipt_is_recoverable_only_by_explicit_rollback() {
+    let f = Fixture::new();
+    let mut failed = false;
+    let (status, record) = apply(&f.root, &f.backup, &deletion(&f), |bytes| {
+        let journal = Journal::decode(bytes, &f.root, &f.backup)?;
+        if failed || journal.entries[0].state == IntentState::Applied {
+            failed = true;
+            return Err(io::Error::other("interrupted deletion receipt"));
+        }
+        f.write_journal(bytes)
+    })
+    .unwrap();
+    assert_eq!(status, PromotionOutcome::RecoveryHold);
+    assert!(!f.root_path.join("nested/first").exists());
+    assert_eq!(f.backup_text(&record.entries[0]), "original first");
+    let persisted = Journal::decode(&f.journal(), &f.root, &f.backup).unwrap();
+    assert_eq!(persisted.entries[0].state, IntentState::Staged);
+    assert_eq!(
+        inspect(&f.root, &f.backup, &persisted, 0),
+        ObservedState::Applied
+    );
+    let (status, _) = rollback(&f.root, &f.backup, &f.journal(), |b| f.write_journal(b)).unwrap();
+    assert_eq!(status, PromotionOutcome::RestoredRetained);
+    assert_eq!(f.text("nested/first"), "original first");
+}
+
+#[test]
+fn deletion_direct_writer_race_retains_actual_inode_and_does_not_replay() {
+    let f = Fixture::new();
+    let path = f.root_path.join("nested/first");
+    let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let (status, record) = apply_with_operation(
+        &f.root,
+        &f.backup,
+        &deletion(&f),
+        Uuid::new_v4(),
+        |b| f.write_journal(b),
+        |action, left, left_name, right, right_name| {
+            writer.set_len(0).unwrap();
+            writer.write_all(b"racing user edit").unwrap();
+            writer.sync_all().unwrap();
+            action.execute(left, left_name, right, right_name)
+        },
+    )
+    .unwrap();
+    assert_eq!(status, PromotionOutcome::RecoveryHold);
+    assert!(!path.exists());
+    assert_eq!(f.backup_text(&record.entries[0]), "racing user edit");
+    let (status, _) = rollback(&f.root, &f.backup, &f.journal(), |b| f.write_journal(b)).unwrap();
+    assert_eq!(status, PromotionOutcome::RecoveryHold);
+    assert_eq!(f.backup_text(&record.entries[0]), "racing user edit");
+}
+
+#[test]
+fn deletion_rollback_does_not_clobber_path_created_in_rename_gap() {
+    let f = Fixture::new();
+    let (_, record) = apply(&f.root, &f.backup, &deletion(&f), |b| f.write_journal(b)).unwrap();
+    let path = f.root_path.join("nested/first");
+    let (status, _) = rollback_with_exchange(
+        &f.root,
+        &f.backup,
+        &f.journal(),
+        |b| f.write_journal(b),
+        |action, left, left_name, right, right_name| {
+            fs::write(&path, "racing user recreation").unwrap();
+            action.execute(left, left_name, right, right_name)
+        },
+    )
+    .unwrap();
+    assert_eq!(status, PromotionOutcome::RecoveryHold);
+    assert_eq!(f.text("nested/first"), "racing user recreation");
+    assert_eq!(f.backup_text(&record.entries[0]), "original first");
+}
+
+#[test]
+fn deletion_denies_unsupported_source_and_wrong_digest() {
+    for case in 0..3 {
+        let f = Fixture::new();
+        let path = f.root_path.join("nested/first");
+        let digest_value = match case {
+            0 => {
+                fs::hard_link(&path, f.root_path.join("alias")).unwrap();
+                digest(b"original first")
+            }
+            1 => {
+                fs::write(&path, [0xff]).unwrap();
+                digest(&[0xff])
+            }
+            _ => digest(b"wrong digest"),
+        };
+        let mut a = f.artifact();
+        a.changes = vec![WorkspaceStageChange::DeleteText {
+            path: "nested/first".into(),
+            before_sha256: digest_value,
+        }];
+        let bytes = fs::read(&path).unwrap();
+        assert!(apply(&f.root, &f.backup, &a, |b| f.write_journal(b)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&f.backup_path).unwrap().count(), 0);
+    }
+}

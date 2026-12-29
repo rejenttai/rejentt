@@ -1,4 +1,4 @@
-//! Host-only transactional text replacement and no-clobber addition fixture.
+//! Host-only transactional text replacement, no-clobber addition and deletion fixture.
 //!
 //! The existing TaskSession mutation fence and durable owner admission must
 //! surround a production caller. No normal Runtime path calls this module.
@@ -71,6 +71,7 @@ enum ObjectFingerprint {
 #[serde(rename_all = "snake_case")]
 enum EntryKind {
     ReplaceText,
+    DeleteText,
     CreateText,
     CreateDirectory,
 }
@@ -334,7 +335,7 @@ fn open_object(
         Ok(_) => {}
     }
     let (file, fingerprint) = match kind {
-        EntryKind::ReplaceText | EntryKind::CreateText => {
+        EntryKind::ReplaceText | EntryKind::DeleteText | EntryKind::CreateText => {
             let (file, fingerprint) = open_fingerprinted(parent, name)?;
             (file, ObjectFingerprint::File(fingerprint))
         }
@@ -447,7 +448,8 @@ impl Journal {
         let mut paths = BTreeSet::new();
         for (index, entry) in record.entries.iter().enumerate() {
             let valid_kind = match (&entry.kind, &entry.before, &entry.after_digest) {
-                (EntryKind::ReplaceText, Some(before), Some(_)) => {
+                (EntryKind::ReplaceText, Some(before), Some(_))
+                | (EntryKind::DeleteText, Some(before), None) => {
                     before.links == 1
                         && before.size <= MAX_FILE_SIZE as u64
                         && before.mode & !0o777 == 0
@@ -465,6 +467,9 @@ impl Journal {
                         && staged.uid == before.uid
                         && staged.gid == before.gid
                         && staged.size <= MAX_FILE_SIZE as u64
+                }
+                (EntryKind::DeleteText, Some(ObjectFingerprint::File(staged)), Some(before)) => {
+                    staged == before
                 }
                 (EntryKind::CreateText, Some(ObjectFingerprint::File(staged)), None) => {
                     Some(staged.digest) == entry.after_digest
@@ -486,7 +491,8 @@ impl Journal {
                         && identity.mount == record.workspace_mount
                 }
                 ParentBinding::Created { entry_index } => {
-                    *entry_index < index
+                    entry.kind != EntryKind::DeleteText
+                        && *entry_index < index
                         && record.entries[*entry_index].kind == EntryKind::CreateDirectory
                         && Path::new(&record.entries[*entry_index].path) == parent_path
                 }
@@ -566,6 +572,34 @@ fn inspect(
         {
             return Ok(ObservedState::NotApplied);
         }
+        if entry.kind == EntryKind::DeleteText {
+            if staged != before.as_ref() {
+                return Ok(ObservedState::Unknown);
+            }
+            // Relocation retains the exact original, not a synthesized copy.
+            // A concurrent replacement, occupied original path, or changed
+            // retained file cannot be reconciled as a completed operation.
+            if current == before && retained.is_none() {
+                return Ok(match entry.state {
+                    IntentState::Staged => ObservedState::NotApplied,
+                    IntentState::RollbackIntent | IntentState::Restored => ObservedState::Restored,
+                    _ => ObservedState::Unknown,
+                });
+            }
+            if current.is_none()
+                && retained == before
+                && matches!(
+                    entry.state,
+                    IntentState::Staged
+                        | IntentState::Applied
+                        | IntentState::Unknown
+                        | IntentState::RollbackIntent
+                )
+            {
+                return Ok(ObservedState::Applied);
+            }
+            return Ok(ObservedState::Unknown);
+        }
         if let Some(staged) = staged {
             if current == before && retained.as_ref() == Some(staged) {
                 return Ok(
@@ -621,6 +655,10 @@ fn prepare(
                 Some(*before_sha256),
                 Some(contents),
             ),
+            WorkspaceStageChange::DeleteText {
+                path,
+                before_sha256,
+            } => (EntryKind::DeleteText, path, Some(*before_sha256), None),
             WorkspaceStageChange::CreateText { path, contents } => {
                 (EntryKind::CreateText, path, None, Some(contents))
             }
@@ -681,7 +719,7 @@ fn prepare(
             )
         };
         let before = match kind {
-            EntryKind::ReplaceText => {
+            EntryKind::ReplaceText | EntryKind::DeleteText => {
                 let source =
                     source.ok_or_else(|| invalid("workspace source target was not captured"))?;
                 if source.links != 1
@@ -712,6 +750,14 @@ fn prepare(
                 None
             }
         };
+        if kind == EntryKind::DeleteText {
+            let retained_bytes = usize::try_from(before.as_ref().expect("validated deletion").size)
+                .map_err(io::Error::other)?;
+            total = total
+                .checked_add(retained_bytes)
+                .filter(|total| *total <= MAX_TOTAL_TEXT)
+                .ok_or_else(|| invalid("workspace promotion total exceeds limit"))?;
+        }
         entries.push(Entry {
             path: path_text.to_owned(),
             backup: backup_name(&operation_id, index),
@@ -937,10 +983,18 @@ fn apply_with_operation(
             let backup_name = OsStr::new(&entry.backup);
             let (path, contents) = match &artifact.changes[index] {
                 WorkspaceStageChange::ReplaceText { path, contents, .. } => (path, Some(contents)),
+                WorkspaceStageChange::DeleteText { path, .. } => (path, None),
                 WorkspaceStageChange::CreateText { path, contents } => (path, Some(contents)),
                 WorkspaceStageChange::CreateDirectory { path } => (path, None),
             };
-            let staged = if entry.kind == EntryKind::CreateDirectory {
+            let staged = if entry.kind == EntryKind::DeleteText {
+                match stat_at(&backup.descriptor, backup_name) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(invalid("private deletion recovery name is occupied")),
+                }
+                ObjectFingerprint::File(entry.before.clone().expect("validated deletion source"))
+            } else if entry.kind == EntryKind::CreateDirectory {
                 mkdir_at(
                     &backup.descriptor,
                     backup_name,
@@ -1021,6 +1075,14 @@ fn apply_with_operation(
             let renamed = if entry.kind == EntryKind::ReplaceText {
                 exchange(
                     PromotionRename::Exchange,
+                    &parent,
+                    &name,
+                    &backup.descriptor,
+                    OsStr::new(&entry.backup),
+                )
+            } else if entry.kind == EntryKind::DeleteText {
+                exchange(
+                    PromotionRename::NoReplace,
                     &parent,
                     &name,
                     &backup.descriptor,
@@ -1109,6 +1171,30 @@ fn rollback_with_exchange(
             let entry = &record.entries[index];
             let (parent, name) = workspace_parent(root, &entry.path)?;
             verify_parent(&parent, &record, index)?;
+            if entry.kind == EntryKind::DeleteText {
+                let (original, retained) =
+                    open_fingerprinted(&backup.descriptor, OsStr::new(&entry.backup))?;
+                try_lock_file_exclusive(&original)?;
+                if entry.before.as_ref() != Some(&retained)
+                    || inspect(root, backup, &record, index) != ObservedState::Applied
+                {
+                    return Err(invalid("retained deletion original changed"));
+                }
+                // Never replace a concurrently recreated original path.
+                exchange(
+                    PromotionRename::NoReplace,
+                    &backup.descriptor,
+                    OsStr::new(&entry.backup),
+                    &parent,
+                    &name,
+                )
+                .map_err(|_| io::Error::other("workspace deletion rollback is unverified"))?;
+                if inspect(root, backup, &record, index) != ObservedState::Restored {
+                    return Err(invalid("workspace deletion rollback changed"));
+                }
+                record.entries[index].state = IntentState::Restored;
+                return persist(&record, &mut write_journal);
+            }
             let Some((current_file, current)) = open_object(&parent, &name, entry.kind)? else {
                 return Err(invalid("workspace rollback target disappeared"));
             };

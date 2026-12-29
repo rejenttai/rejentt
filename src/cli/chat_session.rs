@@ -1864,6 +1864,83 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "bounded-workspace-host-fixture"))]
     #[test]
+    fn bound_journal_deletion_uses_live_owner_and_explicit_rollback() {
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use crate::tools::{PromotionOutcome, WorkspacePromotionFixtureIntent};
+        let _environment = crate::test_support::lock_environment();
+        let workspace = TempDir::with_prefix("rejentt-live-bound-deletion-");
+        let state = TempDir::with_prefix("rejentt-live-bound-state-");
+        let directory = state.path().join("sessions");
+        let path = workspace.path().join("file");
+        std::fs::write(&path, "original").unwrap();
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let (task, turn) = chat.begin_submission("Explicit trusted deletion").unwrap();
+        chat.session()
+            .set_task_execution_policy(
+                task,
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+            )
+            .unwrap();
+        let mut artifact = bound_promotion_artifact(&chat);
+        artifact.changes = vec![rejentt_sandbox::WorkspaceStageChange::DeleteText {
+            path: "file".into(),
+            before_sha256: ring::digest::digest(&ring::digest::SHA256, b"original")
+                .as_ref()
+                .try_into()
+                .unwrap(),
+        }];
+        assert_eq!(
+            chat.execute_bound_workspace_promotion_fixture(
+                task,
+                turn,
+                WorkspacePromotionFixtureIntent::Apply(artifact),
+                |_| Ok(())
+            )
+            .unwrap(),
+            PromotionOutcome::AppliedRetained
+        );
+        assert!(!path.exists());
+        let marker = chat.workspace_lifetime_path().unwrap();
+        let record = read_workspace_lifetime(&marker).unwrap();
+        let WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion:
+                PromotionReference::Bound {
+                    operation,
+                    directory: identity,
+                },
+        } = record
+        else {
+            panic!("unbound deletion journal");
+        };
+        assert_eq!(owner, chat.thread_id());
+        let recovery = directory.join(format!("workspace-promotion-{operation}"));
+        let backup = crate::tools::capture_workspace_root_at(&recovery).unwrap();
+        assert_eq!(backup.identity().unwrap(), identity);
+        let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(
+            chat.workspace_root().unwrap(),
+            &backup,
+            operation,
+        )
+        .unwrap();
+        assert_eq!(
+            chat.execute_bound_workspace_promotion_fixture(
+                task,
+                turn,
+                WorkspacePromotionFixtureIntent::Rollback(durable),
+                |_| Ok(())
+            )
+            .unwrap(),
+            PromotionOutcome::RestoredRetained
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        finish(&mut chat, task, turn);
+        assert!(chat.save().is_err());
+        assert_eq!(read_workspace_lifetime(&marker).unwrap(), record);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+    #[test]
     fn bound_journal_pre_exchange_failure_keeps_original_and_unresolved_claim() {
         use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
         use crate::tools::{PromotionOutcome, WorkspacePromotionFixtureIntent};

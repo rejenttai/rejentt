@@ -540,6 +540,12 @@ pub enum WorkspaceStageChange {
         path: PathBuf,
         contents: String,
     },
+    // A host-only fixture candidate; the stage exporter still cannot prove
+    // the text content of an already-removed baseline path.
+    DeleteText {
+        path: PathBuf,
+        before_sha256: [u8; 32],
+    },
     ReplaceText {
         path: PathBuf,
         before_sha256: [u8; 32],

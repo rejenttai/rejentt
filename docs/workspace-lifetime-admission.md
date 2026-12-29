@@ -64,3 +64,23 @@ authorization/admission across frontends, restart process-settlement
 proof, explicit owner-approved recovery and retained-object
 finalization remain required. No public mode or execution tool
 activates this integration fixture.
+
+### Bounded deletion fixture
+
+The Linux host fixture additionally accepts an explicit descriptive deletion
+candidate for a captured regular, single-link, bounded UTF-8 source. The
+existing host-owned permit and journal are unchanged. Before moving the
+original, persist the exact before fingerprint and durable staged intent.
+Descriptor-relative `RENAME_NOREPLACE` then relocates that inode into the
+same-filesystem private recovery directory; explicit rollback uses the same
+no-overwrite operation in reverse. Uncertain identity or durability, direct
+writes through a retained descriptor, or a recreated original name leave a
+recovery hold rather than discarding data or replaying automatically.
+
+This is not production activation. No noncooperating writer quiescence is
+claimed: a race can move a different object into recovery, so readback must
+hold the operation for explicit reconciliation rather than imply atomic
+compare-and-delete. The stage exporter still rejects deletions and renames:
+the removed path's stage manifest alone cannot establish its original UTF-8
+content. Native export of deletion candidates, trusted production authority,
+explicit finalization and cross-platform recovery qualification remain open.
