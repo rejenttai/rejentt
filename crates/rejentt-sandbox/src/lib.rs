@@ -75,6 +75,10 @@ mod landlock;
 #[cfg(target_os = "linux")]
 mod linux_exec;
 #[cfg(target_os = "linux")]
+mod linux_network_route;
+#[cfg(target_os = "linux")]
+pub use linux_network_route::{LinuxNetworkBootstrap, LinuxNetworkRoute};
+#[cfg(target_os = "linux")]
 mod linux_metadata;
 mod macos_exec;
 mod managed_connect;
@@ -89,8 +93,8 @@ pub use linux::exec_resources::{
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use linux_exec::{
-    build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
-    LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
+    build_linux_exec_command, build_linux_exec_command_with_route, capture_workspace_protections,
+    LinuxExecCommandSpec, LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
 };
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
