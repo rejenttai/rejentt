@@ -329,9 +329,9 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         .as_ref()
         .is_some_and(|permissions| permissions.has_full_disk_read_access())
         && deny_read_paths.is_empty();
-    // Required native hard controls are available only on the MXC wrapper Job.
-    // Select it only for Automatic or explicit MXC; never replace explicitly
-    // chosen legacy authority, and never fall back if its setup is unavailable.
+    // Required hard controls can use the MXC wrapper Job or the direct
+    // restricted-token Job. Elevated IPC never receives a host Job.
+    // Keep the existing network/filesystem selector authoritative.
     let selection = match resource_compatible_windows_selection(
         policy.windows_sandbox,
         job_limits != JobLimits::default(),
@@ -351,7 +351,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         selection,
         policy.network,
         mxc_available,
-        elevated_policy_supported,
+        elevated_policy_supported && job_limits == JobLimits::default(),
         restricted_token_policy_supported,
     ) {
         Ok(backend) => backend,
@@ -372,6 +372,12 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             *uuid::Uuid::new_v4().as_bytes(),
         ))
     });
+    // Populated only inside the existing final spawn gate, before the
+    // restricted-token backend creates a payload. The same Arc remains owned
+    // by the registry cleanup barrier through resumed/retained sessions.
+    let legacy_job = (backend == SelectedWindowsSandboxBackend::Unelevated
+        && job_limits != JobLimits::default())
+    .then(|| Arc::new(OnceLock::<Arc<rejentt_pty::JobObject>>::new()));
     let tty = request.tty;
     let (spawn_command, spawn): (
         std::process::Command,
@@ -490,6 +496,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                 SelectedWindowsSandboxBackend::Mxc => unreachable!(),
             };
             let timeout_ms = wall_limit.map(|limit| limit.as_millis().min(u64::MAX as u128) as u64);
+            let legacy_job_for_spawn = legacy_job.clone();
             let backend_name = match backend {
                 SelectedWindowsSandboxBackend::Elevated => "elevated",
                 SelectedWindowsSandboxBackend::Unelevated => "unelevated",
@@ -501,6 +508,17 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                 )),
                 Box::new(move |_command| {
                     let future = async move {
+                        let required_job = if let Some(slot) = legacy_job_for_spawn {
+                            let job = Arc::new(rejentt_pty::JobObject::create_without_breakaway()?);
+                            job.require_tree_cleanup()?;
+                            job_limits.configure(&job)?;
+                            slot.set(Arc::clone(&job)).map_err(|_| {
+                                io::Error::other("native restricted-token Job already prepared")
+                            })?;
+                            Some(job)
+                        } else {
+                            None
+                        };
                         rejentt_sandbox::spawn_windows_sandbox_session_for_level(
                             rejentt_sandbox::WindowsSandboxSessionRequest {
                                 permission_profile: &permission_profile,
@@ -522,6 +540,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                                 deny_write_paths_override: &[],
                                 tty,
                                 stdin_open: true,
+                                required_job,
                             },
                         )
                         .await
@@ -591,13 +610,31 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
             )
         }
         Err(SpawnGateError::Spawn(error)) => {
+            let clean = legacy_job
+                .as_ref()
+                .and_then(|slot| slot.get())
+                .is_none_or(|job| {
+                    let _ = job.terminate();
+                    let deadline = Instant::now() + CLEANUP_WAIT;
+                    while Instant::now() < deadline {
+                        if matches!(job.active_process_count(), Ok(0)) {
+                            return true;
+                        }
+                        std::thread::sleep(POLL_INTERVAL);
+                    }
+                    matches!(job.active_process_count(), Ok(0))
+                });
             return windows_sandbox_empty_result(
-                ProcessOutcome::SandboxSetupFailed,
+                if clean {
+                    ProcessOutcome::SandboxSetupFailed
+                } else {
+                    ProcessOutcome::OutcomeUnknown
+                },
                 output_limit,
                 started,
                 Some(error.to_string()),
-                true,
-            )
+                clean,
+            );
         }
     };
     let mxc_job = mxc_receipt
@@ -624,6 +661,10 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                 _ => mxc_job
                     .as_ref()
                     .is_some_and(|job| matches!(job.active_process_count(), Ok(0))),
+            })
+            && legacy_job.as_ref().is_none_or(|slot| {
+                slot.get()
+                    .is_some_and(|job| matches!(job.active_process_count(), Ok(0)))
             })
             && cleanup
                 .as_ref()
@@ -787,9 +828,11 @@ fn resource_compatible_windows_selection(
         return Ok(selection);
     }
     match selection {
-        WindowsSandboxMode::Automatic | WindowsSandboxMode::Mxc => Ok(WindowsSandboxMode::Mxc),
-        WindowsSandboxMode::Elevated | WindowsSandboxMode::Unelevated => {
-            Err("selected native Windows backend cannot enforce required aggregate Job limits")
+        WindowsSandboxMode::Automatic
+        | WindowsSandboxMode::Mxc
+        | WindowsSandboxMode::Unelevated => Ok(selection),
+        WindowsSandboxMode::Elevated => {
+            Err("elevated Windows backend cannot enforce required aggregate Job limits")
         }
     }
 }
@@ -884,6 +927,8 @@ fn windows_sandbox_evidence(
                     backend,
                     workspace_write,
                     network_restricted,
+                    matches!(policy.resources, crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) if limits.memory_bytes.is_some()),
+                    matches!(policy.resources, crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) if limits.process_count.is_some()),
                 );
             evidence.mark_windows_exec_applied();
             evidence
@@ -2194,7 +2239,6 @@ mod tests {
     fn required_job_limits_only_select_compatible_native_backends() {
         use super::resource_compatible_windows_selection;
         use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
-
         for selected in [
             WindowsSandboxMode::Automatic,
             WindowsSandboxMode::Mxc,
@@ -2206,22 +2250,53 @@ mod tests {
                 Ok(selected)
             );
         }
-        for selected in [WindowsSandboxMode::Elevated, WindowsSandboxMode::Unelevated] {
-            assert!(resource_compatible_windows_selection(selected, true).is_err());
+        assert!(resource_compatible_windows_selection(WindowsSandboxMode::Elevated, true).is_err());
+        for selected in [
+            WindowsSandboxMode::Automatic,
+            WindowsSandboxMode::Mxc,
+            WindowsSandboxMode::Unelevated,
+        ] {
+            assert_eq!(
+                resource_compatible_windows_selection(selected, true),
+                Ok(selected)
+            );
         }
-        for selected in [WindowsSandboxMode::Automatic, WindowsSandboxMode::Mxc] {
-            let resolved = resource_compatible_windows_selection(selected, true).unwrap();
-            assert_eq!(resolved, WindowsSandboxMode::Mxc);
-            for network in [NetworkPolicy::Enabled, NetworkPolicy::Restricted] {
-                assert_eq!(
-                    select_windows_sandbox_backend(resolved, network, true, true, true),
-                    Ok(SelectedWindowsSandboxBackend::Mxc)
-                );
-                assert!(
-                    select_windows_sandbox_backend(resolved, network, false, true, true).is_err()
-                );
-            }
-        }
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Enabled,
+                true,
+                false,
+                true
+            ),
+            Ok(SelectedWindowsSandboxBackend::Unelevated)
+        );
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Automatic,
+                NetworkPolicy::Restricted,
+                true,
+                false,
+                true
+            ),
+            Ok(SelectedWindowsSandboxBackend::Mxc)
+        );
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Automatic,
+            NetworkPolicy::Restricted,
+            false,
+            false,
+            true
+        )
+        .is_err());
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Unelevated,
+            NetworkPolicy::Restricted,
+            true,
+            false,
+            true
+        )
+        .is_err());
     }
 
     #[test]
@@ -3393,6 +3468,7 @@ foreach ($label in @('TEMP','TMP')) {
                 ));
             }
 
+            verify_native_job_limits(&workspace, &workspace_path, WindowsSandboxMode::Unelevated)?;
             Ok(())
         })();
 
@@ -4241,7 +4317,11 @@ foreach ($label in @('TEMP','TMP')) {
                 ));
             }
 
-            verify_mxc_job_limits(&workspace, &workspace_path)?;
+            verify_native_job_limits(
+                &workspace,
+                &workspace_path,
+                crate::tools::permission_policy::WindowsSandboxMode::Mxc,
+            )?;
             wfp_checkpoint("AfterFilesystem");
 
             let host_listener =
@@ -5015,15 +5095,26 @@ foreach ($label in @('TEMP','TMP')) {
 
     // Invoked only inside the existing provisioned MXC/WFP qualification;
     // all cases execute actual neutral payloads under the same trusted gate.
-    fn verify_mxc_job_limits(
+    fn verify_native_job_limits(
         workspace: &crate::tools::WorkspaceRoot,
         workspace_path: &std::path::Path,
+        mode: crate::tools::permission_policy::WindowsSandboxMode,
     ) -> Result<(), String> {
         use crate::tools::permission_policy::{
-            ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy, WindowsSandboxMode,
+            NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, SandboxMode,
+            TaskExecutionPolicy, WindowsSandboxMode,
         };
         use rejentt_sandbox::{SandboxBackend, SandboxControl, SandboxEvidenceStatus};
 
+        let (expected_backend, network, child_slots) = match mode {
+            WindowsSandboxMode::Mxc => (SandboxBackend::WindowsMxc, NetworkPolicy::Restricted, 3),
+            WindowsSandboxMode::Unelevated => (
+                SandboxBackend::WindowsRestrictedToken,
+                NetworkPolicy::Enabled,
+                2,
+            ),
+            _ => return Err("unsupported native resource fixture backend".into()),
+        };
         let executable = workspace_path.join("native-resource-probe.exe");
         std::fs::copy(
             std::env::current_exe().map_err(|e| e.to_string())?,
@@ -5048,7 +5139,13 @@ foreach ($label in @('TEMP','TMP')) {
                 &request,
                 workspace,
                 TaskExecutionPolicy {
-                    windows_sandbox: WindowsSandboxMode::Mxc,
+                    windows_sandbox: mode,
+                    network,
+                    sandbox: if payload.starts_with("windows_job_tree_") {
+                        SandboxMode::WorkspaceWrite
+                    } else {
+                        SandboxMode::ReadOnly
+                    },
                     resources: ProcessResourcePolicy::HostSelected(limits),
                     ..TaskExecutionPolicy::default()
                 },
@@ -5059,18 +5156,23 @@ foreach ($label in @('TEMP','TMP')) {
             if result.outcome != ProcessOutcome::Exited(0)
                 || !result.cleanup_confirmed
                 || result.recovery_hold
-                || !has_mxc_controls(&result, SandboxEvidenceStatus::Applied)
             {
                 return Err(format!(
-                    "MXC resource fixture did not complete and clean up: {result:?}"
+                    "native resource fixture did not complete and clean up: {result:?}"
                 ));
             }
             let evidence = result
                 .sandbox_evidence
                 .as_ref()
                 .ok_or_else(|| "missing MXC resource evidence".to_owned())?;
-            if evidence.backend() != Some(SandboxBackend::WindowsMxc) {
-                return Err("MXC resource fixture used an unexpected backend".into());
+            if evidence.backend() != Some(expected_backend)
+                || evidence.controls().is_empty()
+                || !evidence
+                    .controls()
+                    .iter()
+                    .all(|record| record.status == SandboxEvidenceStatus::Applied)
+            {
+                return Err("native resource fixture used unexpected or unverified backend".into());
             }
             for (control, requested) in [
                 (SandboxControl::MemoryLimit, limits.memory_bytes.is_some()),
@@ -5083,14 +5185,13 @@ foreach ($label in @('TEMP','TMP')) {
                     return Err(format!("incorrect MXC Job control evidence: {result:?}"));
                 }
             }
-            println!("native MXC resource fixture {payload}, tty={tty}, limits={limits:?}: elapsed_ms={}", result.elapsed_ms);
+            println!("native {mode:?} resource fixture {payload}, tty={tty}, limits={limits:?}: elapsed_ms={}", result.elapsed_ms);
             Ok(result.stdout)
         };
         for tty in [false, true] {
-            // The Job counts the trusted wrapper, payload and its child.
-            // The same actual child probe succeeds with three slots and
-            // fails to admit the child with two while the parent still runs.
-            for count in [None, Some(3), Some(2)] {
+            // MXC counts the wrapper whereas restricted-token creation
+            // starts the payload directly in the prepared Job.
+            for count in [None, Some(child_slots), Some(child_slots - 1)] {
                 let output = run_case(
                     "windows_job_process_count_parent_payload",
                     ProcessResourceLimits {
@@ -5101,11 +5202,12 @@ foreach ($label in @('TEMP','TMP')) {
                     tty,
                 )?;
                 if !output.contains("JOB_COUNT_PARENT_RAN")
-                    || output.contains("JOB_COUNT_CHILD_RAN") != (count != Some(2))
-                    || output.contains("JOB_COUNT_CHILD_NOT_ADMITTED") != (count == Some(2))
+                    || output.contains("JOB_COUNT_CHILD_RAN") != (count != Some(child_slots - 1))
+                    || output.contains("JOB_COUNT_CHILD_NOT_ADMITTED")
+                        != (count == Some(child_slots - 1))
                 {
                     return Err(format!(
-                        "MXC aggregate process admission did not match cap {count:?}: {output}"
+                        "native aggregate process admission did not match cap {count:?}: {output}"
                     ));
                 }
             }
@@ -5123,7 +5225,7 @@ foreach ($label in @('TEMP','TMP')) {
                 payload,
                 ProcessResourceLimits {
                     memory_bytes: Some(cap),
-                    process_count: Some(3),
+                    process_count: Some(child_slots),
                     timeout_ms: Some(30_000),
                     ..Default::default()
                 },
@@ -5135,12 +5237,96 @@ foreach ($label in @('TEMP','TMP')) {
                 || output.contains("MXC_MEMORY_CHILD_COMMITTED") == denied
             {
                 return Err(format!(
-                    "MXC aggregate memory effect did not match cap {cap}: {output}"
+                    "native aggregate memory effect did not match cap {cap}: {output}"
                 ));
+            }
+        }
+        // Prove an actual started descendant cannot survive the selected
+        // strict resource Job when its root naturally exits. The positive
+        // control waits for the identical child to write the late marker.
+        let ready = workspace_path.join("native-job-tree-ready");
+        let late = workspace_path.join("native-job-tree-late");
+        let tree_limits = ProcessResourceLimits {
+            process_count: Some(child_slots),
+            timeout_ms: Some(30_000),
+            ..Default::default()
+        };
+        for (payload, expected_late) in [
+            ("windows_job_tree_wait_parent_payload", true),
+            ("windows_job_tree_exit_parent_payload", false),
+        ] {
+            for marker in [&ready, &late] {
+                if marker.exists() {
+                    std::fs::remove_file(marker).map_err(|error| error.to_string())?;
+                }
+            }
+            let output = run_case(payload, tree_limits, false)?;
+            if !output.contains("JOB_TREE_CHILD_READY") || !ready.is_file() {
+                return Err(format!(
+                    "native resource descendant never started: {output}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2_200));
+            if late.is_file() != expected_late {
+                return Err(format!("native resource descendant cleanup failed: expected late marker={expected_late}, {output}"));
+            }
+        }
+        for marker in [&ready, &late] {
+            if marker.exists() {
+                std::fs::remove_file(marker).map_err(|error| error.to_string())?;
             }
         }
         std::fs::remove_file(executable).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "bounded descendant payload for the native resource Job cleanup fixture"]
+    fn windows_job_tree_child_payload() {
+        std::fs::write("native-job-tree-ready", b"ready").expect("descendant ready marker");
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write("native-job-tree-late", b"late").expect("descendant late marker");
+    }
+
+    fn run_native_job_tree_parent(wait: bool) {
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                &job_probe_test_name("windows_job_tree_child_payload"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start bounded descendant");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::path::Path::new("native-job-tree-ready").is_file() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            std::path::Path::new("native-job-tree-ready").is_file(),
+            "descendant never started"
+        );
+        println!("JOB_TREE_CHILD_READY");
+        if wait {
+            assert!(child.wait().expect("descendant exit status").success());
+        }
+    }
+
+    #[test]
+    #[ignore = "positive control for the native resource Job descendant fixture"]
+    fn windows_job_tree_wait_parent_payload() {
+        run_native_job_tree_parent(true);
+    }
+
+    #[test]
+    #[ignore = "naturally exiting owner for the native resource Job descendant fixture"]
+    fn windows_job_tree_exit_parent_payload() {
+        run_native_job_tree_parent(false);
     }
 
     fn commit_mxc_memory() -> Option<Vec<u8>> {

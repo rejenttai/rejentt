@@ -112,6 +112,7 @@ pub fn spawn_conpty_process_as_user(
     cwd: &Path,
     env_map: &HashMap<String, String>,
     desktop: LaunchDesktop,
+    required_job: Option<Arc<JobObject>>,
 ) -> Result<(PROCESS_INFORMATION, ConptyInstance)> {
     let cmdline_str = argv_to_command_line(argv);
     let mut cmdline: Vec<u16> = to_wide(&cmdline_str);
@@ -123,7 +124,10 @@ pub fn spawn_conpty_process_as_user(
     si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
     si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     si.StartupInfo.lpDesktop = desktop.startup_info_desktop();
-    let job = Arc::new(JobObject::create().context("create process job")?);
+    let job = match required_job {
+        Some(job) => job,
+        None => Arc::new(JobObject::create().context("create process job")?),
+    };
 
     let raw = RawConPty::new(/*cols*/ 80, /*rows*/ 24)?;
     let (pseudoconsole, input_write, output_read) = raw.into_handles();

@@ -279,6 +279,7 @@ fn public_elevated_launches_reject_unowned_managed_routes_before_setup() {
                 deny_write_paths_override: &[],
                 tty: false,
                 stdin_open: false,
+                required_job: None,
             })
             .await
             .expect_err("automatic elevated session must refuse an unowned route");
@@ -386,6 +387,7 @@ fn restricted_token_rejects_managed_network_before_spawn() {
             deny_write_paths_override: &[],
             tty: false,
             stdin_open: false,
+            required_job: None,
         })
         .await
         .expect_err("managed networking must fail before spawning an unelevated sandbox");

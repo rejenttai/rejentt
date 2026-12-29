@@ -46,6 +46,9 @@ pub struct WindowsSandboxSessionRequest<'a> {
     pub deny_write_paths_override: &'a [AbsolutePathBuf],
     pub tty: bool,
     pub stdin_open: bool,
+    /// Optional host-owned, preconfigured non-breakaway Job for direct
+    /// restricted-token creation. Never transmitted to the elevated IPC runner.
+    pub required_job: Option<std::sync::Arc<rejentt_pty::JobObject>>,
 }
 
 pub async fn spawn_windows_sandbox_session_for_level(
@@ -59,6 +62,9 @@ pub(crate) async fn spawn_windows_sandbox_session_with_desktop(
     private_desktop_name: Option<String>,
 ) -> Result<SpawnedProcess> {
     if matches!(request.windows_sandbox_level, WindowsSandboxLevel::Elevated) {
+        if request.required_job.is_some() {
+            bail!("elevated Windows runner cannot enforce the supplied host Job");
+        }
         backends::elevated::spawn_windows_sandbox_session_elevated_for_permission_profile(
             request.permission_profile,
             request.workspace_roots,
@@ -100,6 +106,7 @@ pub(crate) async fn spawn_windows_sandbox_session_with_desktop(
             request.tty,
             request.stdin_open,
             private_desktop_name,
+            request.required_job,
         )
         .await
     }
@@ -132,6 +139,7 @@ pub async fn spawn_windows_sandbox_session_legacy(
         tty,
         stdin_open,
         /*private_desktop_name*/ None,
+        /*required_job*/ None,
     )
     .await
 }
