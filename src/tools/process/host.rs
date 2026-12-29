@@ -76,6 +76,7 @@ struct ProcessExecutionLaunch<'a, 'hook> {
     session: Option<ProcessSessionLaunch<'a, 'hook>>,
 }
 
+#[cfg(any(not(windows), test))]
 fn command_resource_limits(
     request: &HostProcessRequest,
     resources: ProcessResourcePolicy,
