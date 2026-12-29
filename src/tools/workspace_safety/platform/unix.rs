@@ -89,6 +89,57 @@ pub(crate) fn open_at(parent: &DirHandle, name: &OsStr, request: OpenRequest) ->
     owned_file_or_error(descriptor)
 }
 
+/// Create an unnamed regular file in `parent` for an atomic no-clobber addition.
+///
+/// If the filesystem does not support `O_TMPFILE`, callers must report the
+/// operation unavailable instead of creating a visible staging file.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_unnamed_file_at(parent: &DirHandle, mode: u32) -> io::Result<File> {
+    let mode = libc::mode_t::try_from(mode)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid file mode"))?;
+    // SAFETY: `parent` is an open directory; the dot path is NUL terminated;
+    // O_TMPFILE creates an unnamed inode in that directory and mode is valid.
+    let descriptor = unsafe {
+        libc::openat(
+            parent.file().as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    owned_file_or_error(descriptor)
+}
+
+/// Publish an unnamed file with linkat's atomic no-clobber semantics.
+///
+/// The procfs descriptor link is followed only to the still-open O_TMPFILE
+/// inode. There is deliberately no named-temp or clobbering-rename fallback.
+#[cfg(target_os = "linux")]
+pub(crate) fn link_unnamed_file_at(
+    file: &File,
+    parent: &DirHandle,
+    name: &OsStr,
+) -> io::Result<()> {
+    let source_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let source = c_string(OsStr::new(&source_path))?;
+    let name = c_string(name)?;
+    // SAFETY: both descriptors remain open and both C strings live across the
+    // call. Following the procfs descriptor symlink links the unnamed inode.
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            parent.file().as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[allow(clippy::unnecessary_cast)] // Native stat field widths differ on macOS.
 fn file_status(status: &libc::stat) -> FileStatus {
     let file_type = status.st_mode & libc::S_IFMT;
@@ -381,6 +432,7 @@ pub(crate) fn unlink_created_file(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn unlink_at(parent: &DirHandle, name: &OsStr) -> io::Result<()> {
     let name = c_string(name)?;
     // SAFETY: `parent` is an open directory and `name` is a NUL-terminated component.

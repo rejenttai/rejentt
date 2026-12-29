@@ -8,6 +8,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 fn workspace_root(path: &Path) -> WorkspaceRoot {
     WorkspaceRoot {
@@ -176,4 +178,55 @@ fn a_workspace_captured_inside_codex_metadata_cannot_write_relative_paths() {
         read_text_file_at(&root, OsStr::new("default.rules")).unwrap(),
         "protected\n"
     );
+}
+
+#[test]
+fn file_addition_is_atomic_and_never_clobbers_an_existing_target() {
+    let directory = temp_dir("rejentt-atomic-add-");
+    let root = workspace_root(directory.path());
+    let target = directory.path().join("created.txt");
+
+    create_text_file_at(&root, OsStr::new("created.txt"), "complete contents").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "complete contents");
+
+    let error = create_text_file_at(&root, OsStr::new("created.txt"), "replacement")
+        .expect_err("file additions must not replace an existing target");
+    assert_eq!(error.message(), "file already exists");
+    assert_eq!(fs::read_to_string(target).unwrap(), "complete contents");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn concurrent_file_additions_publish_one_complete_winner() {
+    let directory = temp_dir("rejentt-atomic-add-race-");
+    let root_path = directory.path().to_path_buf();
+    let barrier = Arc::new(Barrier::new(3));
+    let launch = |contents: String| {
+        let root_path = root_path.clone();
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            let root = workspace_root(&root_path);
+            barrier.wait();
+            let result = create_text_file_at(&root, OsStr::new("raced.txt"), &contents)
+                .map_err(|error| error.message().to_owned());
+            (contents, result)
+        })
+    };
+
+    let first = launch("first".repeat(32 * 1024));
+    let second = launch("second".repeat(32 * 1024));
+    barrier.wait();
+    let (first_contents, first_result) = first.join().unwrap();
+    let (second_contents, second_result) = second.join().unwrap();
+
+    let published = match (first_result, second_result) {
+        (Ok(()), Err(error)) if error == "file already exists" => first_contents,
+        (Err(error), Ok(())) if error == "file already exists" => second_contents,
+        results => panic!("expected one successful no-clobber publication: {results:?}"),
+    };
+    assert_eq!(
+        fs::read_to_string(root_path.join("raced.txt")).unwrap(),
+        published
+    );
+    assert_eq!(fs::read_dir(root_path).unwrap().count(), 1);
 }

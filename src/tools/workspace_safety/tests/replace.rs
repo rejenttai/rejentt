@@ -432,7 +432,7 @@ fn replacement_reports_commit_when_post_rename_mode_restore_fails() {
 
     assert_eq!(
         error.message(),
-        "workspace file replacement committed but could not be verified; inspect it before retrying"
+        "workspace mutation committed but could not be verified; inspect it before retrying"
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "replacement");
     assert_eq!(

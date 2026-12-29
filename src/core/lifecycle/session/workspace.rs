@@ -346,11 +346,7 @@ impl TaskSession {
         .map_err(|message| WorkspaceWriteError::File {
             message: message.into(),
         })?;
-        create_text_file_at(root, path.as_os_str(), text).map_err(|error| {
-            WorkspaceWriteError::File {
-                message: error.message().to_owned(),
-            }
-        })
+        create_text_file_at(root, path.as_os_str(), text).map_err(WorkspaceWriteError::from)
     }
 
     /// Replaces one unique exact text match in an existing UTF-8 file for a running task turn.

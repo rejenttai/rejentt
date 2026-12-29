@@ -629,7 +629,7 @@ mod tests {
         );
         assert_eq!(
             error.message(),
-            "workspace file replacement committed but could not be verified; inspect it before retrying"
+            "workspace mutation committed but could not be verified; inspect it before retrying"
         );
         assert_eq!(fs::read(&file).unwrap(), b"new\n");
 
@@ -651,7 +651,7 @@ mod tests {
         ));
         assert_eq!(
             error.message(),
-            "workspace file replacement committed but could not be verified; inspect it before retrying"
+            "workspace mutation committed but could not be verified; inspect it before retrying"
         );
         assert_eq!(fs::read(&file).unwrap(), b"new\n");
 
@@ -671,7 +671,7 @@ mod tests {
         ));
         assert_eq!(
             error.message(),
-            "workspace file replacement committed but could not be verified; inspect it before retrying"
+            "workspace mutation committed but could not be verified; inspect it before retrying"
         );
         assert_eq!(fs::read(&file).unwrap(), b"new\n");
     }

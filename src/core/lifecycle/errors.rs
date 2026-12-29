@@ -288,6 +288,10 @@ pub enum WorkspaceWriteError {
     TurnNotRunning { turn_id: Uuid, state: TurnState },
     /// The workspace file could not be created under the existing file-safety policy.
     File { message: String },
+    /// Atomic workspace file creation cannot be enforced by this platform or filesystem.
+    PlatformUnavailable,
+    /// The file was published, but durability or post-commit verification was inconclusive.
+    CommittedButUnverified,
 }
 
 impl fmt::Display for WorkspaceWriteError {
@@ -315,6 +319,12 @@ impl fmt::Display for WorkspaceWriteError {
             Self::File { message } => {
                 write!(formatter, "workspace file creation failed: {message}")
             }
+            Self::PlatformUnavailable => formatter.write_str(
+                "workspace file creation is unavailable on this platform or filesystem",
+            ),
+            Self::CommittedButUnverified => formatter.write_str(
+                "workspace file creation committed but could not be verified; inspect it before retrying",
+            ),
         }
     }
 }
@@ -342,6 +352,35 @@ impl From<WorkspaceReadError> for WorkspaceWriteError {
             }
             WorkspaceReadError::File { message } => Self::File { message },
         }
+    }
+}
+
+impl From<CliError> for WorkspaceWriteError {
+    fn from(error: CliError) -> Self {
+        match error {
+            CliError::WorkspaceMutationCommittedButUnverified => Self::CommittedButUnverified,
+            CliError::PlatformUnavailable => Self::PlatformUnavailable,
+            error => Self::File {
+                message: error.message().to_owned(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspace_write_error_tests {
+    use super::{CliError, WorkspaceWriteError};
+
+    #[test]
+    fn write_errors_preserve_unavailable_and_uncertain_commit_states() {
+        assert!(matches!(
+            WorkspaceWriteError::from(CliError::PlatformUnavailable),
+            WorkspaceWriteError::PlatformUnavailable
+        ));
+        assert!(matches!(
+            WorkspaceWriteError::from(CliError::WorkspaceMutationCommittedButUnverified),
+            WorkspaceWriteError::CommittedButUnverified
+        ));
     }
 }
 
