@@ -214,11 +214,21 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let workspace_roots = vec![workspace_root.clone()];
-    let network = match policy.network {
+    let network = match &policy.network {
         crate::tools::permission_policy::NetworkPolicy::Restricted => {
             NetworkSandboxPolicy::Restricted
         }
         crate::tools::permission_policy::NetworkPolicy::Enabled => NetworkSandboxPolicy::Enabled,
+        crate::tools::permission_policy::NetworkPolicy::IsolatedLoopback
+        | crate::tools::permission_policy::NetworkPolicy::Scoped(_) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some("native scoped networking unavailable on Windows".into()),
+                true,
+            );
+        }
     };
     let command = match request.command() {
         Ok(command) => command,
@@ -331,7 +341,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         && deny_read_paths.is_empty();
     let backend = match select_windows_sandbox_backend(
         policy.windows_sandbox,
-        policy.network,
+        policy.network.clone(),
         mxc_available,
         elevated_policy_supported,
         restricted_token_policy_supported,
@@ -761,6 +771,9 @@ fn select_windows_sandbox_backend(
     elevated_policy_supported: bool,
     restricted_token_policy_supported: bool,
 ) -> Result<SelectedWindowsSandboxBackend, &'static str> {
+    if network.requires_native_scope() {
+        return Err("native scoped networking unavailable on Windows");
+    }
     match selection {
         WindowsSandboxMode::Mxc if mxc_available => Ok(SelectedWindowsSandboxBackend::Mxc),
         WindowsSandboxMode::Mxc => Err(
@@ -2778,7 +2791,7 @@ foreach ($label in @('TEMP','TMP')) {
             Ok(run_sandboxed_exec_command_observed(
                 &request,
                 workspace,
-                policy,
+                policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut observer,
@@ -3092,7 +3105,7 @@ foreach ($label in @('TEMP','TMP')) {
             let result = run_sandboxed_exec_command_observed(
                 &request,
                 workspace,
-                policy,
+                policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut crate::tools::process::discard_process_output,
@@ -3162,7 +3175,7 @@ foreach ($label in @('TEMP','TMP')) {
             let written = run_sandboxed_exec_command_observed(
                 &write,
                 &workspace,
-                workspace_policy,
+                workspace_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut observer,
@@ -3182,7 +3195,7 @@ foreach ($label in @('TEMP','TMP')) {
 
             verify_existing_native_metadata_deny(
                 &workspace,
-                workspace_policy,
+                workspace_policy.clone(),
                 rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
             )?;
 
@@ -3204,7 +3217,7 @@ foreach ($label in @('TEMP','TMP')) {
             let denied_result = run_sandboxed_exec_command_observed(
                 &denied,
                 &workspace,
-                workspace_policy,
+                workspace_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut observer,
@@ -3219,7 +3232,7 @@ foreach ($label in @('TEMP','TMP')) {
                 &workspace,
                 temporary.path(),
                 &config_home,
-                workspace_policy,
+                workspace_policy.clone(),
                 rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
                 None,
             )?;

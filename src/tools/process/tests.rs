@@ -191,7 +191,9 @@ fn real_git_status_composes_explicit_host_ceiling_without_partial_status() {
             ..Default::default()
         })
         .unwrap();
-    session.set_task_execution_policy(task_id, outer).unwrap();
+    session
+        .set_task_execution_policy(task_id, outer.clone())
+        .unwrap();
     let allowed = session.run_git_status(task_id, turn_id).unwrap();
     assert_eq!(
         allowed.outcome,

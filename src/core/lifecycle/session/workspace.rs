@@ -542,17 +542,17 @@ mod tests {
         let writable = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
         let message = "owner settings must be outside the writable task workspace";
         assert_eq!(
-            session.set_task_execution_policy(task_id, writable),
+            session.set_task_execution_policy(task_id, writable.clone()),
             Err(message)
         );
         let error = session
-            .set_task_execution_policy_for_host(task_id, writable)
+            .set_task_execution_policy_for_host(task_id, writable.clone())
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), message);
         assert!(session.task_cancellation_flag(task_id).is_none());
         let missing_task = session
-            .set_task_execution_policy_for_host(Uuid::new_v4(), writable)
+            .set_task_execution_policy_for_host(Uuid::new_v4(), writable.clone())
             .unwrap_err();
         assert_eq!(missing_task.kind(), std::io::ErrorKind::Other);
         assert_eq!(missing_task.to_string(), "task not found");
@@ -561,7 +561,7 @@ mod tests {
                 task_id,
                 TaskExecutionPolicy {
                     sandbox: SandboxMode::ExternalSandbox,
-                    ..writable
+                    ..writable.clone()
                 },
             )
             .is_err());
@@ -623,7 +623,7 @@ mod tests {
         let mut parent = TaskSession::new_in_workspace(&workspace).unwrap();
         let parent_task = parent.create_task("writable parent").id();
         assert!(parent
-            .set_task_execution_policy(parent_task, writable)
+            .set_task_execution_policy(parent_task, writable.clone())
             .is_err());
         parent
             .set_task_execution_policy(parent_task, TaskExecutionPolicy::default())
@@ -637,17 +637,17 @@ mod tests {
 
         std::fs::create_dir(&nested).unwrap();
         assert!(parent
-            .set_task_execution_policy(parent_task, writable)
+            .set_task_execution_policy(parent_task, writable.clone())
             .is_err());
         let mut child = TaskSession::new_in_workspace(&nested).unwrap();
         let child_task = child.create_task("independently trusted child").id();
         child
-            .set_task_execution_policy(child_task, writable)
+            .set_task_execution_policy(child_task, writable.clone())
             .unwrap();
 
         write_trust(&workspace);
         parent
-            .set_task_execution_policy(parent_task, writable)
+            .set_task_execution_policy(parent_task, writable.clone())
             .unwrap();
         // A trusted enclosing root remains applicable to nested work, but its
         // own policy source is outside the nested writable workspace.

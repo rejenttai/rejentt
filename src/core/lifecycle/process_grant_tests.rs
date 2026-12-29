@@ -140,7 +140,9 @@ fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
         }),
         ..Default::default()
     };
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let request = HostProcessRequest::bounded_git_status();
     session
         .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))

@@ -78,6 +78,16 @@ where
             "--process-limit is not supported with --sandbox-profile offline",
         ));
     }
+    if arguments.sandbox_profile_offline
+        && arguments
+            .requested_network_policy
+            .as_ref()
+            .is_some_and(|network| network.requires_native_scope())
+    {
+        return Err(TaskOptionError::usage(
+            "native scoped networking is not supported with --sandbox-profile offline",
+        ));
+    }
     let (offline_process_configuration, offline_process_settings_path) = if arguments
         .sandbox_profile_offline
     {
@@ -167,7 +177,7 @@ where
     if let Some(allow_mxc) = arguments.requested_windows_mxc_allowed {
         execution_policy.windows_mxc_allowed = allow_mxc;
     }
-    if let Some(network) = arguments.requested_network_policy {
+    if let Some(network) = arguments.requested_network_policy.clone() {
         execution_policy.network = network;
     }
     execution_policy = execution_policy
