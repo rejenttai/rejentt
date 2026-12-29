@@ -60,7 +60,11 @@ mod bounded_workspace;
     )
 ))]
 #[doc(hidden)]
-pub use bounded_workspace::copy_bounded_workspace;
+pub use bounded_workspace::{
+    capture_workspace_stage_manifest, copy_bounded_workspace, export_workspace_stage_changes,
+    hand_workspace_stage_to_host, WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind,
+    WorkspaceStageManifest,
+};
 #[doc(hidden)]
 pub use runner_contract::WORKSPACE_TMPFS_BYTES;
 
@@ -1219,6 +1223,22 @@ impl DirectoryDescriptors {
     }
 }
 
+/// Fixture-only sink for a detached staging artifact. The sink receives no
+/// host mutation authority and is invoked only after the original supervisor
+/// has finished its cleanup attempt.
+#[cfg(all(
+    feature = "bounded-workspace-host-fixture",
+    target_os = "linux",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+#[doc(hidden)]
+pub type WorkspaceStageExportConsumer = Box<dyn FnOnce(io::Result<Vec<WorkspaceStageChange>>)>;
+
 /// One bounded process request accepted by the existing sandbox runner.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct SandboxRunRequest {
@@ -1232,6 +1252,17 @@ pub struct SandboxRunRequest {
     pub(crate) spawn_gate: Option<SpawnAuthorizationGate>,
     #[cfg(feature = "bounded-workspace-host-fixture")]
     pub(crate) bounded_workspace_host_fixture: bool,
+    #[cfg(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    pub(crate) workspace_stage_export: Option<WorkspaceStageExportConsumer>,
 }
 
 /// The action supplied by Sandbox to start its already-constructed payload command.
@@ -1290,6 +1321,17 @@ impl SandboxRunRequest {
             spawn_gate: None,
             #[cfg(feature = "bounded-workspace-host-fixture")]
             bounded_workspace_host_fixture: false,
+            #[cfg(all(
+                feature = "bounded-workspace-host-fixture",
+                target_os = "linux",
+                target_endian = "little",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            ))]
+            workspace_stage_export: None,
         }
     }
 
@@ -1316,6 +1358,28 @@ impl SandboxRunRequest {
         self
     }
 
+    /// Opt in to strict detached-stage export in the existing experimental
+    /// bounded-copy host fixture. There is no released Runtime activation.
+    #[cfg(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[doc(hidden)]
+    pub fn with_workspace_stage_export_fixture(
+        mut self,
+        consumer: WorkspaceStageExportConsumer,
+    ) -> Self {
+        self.bounded_workspace_host_fixture = true;
+        self.workspace_stage_export = Some(consumer);
+        self
+    }
+
     #[cfg(feature = "bounded-workspace-host-fixture")]
     fn allows_bounded_workspace_host_fixture(&self) -> bool {
         self.bounded_workspace_host_fixture
@@ -1334,6 +1398,21 @@ impl SandboxRunRequest {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
+        #[cfg(all(
+            feature = "bounded-workspace-host-fixture",
+            target_os = "linux",
+            target_endian = "little",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        if self.workspace_stage_export.is_some()
+            && self.requirements.workspace() != WorkspaceRequirement::BoundedCopyV1
+        {
+            return Err("workspace stage export requires the exact bounded-copy fixture profile");
+        }
         let mut supported = self.requirements.has_supported_shape();
         if self.requirements.workspace() == WorkspaceRequirement::BoundedCopyV1 {
             // No released Product path opts in. The fixture separately binds the exact shape.

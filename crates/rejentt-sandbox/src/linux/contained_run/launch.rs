@@ -42,12 +42,15 @@ struct SpawnPlan {
     broker_command: Option<Command>,
     broker_stream: Option<std::os::unix::net::UnixStream>,
     network_handoff: Option<std::os::unix::net::UnixStream>,
+    workspace_handoff: Option<std::os::unix::net::UnixStream>,
+    workspace_receiver: Option<std::os::unix::net::UnixStream>,
     handshake: Option<RunnerHandshakePipes>,
 }
 
 struct SpawnedPayload {
     child: ManagedChild,
     broker_child: Option<ManagedChild>,
+    workspace_receiver: Option<std::os::unix::net::UnixStream>,
     handshake: Option<RunnerHandshakePipes>,
 }
 
@@ -80,6 +83,7 @@ fn verify_sandbox_setup(active: &mut ActiveRun) -> io::Result<bool> {
             runner: runner.as_ref(),
             handshake: None,
             network_handoff: None,
+            workspace_handoff: None,
         },
         evidence,
     )?;
@@ -95,6 +99,17 @@ fn verify_sandbox_setup(active: &mut ActiveRun) -> io::Result<bool> {
 }
 
 fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
+    #[cfg(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    let wants_workspace_export = active.prepared.workspace_stage_export.is_some();
     let PreparedRun {
         evidence,
         directories,
@@ -129,6 +144,33 @@ fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
     } else {
         None
     };
+    #[cfg(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    let (workspace_handoff, workspace_receiver) = if wants_workspace_export {
+        let (runner_stream, host_stream) = std::os::unix::net::UnixStream::pair()?;
+        (Some(runner_stream), Some(host_stream))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )))]
+    let (workspace_handoff, workspace_receiver) = (None, None);
     let handshake = runner
         .as_ref()
         .map(|_| RunnerHandshakePipes::new())
@@ -144,15 +186,32 @@ fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
             runner: runner.as_ref(),
             handshake: handshake.as_ref(),
             network_handoff: network_handoff.as_ref(),
+            workspace_handoff: workspace_handoff.as_ref(),
         },
         evidence,
     )?;
     if runner.is_some() {
-        command.args(landlock_runner_command_args(
+        let mut args = landlock_runner_command_args(
             *landlock_requirement,
             requirements,
             test_filter.as_deref(),
-        )?);
+        )?;
+        if workspace_handoff.is_some() {
+            let cwd = args
+                .iter()
+                .position(|argument| argument == "--cwd")
+                .ok_or_else(|| io::Error::other("workspace stage handoff missing runner cwd"))?;
+            args.splice(
+                cwd..cwd,
+                [
+                    "--workspace-stage-fd".into(),
+                    crate::runner_protocol::WORKSPACE_HANDOFF_FD
+                        .to_string()
+                        .into(),
+                ],
+            );
+        }
+        command.args(args);
     } else {
         command.args(cargo_command_args(requirements, test_filter.as_deref()));
         // The direct command begins payload execution at spawn; sample first.
@@ -164,6 +223,8 @@ fn build_spawn_plan(active: &mut ActiveRun) -> io::Result<SpawnPlan> {
         broker_command,
         broker_stream,
         network_handoff,
+        workspace_handoff,
+        workspace_receiver,
         handshake,
     })
 }
@@ -177,6 +238,8 @@ fn spawn_authorized_payload(
         mut broker_command,
         mut broker_stream,
         mut network_handoff,
+        workspace_handoff,
+        workspace_receiver,
         handshake,
     } = plan;
     let result = &mut active.prepared.result;
@@ -229,6 +292,7 @@ fn spawn_authorized_payload(
         Err(SpawnGateError::Spawn(error)) => return Err(error),
     };
     drop(network_handoff.take());
+    drop(workspace_handoff);
     let broker_child = broker_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -238,6 +302,7 @@ fn spawn_authorized_payload(
     Ok(Some(SpawnedPayload {
         child: ManagedChild::new(child),
         broker_child,
+        workspace_receiver,
         handshake,
     }))
 }
@@ -335,6 +400,71 @@ fn confirm_runner_status(active: &mut ActiveRun, payload: &mut SpawnedPayload) -
                 result,
             )?;
             return Ok(false);
+        }
+    }
+
+    // Capture the immutable pre-launch baseline while the trusted runner
+    // is held at ACK. The sender has already closed the handoff channel.
+    if let Some(receiver) = payload.workspace_receiver.take() {
+        #[cfg(not(all(
+            feature = "bounded-workspace-host-fixture",
+            target_os = "linux",
+            target_endian = "little",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        )))]
+        {
+            drop(receiver);
+            result.outcome = SandboxOutcome::SandboxSetupFailed;
+            result.diagnostic = Some("workspace export fixture is unavailable".into());
+            stop_after_runner_handshake_failure(
+                &mut payload.child,
+                payload.broker_child.as_mut(),
+                &mut active.supervisor,
+                result,
+            )?;
+            return Ok(false);
+        }
+        #[cfg(all(
+            feature = "bounded-workspace-host-fixture",
+            target_os = "linux",
+            target_endian = "little",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        {
+            match crate::bounded_workspace::receive_workspace_stage(receiver) {
+                Ok(stage) => active.retained_stage = Some(stage),
+                Err(error) => {
+                    result.outcome = SandboxOutcome::SandboxSetupFailed;
+                    result.diagnostic = Some(format!(
+                        "workspace stage handoff failed before payload: {error}"
+                    ));
+                    stop_after_runner_handshake_failure(
+                        &mut payload.child,
+                        payload.broker_child.as_mut(),
+                        &mut active.supervisor,
+                        result,
+                    )?;
+                    return Ok(false);
+                }
+            }
+            if cancelled.load(Ordering::SeqCst) {
+                result.outcome = SandboxOutcome::Cancelled;
+                stop_after_runner_handshake_failure(
+                    &mut payload.child,
+                    payload.broker_child.as_mut(),
+                    &mut active.supervisor,
+                    result,
+                )?;
+                return Ok(false);
+            }
         }
     }
 
