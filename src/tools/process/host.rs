@@ -4750,6 +4750,25 @@ mod tests {
             Some(rejentt_sandbox::SandboxBackend::Seatbelt),
             "session continuation must retain native sandbox evidence: {completed:?}"
         );
+        let expiring = run_sandboxed_exec_command_with_session(
+            &request,
+            &workspace,
+            TaskExecutionPolicy {
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..policy
+            },
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            &mut discard_process_output,
+            Some(launch()),
+        );
+        registry
+            .verify_native_retention_expiry(
+                owner,
+                expiring,
+                rejentt_sandbox::SandboxBackend::Seatbelt,
+            )
+            .expect("native Seatbelt retained lease expires and confirms cleanup");
     }
 
     #[cfg(target_os = "macos")]
@@ -5561,6 +5580,37 @@ mod tests {
                     !workspace_path.join(name).exists(),
                     "synthetic mask remains: {name}"
                 );
+            }
+            if sandbox == SandboxMode::WorkspaceWrite {
+                let expiring = run_sandboxed_exec_command_with_session(
+                    &request,
+                    &workspace,
+                    TaskExecutionPolicy {
+                        sandbox: SandboxMode::WorkspaceWrite,
+                        ..TaskExecutionPolicy::default()
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                    unrestricted_test_gate(),
+                    &mut discard_process_output,
+                    Some(super::ProcessSessionLaunch {
+                        owner_wait: None,
+                        registry: &registry,
+                        owner,
+                        yield_time: Duration::from_millis(250),
+                        max_output_tokens: None,
+                        cleanup_barrier: None,
+                        finalizer: None,
+                        sandbox_evidence: None,
+                        guard: None,
+                    }),
+                );
+                registry
+                    .verify_native_retention_expiry(
+                        owner,
+                        expiring,
+                        rejentt_sandbox::SandboxBackend::Bubblewrap,
+                    )
+                    .expect("native Bubblewrap retained lease expires and confirms cleanup");
             }
         }
     }

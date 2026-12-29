@@ -507,16 +507,7 @@ lower-source and out-of-scope denial, host-tree immutability, quota failure and
 cleanup on a compatible Linux host. Until that fixture passes on provisioned
 infrastructure, generic CI and source review do not establish host confinement.
 
-## Primary platform references
-
-These references describe candidate OS mechanisms, not product guarantees:
-
-- Rust [`std::process::Command`](https://doc.rust-lang.org/std/process/struct.Command.html)
-- Linux [`openat2(2)` path resolution](https://man7.org/linux/man-pages/man2/openat2.2.html), [user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html), [mount namespaces](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html), [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html), and [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
-- Linux [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
-- [Bubblewrap](https://github.com/containers/bubblewrap), [systemd execution properties](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) and [resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html), and the [OCI Linux runtime configuration](https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md)
-
-### Optional retained background lifetime
+## Optional retained background lifetime
 
 The trusted live chat host can tighten its maximum retained background
 lifetime through `ChatSession::tighten_background_lifetime`. It is optional
@@ -529,3 +520,12 @@ be admitted once the retention deadline has elapsed. Terminal output and
 cleanup evidence stay with the original owner and existing recovery-hold
 contract until collected. The live selection is not serialized or restored.
 Explicit revocation and close still use the existing lifecycle path.
+
+## Primary platform references
+
+These references describe candidate OS mechanisms, not product guarantees:
+
+- Rust [`std::process::Command`](https://doc.rust-lang.org/std/process/struct.Command.html)
+- Linux [`openat2(2)` path resolution](https://man7.org/linux/man-pages/man2/openat2.2.html), [user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html), [mount namespaces](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html), [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html), and [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
+- Linux [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+- [Bubblewrap](https://github.com/containers/bubblewrap), [systemd execution properties](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) and [resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html), and the [OCI Linux runtime configuration](https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md)

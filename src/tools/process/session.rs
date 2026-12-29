@@ -808,6 +808,58 @@ impl ProcessSessionRegistry {
         Ok(())
     }
 
+    /// Native qualification only: observe watchdog expiry without any process
+    /// I/O poll, then consume the real terminal result from the original registry.
+    #[cfg(test)]
+    pub(crate) fn verify_native_retention_expiry(
+        &self,
+        owner: ProcessSessionOwner,
+        started: ProcessResult,
+        backend: rejentt_sandbox::SandboxBackend,
+    ) -> Result<(), String> {
+        let id = started
+            .session_id
+            .ok_or_else(|| format!("native lease missing handle: {started:?}"))?;
+        if started.outcome != ProcessOutcome::Running
+            || started.sandbox_evidence.as_ref().and_then(|e| e.backend()) != Some(backend)
+        {
+            return Err(format!("native lease missing running backend: {started:?}"));
+        }
+        if !self.retain_turn(owner, started.profile, Some(Duration::from_millis(100)))? {
+            return Err("native lease retention denied".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let entries = self.background_state()?;
+            let entry = entries
+                .iter()
+                .find(|entry| entry.process_id == id && entry.owner == owner)
+                .ok_or("native lease lost its original owner before settlement")?;
+            if entry.cleanup_confirmed {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("idle native lease did not confirm cleanup".into());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let results = self.settle_background(Some(id))?;
+        if results.len() != 1 || results[0].0 != owner {
+            return Err("native lease did not settle exactly once for its owner".into());
+        }
+        let result = &results[0].1;
+        if result.outcome != ProcessOutcome::TimedOut
+            || !result.cleanup_confirmed
+            || result.recovery_hold
+            || result.session_id.is_some()
+            || result.sandbox_evidence.as_ref().and_then(|e| e.backend()) != Some(backend)
+            || !self.background_state()?.is_empty()
+        {
+            return Err(format!("native lease expiry or cleanup failed: {result:?}"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn background_state(&self) -> Result<Vec<BackgroundProcessState>, &'static str> {
         let sessions = self
             .sessions
@@ -1308,10 +1360,11 @@ fn watch_process(process: Arc<ManagedProcess>) {
             process.request_termination(ProcessOutcome::Cancelled);
         }
         if process.deadline.is_some_and(|deadline| now >= deadline)
-            || process
-                .state
-                .lock()
-                .map_or(true, |state| state.retention_expired(now))
+            || (process.retained_background.load(Ordering::Acquire)
+                && process
+                    .state
+                    .lock()
+                    .map_or(true, |state| state.retention_expired(now)))
         {
             process.request_termination(ProcessOutcome::TimedOut);
         }
@@ -1499,6 +1552,29 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
+
+    #[test]
+    fn retention_deadline_uses_original_admission_and_only_tightens() {
+        let mut state = SessionOutput::new(64);
+        let admitted = std::time::Instant::now();
+        assert!(!state.retention_expired(admitted));
+        state.retained_at = Some(admitted);
+        state.tighten_retention(Duration::from_secs(10), admitted);
+        let update = admitted + Duration::from_secs(5);
+        assert!(!state.retention_expired(update));
+        state.tighten_retention(Duration::from_secs(4), update);
+        assert_eq!(
+            state.retention_deadline,
+            Some(admitted + Duration::from_secs(4))
+        );
+        assert!(state.retention_expired(update));
+        state.tighten_retention(Duration::from_secs(40), update);
+        assert_eq!(
+            state.retention_deadline,
+            Some(admitted + Duration::from_secs(4))
+        );
+        assert!(state.retention_expired(update));
+    }
 
     #[test]
     fn concurrent_reservations_never_oversubscribe_and_release_on_drop() {
