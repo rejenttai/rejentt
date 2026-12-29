@@ -2268,16 +2268,21 @@ mod tests {
                 Ok(selected)
             );
         }
-        assert!(resource_compatible_windows_selection(WindowsSandboxMode::Elevated, true).is_err());
-        for selected in [
-            WindowsSandboxMode::Automatic,
-            WindowsSandboxMode::Mxc,
-            WindowsSandboxMode::Unelevated,
-        ] {
-            assert_eq!(
-                resource_compatible_windows_selection(selected, true),
-                Ok(selected)
-            );
+        for selected in [WindowsSandboxMode::Elevated, WindowsSandboxMode::Unelevated] {
+            assert!(resource_compatible_windows_selection(selected, true).is_err());
+        }
+        for selected in [WindowsSandboxMode::Automatic, WindowsSandboxMode::Mxc] {
+            let resolved = resource_compatible_windows_selection(selected, true).unwrap();
+            assert_eq!(resolved, WindowsSandboxMode::Mxc);
+            for network in [NetworkPolicy::Enabled, NetworkPolicy::Restricted] {
+                assert_eq!(
+                    select_windows_sandbox_backend(resolved, network.clone(), true, true, true),
+                    Ok(SelectedWindowsSandboxBackend::Mxc)
+                );
+                assert!(
+                    select_windows_sandbox_backend(resolved, network, false, true, true).is_err()
+                );
+            }
         }
         assert_eq!(
             select_windows_sandbox_backend(
@@ -3835,7 +3840,7 @@ foreach ($label in @('TEMP','TMP')) {
             );
             result.sandbox_evidence = Some(super::windows_sandbox_evidence(
                 super::SelectedWindowsSandboxBackend::Mxc,
-                policy,
+                policy.clone(),
             ));
             super::apply_mxc_receipt(&mut result, receipt);
             for control in [SandboxControl::MemoryLimit, SandboxControl::ProcessLimit] {
