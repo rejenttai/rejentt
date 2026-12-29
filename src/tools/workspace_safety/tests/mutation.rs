@@ -321,12 +321,7 @@ fn unnamed_inode_unavailability_is_reported_without_a_visible_fallback() {
     let target = directory.path().join("unavailable.txt");
     match create_unnamed_file_at(&root.descriptor, 0o600) {
         Ok(file) => drop(file),
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EISDIR)
-            ) || error.kind() == std::io::ErrorKind::Unsupported =>
-        {
+        Err(error) if atomic_workspace_create_unavailable(&error) => {
             assert!(matches!(
                 create_text_file_at(&root, OsStr::new("unavailable.txt"), "contents"),
                 Err(CliError::PlatformUnavailable)
@@ -344,12 +339,7 @@ fn atomic_workspace_creation_available(root: &WorkspaceRoot, path: &OsStr) -> bo
             drop(file);
             true
         }
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EISDIR)
-            ) || error.kind() == std::io::ErrorKind::Unsupported =>
-        {
+        Err(error) if atomic_workspace_create_unavailable(&error) => {
             assert!(matches!(
                 create_text_file_at(root, path, "contents"),
                 Err(CliError::PlatformUnavailable)
@@ -369,12 +359,12 @@ fn o_tmpfile_eisdir_is_treated_as_an_unsupported_creation_mechanism() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn link_access_and_missing_path_errors_are_not_called_platform_unavailable() {
+fn link_access_errors_are_not_called_platform_unavailable() {
     let directory = temp_dir("rejentt-atomic-add-link-errors-");
     let root = workspace_root(directory.path());
     let staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
     let staged_status = fstat_file(&staged).unwrap();
-    for errno in [libc::EACCES, libc::EPERM, libc::ENOENT] {
+    for errno in [libc::EACCES, libc::EPERM] {
         let error = std::io::Error::from_raw_os_error(errno);
         let result = reconcile_unnamed_link_error(
             &error,
@@ -384,6 +374,27 @@ fn link_access_and_missing_path_errors_are_not_called_platform_unavailable() {
         );
         assert_eq!(result.message(), "unable to create file");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_proc_descriptor_path_is_reported_as_platform_unavailable() {
+    let directory = temp_dir("rejentt-atomic-add-missing-proc-");
+    let root = workspace_root(directory.path());
+    let staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
+    let staged_status = fstat_file(&staged).unwrap();
+    let error = std::io::Error::from_raw_os_error(libc::ENOENT);
+
+    assert!(matches!(
+        reconcile_unnamed_link_error(
+            &error,
+            &root.descriptor,
+            OsStr::new("unpublished.txt"),
+            &staged_status,
+        ),
+        CliError::PlatformUnavailable
+    ));
+    assert!(!directory.path().join("unpublished.txt").exists());
 }
 
 #[cfg(target_os = "linux")]

@@ -241,7 +241,11 @@ pub(super) fn reconcile_unnamed_link_error(
 
 #[cfg(target_os = "linux")]
 fn atomic_workspace_link_unavailable(error: &io::Error) -> bool {
-    atomic_workspace_create_unavailable(error)
+    // The publication source is the still-open O_TMPFILE descriptor under
+    // /proc/self/fd. The destination parent is already descriptor-pinned and
+    // the absent leaf is checked separately, so ENOENT here means the procfs
+    // descriptor path needed for linkat is unavailable.
+    atomic_workspace_create_unavailable(error) || error.raw_os_error() == Some(libc::ENOENT)
 }
 
 #[cfg(target_os = "linux")]
