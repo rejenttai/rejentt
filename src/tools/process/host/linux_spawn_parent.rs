@@ -121,6 +121,42 @@ mod tests {
     }
 
     #[test]
+    fn same_creating_thread_owns_broker_and_payload_and_partial_spawn() {
+        let slot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let (mut payload, parent) = thread::spawn(move || {
+            LinuxSpawnParent::spawn_with_broker(
+                parent_death_command(),
+                Some((parent_death_command(), worker_slot)),
+            )
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(payload.try_wait().unwrap().is_none());
+        assert!(slot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        drop(parent);
+        assert_eq!(payload.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let mut broker = slot.lock().unwrap().take().unwrap();
+        assert_eq!(broker.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let slot = Arc::new(Mutex::new(None));
+        assert!(LinuxSpawnParent::spawn_with_broker(
+            Command::new("/rejentt-fixture-missing-scoped-branch-payload"),
+            Some((parent_death_command(), Arc::clone(&slot)))
+        )
+        .is_err());
+        let mut broker = slot.lock().unwrap().take().unwrap();
+        assert_eq!(broker.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
     fn native_spawn_parent_survives_short_lived_turn_creator_until_real_cleanup() {
         // Negative control: direct spawn in a thread that returns reproduces
         // the kernel kill that ended genuine App Server background commands.
