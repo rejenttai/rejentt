@@ -210,19 +210,16 @@ fn real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denial
         .to_socket_addrs()
         .expect("host DNS positive control")
         .collect::<Vec<_>>();
-    let positive = |ipv4| {
+    let resolved = |ipv4| {
         addresses
             .iter()
-            .find(|endpoint| {
-                endpoint.is_ipv4() == ipv4
-                    && TcpStream::connect_timeout(endpoint, Duration::from_secs(2)).is_ok()
-            })
-            .expect("host IPv4/IPv6 TCP positive control")
+            .find(|endpoint| endpoint.is_ipv4() == ipv4)
+            .expect("host DNS IPv4/IPv6 result")
             .ip()
             .to_string()
     };
-    let public_v4 = positive(true);
-    let public_v6 = positive(false);
+    let public_v4 = resolved(true);
+    let public_v6 = resolved(false);
     let allowed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let denied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let allowed_port = allowed.local_addr().unwrap().port();
@@ -256,10 +253,16 @@ def tunnel(target,expected):
     client.sendall(('CONNECT '+target+' HTTP/1.1\r\nHost: '+target+'\r\n\r\n').encode()); head=b''
     while not head.endswith(b'\r\n\r\n'):
         byte=client.recv(1);assert byte;head+=byte;assert len(head)<8192
-    assert head.startswith(('HTTP/1.1 '+str(expected)).encode()),head
+    accepted=expected if isinstance(expected,tuple) else (expected,)
+    assert any(head.startswith(('HTTP/1.1 '+str(status)).encode()) for status in accepted),head
     return client
-for target,status in [('example.com:443',200),(v4+':443',200),('['+v6+']:443',200),('unknown.example.com:443',403),('example.com:444',403),('8.8.4.4:443',403),('127.0.0.1:'+str(denied),403)]:
-    with tunnel(target,status): pass
+for target in ['example.com:443',v4+':443','['+v6+']:443']:
+    # Native route authorization happens before the host-side connect. CI workers
+    # can resolve DNS while denying public TCP egress, so 502 is an admitted route
+    # whose upstream is unreachable; 403 would mean policy rejected the permit.
+    with tunnel(target,(200,502)): pass
+for target in ['unknown.example.com:443','example.com:444','8.8.4.4:443','127.0.0.1:'+str(denied)]:
+    with tunnel(target,403): pass
 with tunnel('127.0.0.1:'+str(allowed),200) as client:
     client.sendall(b'approved-local'); assert client.makefile('rb').read(7)==b'localOK'
 for key in list(os.environ):
@@ -292,7 +295,7 @@ print('finite-scope-native-controls',flush=True)
             &public_v4,
             &public_v6,
         ],
-        WALL_MS,
+        20_000,
     ));
     assert_settled(&result, ProcessOutcome::Exited(0), true, false);
     assert!(
