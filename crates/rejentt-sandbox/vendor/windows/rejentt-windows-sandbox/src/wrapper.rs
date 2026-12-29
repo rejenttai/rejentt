@@ -345,6 +345,7 @@ async fn run_windows_sandbox_wrapper_request(request: WindowsSandboxWrapperReque
             deny_write_paths_override: request.deny_write_paths_override.as_slice(),
             tty: false,
             stdin_open: true,
+            required_job: None,
         },
         Some(request.private_desktop_name),
     )

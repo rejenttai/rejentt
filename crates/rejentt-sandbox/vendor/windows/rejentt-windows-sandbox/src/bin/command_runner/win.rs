@@ -327,6 +327,7 @@ fn spawn_ipc_process(req: &SpawnRequest) -> Result<IpcSpawnedProcess> {
             &effective_cwd,
             &req.env,
             desktop,
+            None,
         )?;
         let job = conpty
             .job()
@@ -366,6 +367,7 @@ fn spawn_ipc_process(req: &SpawnRequest) -> Result<IpcSpawnedProcess> {
             ConsoleMode::NoWindow,
             desktop,
             Some(log_dir.as_path()),
+            None,
         )?;
         let pi = spawned_pipes.process;
         let stdout_handle = spawned_pipes.stdout_read;

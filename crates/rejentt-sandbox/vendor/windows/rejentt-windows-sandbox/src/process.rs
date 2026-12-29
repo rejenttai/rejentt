@@ -111,11 +111,15 @@ pub unsafe fn create_process_as_user(
     stdio: Option<(HANDLE, HANDLE, HANDLE)>,
     console_mode: ConsoleMode,
     desktop: LaunchDesktop,
+    required_job: Option<Arc<JobObject>>,
 ) -> Result<CreatedProcess> {
     let cmdline_str = argv_to_command_line(argv);
     let mut cmdline: Vec<u16> = to_wide(&cmdline_str);
     let env_block = make_env_block(env_map);
-    let job = Arc::new(JobObject::create().context("create process job")?);
+    let job = match required_job {
+        Some(job) => job,
+        None => Arc::new(JobObject::create().context("create process job")?),
+    };
     let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
     let cwd_wide = to_wide(cwd);
     let env_block_len = env_block.len();
@@ -247,6 +251,7 @@ pub fn spawn_process_with_pipes(
     console_mode: ConsoleMode,
     desktop: LaunchDesktop,
     logs_base_dir: Option<&Path>,
+    required_job: Option<Arc<JobObject>>,
 ) -> Result<PipeSpawnHandles> {
     let mut in_r: HANDLE = std::ptr::null_mut();
     let mut in_w: HANDLE = std::ptr::null_mut();
@@ -290,6 +295,7 @@ pub fn spawn_process_with_pipes(
             stdio,
             console_mode,
             desktop,
+            required_job,
         )
     };
     let created = match spawn_result {
