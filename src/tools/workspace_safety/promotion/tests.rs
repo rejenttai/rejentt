@@ -642,6 +642,37 @@ fn rollback_rejects_special_mode_acquired_by_retained_original_or_replacement() 
 }
 
 #[test]
+fn rollback_holds_when_added_directory_gains_special_mode() {
+    for special in [0o4000, 0o2000, 0o1000] {
+        let f = Fixture::new();
+        let mut artifact = f.artifact();
+        artifact.changes = vec![WorkspaceStageChange::CreateDirectory {
+            path: "newdir".into(),
+        }];
+        let (outcome, _) = apply(&f.root, &f.backup, &artifact, |bytes| {
+            f.write_journal(bytes)
+        })
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+
+        let path = f.root_path.join("newdir");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode | special)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & special,
+            special
+        );
+
+        let (outcome, _) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
+            f.write_journal(bytes)
+        })
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+        assert!(path.is_dir());
+    }
+}
+
+#[test]
 fn real_mixed_additions_and_replacements_rollback_in_reverse_parent_order() {
     let f = Fixture::new();
     let mut artifact = f.artifact();

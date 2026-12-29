@@ -297,11 +297,13 @@ fn open_directory_fingerprinted(
     let file = open_at(parent, name, OpenRequest::ReadDirectory)?;
     let current = fstat_file(&file)?;
     let metadata = file.metadata()?;
+    let mode = metadata.mode();
     let user = crate::tools::owner_settings::private_files::current_user_id();
     // SAFETY: getegid has no arguments or preconditions.
     let group = unsafe { libc::getegid() };
     if !same_file_snapshot(&expected, &current)
-        || current.mode.bits() & !0o777 != 0
+        || mode & 0o7000 != 0
+        || file.metadata()?.mode() != mode
         || metadata.uid() != user
         || metadata.gid() != group
         || file_has_extended_metadata(&file)?
@@ -315,7 +317,7 @@ fn open_directory_fingerprinted(
         file,
         DirectoryFingerprint {
             identity,
-            mode: current.mode.bits(),
+            mode: mode & 0o7777,
             uid: metadata.uid(),
             gid: metadata.gid(),
         },
