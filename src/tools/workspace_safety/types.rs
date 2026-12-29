@@ -17,6 +17,7 @@ pub(crate) enum CliError {
     Message(String),
     WorkspaceMetadataMutationDenied,
     WorkspaceMutationCommittedButUnverified,
+    WorkspaceMutationOutcomeUnknown,
     PlatformUnavailable,
 }
 
@@ -127,7 +128,10 @@ impl CliError {
             Self::Message(message) => message,
             Self::WorkspaceMetadataMutationDenied => "workspace metadata paths cannot be modified",
             Self::WorkspaceMutationCommittedButUnverified => {
-                "workspace file replacement committed but could not be verified; inspect it before retrying"
+                "workspace mutation committed but could not be verified; inspect it before retrying"
+            }
+            Self::WorkspaceMutationOutcomeUnknown => {
+                "workspace mutation may have committed; inspect it before retrying"
             }
             Self::PlatformUnavailable => "workspace operations are unavailable on this platform",
         }

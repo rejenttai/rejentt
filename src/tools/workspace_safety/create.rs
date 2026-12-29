@@ -4,12 +4,20 @@ use super::paths::{
     current_directory, move_to_parent_directory, open_workspace_parent, validate_mutation_root,
     validate_workspace_mutation_path,
 };
+#[cfg(not(target_os = "linux"))]
+use super::syscalls::{close_file, is_interrupted, unlink_at};
 use super::syscalls::{
-    close_file, contains_nul, duplicate_directory, fstat_file, is_already_exists, is_directory,
-    is_interrupted, is_not_found, is_relative_workspace_path, is_symlink, mkdir_at, open_at,
-    open_current_directory, same_inode, split_components, stat_at, unlink_at, write_to_file,
-    OpenRequest, PathComponent,
+    contains_nul, duplicate_directory, fstat_file, is_already_exists, is_directory, is_not_found,
+    is_relative_workspace_path, is_symlink, mkdir_at, open_at, open_current_directory, same_inode,
+    split_components, stat_at, write_to_file, OpenRequest, PathComponent,
 };
+#[cfg(target_os = "linux")]
+use super::syscalls::{
+    create_unnamed_file_at, is_regular_file, link_unnamed_file_at, sync_directory, sync_file,
+    write_all_to_file,
+};
+#[cfg(target_os = "linux")]
+use super::types::FileStatus;
 use super::types::{CliError, CreateMode, DirHandle, WorkspaceRoot, MAX_FILE_SIZE};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -115,23 +123,153 @@ where
     }
 
     let parent = current_directory(&directories)?;
-    let file = open_at(
-        parent,
-        &name,
-        OpenRequest::CreateFile(CreateMode::from_bits(0o666)),
-    )
-    .map_err(|error| {
-        if is_already_exists(&error) {
-            CliError::new("file already exists")
-        } else if is_not_found(&error) {
-            CliError::new("parent directory not found")
+    #[cfg(target_os = "linux")]
+    {
+        create_atomic_text_file_at_with_parent(parent, &name, contents, &mut writer)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Keep the existing single-file create behavior on backends without
+        // unnamed-inode publication; this branch does not claim transaction semantics.
+        let file = open_at(
+            parent,
+            &name,
+            OpenRequest::CreateFile(CreateMode::from_bits(0o666)),
+        )
+        .map_err(|error| {
+            if is_already_exists(&error) {
+                CliError::new("file already exists")
+            } else if is_not_found(&error) {
+                CliError::new("parent directory not found")
+            } else {
+                CliError::from_io(&error, "unable to create file")
+            }
+        })?;
+        finish_new_file(file, parent, &name, contents, &mut writer)
+    }
+}
+
+/// Stage complete contents in an unnamed inode, then publish it with one
+/// no-clobber directory operation. Any failure before publication drops the
+/// unnamed inode; a failure after publication is reported as unverified.
+#[cfg(target_os = "linux")]
+fn create_atomic_text_file_at_with_parent<F>(
+    parent: &DirHandle,
+    name: &OsStr,
+    contents: &[u8],
+    writer: &mut F,
+) -> Result<(), CliError>
+where
+    F: FnMut(&mut File, &[u8]) -> io::Result<usize>,
+{
+    let mut file = create_unnamed_file_at(parent, 0o666).map_err(|error| {
+        if atomic_workspace_create_unavailable(&error) {
+            CliError::PlatformUnavailable
         } else {
             CliError::from_io(&error, "unable to create file")
         }
     })?;
-    finish_new_file(file, parent, &name, contents, &mut writer)
+
+    write_all_to_file(&mut file, contents, writer)
+        .map_err(|_| CliError::new("unable to write file"))?;
+    sync_file(&file).map_err(|error| {
+        if atomic_workspace_create_unavailable(&error) {
+            CliError::PlatformUnavailable
+        } else {
+            CliError::new("unable to write file")
+        }
+    })?;
+
+    let staged = fstat_file(&file).map_err(|error| {
+        if atomic_workspace_create_unavailable(&error) {
+            CliError::PlatformUnavailable
+        } else {
+            CliError::new("unable to verify file")
+        }
+    })?;
+    if !is_regular_file(&staged) || staged.size != contents.len() as u64 {
+        return Err(CliError::new("unable to verify file"));
+    }
+
+    if let Err(error) = link_unnamed_file_at(&file, parent, name) {
+        return Err(reconcile_unnamed_link_error(&error, parent, name, &staged));
+    }
+
+    let published =
+        stat_at(parent, name).map_err(|_| CliError::WorkspaceMutationCommittedButUnverified)?;
+    if !same_inode(&staged, &published)
+        || !is_regular_file(&published)
+        || published.size != contents.len() as u64
+    {
+        return Err(CliError::WorkspaceMutationCommittedButUnverified);
+    }
+    sync_directory(parent).map_err(|_| CliError::WorkspaceMutationCommittedButUnverified)?;
+    Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn atomic_workspace_create_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EISDIR)
+    ) || error.kind() == io::ErrorKind::Unsupported
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reconcile_unnamed_link_error(
+    link_error: &io::Error,
+    parent: &DirHandle,
+    name: &OsStr,
+    staged: &FileStatus,
+) -> CliError {
+    match stat_at(parent, name) {
+        Ok(published) if same_inode(staged, &published) => {
+            CliError::WorkspaceMutationCommittedButUnverified
+        }
+        Ok(_) if link_error_is_nondefinitive(link_error) => {
+            CliError::WorkspaceMutationOutcomeUnknown
+        }
+        Ok(_) => CliError::new("file already exists"),
+        Err(_) if is_already_exists(link_error) => CliError::new("file already exists"),
+        Err(_) if atomic_workspace_link_unavailable(link_error) => CliError::PlatformUnavailable,
+        Err(_) if link_error_is_nondefinitive(link_error) => {
+            CliError::WorkspaceMutationOutcomeUnknown
+        }
+        Err(_) => CliError::new("unable to create file"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn atomic_workspace_link_unavailable(error: &io::Error) -> bool {
+    atomic_workspace_create_unavailable(error)
+}
+
+#[cfg(target_os = "linux")]
+fn link_error_is_nondefinitive(error: &io::Error) -> bool {
+    !atomic_workspace_link_unavailable(error)
+        && !is_already_exists(error)
+        && !matches!(
+            error.raw_os_error(),
+            Some(
+                libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EROFS
+                    | libc::EACCES
+                    | libc::EPERM
+                    | libc::ENOENT
+                    | libc::EMLINK
+                    | libc::EXDEV
+                    | libc::EBADF
+                    | libc::EFAULT
+                    | libc::ENOTDIR
+                    | libc::EISDIR
+                    | libc::ENAMETOOLONG
+                    | libc::ELOOP
+            )
+        )
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(super) fn finish_new_file<F>(
     mut file: File,
     parent: &DirHandle,

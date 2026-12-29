@@ -320,7 +320,9 @@ impl TaskSession {
     /// The relative path is resolved from this task's creation directory and follows the same
     /// workspace boundary, symlink, parent-directory, create-only, and 1 MiB policies as the
     /// `write` command. This operation borrows the session immutably and does not change lifecycle
-    /// state or history.
+    /// state or history. Linux publishes new files from an unnamed staged inode. macOS retains its
+    /// existing create-only behavior without atomic transaction semantics. Windows file creation
+    /// remains unavailable on the current backend.
     pub fn create_workspace_file(
         &self,
         task_id: Uuid,
@@ -346,11 +348,7 @@ impl TaskSession {
         .map_err(|message| WorkspaceWriteError::File {
             message: message.into(),
         })?;
-        create_text_file_at(root, path.as_os_str(), text).map_err(|error| {
-            WorkspaceWriteError::File {
-                message: error.message().to_owned(),
-            }
-        })
+        create_text_file_at(root, path.as_os_str(), text).map_err(WorkspaceWriteError::from)
     }
 
     /// Replaces one unique exact text match in an existing UTF-8 file for a running task turn.

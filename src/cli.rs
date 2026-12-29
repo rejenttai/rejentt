@@ -1,4 +1,4 @@
-use crate::tools::{create_text_file, list_directory, read_text_file};
+use crate::tools::{create_text_file, list_directory, read_text_file, CliError};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
@@ -422,13 +422,23 @@ fn run_write(
 
     match create_text_file(path.as_os_str(), &text) {
         Ok(()) => Ok(0),
-        Err(cause) => usage_error(error, Some("write"), cause.message()),
+        Err(cause) => usage_error(error, Some("write"), write_error_message(&cause)),
+    }
+}
+
+fn write_error_message(cause: &CliError) -> &str {
+    match cause {
+        CliError::PlatformUnavailable => {
+            "workspace file creation is unavailable on this platform or filesystem"
+        }
+        error => error.message(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::run_with;
+    use super::{run_with, write_error_message};
+    use crate::tools::CliError;
     use std::ffi::OsString;
     use std::io::{Cursor, Read};
 
@@ -459,6 +469,14 @@ mod tests {
             .unwrap()
             .contains("usage: rejentt write"));
         assert!(error.is_empty());
+    }
+
+    #[test]
+    fn write_platform_error_only_disables_file_creation() {
+        assert_eq!(
+            write_error_message(&CliError::PlatformUnavailable),
+            "workspace file creation is unavailable on this platform or filesystem"
+        );
     }
 
     #[test]

@@ -77,6 +77,12 @@ components and existing targets, creates files exclusively, and removes its
 partial file if a write fails. It never creates parent directories, overwrites
 files, or contacts a network service.
 
+On Linux, atomic file creation requires the workspace filesystem to support
+`O_TMPFILE` and the host to expose `/proc/self/fd` for no-clobber publication.
+If either capability is unavailable, file creation fails closed and leaves no
+visible temporary file. Read-only workspace operations do not require these
+file-creation capabilities.
+
 `task --goal <goal> --max-actions <positive-number> [--workspace PATH]`
 runs one task across bounded turns in-process. The action limit applies to
 that invocation and is shared across its continued turns. Without

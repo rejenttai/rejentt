@@ -142,7 +142,8 @@ def check_workspace_unavailable(binary, work):
     if (
         result.returncode != 1
         or "Task outcome: failed" not in result.stdout.splitlines()
-        or "workspace operations are unavailable on this platform" not in (result.stdout + result.stderr)
+        or "workspace file creation is unavailable on this platform or filesystem"
+        not in (result.stdout + result.stderr)
         or any(workspace.iterdir())
     ):
         raise RuntimeError(f"extracted CLI did not reject an unavailable workspace operation "

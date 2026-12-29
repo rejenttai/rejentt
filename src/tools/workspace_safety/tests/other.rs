@@ -8,7 +8,7 @@ use super::temp_dir;
 use crate::test_support::CurrentDirGuard;
 
 #[test]
-fn failed_write_removes_the_partial_file_it_created() {
+fn failed_write_never_publishes_a_partial_file() {
     let directory = temp_dir("rejentt-write-failure-");
     let path = directory.path();
     let root = super::super::types::DirHandle::from_file(fs::File::open(path).unwrap());
@@ -28,6 +28,7 @@ fn failed_write_removes_the_partial_file_it_created() {
     );
     assert_eq!(result.unwrap_err().message(), "unable to write file");
     assert!(!path.join("partial.txt").exists());
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
 }
 
 #[test]

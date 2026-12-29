@@ -42,16 +42,21 @@ mod backend;
 #[path = "platform/windows.rs"]
 mod backend;
 
+#[cfg(not(target_os = "linux"))]
+pub(super) use backend::unlink_at;
 pub(super) use backend::{
     close_file, duplicate_directory, fstat_file, is_symlink_loop, mkdir_at, open_at,
     open_current_directory, open_directory_path, read_link_at, rename_file_at, set_mode, stat_at,
-    sync_file, try_lock_file_exclusive, unlink_at, unlink_created_file, DirectoryStream,
+    sync_file, try_lock_file_exclusive, unlink_created_file, DirectoryStream,
 };
+
+#[cfg(target_os = "linux")]
+pub(super) use backend::{create_unnamed_file_at, link_unnamed_file_at, sync_directory};
 
 #[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
 pub(super) use backend::{
     exchange_file_at, file_has_extended_metadata, move_promotion_noreplace,
-    promotion_mount_identity, sync_directory,
+    promotion_mount_identity,
 };
 
 pub(crate) fn encode_workspace_path(path: &OsStr) -> Vec<u8> {
