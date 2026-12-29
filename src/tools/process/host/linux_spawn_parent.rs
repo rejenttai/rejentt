@@ -167,7 +167,21 @@ mod tests {
 
     #[test]
     fn native_spawn_parent_drop_keeps_parent_death_fail_closed() {
-        let (child, parent) = LinuxSpawnParent::spawn(parent_death_command()).unwrap();
+        // Keep the child alive independently of stdin so `wait_with_output`
+        // cannot let EOF win the race with the kernel parent-death signal.
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        // SAFETY: only the scalar async-signal-safe prctl operation is used
+        // between fork and exec; it sets a death signal on this fixture child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let (child, parent) = LinuxSpawnParent::spawn(command).unwrap();
         drop(parent);
         assert_eq!(
             child.wait_with_output().unwrap().status.signal(),
