@@ -290,10 +290,18 @@ fn real_bounded_workspace_exports_only_after_confirmed_cleanup() {
 #[test]
 fn stage_payload() {{
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     assert!(std::fs::read_link("/proc/self/fd/209").is_err(), "workspace handoff leaked into payload");
     assert_eq!(std::fs::read_to_string("canary.txt").unwrap(), "original");
     std::fs::write("canary.txt", "updated").unwrap();
-    std::fs::write("new.txt", "new text").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open("new.txt")
+        .unwrap()
+        .write_all(b"new text")
+        .unwrap();
     println!("workspace-stage-payload-ready");
     std::io::stdout().flush().unwrap();
     {additional}

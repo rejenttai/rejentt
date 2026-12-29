@@ -308,8 +308,10 @@ after the payload has changed its private staging tree. Every run must confirm
 cleanup without a recovery hold. Missing opt-ins or prerequisites are failure,
 not a native pass. Record the exact source commit and tree and actual result.
 
-Export supports at most 256 changed paths, 1 MiB per UTF-8 file and 16 MiB
-of exported text; ordinary stage scanning retains the existing copy limits.
+Export supports at most 256 changed paths, 1 MiB per text file and 16 MiB
+of exported text. New contents and both versions of a replaced file must be
+valid UTF-8 without NUL bytes. Ordinary stage scanning retains the existing
+copy limits.
 New directories and ordinary new text files are candidates for the existing
 host-owned safe creation and umask policy, never a request to copy stage mode
 bits. Deletion, rename, changed links, protected metadata, unsupported
