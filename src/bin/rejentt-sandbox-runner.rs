@@ -15,6 +15,7 @@ mod linux {
     };
     use rejentt_sandbox::runner_protocol::{
         encode_status, RunnerStatus, ACK_FD, ACK_FRAME, NETWORK_HANDOFF_FD, STATUS_FD,
+        WORKSPACE_HANDOFF_FD,
     };
     use rejentt_sandbox::{apply_landlock_write_policy, LandlockSetupStatus};
     use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ mod linux {
         payload_arguments: Vec<String>,
         parent_netns: Option<super::loopback_verify::Namespace>,
         managed_connect: bool,
+        workspace_export: bool,
     }
 
     pub(super) fn run() -> i32 {
@@ -73,15 +75,22 @@ mod linux {
             return report_failure(error.raw_os_error().unwrap_or(libc::EIO));
         }
 
+        if !invocation.workspace_export {
+            if let Err(error) = close_if_open(WORKSPACE_HANDOFF_FD) {
+                return report_failure(error.raw_os_error().unwrap_or(libc::EIO));
+            }
+        }
         let bounded_copy = invocation.profile_id == BOUNDED_COPY_EXEC_PROFILE_ID;
         if bounded_copy {
             let working_directory = invocation.working_directory.clone();
+            let workspace_export = invocation.workspace_export;
             // This descriptor originally supplied the Bubblewrap read-only bind. A pathname
             // open below pins the actual lower mount, not the original host-side descriptor.
             return run_after_bounded_workspace_copy(
                 || {
-                    close_if_open(WORKSPACE_MOUNT.0)
-                        .and_then(|()| prepare_bounded_workspace(&working_directory))
+                    close_if_open(WORKSPACE_MOUNT.0).and_then(|()| {
+                        prepare_bounded_workspace(&working_directory, workspace_export)
+                    })
                 },
                 |error| {
                     eprintln!("bounded workspace preparation failed before payload: {error}");
@@ -294,7 +303,7 @@ mod linux {
             let isolated = profile_id == ISOLATED_LOOPBACK_READ_ONLY_EXEC_PROFILE_ID;
             let managed_connect = profile_id == RESTRICTED_EGRESS_READ_ONLY_EXEC_PROFILE_ID;
             let has_isolated_network = isolated || managed_connect;
-            let (parent_netns, cwd_index) = if has_isolated_network {
+            let (parent_netns, mut cwd_index) = if has_isolated_network {
                 if arguments.get(9)?.as_str() != "--parent-netns-v1" {
                     return None;
                 }
@@ -305,6 +314,15 @@ mod linux {
             } else {
                 (None, 9)
             };
+            let workspace_export = arguments.get(cwd_index)?.as_str() == "--workspace-stage-fd";
+            if workspace_export {
+                if profile_id != BOUNDED_COPY_EXEC_PROFILE_ID
+                    || arguments.get(cwd_index + 1)? != &WORKSPACE_HANDOFF_FD.to_string()
+                {
+                    return None;
+                }
+                cwd_index += 2;
+            }
             if requirement != Requirement::Required
                 || arguments.get(cwd_index)?.as_str() != "--cwd"
                 || !is_valid_workspace_relative_path(arguments.get(cwd_index + 1)?)
@@ -336,6 +354,7 @@ mod linux {
                 working_directory: arguments[cwd_index + 1].clone(),
                 parent_netns,
                 managed_connect,
+                workspace_export,
                 payload_arguments,
             });
         }
@@ -360,6 +379,7 @@ mod linux {
                 working_directory: ".".to_owned(),
                 parent_netns: None,
                 managed_connect: false,
+                workspace_export: false,
                 payload_arguments: cargo_arguments.to_vec(),
             }),
             [separator, filter] if separator.as_str() == "--" && is_valid_test_filter(filter) => {
@@ -370,6 +390,7 @@ mod linux {
                     working_directory: ".".to_owned(),
                     parent_netns: None,
                     managed_connect: false,
+                    workspace_export: false,
                     payload_arguments: cargo_arguments.to_vec(),
                 })
             }
@@ -454,7 +475,10 @@ mod linux {
             target_arch = "riscv64"
         )
     ))]
-    fn prepare_bounded_workspace(relative_cwd: &str) -> std::io::Result<()> {
+    fn prepare_bounded_workspace(
+        relative_cwd: &str,
+        workspace_export: bool,
+    ) -> std::io::Result<()> {
         use rejentt_sandbox::runner_contract::BOUNDED_COPY_SOURCE_MOUNT;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -468,6 +492,15 @@ mod linux {
         let lower = open_mount(BOUNDED_COPY_SOURCE_MOUNT.1)?;
         let workspace = open_mount(WORKSPACE_MOUNT.1)?;
         let cwd = rejentt_sandbox::copy_bounded_workspace(&lower, &workspace, relative_cwd)?;
+        if workspace_export {
+            let handoff = take_fd(WORKSPACE_HANDOFF_FD)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
+            let handoff: std::os::fd::OwnedFd = handoff.into();
+            rejentt_sandbox::hand_workspace_stage_to_host(
+                std::os::unix::net::UnixStream::from(handoff),
+                &workspace,
+            )?;
+        }
         // Before Landlock and the status/ACK exchange, release both mount handles and enter the
         // directory pinned in the completed snapshot. Its descriptor is closed on return.
         drop(lower);
@@ -487,7 +520,10 @@ mod linux {
             target_arch = "riscv64"
         )
     )))]
-    fn prepare_bounded_workspace(_relative_cwd: &str) -> std::io::Result<()> {
+    fn prepare_bounded_workspace(
+        _relative_cwd: &str,
+        _workspace_export: bool,
+    ) -> std::io::Result<()> {
         Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
@@ -659,6 +695,21 @@ mod linux {
             .collect();
             let invocation = parse_invocation(&args).unwrap();
             assert_eq!(invocation.requirement, Requirement::Required);
+            assert!(!invocation.workspace_export);
+            let mut export = args.clone();
+            export.splice(
+                9..9,
+                [
+                    "--workspace-stage-fd".to_owned(),
+                    rejentt_sandbox::runner_protocol::WORKSPACE_HANDOFF_FD.to_string(),
+                ],
+            );
+            assert!(parse_invocation(&export).unwrap().workspace_export);
+            let mut wrong_fd = export.clone();
+            wrong_fd[10] = super::NETWORK_HANDOFF_FD.to_string();
+            assert!(parse_invocation(&wrong_fd).is_none());
+            export[8] = rejentt_sandbox::runner_contract::READ_ONLY_EXEC_PROFILE_ID.into();
+            assert!(parse_invocation(&export).is_none());
             assert_eq!(
                 super::expected_working_directories(&invocation),
                 Some(("/workspace".into(), "/workspace/nested/project".into()))
