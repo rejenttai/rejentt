@@ -868,7 +868,10 @@ mod work_mode_tests {
     }
 
     #[cfg(unix)]
-    #[ignore = "native process session qualification requires delegated Linux cgroups and a compatible sandbox host"]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "native process session qualification requires delegated Linux cgroups and a compatible sandbox host"
+    )]
     #[test]
     fn write_stdin_reuses_the_currently_authorized_process_session() {
         use crate::core::task::{TaskState, TurnState};

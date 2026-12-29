@@ -193,57 +193,146 @@ impl AdaptiveResourcePool {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cgroup_path() -> Option<std::path::PathBuf> {
-    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+fn cgroup_path_for_mount(
+    membership: &std::path::Path,
+    mount_root: &std::path::Path,
+    mount_point: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if !membership.is_absolute() || !mount_root.is_absolute() || !mount_point.is_absolute() {
+        return None;
+    }
     let relative = membership
+        .strip_prefix(mount_root)
+        .or_else(|_| membership.strip_prefix("/"))
+        .ok()?;
+    let path = mount_point.join(relative);
+    path.starts_with(mount_point).then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_path() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::path::{Component, Path, PathBuf};
+
+    fn decode_mount_path(encoded: &str) -> Option<PathBuf> {
+        let bytes = encoded.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                let escape = bytes.get(index + 1..index + 4)?;
+                if !escape.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                    return None;
+                }
+                let value = u16::from(escape[0] - b'0') * 64
+                    + u16::from(escape[1] - b'0') * 8
+                    + u16::from(escape[2] - b'0');
+                decoded.push(u8::try_from(value).ok()?);
+                index += 4;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        let path = PathBuf::from(String::from_utf8(decoded).ok()?);
+        path.is_absolute().then_some(path).filter(|path| {
+            path.components()
+                .all(|part| !matches!(part, Component::ParentDir))
+        })
+    }
+
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let membership = membership
         .lines()
-        .find_map(|line| line.strip_prefix("0::"))?
-        .trim_start_matches('/');
-    if relative.is_empty()
-        || relative
-            .split('/')
-            .any(|component| component == "." || component == "..")
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let membership = Path::new(membership);
+    if !membership.is_absolute()
+        || membership
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
     {
         return None;
     }
-    let root = std::path::PathBuf::from("/sys/fs/cgroup");
-    let path = root.join(relative);
-    path.is_dir().then_some(path)
+
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mountinfo.lines().find_map(|line| {
+        let (before_mount, after_mount) = line.split_once(" - ")?;
+        if after_mount.split_whitespace().next()? != "cgroup2" {
+            return None;
+        }
+        let fields = before_mount.split_whitespace().collect::<Vec<_>>();
+        let mount_root = decode_mount_path(*fields.get(3)?)?;
+        let mount_point = decode_mount_path(*fields.get(4)?)?;
+        let current = cgroup_path_for_mount(membership, &mount_root, &mount_point)?;
+        if !current.is_dir() {
+            return None;
+        }
+        let processes = std::fs::read_to_string(current.join("cgroup.procs")).ok()?;
+        let current_pid = std::process::id().to_string();
+        processes
+            .split_whitespace()
+            .any(|pid| pid == current_pid)
+            .then_some((mount_point, current))
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_cpu_slots(observed: Option<usize>) -> Option<usize> {
-    let mut slots = observed.filter(|slots| *slots > 0);
-    let root = std::path::PathBuf::from("/sys/fs/cgroup");
-    let Some(mut path) = linux_cgroup_path() else {
-        return slots;
-    };
+    let mut slots = observed
+        .filter(|slots| *slots > 0)
+        .unwrap_or(FALLBACK_CPU_SLOTS);
+    let (root, mut path) = linux_cgroup_path()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
     loop {
-        if let Ok(value) = std::fs::read_to_string(path.join("cpu.max")) {
-            let mut fields = value.split_whitespace();
-            if let (Some(quota), Some(period)) = (fields.next(), fields.next()) {
-                if quota != "max" {
-                    if let (Ok(quota), Ok(period)) = (quota.parse::<u64>(), period.parse::<u64>()) {
-                        if period > 0 {
-                            let quota_slots = usize::try_from(quota.div_ceil(period).max(1))
-                                .unwrap_or(usize::MAX);
-                            slots =
-                                Some(slots.map_or(quota_slots, |current| current.min(quota_slots)));
-                        }
-                    }
-                }
+        let value = std::fs::read_to_string(path.join("cpu.max")).ok()?;
+        let mut fields = value.split_whitespace();
+        let quota = fields.next()?;
+        let period = fields.next()?.parse::<u64>().ok()?;
+        if fields.next().is_some() || period == 0 {
+            return None;
+        }
+        if quota != "max" {
+            let quota = quota.parse::<u64>().ok()?;
+            if quota == 0 {
+                return None;
             }
+            let quota_slots = usize::try_from(quota.div_ceil(period)).unwrap_or(usize::MAX);
+            slots = slots.min(quota_slots);
         }
         if path == root || !path.pop() {
             break;
         }
     }
-    slots
+    Some(slots)
+}
+
+#[cfg(target_os = "linux")]
+fn constrain_available_by_cgroups(
+    mut available: u64,
+    mut path: std::path::PathBuf,
+    root: &std::path::Path,
+    mut remaining_at: impl FnMut(&std::path::Path) -> Option<Option<u64>>,
+) -> Option<u64> {
+    if !path.starts_with(root) {
+        return None;
+    }
+    loop {
+        if let Some(remaining) = remaining_at(&path)? {
+            available = available.min(remaining);
+        }
+        if path == root {
+            return Some(available);
+        }
+        if !path.pop() {
+            return None;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_memory_available_bytes() -> Option<u64> {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     fn read_mem_available() -> Option<u64> {
         let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -272,26 +361,12 @@ fn linux_memory_available_bytes() -> Option<u64> {
         Some(Some(maximum.saturating_sub(current)))
     }
 
-    let mut available = read_mem_available()?;
-    let root = PathBuf::from("/sys/fs/cgroup");
+    let available = read_mem_available()?;
     // Host MemAvailable alone cannot establish the remaining capacity of a nested cgroup.
     // Missing membership, a mismatched mount, or unreadable controller files therefore makes
     // the resource plan unavailable instead of using a potentially optimistic host value.
-    let mut path = linux_cgroup_path()?;
-    loop {
-        // The cgroup2 mount root has no `memory.max` file on Linux. A non-root
-        // membership path lets us observe every visible ancestor ceiling before
-        // reaching that unbounded host boundary.
-        if path != root {
-            if let Some(remaining) = available_under_cgroup(&path)? {
-                available = available.min(remaining);
-            }
-        }
-        if path == root || !path.pop() {
-            break;
-        }
-    }
-    Some(available)
+    let (root, path) = linux_cgroup_path()?;
+    constrain_available_by_cgroups(available, path, &root, available_under_cgroup)
 }
 
 #[cfg(test)]
@@ -311,6 +386,61 @@ mod tests {
             memory: true,
             processes: true,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_membership_maps_under_a_delegated_mount_root() {
+        use std::path::Path;
+
+        assert_eq!(
+            cgroup_path_for_mount(
+                Path::new("/worker"),
+                Path::new("/host/delegated"),
+                Path::new("/sys/fs/cgroup"),
+            ),
+            Some(Path::new("/sys/fs/cgroup/worker").to_path_buf())
+        );
+        assert_eq!(
+            cgroup_path_for_mount(
+                Path::new("/host/delegated/worker"),
+                Path::new("/host/delegated"),
+                Path::new("/sys/fs/cgroup"),
+            ),
+            Some(Path::new("/sys/fs/cgroup/worker").to_path_buf())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delegated_mount_root_memory_ceiling_constrains_child_availability() {
+        use std::{collections::BTreeMap, path::PathBuf};
+
+        let root = PathBuf::from("/fixture/delegated");
+        let child = root.join("task");
+        let root_remaining = 128 * MIB;
+        let observations =
+            BTreeMap::from([(root.clone(), Some(root_remaining)), (child.clone(), None)]);
+        let constrained = constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, |path| {
+            observations.get(path).copied()
+        });
+        assert_eq!(constrained, Some(root_remaining));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_memory_discovery_fails_closed_when_an_ancestor_is_unreadable() {
+        use std::{collections::BTreeMap, path::PathBuf};
+
+        let root = PathBuf::from("/fixture/delegated");
+        let child = root.join("task");
+        let observations = BTreeMap::from([(child.clone(), None)]);
+        assert_eq!(
+            constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, |path| {
+                observations.get(path).copied()
+            }),
+            None
+        );
     }
 
     #[test]
