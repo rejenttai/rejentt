@@ -248,10 +248,39 @@ pub(crate) fn exchange_file_at(
     right: &DirHandle,
     right_name: &OsStr,
 ) -> Result<(), RenameFileError> {
+    rename_promotion_at(left, left_name, right, right_name, libc::RENAME_EXCHANGE)
+}
+
+/// Move one staged file or directory without replacing any existing entry.
+/// No fallback to a racy existence check followed by ordinary rename.
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) fn move_promotion_noreplace(
+    source: &DirHandle,
+    source_name: &OsStr,
+    destination: &DirHandle,
+    destination_name: &OsStr,
+) -> Result<(), RenameFileError> {
+    rename_promotion_at(
+        source,
+        source_name,
+        destination,
+        destination_name,
+        libc::RENAME_NOREPLACE,
+    )
+}
+
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+fn rename_promotion_at(
+    left: &DirHandle,
+    left_name: &OsStr,
+    right: &DirHandle,
+    right_name: &OsStr,
+    flags: libc::c_uint,
+) -> Result<(), RenameFileError> {
     let left_name = c_string(left_name).map_err(|_| RenameFileError::NotCommitted)?;
     let right_name = c_string(right_name).map_err(|_| RenameFileError::NotCommitted)?;
-    // SAFETY: both open directories and NUL-terminated names remain valid
-    // for this syscall. RENAME_EXCHANGE keeps both displaced entries.
+    // SAFETY: both open directories and NUL-terminated names remain valid.
+    // Callers select EXCHANGE or NOREPLACE only, never a clobbering rename.
     if unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -259,7 +288,7 @@ pub(crate) fn exchange_file_at(
             left_name.as_ptr(),
             right.file().as_raw_fd(),
             right_name.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            flags,
         )
     } != 0
     {
