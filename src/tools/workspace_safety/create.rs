@@ -242,10 +242,6 @@ pub(super) fn reconcile_unnamed_link_error(
 #[cfg(target_os = "linux")]
 fn atomic_workspace_link_unavailable(error: &io::Error) -> bool {
     atomic_workspace_create_unavailable(error)
-        || matches!(
-            error.raw_os_error(),
-            Some(libc::EACCES | libc::EPERM | libc::ENOENT)
-        )
 }
 
 #[cfg(target_os = "linux")]
@@ -258,6 +254,9 @@ fn link_error_is_nondefinitive(error: &io::Error) -> bool {
                 libc::ENOSPC
                     | libc::EDQUOT
                     | libc::EROFS
+                    | libc::EACCES
+                    | libc::EPERM
+                    | libc::ENOENT
                     | libc::EMLINK
                     | libc::EXDEV
                     | libc::EBADF

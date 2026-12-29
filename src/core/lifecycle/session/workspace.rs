@@ -320,8 +320,9 @@ impl TaskSession {
     /// The relative path is resolved from this task's creation directory and follows the same
     /// workspace boundary, symlink, parent-directory, create-only, and 1 MiB policies as the
     /// `write` command. This operation borrows the session immutably and does not change lifecycle
-    /// state or history. Linux publishes new files from an unnamed staged inode. Other backends
-    /// retain their existing create-only behavior and do not claim atomic transaction semantics.
+    /// state or history. Linux publishes new files from an unnamed staged inode. macOS retains its
+    /// existing create-only behavior without atomic transaction semantics. Windows file creation
+    /// remains unavailable on the current backend.
     pub fn create_workspace_file(
         &self,
         task_id: Uuid,

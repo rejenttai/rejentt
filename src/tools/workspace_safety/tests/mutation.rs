@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use super::super::create::create_text_file_at_with_writer;
+#[cfg(target_os = "linux")]
 use super::super::create::reconcile_unnamed_link_error;
 #[cfg(target_os = "linux")]
 use super::super::syscalls::{create_unnamed_file_at, fstat_file, link_unnamed_file_at, sync_file};
@@ -14,6 +16,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -187,12 +191,19 @@ fn a_workspace_captured_inside_codex_metadata_cannot_write_relative_paths() {
 }
 
 #[test]
-fn file_addition_is_atomic_and_never_clobbers_an_existing_target() {
+fn file_addition_never_clobbers_an_existing_target() {
     let directory = temp_dir("rejentt-atomic-add-");
     let root = workspace_root(directory.path());
     let target = directory.path().join("created.txt");
 
-    create_text_file_at(&root, OsStr::new("created.txt"), "complete contents").unwrap();
+    #[cfg(target_os = "linux")]
+    if !atomic_workspace_creation_available(&root, OsStr::new("created.txt")) {
+        assert!(!target.exists());
+        return;
+    }
+
+    create_text_file_at(&root, OsStr::new("created.txt"), "complete contents")
+        .expect("supported create backends should create a file");
     assert_eq!(fs::read_to_string(&target).unwrap(), "complete contents");
 
     let error = create_text_file_at(&root, OsStr::new("created.txt"), "replacement")
@@ -203,7 +214,7 @@ fn file_addition_is_atomic_and_never_clobbers_an_existing_target() {
 }
 
 #[test]
-fn concurrent_file_additions_publish_one_complete_winner() {
+fn concurrent_file_additions_have_one_complete_winner() {
     let directory = temp_dir("rejentt-atomic-add-race-");
     let root_path = directory.path().to_path_buf();
     let barrier = Arc::new(Barrier::new(3));
@@ -226,6 +237,13 @@ fn concurrent_file_additions_publish_one_complete_winner() {
     let (second_contents, second_result) = second.join().unwrap();
 
     let published = match (first_result, second_result) {
+        (Err(first_error), Err(second_error))
+            if first_error == "workspace operations are unavailable on this platform"
+                && second_error == "workspace operations are unavailable on this platform" =>
+        {
+            assert!(!root_path.join("raced.txt").exists());
+            return;
+        }
         (Ok(()), Err(error)) if error == "file already exists" => first_contents,
         (Err(error), Ok(())) if error == "file already exists" => second_contents,
         results => panic!("expected one successful no-clobber publication: {results:?}"),
@@ -235,6 +253,127 @@ fn concurrent_file_additions_publish_one_complete_winner() {
         published
     );
     assert_eq!(fs::read_dir(root_path).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn atomic_addition_keeps_the_destination_absent_until_staging_finishes() {
+    let directory = temp_dir("rejentt-atomic-add-visibility-");
+    let root_path = directory.path().to_path_buf();
+    let target = root_path.join("staged.txt");
+    let (staged_tx, staged_rx) = mpsc::channel();
+    let (publish_tx, publish_rx) = mpsc::channel();
+    let worker_path = root_path.clone();
+    let worker = thread::spawn(move || {
+        let root = workspace_root(&worker_path);
+        let mut first_write = true;
+        create_text_file_at_with_writer(
+            &root.descriptor,
+            OsStr::new("staged.txt"),
+            b"complete staged contents",
+            |file, remaining| {
+                if first_write {
+                    first_write = false;
+                    let partial = (remaining.len() / 2).max(1);
+                    let written = std::io::Write::write(file, &remaining[..partial])?;
+                    staged_tx.send(()).map_err(std::io::Error::other)?;
+                    publish_rx.recv().map_err(std::io::Error::other)?;
+                    Ok(written)
+                } else {
+                    std::io::Write::write(file, remaining)
+                }
+            },
+        )
+    });
+
+    match staged_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(()) => {
+            assert!(
+                !target.exists(),
+                "the final destination must stay absent while staged contents are incomplete"
+            );
+            publish_tx.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+            assert_eq!(
+                fs::read_to_string(target).unwrap(),
+                "complete staged contents"
+            );
+        }
+        Err(_) => {
+            let result = worker.join().unwrap();
+            assert!(
+                matches!(result, Err(CliError::PlatformUnavailable)),
+                "unsupported O_TMPFILE must fail closed, got {result:?}"
+            );
+            assert!(!target.exists());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unnamed_inode_unavailability_is_reported_without_a_visible_fallback() {
+    let directory = temp_dir("rejentt-atomic-add-unavailable-");
+    let root = workspace_root(directory.path());
+    let target = directory.path().join("unavailable.txt");
+    match create_unnamed_file_at(&root.descriptor, 0o600) {
+        Ok(file) => drop(file),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ) || error.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            assert!(matches!(
+                create_text_file_at(&root, OsStr::new("unavailable.txt"), "contents"),
+                Err(CliError::PlatformUnavailable)
+            ));
+            assert!(!target.exists());
+        }
+        Err(error) => panic!("unexpected O_TMPFILE probe error: {error}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn atomic_workspace_creation_available(root: &WorkspaceRoot, path: &OsStr) -> bool {
+    match create_unnamed_file_at(&root.descriptor, 0o600) {
+        Ok(file) => {
+            drop(file);
+            true
+        }
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ) || error.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            assert!(matches!(
+                create_text_file_at(root, path, "contents"),
+                Err(CliError::PlatformUnavailable)
+            ));
+            false
+        }
+        Err(error) => panic!("unexpected O_TMPFILE probe error: {error}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn link_access_and_missing_path_errors_are_not_called_platform_unavailable() {
+    let directory = temp_dir("rejentt-atomic-add-link-errors-");
+    let root = workspace_root(directory.path());
+    let staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
+    let staged_status = fstat_file(&staged).unwrap();
+    for errno in [libc::EACCES, libc::EPERM, libc::ENOENT] {
+        let error = std::io::Error::from_raw_os_error(errno);
+        let result = reconcile_unnamed_link_error(
+            &error,
+            &root.descriptor,
+            OsStr::new("unpublished.txt"),
+            &staged_status,
+        );
+        assert_eq!(result.message(), "unable to create file");
+    }
 }
 
 #[cfg(target_os = "linux")]
