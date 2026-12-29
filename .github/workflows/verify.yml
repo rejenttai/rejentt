@@ -343,6 +343,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          uid="$(id -u)"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          [[ -S "$XDG_RUNTIME_DIR/bus" && -S "$XDG_RUNTIME_DIR/systemd/private" ]]
           for fixture in \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials \
