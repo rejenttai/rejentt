@@ -6,7 +6,7 @@
 //! closed if process cleanup cannot be established. Sandboxed commands use the adapted native
 //! ProcessContainer backend; External Sandbox relies on the caller's outer boundary.
 
-use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
+use super::HOST_EXEC_OUTPUT_LIMIT;
 
 #[path = "windows/job_limits.rs"]
 mod job_limits;
@@ -71,8 +71,8 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     let output_limit_ceiling = HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES);
-    let (wall_limit, output_limit) =
-        match command_resource_limits(request, policy.resources, output_limit_ceiling) {
+    let (wall_limit, output_limit, job_limits) =
+        match host_command_limits(request, policy.resources, output_limit_ceiling) {
             Ok(limits) => limits,
             Err(error) => {
                 return windows_sandbox_empty_result(
@@ -329,8 +329,26 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         .as_ref()
         .is_some_and(|permissions| permissions.has_full_disk_read_access())
         && deny_read_paths.is_empty();
-    let backend = match select_windows_sandbox_backend(
+    // Required native hard controls are available only on the MXC wrapper Job.
+    // Select it only for Automatic or explicit MXC; never replace explicitly
+    // chosen legacy authority, and never fall back if its setup is unavailable.
+    let selection = match resource_compatible_windows_selection(
         policy.windows_sandbox,
+        job_limits != JobLimits::default(),
+    ) {
+        Ok(selection) => selection,
+        Err(message) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some(message.into()),
+                true,
+            );
+        }
+    };
+    let backend = match select_windows_sandbox_backend(
+        selection,
         policy.network,
         mxc_available,
         elevated_policy_supported,
@@ -434,12 +452,24 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
                         // No SDK call is possible until the wrapper receives the
                         // host acknowledgement. Require the *existing* assigned Job
                         // before sending it, on pipe and ConPTY alike.
-                        if let Some(job) = spawned
-                            .session
-                            .windows_job()
-                            .filter(|job| job.require_tree_cleanup().is_ok())
-                        {
-                            tracker.monitor(pipe, spawned.session.windows_process_id(), job);
+                        let wrapper_pid = spawned.session.windows_process_id();
+                        if let Some(job) = spawned.session.windows_job().filter(|job| {
+                            // The trusted wrapper blocks on its private host proof
+                            // before preparing the SDK request. Read back all hard
+                            // limits on its exact existing Job before supplying
+                            // that proof. Pinned MXC SDK d666552 creates
+                            // the child suspended, with no breakaway flag,
+                            // then assigns its nested UI Job before resume. On failure the pipe closes without ACK;
+                            // return the spawned wrapper to its existing owner so
+                            // the normal registry still confirms termination.
+                            job.require_tree_cleanup().is_ok()
+                                && (job_limits == JobLimits::default()
+                                    || wrapper_pid.is_some_and(|pid| {
+                                        matches!(job.contains_process(pid), Ok(true))
+                                            && job_limits.configure(job).is_ok()
+                                    }))
+                        }) {
+                            tracker.monitor(pipe, wrapper_pid, job);
                         }
                         Ok::<_, io::Error>(spawned)
                     };
@@ -754,6 +784,21 @@ enum SelectedWindowsSandboxBackend {
     Unelevated,
 }
 
+fn resource_compatible_windows_selection(
+    selection: WindowsSandboxMode,
+    required_job_limits: bool,
+) -> Result<WindowsSandboxMode, &'static str> {
+    if !required_job_limits {
+        return Ok(selection);
+    }
+    match selection {
+        WindowsSandboxMode::Automatic | WindowsSandboxMode::Mxc => Ok(WindowsSandboxMode::Mxc),
+        WindowsSandboxMode::Elevated | WindowsSandboxMode::Unelevated => {
+            Err("selected native Windows backend cannot enforce required aggregate Job limits")
+        }
+    }
+}
+
 fn select_windows_sandbox_backend(
     selection: WindowsSandboxMode,
     network: NetworkPolicy,
@@ -816,10 +861,21 @@ fn windows_sandbox_evidence(
     let network_restricted = policy.network == NetworkPolicy::Restricted;
     match backend {
         SelectedWindowsSandboxBackend::Mxc => {
+            let (memory, processes) = match policy.resources {
+                crate::tools::permission_policy::ProcessResourcePolicy::ReferenceDefaults => {
+                    (false, false)
+                }
+                crate::tools::permission_policy::ProcessResourcePolicy::HostSelected(limits) => (
+                    limits.memory_bytes.is_some(),
+                    limits.process_count.is_some(),
+                ),
+            };
             rejentt_sandbox::SandboxIsolationEvidence::requested_windows_mxc_exec(
                 workspace_write,
                 network_restricted,
                 workspace_write,
+                memory,
+                processes,
             )
         }
         SelectedWindowsSandboxBackend::Elevated | SelectedWindowsSandboxBackend::Unelevated => {
@@ -2136,6 +2192,40 @@ mod tests {
                 &mut HashMap::new()
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn required_job_limits_only_select_compatible_native_backends() {
+        use super::resource_compatible_windows_selection;
+        use crate::tools::permission_policy::{NetworkPolicy, WindowsSandboxMode};
+
+        for selected in [
+            WindowsSandboxMode::Automatic,
+            WindowsSandboxMode::Mxc,
+            WindowsSandboxMode::Elevated,
+            WindowsSandboxMode::Unelevated,
+        ] {
+            assert_eq!(
+                resource_compatible_windows_selection(selected, false),
+                Ok(selected)
+            );
+        }
+        for selected in [WindowsSandboxMode::Elevated, WindowsSandboxMode::Unelevated] {
+            assert!(resource_compatible_windows_selection(selected, true).is_err());
+        }
+        for selected in [WindowsSandboxMode::Automatic, WindowsSandboxMode::Mxc] {
+            let resolved = resource_compatible_windows_selection(selected, true).unwrap();
+            assert_eq!(resolved, WindowsSandboxMode::Mxc);
+            for network in [NetworkPolicy::Enabled, NetworkPolicy::Restricted] {
+                assert_eq!(
+                    select_windows_sandbox_backend(resolved, network, true, true, true),
+                    Ok(SelectedWindowsSandboxBackend::Mxc)
+                );
+                assert!(
+                    select_windows_sandbox_backend(resolved, network, false, true, true).is_err()
+                );
+            }
         }
     }
 
@@ -3596,6 +3686,55 @@ foreach ($label in @('TEMP','TMP')) {
     }
 
     #[test]
+    fn mxc_required_job_evidence_waits_for_native_admission_receipt() {
+        use crate::tools::permission_policy::{
+            ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy,
+        };
+        use rejentt_sandbox::{SandboxControl, SandboxEvidenceStatus};
+        use rejentt_windows_mxc_sandbox::MxcReceipt;
+
+        let policy = TaskExecutionPolicy {
+            resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                memory_bytes: Some(512 * 1024 * 1024),
+                process_count: Some(3),
+                ..Default::default()
+            }),
+            ..TaskExecutionPolicy::default()
+        };
+        for (receipt, status) in [
+            (
+                MxcReceipt::AwaitingWrapper,
+                SandboxEvidenceStatus::Requested,
+            ),
+            (MxcReceipt::Rejected, SandboxEvidenceStatus::Requested),
+            (
+                MxcReceipt::UnverifiedMembership,
+                SandboxEvidenceStatus::Requested,
+            ),
+            (MxcReceipt::Started, SandboxEvidenceStatus::Applied),
+        ] {
+            let mut result = crate::ProcessResult::empty_for_profile(
+                ProcessOutcome::Running,
+                crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+            );
+            result.sandbox_evidence = Some(super::windows_sandbox_evidence(
+                super::SelectedWindowsSandboxBackend::Mxc,
+                policy,
+            ));
+            super::apply_mxc_receipt(&mut result, receipt);
+            for control in [SandboxControl::MemoryLimit, SandboxControl::ProcessLimit] {
+                assert!(result
+                    .sandbox_evidence
+                    .as_ref()
+                    .unwrap()
+                    .controls()
+                    .iter()
+                    .any(|record| record.control == control && record.status == status));
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires native Windows ProcessContainer support and explicit CI authorization"]
     fn real_windows_sandbox_enforces_filesystem_network_and_cleanup() {
         use crate::tools::capture_workspace_root_at;
@@ -4107,6 +4246,7 @@ foreach ($label in @('TEMP','TMP')) {
                 ));
             }
 
+            verify_mxc_job_limits(&workspace, &workspace_path)?;
             wfp_checkpoint("AfterFilesystem");
 
             let host_listener =
@@ -4876,6 +5016,182 @@ foreach ($label in @('TEMP','TMP')) {
                 );
             }
         }
+    }
+
+    // Invoked only inside the existing provisioned MXC/WFP qualification;
+    // all cases execute actual neutral payloads under the same trusted gate.
+    fn verify_mxc_job_limits(
+        workspace: &crate::tools::WorkspaceRoot,
+        workspace_path: &std::path::Path,
+    ) -> Result<(), String> {
+        use crate::tools::permission_policy::{
+            ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy, WindowsSandboxMode,
+        };
+        use rejentt_sandbox::{SandboxBackend, SandboxControl, SandboxEvidenceStatus};
+
+        let executable = workspace_path.join("native-resource-probe.exe");
+        std::fs::copy(
+            std::env::current_exe().map_err(|e| e.to_string())?,
+            &executable,
+        )
+        .map_err(|e| format!("copy native resource probe: {e}"))?;
+        let run_case = |payload: &str, limits: ProcessResourceLimits, tty: bool| {
+            let request = HostProcessRequest::new(
+                executable.display().to_string(),
+                vec![
+                    "--ignored".into(),
+                    "--exact".into(),
+                    job_probe_test_name(payload),
+                    "--nocapture".into(),
+                    "--test-threads=1".into(),
+                ],
+                workspace_path.display().to_string(),
+            )
+            .map_err(str::to_owned)?
+            .with_tty(tty);
+            let result = run_sandboxed_exec_command_observed(
+                &request,
+                workspace,
+                TaskExecutionPolicy {
+                    windows_sandbox: WindowsSandboxMode::Mxc,
+                    resources: ProcessResourcePolicy::HostSelected(limits),
+                    ..TaskExecutionPolicy::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_sandbox_spawn(),
+                &mut crate::tools::process::discard_process_output,
+            );
+            if result.outcome != ProcessOutcome::Exited(0)
+                || !result.cleanup_confirmed
+                || result.recovery_hold
+                || !has_mxc_controls(&result, SandboxEvidenceStatus::Applied)
+            {
+                return Err(format!(
+                    "MXC resource fixture did not complete and clean up: {result:?}"
+                ));
+            }
+            let evidence = result
+                .sandbox_evidence
+                .as_ref()
+                .ok_or_else(|| "missing MXC resource evidence".to_owned())?;
+            if evidence.backend() != Some(SandboxBackend::WindowsMxc) {
+                return Err("MXC resource fixture used an unexpected backend".into());
+            }
+            for (control, requested) in [
+                (SandboxControl::MemoryLimit, limits.memory_bytes.is_some()),
+                (SandboxControl::ProcessLimit, limits.process_count.is_some()),
+            ] {
+                if evidence.controls().iter().any(|record| {
+                    record.control == control && record.status == SandboxEvidenceStatus::Applied
+                }) != requested
+                {
+                    return Err(format!("incorrect MXC Job control evidence: {result:?}"));
+                }
+            }
+            println!("native MXC resource fixture {payload}, tty={tty}, limits={limits:?}: elapsed_ms={}", result.elapsed_ms);
+            Ok(result.stdout)
+        };
+        for tty in [false, true] {
+            // The Job counts the trusted wrapper, payload and its child.
+            // The same actual child probe succeeds with three slots and
+            // fails to admit the child with two while the parent still runs.
+            for count in [None, Some(3), Some(2)] {
+                let output = run_case(
+                    "windows_job_process_count_parent_payload",
+                    ProcessResourceLimits {
+                        process_count: count,
+                        timeout_ms: Some(30_000),
+                        ..Default::default()
+                    },
+                    tty,
+                )?;
+                if !output.contains("JOB_COUNT_PARENT_RAN")
+                    || output.contains("JOB_COUNT_CHILD_RAN") != (count != Some(2))
+                    || output.contains("JOB_COUNT_CHILD_NOT_ADMITTED") != (count == Some(2))
+                {
+                    return Err(format!(
+                        "MXC aggregate process admission did not match cap {count:?}: {output}"
+                    ));
+                }
+            }
+        }
+        // A single 256-MiB allocation must fit at 384 MiB; two simultaneously
+        // held allocations fit at 768 MiB but not at 384 MiB. In the negative
+        // case the child itself must run and report the failed reservation.
+        const MIB: u64 = 1024 * 1024;
+        for (payload, cap, parent, denied) in [
+            ("windows_mxc_memory_child_payload", 384 * MIB, false, false),
+            ("windows_mxc_memory_parent_payload", 768 * MIB, true, false),
+            ("windows_mxc_memory_parent_payload", 384 * MIB, true, true),
+        ] {
+            let output = run_case(
+                payload,
+                ProcessResourceLimits {
+                    memory_bytes: Some(cap),
+                    process_count: Some(3),
+                    timeout_ms: Some(30_000),
+                    ..Default::default()
+                },
+                false,
+            )?;
+            if !output.contains("MXC_MEMORY_CHILD_STARTED")
+                || output.contains("MXC_MEMORY_PARENT_COMMITTED") != parent
+                || output.contains("MXC_MEMORY_CHILD_DENIED") != denied
+                || output.contains("MXC_MEMORY_CHILD_COMMITTED") == denied
+            {
+                return Err(format!(
+                    "MXC aggregate memory effect did not match cap {cap}: {output}"
+                ));
+            }
+        }
+        std::fs::remove_file(executable).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn commit_mxc_memory() -> Option<Vec<u8>> {
+        let mut memory = Vec::new();
+        const BYTES: usize = 256 * 1024 * 1024;
+        memory.try_reserve_exact(BYTES).ok()?;
+        memory.resize(BYTES, 0x5a);
+        std::hint::black_box(memory.as_slice());
+        Some(memory)
+    }
+
+    #[test]
+    #[ignore = "child payload invoked only by the native Windows MXC aggregate-memory fixture"]
+    fn windows_mxc_memory_child_payload() {
+        println!("MXC_MEMORY_CHILD_STARTED");
+        match commit_mxc_memory() {
+            Some(memory) => {
+                println!("MXC_MEMORY_CHILD_COMMITTED");
+                std::hint::black_box(memory);
+            }
+            None => println!("MXC_MEMORY_CHILD_DENIED"),
+        }
+    }
+
+    #[test]
+    #[ignore = "parent payload invoked only by the native Windows MXC aggregate-memory fixture"]
+    fn windows_mxc_memory_parent_payload() {
+        let memory = commit_mxc_memory().expect("parent allocation must fit");
+        println!("MXC_MEMORY_PARENT_COMMITTED");
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                &job_probe_test_name("windows_mxc_memory_child_payload"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("start memory child fixture");
+        print!("{}", String::from_utf8_lossy(&child.stdout));
+        std::hint::black_box(memory);
+        assert!(
+            child.status.success(),
+            "MXC memory child failed: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 
     const JOB_MEMORY_PROBE_BYTES: usize = 96 * 1024 * 1024;
