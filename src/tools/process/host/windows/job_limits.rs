@@ -35,6 +35,7 @@ pub(in crate::tools::process::host) fn host_command_limits(
             cpu: false,
             memory: true,
             processes: true,
+            block_io: false,
         },
     )?;
     let committed_bytes = hard

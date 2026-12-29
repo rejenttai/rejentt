@@ -47,6 +47,7 @@ impl Fixture {
             cpu_ms: limits.cpu_ms.map(|ms| ms * 2),
             memory_bytes: limits.memory_bytes.map(|bytes| bytes * 2),
             process_count: limits.process_count.map(|count| count * 2),
+            block_io_bytes: limits.block_io_bytes.map(|bytes| bytes * 2),
         };
         let policy = TaskExecutionPolicy::default()
             .with_resource_ceiling(outer)
@@ -478,4 +479,101 @@ fn real_linux_generic_resources_survive_resume_and_cancel_with_cleanup() {
     );
     assert_native_cleanup(&cancelled, &controls);
     assert!(!cancelled.stdout.contains("received:"), "{cancelled:?}");
+}
+
+#[test]
+#[ignore = "strict native aggregate block I/O on a provisioned delegated host and direct-I/O-capable block filesystem"]
+fn real_linux_generic_exec_enforces_sampled_descendant_block_io_budget() {
+    require_native_host();
+    // Use the same direct-I/O workload on both ceilings, requiring actual
+    // child execution. Buffered cache or tmpfs I/O is intentionally not the
+    // kernel block-I/O contract. A host without real attribution must fail.
+    const SOURCE: &str = r#"
+import os, subprocess
+worker = r'''
+import mmap, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_DIRECT, 0o600)
+try:
+    buf = mmap.mmap(-1, 1024 * 1024)
+    buf[:] = b'x' * len(buf)
+    for _ in range(16):
+        if os.write(fd, buf) != len(buf):
+            raise RuntimeError('short direct I/O write')
+        time.sleep(0.025)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+'''
+for name in ['first.bin', 'second.bin']:
+    print('started:' + name, flush=True)
+    subprocess.run(['/usr/bin/python3', '-I', '-c', worker, name], check=True)
+    print('completed:' + name, flush=True)
+print('completed-all', flush=True)
+"#;
+    let run = |limit| {
+        let policy = TaskExecutionPolicy {
+            sandbox: crate::tools::permission_policy::SandboxMode::WorkspaceWrite,
+            ..TaskExecutionPolicy::default()
+        }
+        .with_resource_ceiling(ProcessResourceLimits {
+            block_io_bytes: Some(256 * MIB),
+            process_count: Some(8),
+            timeout_ms: Some(WALL_MS),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_resource_ceiling(ProcessResourceLimits {
+            block_io_bytes: Some(limit),
+            ..Default::default()
+        })
+        .unwrap();
+        let fixture = Fixture::with_policy(policy);
+        let result = fixture.python(SOURCE);
+        (fixture, result)
+    };
+    let (positive_fixture, allowed) = run(256 * MIB);
+    assert_eq!(allowed.outcome, ProcessOutcome::Exited(0), "{allowed:?}");
+    assert!(allowed.stdout.contains("completed-all"), "{allowed:?}");
+    for file in ["first.bin", "second.bin"] {
+        assert_eq!(
+            std::fs::metadata(positive_fixture.workspace.path().join(file))
+                .unwrap()
+                .len(),
+            16 * MIB
+        );
+    }
+    assert_native_cleanup(
+        &allowed,
+        &[SandboxControl::BlockIoBudget, SandboxControl::ProcessLimit],
+    );
+    let (_bounded_fixture, denied) = run(24 * MIB);
+    assert_eq!(
+        denied.outcome,
+        ProcessOutcome::ResourceLimitExceeded {
+            resource: ProcessResource::BlockIo
+        },
+        "{denied:?}"
+    );
+    assert!(denied.stdout.contains("completed:first.bin"), "{denied:?}");
+    assert!(denied.stdout.contains("started:second.bin"), "{denied:?}");
+    assert!(!denied.stdout.contains("completed-all"), "{denied:?}");
+    assert!(
+        denied.resource_events.contains(&ProcessResource::BlockIo),
+        "{denied:?}"
+    );
+    assert!(
+        denied
+            .diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("kernel-accounted read/write bytes")),
+        "{denied:?}"
+    );
+    assert_native_cleanup(
+        &denied,
+        &[SandboxControl::BlockIoBudget, SandboxControl::ProcessLimit],
+    );
+    println!(
+        "native sampled block I/O positive elapsed_ms={}, denied elapsed_ms={}, accounting={:?}",
+        allowed.elapsed_ms, denied.elapsed_ms, denied.diagnostic
+    );
 }

@@ -305,6 +305,8 @@ pub(crate) struct ProcessResourceLimits {
     pub(crate) cpu_ms: Option<u64>,
     pub(crate) memory_bytes: Option<u64>,
     pub(crate) process_count: Option<u64>,
+    /// Sampled aggregate kernel block read/write bytes (not disk usage).
+    pub(crate) block_io_bytes: Option<u64>,
 }
 
 impl ProcessResourceLimits {
@@ -325,6 +327,7 @@ impl ProcessResourceLimits {
             cpu_ms: tighter(self.cpu_ms, other.cpu_ms),
             memory_bytes: tighter(self.memory_bytes, other.memory_bytes),
             process_count: tighter(self.process_count, other.process_count),
+            block_io_bytes: tighter(self.block_io_bytes, other.block_io_bytes),
         }
     }
 
@@ -334,6 +337,7 @@ impl ProcessResourceLimits {
             || self.cpu_ms == Some(0)
             || self.memory_bytes == Some(0)
             || self.process_count == Some(0)
+            || self.block_io_bytes == Some(0)
         {
             return Err("explicit process resource limits must be greater than zero");
         }
@@ -355,6 +359,7 @@ pub(crate) struct ProcessResourceSupport {
     pub(crate) cpu: bool,
     pub(crate) memory: bool,
     pub(crate) processes: bool,
+    pub(crate) block_io: bool,
 }
 
 /// Resource policy is independent from approval and sandbox policy.
@@ -395,8 +400,9 @@ impl ProcessResourcePolicy {
         if (limits.cpu_ms.is_some() && !support.cpu)
             || (limits.memory_bytes.is_some() && !support.memory)
             || (limits.process_count.is_some() && !support.processes)
+            || (limits.block_io_bytes.is_some() && !support.block_io)
         {
-            return Err("selected execution backend cannot enforce all required CPU, memory, or process-count limits");
+            return Err("selected execution backend cannot enforce all required CPU, memory, process-count, or block-I/O limits");
         }
         let host_timeout = limits.timeout_ms.map(std::time::Duration::from_millis);
         let wall_limit = match (request_timeout, host_timeout) {
@@ -785,6 +791,7 @@ mod tests {
                         .with_resource_ceiling(ProcessResourceLimits {
                             timeout_ms: Some(200),
                             memory_bytes: Some(1000),
+                            block_io_bytes: Some(8192),
                             ..Default::default()
                         })
                         .unwrap();
@@ -794,6 +801,7 @@ mod tests {
                             output_bytes: Some(50),
                             memory_bytes: Some(500),
                             process_count: Some(3),
+                            block_io_bytes: Some(4096),
                             ..Default::default()
                         })
                         .unwrap();
@@ -805,6 +813,7 @@ mod tests {
                                 output_bytes: Some(50),
                                 memory_bytes: Some(500),
                                 process_count: Some(3),
+                                block_io_bytes: Some(4096),
                                 ..Default::default()
                             }),
                             ..initial.clone()
@@ -832,11 +841,13 @@ mod tests {
             cpu_ms: Some(9),
             memory_bytes: Some(500),
             process_count: Some(2),
+            block_io_bytes: Some(8192),
         });
         let support = ProcessResourceSupport {
             cpu: true,
             memory: true,
             processes: true,
+            block_io: true,
         };
         for rejected in [
             ProcessResourceSupport {
@@ -849,6 +860,10 @@ mod tests {
             },
             ProcessResourceSupport {
                 processes: false,
+                ..support
+            },
+            ProcessResourceSupport {
+                block_io: false,
                 ..support
             },
         ] {
@@ -867,6 +882,7 @@ mod tests {
                 cpu_ms: Some(9),
                 memory_bytes: Some(500),
                 process_count: Some(2),
+                block_io_bytes: Some(8192),
                 ..Default::default()
             }
         );

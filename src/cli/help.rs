@@ -81,7 +81,7 @@ pub(super) fn write_task_help(output: &mut dyn Write) -> io::Result<()> {
             "  --windows-sandbox-mode MODE use auto, mxc, elevated, or unelevated on Windows; explicit choices do not fall back\n",
             "  --windows-allow-mxc BOOL       allow MXC selection on Windows (true or false; default true)\n",
             "  --network-policy MODE use restricted, enabled, isolated-loopback, or scoped:RULES; scoped modes require native Linux\n",
-            "  --process-limit AXIS=VALUE optional host ceiling: timeout-ms, output-bytes, cpu-ms, memory-bytes, process-count; repeat for different axes; unsupported axes refuse execution\n",
+            "  --process-limit AXIS=VALUE optional host ceiling: timeout-ms, output-bytes, cpu-ms, memory-bytes, process-count, block-io-bytes; repeat for different axes; unsupported axes refuse execution\n",
             "  --sandbox-profile offline opt in to the configured Linux offline process sandbox for this task\n",
             "  --max-actions N      required positive action limit for this invocation\n",
             "  --workspace PATH     use an existing directory as the captured task workspace\n",

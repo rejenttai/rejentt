@@ -455,6 +455,8 @@ mod execution_policy_tests {
             "timeout-ms=200",
             "--process-limit",
             "output-bytes=50",
+            "--process-limit",
+            "block-io-bytes=8192",
         ];
         let selected = resolve(&args).unwrap();
         assert_eq!(
@@ -466,6 +468,7 @@ mod execution_policy_tests {
                 resources: ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
                     timeout_ms: Some(200),
                     output_bytes: Some(50),
+                    block_io_bytes: Some(8192),
                     ..Default::default()
                 }),
                 ..TaskExecutionPolicy::default()
@@ -485,6 +488,8 @@ mod execution_policy_tests {
         for invalid in [
             ["cpu-ms=0", "timeout-ms=1"],
             ["cpu-ms=1", "cpu-ms=2"],
+            ["block-io-bytes=0", "timeout-ms=1"],
+            ["block-io-bytes=1", "block-io-bytes=2"],
             ["unknown=1", "timeout-ms=1"],
         ] {
             let argv = [

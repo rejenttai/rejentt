@@ -191,6 +191,9 @@ fn bounded_native_run_limits(
     let ProcessResourcePolicy::HostSelected(limits) = resources else {
         return Ok(default);
     };
+    if limits.block_io_bytes.is_some() {
+        return Err("fixed execution profile cannot enforce a required block-I/O budget");
+    }
     // Profile CPU ceilings are in milliseconds and convert exactly to the
     // native runner's microseconds. Keep every fixed ceiling in the common
     // intersection; an omitted or larger host value cannot enlarge one.
@@ -200,6 +203,7 @@ fn bounded_native_run_limits(
         memory_bytes: Some(default.memory_bytes),
         output_bytes: Some(default.output_bytes),
         process_count: Some(default.processes),
+        block_io_bytes: None,
     });
     RunLimits::new(
         combined.timeout_ms.ok_or("missing bounded wall limit")?,
@@ -242,6 +246,14 @@ mod bounded_native_limit_tests {
                 ),
                 Ok(ceiling),
             );
+            assert!(bounded_native_run_limits(
+                ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+                    block_io_bytes: Some(4096),
+                    ..Default::default()
+                }),
+                profile,
+            )
+            .is_err());
             for (requested, expected) in [
                 (
                     ProcessResourceLimits {
@@ -344,6 +356,7 @@ mod bounded_native_limit_tests {
                 memory_bytes: Some(100_000_000),
                 output_bytes: Some(4096),
                 process_count: Some(4),
+                block_io_bytes: None,
             }),
             ceiling,
         )
@@ -359,6 +372,7 @@ mod bounded_native_limit_tests {
                 memory_bytes: Some(u64::MAX),
                 output_bytes: Some(usize::MAX),
                 process_count: Some(u64::MAX),
+                block_io_bytes: None,
             }),
             ceiling,
         )

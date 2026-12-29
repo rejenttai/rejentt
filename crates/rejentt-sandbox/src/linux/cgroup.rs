@@ -14,7 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod block_io;
 mod optional;
+pub(super) use block_io::{block_io_sample, BlockIoSample};
 pub(super) use optional::OptionalCgroupControls;
 use optional::OptionalSupervisor;
 

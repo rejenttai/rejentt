@@ -1020,6 +1020,7 @@ fn run_linux_sandboxed_exec_command(
             cpu: true,
             memory: true,
             processes: true,
+            block_io: true,
         },
     ) {
         Ok(limits) => limits,
@@ -1029,6 +1030,7 @@ fn run_linux_sandboxed_exec_command(
         cpu_ms: hard.cpu_ms,
         memory_bytes: hard.memory_bytes,
         process_count: hard.process_count,
+        block_io_bytes: hard.block_io_bytes,
     });
     let filesystem = match policy.sandbox {
         crate::tools::permission_policy::SandboxMode::ReadOnly => {
@@ -1503,14 +1505,28 @@ fn apply_linux_exec_resource_outcome(
     {
         result.resource_events.push(crate::ProcessResource::Cpu);
     }
+    if state.block_io_exceeded
+        && !result
+            .resource_events
+            .contains(&crate::ProcessResource::BlockIo)
+    {
+        result.resource_events.push(crate::ProcessResource::BlockIo);
+    }
     // Keep explicit owner cancellation and wall timeout, and never convert an
     // unconfirmed cleanup or missing accounting evidence into success.
     if !result.cleanup_confirmed {
         return;
     }
-    if state.accounting_failed {
+    if state.accounting_failed || state.block_io_accounting_failed {
         result.outcome = ProcessOutcome::OutcomeUnknown;
-        result.diagnostic = Some("aggregate CPU accounting could not be confirmed".into());
+        result.diagnostic = Some(
+            if state.accounting_failed {
+                "aggregate CPU accounting could not be confirmed"
+            } else {
+                "aggregate block-I/O accounting could not be confirmed"
+            }
+            .into(),
+        );
     } else if state.cpu_exceeded
         && matches!(
             result.outcome,
@@ -1520,6 +1536,20 @@ fn apply_linux_exec_resource_outcome(
         result.outcome = ProcessOutcome::ResourceLimitExceeded {
             resource: crate::ProcessResource::Cpu,
         };
+    } else if state.block_io_exceeded
+        && matches!(
+            result.outcome,
+            ProcessOutcome::Exited(_) | ProcessOutcome::Signaled(_)
+        )
+    {
+        result.outcome = ProcessOutcome::ResourceLimitExceeded {
+            resource: crate::ProcessResource::BlockIo,
+        };
+        result.diagnostic = state.block_io_bytes_observed.map(|bytes| {
+            format!(
+            "sampled aggregate block-I/O budget reached ({bytes} kernel-accounted read/write bytes)"
+        )
+        });
     }
 }
 

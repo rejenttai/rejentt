@@ -198,7 +198,8 @@ pub(super) fn parse_task_arguments(
                     "cpu-ms" => process_resource_limits.cpu_ms.replace(value).is_some(),
                     "memory-bytes" => process_resource_limits.memory_bytes.replace(value).is_some(),
                     "process-count" => process_resource_limits.process_count.replace(value).is_some(),
-                    _ => return Err(Cow::Borrowed("--process-limit axis must be timeout-ms, output-bytes, cpu-ms, memory-bytes, or process-count")),
+                    "block-io-bytes" => process_resource_limits.block_io_bytes.replace(value).is_some(),
+                    _ => return Err(Cow::Borrowed("--process-limit axis must be timeout-ms, output-bytes, cpu-ms, memory-bytes, process-count, or block-io-bytes")),
                 };
                 if already_set {
                     return Err(Cow::Borrowed(

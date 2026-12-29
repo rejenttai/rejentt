@@ -1530,6 +1530,8 @@ pub enum SandboxControl {
     SwapLimit,
     ProcessLimit,
     CpuLimit,
+    /// Sampled kernel-accounted block read/write byte budget.
+    BlockIoBudget,
     WallClockLimit,
     CgroupCleanup,
 }

@@ -42,7 +42,7 @@ pub enum ProcessOutcome {
     OutcomeUnknown,
 }
 
-/// The kernel-enforced resource whose limit prevented normal completion.
+/// The validated resource control whose limit prevented normal completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessResource {
@@ -50,6 +50,8 @@ pub enum ProcessResource {
     Memory,
     Processes,
     FileSize,
+    /// Sampled aggregate kernel-accounted block read/write bytes.
+    BlockIo,
 }
 
 /// Host-owned process profile represented by one result.

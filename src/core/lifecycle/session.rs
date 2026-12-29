@@ -2321,6 +2321,7 @@ mod bounded_git_status_policy_tests {
             cpu_ms: Some(3_000),
             memory_bytes: Some(512 * 1024 * 1024),
             process_count: Some(16),
+            block_io_bytes: None,
         });
         let task_policy = TaskExecutionPolicy {
             approval: ApprovalPolicy::OnRequest,

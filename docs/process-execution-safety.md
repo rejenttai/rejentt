@@ -344,7 +344,7 @@ network, platform selection, and resource ceilings. Ordinary invocations need no
 resource configuration. Trusted hosts may tighten the existing policy; the CLI
 provides optional repeatable `--process-limit AXIS=VALUE` arguments with positive
 integer values: `timeout-ms`, `output-bytes`, `cpu-ms`, `memory-bytes`, and
-`process-count`. Each axis may appear once. These are host settings, not model
+`process-count`, and `block-io-bytes`. Each axis may appear once. These are host settings, not model
 tool arguments. They do not grant execution, change permissions, or remove
 existing profile ceilings. A model timeout can only tighten the host limit.
 A backend with no matching required hard resource control rejects the request
@@ -450,8 +450,8 @@ token budget. Unselected hard controls do not require extra kernel facilities.
 | Execution path | Additional host-selected hard controls |
 | --- | --- |
 | Windows host or explicitly selected external sandbox | The existing Job Object installs and reads back aggregate committed-memory and active-process limits **before** child creation. An unsupported total CPU budget blocks launch. This path does not add filesystem or network confinement; native Windows validation of these resource effects is required. |
-| Managed Linux Bubblewrap | Only selected CPU, memory or process-count controls use a per-run delegated cgroup. Memory and process limits are set before spawn; CPU uses aggregate CPU accounting and periodic termination, not a throughput quota or a real-time cutoff. Unsupported controls fail closed. Native effects require exact-revision host qualification; compiling the ignored fixtures is not evidence. |
-| Native macOS/Windows sandbox; Unix host/external process supervisor | Wall and output bounds are supported. A required aggregate CPU, memory or process-count limit that this path cannot enforce blocks launch rather than silently becoming advisory. |
+| Managed Linux Bubblewrap | Only selected CPU, memory, process-count or block-I/O budgets require per-run delegated resource controls (scoped network has its own cleanup-only lease). Memory and process limits are set before spawn; CPU and block-I/O budgets use aggregate kernel accounting, periodic termination and final sampling, not throughput quotas or real-time cutoffs. Unsupported controls fail closed. Native effects require exact-revision host qualification; compiling the ignored fixtures is not evidence. |
+| Native macOS/Windows sandbox; Unix host/external process supervisor | Wall and output bounds are supported. A required aggregate CPU, memory, process-count or block-I/O limit that this path cannot enforce blocks launch rather than silently becoming advisory. |
 | Bounded Linux Git status | Its exact host-owned operation narrows the consumed grant to read-only filesystem and restricted network. The fixed native runner remains in use for its additional controls. It is not the general command backend and is not evidence of arbitrary commands running with these limits. |
 
 For optional Linux aggregate limits, the host needs cgroup v2 delegation, a
@@ -462,6 +462,22 @@ unconfirmed cleanup retains a recovery record. Ordinary unconstrained commands
 do not need this service. Run the opt-in `tools::process::host::linux_resource_tests`
 group on a provisioned Linux host to qualify CPU, memory, child admission, and
 session cleanup. No host security settings should be changed to pass the tests.
+
+An explicitly selected Linux `block-io-bytes` ceiling additionally requires the
+delegated cgroup-v2 `io` controller and readable, valid `io.stat` before
+payload admission. The existing guard samples the sum of kernel-accounted
+`rbytes + wbytes` over all reported devices, stops the exact group when the
+budget is reached and rechecks at cleanup. Counter loss, malformed data, or
+regression is unavailable/unknown, not a successful bounded result.
+Accounting is defined by the [Linux cgroup-v2 I/O interface](https://docs.kernel.org/admin-guide/cgroup-v2.html#io-interface-files).
+This is sampled block-device read/write accounting, not logical file bytes,
+disk space, a per-device throughput/IOPS quota, cache hits, tmpfs, uncharged
+filesystem writeback, or a guaranteed instant cutoff. Attributed bytes may
+reflect storage stacking and overshoot between samples; deferred writeback
+after the final quiesced sample is outside this contract. Other paths and
+fixed native profiles refuse the required axis. The strict direct-I/O fixture
+requires real block I/O attribution from actual child processes on a capable
+filesystem. No host policy changes or skipped test count as qualification.
 
 The ordinary Git parser fixture uses real Git output, including a linked
 worktree and a merge conflict. It does **not** prove that an isolated Git

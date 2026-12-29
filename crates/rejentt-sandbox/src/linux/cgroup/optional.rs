@@ -26,6 +26,7 @@ pub(in crate::linux) struct OptionalCgroupControls {
     pub(in crate::linux) processes: Option<u64>,
     pub(in crate::linux) cpu_budget_usec: Option<u64>,
     pub(in crate::linux) managed_route: bool,
+    pub(in crate::linux) block_io_budget_bytes: Option<u64>,
 }
 
 impl OptionalCgroupControls {
@@ -34,6 +35,7 @@ impl OptionalCgroupControls {
             || self.memory_bytes == Some(0)
             || self.processes == Some(0)
             || self.cpu_budget_usec == Some(0)
+            || self.block_io_budget_bytes == Some(0)
         {
             return Err(io::Error::other(
                 "invalid required aggregate resource controls",
@@ -54,6 +56,9 @@ impl OptionalCgroupControls {
         }
         if self.processes.is_some() {
             required.push("pids");
+        }
+        if self.block_io_budget_bytes.is_some() {
+            required.push("io");
         }
         required
     }
@@ -462,6 +467,9 @@ fn verify_controls(group: &Path, controls: OptionalCgroupControls) -> io::Result
     if controls.cpu_budget_usec.is_some() {
         cpu_usage_usec(group)?;
     }
+    if controls.block_io_budget_bytes.is_some() {
+        super::block_io_sample(group)?;
+    }
     verify_writable(&group.join("cgroup.procs"))?;
     verify_writable(&group.join("cgroup.kill"))
 }
@@ -566,6 +574,16 @@ mod tests {
             fs::write(root.join("pids.max"), value).unwrap();
             assert_eq!(verify_controls(&root, pids).is_ok(), works);
         }
+        let io = OptionalCgroupControls {
+            block_io_budget_bytes: Some(4096),
+            ..Default::default()
+        };
+        assert_eq!(io.required_controllers(), ["io"]);
+        assert!(verify_controls(&root, io).is_err());
+        fs::write(root.join("io.stat"), "").unwrap();
+        assert!(verify_controls(&root, io).is_ok());
+        fs::write(root.join("io.stat"), "8:0 rbytes=1").unwrap();
+        assert!(verify_controls(&root, io).is_err());
         let page = memory_ceiling(65_536).unwrap();
         let mem = OptionalCgroupControls {
             memory_bytes: Some(page),
