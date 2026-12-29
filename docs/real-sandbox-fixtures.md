@@ -270,3 +270,52 @@ denied reads/listing at the lower mount, scratch-only writes outside the snapsho
 swap controls, clean teardown, and denial before payload on copy quota or cwd validation errors.
 A `SKIP`, a failed host prerequisite, or ordinary CI is not evidence that these controls work on a
 real host.
+
+### Draft-only detached staging export
+
+The strict detached-stage export fixture uses the same bounded-copy backend
+and explicit host spawn gate. It exercises a fixture-only artifact consumer,
+not a Runtime or model-facing promotion operation. Before the existing runner
+ACK, the trusted runner transfers one pinned private tmpfs directory descriptor
+on a distinct one-shot workspace channel and closes that channel; the host
+captures a bounded content baseline while the payload is still blocked.
+After a successful payload and confirmed outer cgroup cleanup, the host may
+compare the retained stage to that baseline. It discards the artifact on a
+cancelled/failed run, unconfirmed cleanup, or unsupported change anywhere in
+the stage. This adds no default profile or user-selectable permission.
+
+The fixture requires the same compatible host as disposable workspace tests
+above, including a separately captured root, supported Landlock, sized tmpfs
+mounts and GCC. Run in the already prepared, non-root delegated user scope:
+
+```bash
+cargo build --locked --offline --bin rejentt-sandbox-runner
+REJENTT_REAL_SANDBOX=1 \
+REJENTT_REAL_BOUNDED_WORKSPACE=1 \
+REJENTT_TEST_TOOLCHAIN=/opt/rust-toolchain \
+REJENTT_TEST_REGISTRY=/opt/cargo-registry \
+bash scripts/verify-native-test.sh cargo test --locked --offline --lib \
+  --features bounded-workspace-host-fixture \
+  tools::process::host_fixtures::bounded_workspace::real_bounded_workspace_exports_only_after_confirmed_cleanup \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+The test requires actual payload output, no inherited workspace handoff
+descriptor, applied bounded-copy/Landlock/cleanup controls, and original host
+files unchanged. It verifies an allowed text edit plus new text file, denial
+of the entire artifact when a changed symlink is present, and cancellation
+after the payload has changed its private staging tree. Every run must confirm
+cleanup without a recovery hold. Missing opt-ins or prerequisites are failure,
+not a native pass. Record the exact source commit and tree and actual result.
+
+Export supports at most 256 changed paths, 1 MiB per text file and 16 MiB
+of exported text. New contents and both versions of a replaced file must be
+valid UTF-8 without NUL bytes. Ordinary stage scanning retains the existing
+copy limits.
+New directories and ordinary new text files are candidates for the existing
+host-owned safe creation and umask policy, never a request to copy stage mode
+bits. Deletion, rename, changed links, protected metadata, unsupported
+mode changes and binary updates fail closed. A candidate is not an approval,
+a host write, a durable journal, a transactional commit or rollback proof.
+Rejentt does not currently enable this export fixture through normal Runtime
+execution. macOS/Windows export is not implemented.
