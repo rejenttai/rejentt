@@ -1835,6 +1835,8 @@ impl SandboxIsolationEvidence {
         workspace_write: bool,
         network_restricted: bool,
         protects_workspace_metadata: bool,
+        memory_limit: bool,
+        process_limit: bool,
     ) -> Self {
         let mut evidence = Self::new(Some(SandboxBackend::WindowsMxc));
         for control in [
@@ -1856,6 +1858,12 @@ impl SandboxIsolationEvidence {
         }
         if network_restricted {
             evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        if memory_limit {
+            evidence.request(SandboxControl::MemoryLimit);
+        }
+        if process_limit {
+            evidence.request(SandboxControl::ProcessLimit);
         }
         evidence
     }

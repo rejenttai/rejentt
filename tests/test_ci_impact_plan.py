@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import shutil
 from pathlib import Path
 import subprocess
@@ -36,6 +37,265 @@ class PathPlanTests(unittest.TestCase):
             entries["new.yml"]["selection"] = "existing-trigger"
             (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
             self.assertIn("new.yml", PLANNER.workflow_contract(root))
+
+    def test_native_resource_qualification_is_explicit_and_rejects_wrong_revision(self):
+        entries = PLANNER.workflow_contract(ROOT)
+        self.assertEqual(entries["native-resource-qualification.yml"]["tier"], "explicit")
+        self.assertEqual(entries["native-resource-qualification.yml"]["selection"], "existing-trigger")
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        for args, diagnostic in [
+            (["run", ".", "main", "0" * 40], "invalid candidate revision"),
+            (["run", ".", "0" * 40, "0" * 40], "candidate commit mismatch"),
+            (["run", ".", "0" * 40, "0" * 40, "arbitrary-command"], "unsupported native qualification suite"),
+            (["run", ".", "0" * 40, "0" * 40, ""], "unsupported native qualification suite"),
+            (["preflight", "unexpected"], "preflight accepts no arguments"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    ["bash", str(script), *args], cwd=ROOT,
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("PASS ", result.stdout)
+
+    def test_native_workflow_provisions_fixed_packages_only_on_hosted_bwrap_suites(self):
+        workflow = (ROOT / ".github/workflows/native-resource-qualification.yml").read_text()
+        verify = (ROOT / ".github/workflows/verify.yml").read_text()
+        # Assert the trusted, static package commands and all preceding gates;
+        # no candidate checkout or build may precede this privileged step.
+        preflight = "run: bash harness/scripts/qualify-native-linux-resources.sh preflight"
+        provision = "      - name: Provision Linux Bubblewrap test prerequisites\n"
+        candidate_ref = "ref: ${{ inputs.candidate_sha }}"
+        candidate_run = "run: bash harness/scripts/qualify-native-linux-resources.sh run candidate"
+        self.assertLess(workflow.index(preflight), workflow.index(provision))
+        self.assertLess(workflow.index(provision), workflow.index(candidate_ref))
+        self.assertLess(workflow.index(candidate_ref), workflow.index(candidate_run))
+        self.assertIn("runs-on: ubuntu-24.04", workflow)
+        self.assertIn('[[ "$GITHUB_REF" == refs/heads/main ]]', workflow)
+        self.assertIn("default: generic-resources", workflow)
+        step = workflow.split(provision, 1)[1].split("      - ", 1)[0]
+        self.assertEqual(step, """        if: inputs.suite == 'generic-resources' || inputs.suite == 'bounded-stage-export'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          NATIVE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_RUNNER_ENVIRONMENT" == github-hosted ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+""")
+        commands = ["sudo apt-get update", "sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev"]
+        self.assertEqual([line.strip() for line in workflow.splitlines() if "sudo " in line], commands)
+        for command in commands:
+            self.assertIn(command, verify)
+
+    def test_native_suite_selection_fixed_package_features_arguments_and_cleanup(self):
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        # Exercise the actual dispatcher and commands using a recording host
+        # seam. No code here provisions a scope, runs a native payload or
+        # claims native evidence from the simulated command status.
+        command = r"""
+            source "$1"
+            candidate="$2"
+            shift 2
+            host_environment() { printf 'host\n'; }
+            assert_revision() { printf 'revision\n'; }
+            assert_clean() { printf 'clean\n'; }
+            prepare_bubblewrap() { printf 'bwrap\n'; }
+            rustc() {
+                if [[ "$*" == '+1.94.1 -V' ]]; then
+                    printf 'rustc 1.94.1\n'
+                elif [[ "$*" == '+1.94.1 --print sysroot' ]]; then
+                    printf '%s\n' "$MOCK_SYSROOT"
+                else
+                    return 1
+                fi
+            }
+            cargo() { printf 'cargo=%s\n' "$*"; }
+            systemd-run() {
+                printf 'scope-arg=%s\n' "$@"
+                [[ "$MOCK_RESULT" == success ]]
+            }
+            main run "$candidate" "$(printf '%040d' 1)" "$(printf '%040d' 2)" "$@"
+        """
+        prefix = "tools::process::host::linux_resource_tests::"
+        generic_fixtures = [prefix + name for name in [
+            "real_linux_generic_exec_enforces_cpu_budget",
+            "real_linux_generic_exec_enforces_memory_budget",
+            "real_linux_generic_exec_enforces_process_count",
+            "real_linux_generic_exec_enforces_composed_soft_limits",
+            "real_linux_generic_resources_survive_resume_and_cancel_with_cleanup",
+        ]]
+        cpu_fixtures = [
+            "linux::exec_resources::late_attach_tests::real_native_budget_denies_payload_after_earlier_members_exhaust_cpu"
+        ]
+        bounded_prefix = "tools::process::host_fixtures::bounded_workspace::"
+        bounded_fixtures = [
+            bounded_prefix + "real_bounded_workspace_writes_are_disposable_and_setup_fails_closed",
+            bounded_prefix + "real_bounded_workspace_exports_only_after_confirmed_cleanup",
+        ]
+        with tempfile.TemporaryDirectory(prefix="native suite ") as temporary:
+            root = Path(temporary)
+            sysroot, cargo_home = root / "sysroot", root / "cargo-home"
+            (sysroot / "bin").mkdir(parents=True)
+            (cargo_home / "registry").mkdir(parents=True)
+            for name in ["rustc", "cargo"]:
+                binary = sysroot / "bin" / name
+                binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                binary.chmod(0o700)
+            base = ["bash", "-c", command, "suite-regression", str(script), str(root)]
+            env = dict(os.environ, MOCK_SYSROOT=str(sysroot), CARGO_HOME=str(cargo_home),
+                       MOCK_RESULT="success")
+            for args, package, fixtures, bounded, requires_bwrap in [
+                ([], "rejentt", generic_fixtures, False, True),
+                (["generic-resources"], "rejentt", generic_fixtures, False, True),
+                (["aggregate-cpu-late-attach"], "rejentt-sandbox", cpu_fixtures, False, False),
+                (["bounded-stage-export"], "rejentt", bounded_fixtures, True, True),
+            ]:
+                with self.subTest(suite=args):
+                    result = subprocess.run([*base, *args], capture_output=True, text=True, env=env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    lines = result.stdout.splitlines()
+                    self.assertEqual([line[9:] for line in lines if line.startswith("Fixture: ")], fixtures)
+                    self.assertEqual(lines.count("scope-arg=REJENTT_REAL_SANDBOX=1"), len(fixtures))
+                    self.assertEqual(lines.count("scope-arg=--ignored"), len(fixtures))
+                    self.assertEqual(lines.count("scope-arg=--exact"), len(fixtures))
+                    self.assertEqual(lines.count("scope-arg=--offline"), len(fixtures))
+                    self.assertEqual(lines.count("scope-arg=--test-threads=1"), len(fixtures))
+                    self.assertEqual(lines.count("scope-arg=" + package), len(fixtures))
+                    self.assertEqual(lines.count("bwrap"), int(requires_bwrap))
+                    self.assertEqual(
+                        lines.count("cargo=+1.94.1 build --locked -p rejentt --bin rejentt-sandbox-runner"),
+                        int(requires_bwrap),
+                    )
+                    features = " --features bounded-workspace-host-fixture" if bounded else ""
+                    self.assertIn(f"cargo=+1.94.1 test --locked -p {package} --lib{features} --no-run", lines)
+                    self.assertEqual(lines.count("scope-arg=bounded-workspace-host-fixture"),
+                                     len(fixtures) if bounded else 0)
+                    self.assertEqual(lines.count("scope-arg=REJENTT_REAL_BOUNDED_WORKSPACE=1"),
+                                     len(fixtures) if bounded else 0)
+                    self.assertEqual(lines.count("scope-arg=REJENTT_TEST_TOOLCHAIN=" + str(sysroot)),
+                                     len(fixtures) if bounded else 0)
+                    self.assertEqual(lines.count("scope-arg=REJENTT_TEST_REGISTRY=" + str(cargo_home / "registry")),
+                                     len(fixtures) if bounded else 0)
+                    for fixture in fixtures:
+                        start = lines.index("Fixture: " + fixture)
+                        self.assertEqual(lines[start-2:start], ["revision", "clean"])
+                        passed = next(i for i in range(start, len(lines)) if lines[i].startswith("PASS "))
+                        self.assertEqual(lines[passed-2:passed], ["clean", "revision"])
+                        self.assertIn("scope-arg=" + fixture, lines[start:passed])
+            # Failure stops the suite immediately, still checks native cleanup
+            # and revision, and does not emit any PASS receipt.
+            failed = subprocess.run([*base, "bounded-stage-export"], capture_output=True,
+                                    text=True, env=dict(env, MOCK_RESULT="failure"))
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertNotIn("PASS ", failed.stdout)
+            self.assertIn("NOT QUALIFIED", failed.stderr)
+            self.assertIn("at least one required native result missing", failed.stderr)
+            self.assertNotIn(bounded_fixtures[1], failed.stdout)
+            self.assertEqual(failed.stdout.splitlines()[-2:], ["clean", "revision"])
+            # Missing registry breaks admission before either gated fixture.
+            (cargo_home / "registry").rmdir()
+            missing = subprocess.run([*base, "bounded-stage-export"], capture_output=True,
+                                     text=True, env=env)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Cargo registry unavailable", missing.stderr)
+            self.assertNotIn("scope-arg=", missing.stdout)
+
+    def test_native_wrapper_rejects_explicit_skip_even_with_successful_libtest_summary(self):
+        script = ROOT / "scripts/verify-native-test.sh"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"
+        for stdout, exit_code, should_pass in [
+            (summary, 0, True),
+            ("SKIP fixture: gate missing\n" + summary, 0, False),
+            ("test native_fixture ... SKIP native_fixture: gate missing\n" + summary, 0, False),
+            ("test result: ok. 0 passed; 0 failed; 0 ignored;", 0, False),
+            ("test result: ok. 0 passed; 0 failed; 1 ignored;", 0, False),
+            (summary, 3, False),
+        ]:
+            with self.subTest(stdout=stdout, exit_code=exit_code):
+                result = subprocess.run(
+                    ["bash", str(script), "bash", "-c", 'printf "%s\\n" "$1"; exit "$2"',
+                     "wrapper-regression", stdout, str(exit_code)], capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, should_pass, result.stderr)
+
+    def test_native_resource_cleanup_rejects_generic_units_and_cgroups(self):
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manager, runtime = root / "manager", root / "runtime"
+            manager.mkdir()
+            runtime.mkdir()
+            # Actual directory entries exercise the real find expression. The
+            # offline systemctl response models a native unit inventory; this
+            # does not provision or make claims about native execution.
+            command = r"""
+                source "$1"
+                systemctl() {
+                    for pattern in "$@"; do
+                        if [[ "$pattern" == 'rejentt-exec-*.service' && "$RESIDUE" == unit ]]; then
+                            printf 'rejentt-exec-orphan.service loaded active running\n'
+                        fi
+                    done
+                    [[ "$RESIDUE" != unavailable ]]
+                }
+                assert_no_native_residue "$2" "$3"
+            """
+            def probe(kind):
+                env = dict(os.environ, RESIDUE=kind)
+                return subprocess.run(
+                    ["bash", "-c", command, "cleanup-regression", str(script),
+                     str(manager), str(runtime)], capture_output=True, text=True, env=env,
+                )
+            self.assertEqual(probe("clean").returncode, 0)
+            for kind, message in [("unit", "native unit, cgroup or receipt remains"),
+                                  ("unavailable", "cannot inspect native services")]:
+                with self.subTest(kind=kind):
+                    result = probe(kind)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+            group = manager / "rejentt-exec-orphan.service"
+            group.mkdir()
+            result = probe("clean")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("native unit, cgroup or receipt remains", result.stderr)
+            group.rmdir()
+            self.assertEqual(probe("clean").returncode, 0)
+            registry = runtime / "rejentt-exec-cgroups"
+            registry.mkdir()
+            receipt = registry / "orphan.receipt"
+            receipt.write_text("fixture", encoding="utf-8")
+            result = probe("clean")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("native unit, cgroup or receipt remains", result.stderr)
+            receipt.unlink()
+            manager.rmdir()
+            result = probe("clean")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot inspect native cgroups", result.stderr)
+
+    def test_native_resource_revision_rejects_corrupt_git_index(self):
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"],
+                check=True,
+            )
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=root, text=True).strip()
+            command = 'source "$1"; sha="$2"; tree="$3"; assert_revision'
+            args = ["bash", "-c", command, "revision-regression", str(script), sha, tree]
+            self.assertEqual(subprocess.run(args, cwd=root, capture_output=True).returncode, 0)
+            (root / ".git/index").write_bytes(b"invalid index")
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot inspect candidate tracked files", result.stderr)
 
     def test_cargo_reverse_graph_includes_all_transitive_local_consumers(self):
         with tempfile.TemporaryDirectory() as directory:

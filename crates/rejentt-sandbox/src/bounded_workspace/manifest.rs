@@ -40,6 +40,7 @@ pub struct WorkspaceStageEntry {
     pub kind: WorkspaceStageKind,
     pub mode: u32,
     pub links: u64,
+    bounded_text: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -162,15 +163,18 @@ fn scan(
     for (name, entry) in listing {
         entry.check_same_mount(&stamp)?;
         let path = relative.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
-        let (kind, children) = match entry.kind() {
+        let (kind, children, bounded_text) = match entry.kind() {
             FileType::Directory => {
                 let child = directory_at(dir, &name)?;
                 entry.check(stat(&child)?)?;
                 let children = scan(&child, entry, &path, depth + 1, budget, output)?;
-                (WorkspaceStageKind::Directory, Some(children))
+                (WorkspaceStageKind::Directory, Some(children), false)
             }
-            FileType::RegularFile => (hash_regular(dir, &name, &entry, budget)?, None),
-            FileType::Symlink => (hash_link(dir, &name, &entry, budget)?, None),
+            FileType::RegularFile => {
+                let (kind, bounded_text) = hash_regular(dir, &name, &entry, budget)?;
+                (kind, None, bounded_text)
+            }
+            FileType::Symlink => (hash_link(dir, &name, &entry, budget)?, None, false),
             _ => return Err(invalid("workspace snapshot rejects special files")),
         };
         entry.check(stat(pin_path(dir, &name)?)?)?;
@@ -183,6 +187,7 @@ fn scan(
                     // rustix Stat uses architecture-specific link-count widths.
                     #[allow(clippy::unnecessary_cast)]
                     links: entry.0.st_nlink as u64,
+                    bounded_text,
                 },
             )
             .is_some()
@@ -206,7 +211,7 @@ fn hash_regular(
     name: &CStr,
     expected: &Stamp,
     budget: &mut Budget,
-) -> io::Result<WorkspaceStageKind> {
+) -> io::Result<(WorkspaceStageKind, bool)> {
     let bytes =
         u64::try_from(expected.0.st_size).map_err(|_| invalid("invalid workspace file size"))?;
     budget.charge(bytes)?;
@@ -221,6 +226,8 @@ fn hash_regular(
     )?);
     expected.check(stat(&file)?)?;
     let mut hasher = Sha256::new();
+    let mut text =
+        (bytes <= MAX_EXPORTED_TEXT_BYTES as u64).then(|| Vec::with_capacity(bytes as usize));
     let mut remaining = bytes;
     let mut buffer = [0_u8; 16 * 1024];
     while remaining != 0 {
@@ -229,16 +236,24 @@ fn hash_regular(
             return Err(invalid("workspace file size changed during snapshot"));
         }
         hasher.update(&buffer[..count]);
+        if let Some(text) = &mut text {
+            text.extend_from_slice(&buffer[..count]);
+        }
         remaining -= count as u64;
     }
     if file.read(&mut buffer[..1])? != 0 {
         return Err(invalid("workspace file size changed during snapshot"));
     }
     expected.check(stat(&file)?)?;
-    Ok(WorkspaceStageKind::Regular {
-        bytes,
-        sha256: hasher.finalize().into(),
-    })
+    let bounded_text =
+        text.is_some_and(|text| !text.contains(&0) && std::str::from_utf8(&text).is_ok());
+    Ok((
+        WorkspaceStageKind::Regular {
+            bytes,
+            sha256: hasher.finalize().into(),
+        },
+        bounded_text,
+    ))
 }
 
 fn hash_link(
@@ -631,6 +646,7 @@ fn build_changes(
                         },
                     links: 1,
                     mode,
+                    bounded_text: true,
                 }),
             ) if entry.links == 1 && entry.mode == *mode => {
                 let contents = read_exported_text(stage, path, entry, *bytes, *sha256)?;
@@ -729,6 +745,9 @@ fn read_exported_text(
         if contents.len() != bytes || actual_digest != digest {
             return Err(invalid("workspace stage content changed before export"));
         }
+        if contents.contains(&0) {
+            return Err(invalid("workspace stage export rejects NUL bytes"));
+        }
         return String::from_utf8(contents)
             .map_err(|_| invalid("workspace stage export only supports UTF-8 text"));
     }
@@ -786,10 +805,15 @@ mod export_tests {
 
     #[test]
     fn unsupported_changes_abort_the_entire_candidate_including_safe_edits() {
-        for case in 0..7 {
+        for case in 0..10 {
             tests::with_stage(|root| {
                 host_fs::write(root.join("existing"), "before").unwrap();
-                host_fs::write(root.join("other"), "original").unwrap();
+                let other: &[u8] = match case {
+                    7 => &[0xff],
+                    8 => b"embedded\0nul",
+                    _ => b"original",
+                };
+                host_fs::write(root.join("other"), other).unwrap();
                 host_fs::set_permissions(
                     root.join("existing"),
                     host_fs::Permissions::from_mode(0o600),
@@ -821,6 +845,8 @@ mod export_tests {
                         vec![b'x'; MAX_EXPORTED_TEXT_BYTES + 1],
                     )
                     .unwrap(),
+                    7 | 8 => host_fs::write(root.join("other"), "replacement text").unwrap(),
+                    9 => host_fs::write(root.join("existing"), b"embedded\0nul").unwrap(),
                     _ => unreachable!(),
                 }
                 let after = capture(&descriptor, PROFILE_LIMITS).unwrap();

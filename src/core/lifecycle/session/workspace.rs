@@ -76,11 +76,14 @@ impl TaskSession {
         &self,
         task_id: Uuid,
     ) -> Result<Option<String>, WorkspaceGuidanceReadError> {
-        let root = self
+        let task = self
             .get_task(task_id)
-            .ok_or(WorkspaceGuidanceReadError::WorkspaceUnavailable)?
+            .ok_or(WorkspaceGuidanceReadError::WorkspaceUnavailable)?;
+        let root = task
             .workspace_root
             .as_ref()
+            .map_err(|_| WorkspaceGuidanceReadError::WorkspaceUnavailable)?;
+        let _snapshot = capture_workspace_read_snapshot(task)
             .map_err(|_| WorkspaceGuidanceReadError::WorkspaceUnavailable)?;
         read_root_agents_md_at(root).map_err(Into::into)
     }
@@ -90,11 +93,14 @@ impl TaskSession {
         task_id: Uuid,
         targets: &[PathBuf],
     ) -> Result<Option<String>, WorkspaceGuidanceReadError> {
-        let root = self
+        let task = self
             .get_task(task_id)
-            .ok_or(WorkspaceGuidanceReadError::WorkspaceUnavailable)?
+            .ok_or(WorkspaceGuidanceReadError::WorkspaceUnavailable)?;
+        let root = task
             .workspace_root
             .as_ref()
+            .map_err(|_| WorkspaceGuidanceReadError::WorkspaceUnavailable)?;
+        let _snapshot = capture_workspace_read_snapshot(task)
             .map_err(|_| WorkspaceGuidanceReadError::WorkspaceUnavailable)?;
         read_project_guidance_at(root, targets).map_err(Into::into)
     }
@@ -155,6 +161,7 @@ impl TaskSession {
             .map_err(|error| WorkspaceReadError::File {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
+        let _snapshot = capture_workspace_read_snapshot(task)?;
         read_text_file_at(root, path.as_os_str()).map_err(|error| WorkspaceReadError::File {
             message: error.message().to_owned(),
         })
@@ -183,6 +190,7 @@ impl TaskSession {
             .map_err(|error| WorkspaceListError::Directory {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
+        let _snapshot = capture_workspace_read_snapshot(task)?;
         list_task_directory_names_at(root, path.as_os_str()).map_err(|error| {
             WorkspaceListError::Directory {
                 message: error.message().to_owned(),
@@ -213,6 +221,7 @@ impl TaskSession {
             .map_err(|error| WorkspaceSearchError::Search {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
+        let _snapshot = capture_workspace_read_snapshot(task)?;
         workspace_search_locations(search_text_files_at(root, directory.as_os_str(), query))
     }
 
@@ -273,6 +282,7 @@ impl TaskSession {
             .map_err(|error| WorkspaceSearchError::Search {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
+        let _snapshot = capture_workspace_read_snapshot(task)?;
         workspace_search_locations(search_tree_text_files_at(
             root,
             directory.as_os_str(),
@@ -297,6 +307,7 @@ impl TaskSession {
             .map_err(|error| WorkspaceSearchError::Search {
                 message: format!("task workspace could not be resolved: {}", error.message()),
             })?;
+        let _snapshot = capture_workspace_read_snapshot(task)?;
         let result = search_tree_text_files_advisory_at(root, Path::new(".").as_os_str(), query);
         let (locations, omissions) = result.map_err(|error| WorkspaceSearchError::Search {
             message: error.message().to_owned(),
@@ -666,6 +677,106 @@ mod tests {
     use crate::core::lifecycle::WorkspaceReadError;
     use crate::core::task::{TaskState, TurnState};
     use uuid::Uuid;
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_workspace_reads_wait_for_the_shared_mutation_lease() {
+        use std::path::Path;
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+        use std::time::Duration;
+
+        // A separate session for the same captured root must share the existing
+        // fence. While its writer is between managed changes, no workspace
+        // read surface may observe that intermediate state.
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("note.txt"), "before").unwrap();
+        std::fs::write(workspace.path().join("AGENTS.md"), "before").unwrap();
+        let mut writer = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let writer_id = writer.create_task("writer").id();
+        let revision = Arc::clone(&writer.get_task(writer_id).unwrap().workspace_revision);
+
+        for read_kind in 0..7 {
+            let mut reader = TaskSession::new_in_workspace(workspace.path()).unwrap();
+            let (task_id, turn_id) = {
+                let task = reader.create_task("reader");
+                task.transition(TaskState::Running).unwrap();
+                let turn_id = task.create_turn().unwrap();
+                task.transition_turn(turn_id, TurnState::Running).unwrap();
+                (task.id(), turn_id)
+            };
+            let reader_revision = &reader.get_task(task_id).unwrap().workspace_revision;
+            assert!(Arc::ptr_eq(&revision, reader_revision));
+
+            let mutation = revision.begin_mutation().unwrap();
+            std::fs::write(workspace.path().join("note.txt"), "intermediate").unwrap();
+            std::fs::write(workspace.path().join("AGENTS.md"), "intermediate").unwrap();
+            let marker = workspace.path().join("complete.txt");
+            if marker.exists() {
+                std::fs::remove_file(&marker).unwrap();
+            }
+            let hook = revision.pause_next_read_for_test();
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let read = thread::spawn(move || {
+                let complete = match read_kind {
+                    0 => {
+                        reader
+                            .read_workspace_file(task_id, turn_id, Path::new("note.txt"))
+                            .unwrap()
+                            == "completed"
+                    }
+                    1 => reader
+                        .list_workspace_directory(task_id, turn_id, Path::new("."))
+                        .unwrap()
+                        .iter()
+                        .any(|name| name == "complete.txt"),
+                    2 => !reader
+                        .search_workspace_text(task_id, turn_id, Path::new("."), "completed")
+                        .unwrap()
+                        .is_empty(),
+                    3 => !reader
+                        .search_workspace_tree_text(task_id, turn_id, Path::new("."), "completed")
+                        .unwrap()
+                        .is_empty(),
+                    4 => !reader
+                        .search_advisory_workspace_locations(task_id, turn_id, "completed")
+                        .unwrap()
+                        .0
+                        .is_empty(),
+                    5 => reader
+                        .read_root_project_guidance(task_id)
+                        .unwrap()
+                        .is_some_and(|guidance| guidance.contains("completed")),
+                    6 => reader
+                        .read_project_guidance_for_targets(task_id, &[Path::new("note.txt").into()])
+                        .unwrap()
+                        .is_some_and(|guidance| guidance.contains("completed")),
+                    _ => unreachable!(),
+                };
+                sender.send(complete).unwrap();
+            });
+            let reached = hook.wait_until_read_attempted();
+            hook.allow_read();
+            let blocked = matches!(
+                receiver.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            std::fs::write(workspace.path().join("note.txt"), "completed").unwrap();
+            std::fs::write(workspace.path().join("AGENTS.md"), "completed").unwrap();
+            std::fs::write(marker, "completed").unwrap();
+            drop(mutation);
+            assert!(
+                reached.is_ok(),
+                "read {read_kind} did not request the workspace lease"
+            );
+            assert!(
+                blocked,
+                "read {read_kind} returned during the managed write"
+            );
+            assert!(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+            read.join().unwrap();
+        }
+    }
 
     #[test]
     fn confined_writable_tasks_refuse_owner_settings_in_the_workspace() {
