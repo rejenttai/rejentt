@@ -236,8 +236,8 @@ impl OptionalSupervisor {
         if !owner.file_type().is_fifo()
             || !stdin.file_type().is_fifo()
             || (owner.dev(), owner.ino()) != (stdin.dev(), stdin.ino())
-            || !input_flags
-                .is_some_and(|flags| flags & libc::O_ACCMODE as u32 == libc::O_RDONLY as u32)
+            || input_flags
+                .is_none_or(|flags| flags & libc::O_ACCMODE as u32 != libc::O_RDONLY as u32)
         {
             return Err(io::Error::other(
                 "resource keeper private EOF boundary not verified",
