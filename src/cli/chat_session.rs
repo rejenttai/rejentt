@@ -589,12 +589,13 @@ impl ChatSession {
             .map_err(io::Error::other)?;
         let workspace_marker = workspace_lifetime_path(workspace_state, root.identity()?)?;
         let legacy_marker = workspace_lifetime_path(directory, root.identity()?)?;
-        let interrupted_claim = [&workspace_marker, &legacy_marker]
-            .iter()
-            .any(|marker| match read_workspace_lifetime(marker) {
-                Ok(record) => record.owner() == Some(id),
-                Err(_) => true,
-            });
+        let interrupted_claim =
+            [&workspace_marker, &legacy_marker]
+                .iter()
+                .any(|marker| match read_workspace_lifetime(marker) {
+                    Ok(record) => record.owner() == Some(id),
+                    Err(_) => true,
+                });
         if interrupted_claim
             || process_lifetime_pending(&path.with_extension("process-lifetime")).unwrap_or(true)
         {
@@ -797,10 +798,12 @@ fn release_workspace_lifetime(marker: &Path, owner: Uuid) -> io::Result<()> {
     let _lock = workspace_lifetime_lock(marker)?;
     // Native process settlement remains the existing caller obligation.
     // Even verified process cleanup cannot release an unresolved promotion.
-    if read_workspace_lifetime(marker)? != (WorkspaceLifetimeRecord::Pending {
-        owner,
-        promotion: PromotionReference::None,
-    }) {
+    if read_workspace_lifetime(marker)?
+        != (WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::None,
+        })
+    {
         return Err(io::Error::other(ChatProcessCleanupPending));
     }
     write_workspace_lifetime(marker, WorkspaceLifetimeRecord::Clear)
@@ -838,15 +841,25 @@ fn workspace_lifetime_lock(marker: &Path) -> io::Result<CredentialFileLock> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PromotionReference {
     None,
-    Prepared { operation: Uuid },
-    Bound { operation: Uuid, directory: crate::tools::FileIdentity },
+    Prepared {
+        operation: Uuid,
+    },
+    Bound {
+        operation: Uuid,
+        directory: crate::tools::FileIdentity,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkspaceLifetimeRecord {
     Clear,
-    LegacyPending { owner: Uuid },
-    Pending { owner: Uuid, promotion: PromotionReference },
+    LegacyPending {
+        owner: Uuid,
+    },
+    Pending {
+        owner: Uuid,
+        promotion: PromotionReference,
+    },
 }
 
 const WORKSPACE_LIFETIME_V1: &str = "REJENTT_WORKSPACE_PROCESS_PENDING_V1 ";
@@ -864,13 +877,20 @@ impl WorkspaceLifetimeRecord {
     fn encode(self) -> Vec<u8> {
         match self {
             Self::Clear => PROCESS_LIFETIME_CLEAR.to_vec(),
-            Self::LegacyPending { owner } => format!("{WORKSPACE_LIFETIME_V1}{owner}\n").into_bytes(),
+            Self::LegacyPending { owner } => {
+                format!("{WORKSPACE_LIFETIME_V1}{owner}\n").into_bytes()
+            }
             Self::Pending { owner, promotion } => {
                 let suffix = match promotion {
                     PromotionReference::None => "none".to_owned(),
                     PromotionReference::Prepared { operation } => format!("prepared {operation}"),
-                    PromotionReference::Bound { operation, directory } =>
-                        format!("bound {operation} {:016x} {:016x}", directory.volume, directory.file),
+                    PromotionReference::Bound {
+                        operation,
+                        directory,
+                    } => format!(
+                        "bound {operation} {:016x} {:016x}",
+                        directory.volume, directory.file
+                    ),
                 };
                 format!("{WORKSPACE_LIFETIME_V2}{owner} {suffix}\n").into_bytes()
             }
@@ -893,28 +913,43 @@ impl WorkspaceLifetimeRecord {
         if bytes == PROCESS_LIFETIME_CLEAR {
             return Ok(Self::Clear);
         }
-        let line = std::str::from_utf8(bytes).map_err(|_| denied())?
-            .strip_suffix('\n').ok_or_else(denied)?;
+        let line = std::str::from_utf8(bytes)
+            .map_err(|_| denied())?
+            .strip_suffix('\n')
+            .ok_or_else(denied)?;
         if let Some(owner) = line.strip_prefix(WORKSPACE_LIFETIME_V1) {
-            return Ok(Self::LegacyPending { owner: uuid(owner).ok_or_else(denied)? });
+            return Ok(Self::LegacyPending {
+                owner: uuid(owner).ok_or_else(denied)?,
+            });
         }
-        let body = line.strip_prefix(WORKSPACE_LIFETIME_V2).ok_or_else(denied)?;
+        let body = line
+            .strip_prefix(WORKSPACE_LIFETIME_V2)
+            .ok_or_else(denied)?;
         let fields: Vec<_> = body.split(' ').collect();
         let (owner, promotion) = match fields.as_slice() {
             [owner, "none"] => (*owner, PromotionReference::None),
-            [owner, "prepared", operation] => (*owner, PromotionReference::Prepared {
-                operation: uuid(operation).ok_or_else(denied)?,
-            }),
-            [owner, "bound", operation, device, inode] => (*owner, PromotionReference::Bound {
-                operation: uuid(operation).ok_or_else(denied)?,
-                directory: crate::tools::FileIdentity {
-                    volume: identity(device).ok_or_else(denied)?,
-                    file: identity(inode).ok_or_else(denied)?,
+            [owner, "prepared", operation] => (
+                *owner,
+                PromotionReference::Prepared {
+                    operation: uuid(operation).ok_or_else(denied)?,
                 },
-            }),
+            ),
+            [owner, "bound", operation, device, inode] => (
+                *owner,
+                PromotionReference::Bound {
+                    operation: uuid(operation).ok_or_else(denied)?,
+                    directory: crate::tools::FileIdentity {
+                        volume: identity(device).ok_or_else(denied)?,
+                        file: identity(inode).ok_or_else(denied)?,
+                    },
+                },
+            ),
             _ => return Err(denied()),
         };
-        Ok(Self::Pending { owner: uuid(owner).ok_or_else(denied)?, promotion })
+        Ok(Self::Pending {
+            owner: uuid(owner).ok_or_else(denied)?,
+            promotion,
+        })
     }
 }
 
@@ -930,7 +965,9 @@ fn read_workspace_lifetime_owner(marker: &Path) -> io::Result<Option<Uuid>> {
 fn read_workspace_lifetime(marker: &Path) -> io::Result<WorkspaceLifetimeRecord> {
     let path_metadata = match std::fs::symlink_metadata(marker) {
         Ok(metadata) => metadata,
-        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(WorkspaceLifetimeRecord::Clear),
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+            return Ok(WorkspaceLifetimeRecord::Clear)
+        }
         Err(cause) => return Err(cause),
     };
     if !path_metadata.file_type().is_file() {
@@ -945,23 +982,35 @@ fn read_workspace_lifetime(marker: &Path) -> io::Result<WorkspaceLifetimeRecord>
         .map_err(io::Error::other)?;
     let mut contents = Vec::new();
     // Detect an overlong file rather than accepting its valid prefix.
-    file.take((MAX_WORKSPACE_LIFETIME_BYTES + 1) as u64).read_to_end(&mut contents)?;
+    file.take((MAX_WORKSPACE_LIFETIME_BYTES + 1) as u64)
+        .read_to_end(&mut contents)?;
     WorkspaceLifetimeRecord::decode(&contents)
 }
 
 // Fixture-only CAS transition. Production requires actual trusted Runtime
 // authorization and verified process settlement before any promotion effect.
 #[cfg(test)]
-fn prepare_workspace_promotion_marker(marker: &Path, owner: Uuid, operation: Uuid) -> io::Result<()> {
+fn prepare_workspace_promotion_marker(
+    marker: &Path,
+    owner: Uuid,
+    operation: Uuid,
+) -> io::Result<()> {
     let _lock = workspace_lifetime_lock(marker)?;
-    if read_workspace_lifetime(marker)? != (WorkspaceLifetimeRecord::Pending {
-        owner, promotion: PromotionReference::None,
-    }) {
+    if read_workspace_lifetime(marker)?
+        != (WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::None,
+        })
+    {
         return Err(io::Error::other(ChatProcessCleanupPending));
     }
-    write_workspace_lifetime(marker, WorkspaceLifetimeRecord::Pending {
-        owner, promotion: PromotionReference::Prepared { operation },
-    })
+    write_workspace_lifetime(
+        marker,
+        WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::Prepared { operation },
+        },
+    )
 }
 
 // Bind only an actual owner-private, disjoint recovery directory. This
@@ -977,19 +1026,28 @@ fn bind_workspace_promotion_marker(
 ) -> io::Result<crate::tools::FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     let _lock = workspace_lifetime_lock(marker)?;
-    if read_workspace_lifetime(marker)? != (WorkspaceLifetimeRecord::Pending {
-        owner, promotion: PromotionReference::Prepared { operation },
-    }) {
+    if read_workspace_lifetime(marker)?
+        != (WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::Prepared { operation },
+        })
+    {
         return Err(io::Error::other(ChatProcessCleanupPending));
     }
-    let directory = marker.parent().ok_or_else(|| io::Error::other(ChatProcessCleanupPending))?
+    let directory = marker
+        .parent()
+        .ok_or_else(|| io::Error::other(ChatProcessCleanupPending))?
         .join(format!("workspace-promotion-{operation}"));
     verify_private_state_outside_workspace(workspace, &directory)?;
     let file = crate::tools::owner_settings::private_files::open_private_directory(&directory)?;
     let metadata = file.metadata()?;
     let user = crate::tools::owner_settings::private_files::current_user_id();
-    let identity = crate::tools::FileIdentity { volume: metadata.dev(), file: metadata.ino() };
-    if metadata.uid() != user || metadata.mode() & 0o7777 != 0o700
+    let identity = crate::tools::FileIdentity {
+        volume: metadata.dev(),
+        file: metadata.ino(),
+    };
+    if metadata.uid() != user
+        || metadata.mode() & 0o7777 != 0o700
         || identity.volume != workspace.identity()?.volume
     {
         return Err(io::Error::other(ChatProcessCleanupPending));
@@ -999,9 +1057,16 @@ fn bind_workspace_promotion_marker(
     if captured.identity()? != identity {
         return Err(io::Error::other(ChatProcessCleanupPending));
     }
-    write_workspace_lifetime(marker, WorkspaceLifetimeRecord::Pending {
-        owner, promotion: PromotionReference::Bound { operation, directory: identity },
-    })?;
+    write_workspace_lifetime(
+        marker,
+        WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::Bound {
+                operation,
+                directory: identity,
+            },
+        },
+    )?;
     Ok(identity)
 }
 
@@ -1563,13 +1628,26 @@ mod tests {
         for record in [
             WorkspaceLifetimeRecord::Clear,
             WorkspaceLifetimeRecord::LegacyPending { owner },
-            WorkspaceLifetimeRecord::Pending { owner, promotion: PromotionReference::None },
-            WorkspaceLifetimeRecord::Pending { owner, promotion: PromotionReference::Prepared { operation } },
-            WorkspaceLifetimeRecord::Pending { owner, promotion: PromotionReference::Bound {
-                operation, directory: crate::tools::FileIdentity { volume: 1, file: 2 },
-            } },
+            WorkspaceLifetimeRecord::Pending {
+                owner,
+                promotion: PromotionReference::None,
+            },
+            WorkspaceLifetimeRecord::Pending {
+                owner,
+                promotion: PromotionReference::Prepared { operation },
+            },
+            WorkspaceLifetimeRecord::Pending {
+                owner,
+                promotion: PromotionReference::Bound {
+                    operation,
+                    directory: crate::tools::FileIdentity { volume: 1, file: 2 },
+                },
+            },
         ] {
-            assert_eq!(WorkspaceLifetimeRecord::decode(&record.encode()).unwrap(), record);
+            assert_eq!(
+                WorkspaceLifetimeRecord::decode(&record.encode()).unwrap(),
+                record
+            );
             let mut extra = record.encode();
             extra.extend_from_slice(b"trailing");
             assert!(WorkspaceLifetimeRecord::decode(&extra).is_err());
@@ -1584,7 +1662,9 @@ mod tests {
         ] {
             assert!(WorkspaceLifetimeRecord::decode(malformed.as_bytes()).is_err());
         }
-        assert!(WorkspaceLifetimeRecord::decode(&[b'a'; MAX_WORKSPACE_LIFETIME_BYTES + 1]).is_err());
+        assert!(
+            WorkspaceLifetimeRecord::decode(&[b'a'; MAX_WORKSPACE_LIFETIME_BYTES + 1]).is_err()
+        );
     }
 
     #[test]
@@ -1603,18 +1683,28 @@ mod tests {
         finish(&mut chat, task, turn);
         assert!(chat.save().is_err());
         assert!(release_workspace_lifetime(&marker, owner).is_err());
-        assert_eq!(read_workspace_lifetime(&marker).unwrap(),
-            WorkspaceLifetimeRecord::Pending { owner, promotion: PromotionReference::Prepared { operation } });
+        assert_eq!(
+            read_workspace_lifetime(&marker).unwrap(),
+            WorkspaceLifetimeRecord::Pending {
+                owner,
+                promotion: PromotionReference::Prepared { operation }
+            }
+        );
         let mut foreign = ChatSession::create_at(workspace.path(), &directory).unwrap();
-        assert!(foreign.begin_submission("Cannot cross unresolved promotion").is_err());
+        assert!(foreign
+            .begin_submission("Cannot cross unresolved promotion")
+            .is_err());
         drop(chat);
         let mut resumed = ChatSession::resume_at(owner, workspace.path(), &directory).unwrap();
         assert!(resumed.background_cleanup_pending());
         assert!(resumed.recover_after_host_failure().is_err());
-        assert!(resumed.begin_submission("Cannot restore old grant").is_err());
+        assert!(resumed
+            .begin_submission("Cannot restore old grant")
+            .is_err());
 
         // V1 owner is readable, but not a live V2 claim.
-        write_workspace_lifetime(&marker, WorkspaceLifetimeRecord::LegacyPending { owner }).unwrap();
+        write_workspace_lifetime(&marker, WorkspaceLifetimeRecord::LegacyPending { owner })
+            .unwrap();
         assert_eq!(read_workspace_lifetime_owner(&marker).unwrap(), Some(owner));
         assert!(release_workspace_lifetime(&marker, owner).is_err());
     }
@@ -1628,13 +1718,19 @@ mod tests {
         let owner = chat.thread_id();
         let marker = chat.workspace_lifetime_path().unwrap();
         assert!(!chat.process_lifetime_path().exists());
-        let mut invalid = WorkspaceLifetimeRecord::Pending { owner, promotion: PromotionReference::None }.encode();
+        let mut invalid = WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::None,
+        }
+        .encode();
         invalid.resize(MAX_WORKSPACE_LIFETIME_BYTES + 1, b' ');
         persist_private_file(&marker, &invalid, "workspace process lifetime").unwrap();
         drop(chat);
         let mut resumed = ChatSession::resume_at(owner, workspace.path(), &directory).unwrap();
         assert!(resumed.background_cleanup_pending());
-        assert!(resumed.begin_submission("No malformed record fallback").is_err());
+        assert!(resumed
+            .begin_submission("No malformed record fallback")
+            .is_err());
         assert!(release_workspace_lifetime(&marker, owner).is_err());
         assert_eq!(std::fs::read(marker).unwrap(), invalid);
     }
@@ -1656,9 +1752,13 @@ mod tests {
             let mut chat = ChatSession::resume_at(owner, &workspace, &directory).unwrap();
             chat.begin_submission("Interrupted marker fixture").unwrap();
             let marker = chat.workspace_lifetime_path().unwrap();
-            if mode == "claim" { std::process::exit(41); }
+            if mode == "claim" {
+                std::process::exit(41);
+            }
             prepare_workspace_promotion_marker(&marker, owner, operation).unwrap();
-            if mode == "prepared" { std::process::exit(41); }
+            if mode == "prepared" {
+                std::process::exit(41);
+            }
             let recovery = directory.join(format!("workspace-promotion-{operation}"));
             let root = chat.workspace_root().unwrap();
             assert!(bind_workspace_promotion_marker(&marker, owner, operation, root).is_err());
@@ -1691,16 +1791,46 @@ mod tests {
             assert_eq!(result.status.code(), Some(41), "{mode}: {result:?}");
             let record = read_workspace_lifetime(&marker).unwrap();
             match (mode, record) {
-                ("claim", WorkspaceLifetimeRecord::Pending { owner: actual, promotion: PromotionReference::None }) => assert_eq!(actual, owner),
-                ("prepared", WorkspaceLifetimeRecord::Pending { owner: actual, promotion: PromotionReference::Prepared { operation: actual_operation } }) => {
-                    assert_eq!(actual, owner); assert_eq!(actual_operation, operation);
+                (
+                    "claim",
+                    WorkspaceLifetimeRecord::Pending {
+                        owner: actual,
+                        promotion: PromotionReference::None,
+                    },
+                ) => assert_eq!(actual, owner),
+                (
+                    "prepared",
+                    WorkspaceLifetimeRecord::Pending {
+                        owner: actual,
+                        promotion:
+                            PromotionReference::Prepared {
+                                operation: actual_operation,
+                            },
+                    },
+                ) => {
+                    assert_eq!(actual, owner);
+                    assert_eq!(actual_operation, operation);
                 }
-                ("bound", WorkspaceLifetimeRecord::Pending { owner: actual, promotion: PromotionReference::Bound { operation: actual_operation, directory: identity } }) => {
-                    assert_eq!(actual, owner); assert_eq!(actual_operation, operation);
+                (
+                    "bound",
+                    WorkspaceLifetimeRecord::Pending {
+                        owner: actual,
+                        promotion:
+                            PromotionReference::Bound {
+                                operation: actual_operation,
+                                directory: identity,
+                            },
+                    },
+                ) => {
+                    assert_eq!(actual, owner);
+                    assert_eq!(actual_operation, operation);
                     let recovery = directory.join(format!("workspace-promotion-{operation}"));
                     let captured = crate::tools::capture_workspace_root_at(&recovery).unwrap();
                     assert_eq!(captured.identity().unwrap(), identity);
-                    assert_eq!(std::fs::read_to_string(recovery.join("retained-original")).unwrap(), "user data");
+                    assert_eq!(
+                        std::fs::read_to_string(recovery.join("retained-original")).unwrap(),
+                        "user data"
+                    );
                 }
                 _ => panic!("unexpected persisted state: {record:?}"),
             }
@@ -1710,7 +1840,9 @@ mod tests {
             assert!(resumed.begin_submission("No prior authority").is_err());
             let mut foreign = ChatSession::create_at(workspace.path(), &directory).unwrap();
             assert!(foreign.begin_submission("No foreign authority").is_err());
-            if mode != "claim" { assert!(release_workspace_lifetime(&marker, owner).is_err()); }
+            if mode != "claim" {
+                assert!(release_workspace_lifetime(&marker, owner).is_err());
+            }
             assert_eq!(read_workspace_lifetime(&marker).unwrap(), record);
         }
     }
