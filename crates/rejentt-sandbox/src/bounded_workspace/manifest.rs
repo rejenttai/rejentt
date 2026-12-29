@@ -441,6 +441,32 @@ impl WorkspaceSourceSnapshot {
         expected.check(stat(entry)?)
     }
 
+    /// Check an original directory's stable object and mount identity while
+    /// allowing timestamps to change after an authorized sibling promotion.
+    pub fn verify_source_directory_identity(
+        &self,
+        path: &Path,
+        directory: &File,
+    ) -> io::Result<()> {
+        let expected = if path.as_os_str().is_empty() {
+            &self.root_stamp
+        } else {
+            self.stamps
+                .get(path)
+                .ok_or_else(|| invalid("workspace source directory was not captured"))?
+        };
+        let actual = stat(directory)?;
+        if expected.kind() != FileType::Directory
+            || actual.kind() != FileType::Directory
+            || expected.0.st_dev != actual.0.st_dev
+            || expected.0.st_ino != actual.0.st_ino
+            || expected.1 != actual.1
+        {
+            return Err(invalid("workspace source directory identity changed"));
+        }
+        Ok(())
+    }
+
     /// Verify that the trusted runner's initial copy has exactly the captured
     /// source contents and the copy backend's documented metadata normalization.
     pub fn verify_stage_baseline(&self, stage: &WorkspaceStageManifest) -> io::Result<()> {
