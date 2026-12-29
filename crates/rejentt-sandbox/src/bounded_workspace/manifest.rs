@@ -114,6 +114,13 @@ pub fn capture_workspace_stage_manifest(stage: &File) -> io::Result<WorkspaceSta
 }
 
 fn capture(stage: &File, limits: Limits) -> io::Result<WorkspaceStageManifest> {
+    capture_with_stamps(stage, limits).map(|(manifest, _)| manifest)
+}
+
+fn capture_with_stamps(
+    stage: &File,
+    limits: Limits,
+) -> io::Result<(WorkspaceStageManifest, Directory)> {
     let root = stat(stage)?;
     if root.kind() != FileType::Directory {
         return Err(invalid("staging descriptor is not a directory"));
@@ -128,10 +135,13 @@ fn capture(stage: &File, limits: Limits) -> io::Result<WorkspaceStageManifest> {
     // Recheck the complete descriptor-relative tree after collecting all
     // digests. A changed identity or metadata stamp invalidates the result.
     verify_directory(stage, &checked)?;
-    Ok(WorkspaceStageManifest {
-        root: StageRoot::capture(&root),
-        entries,
-    })
+    Ok((
+        WorkspaceStageManifest {
+            root: StageRoot::capture(&root),
+            entries,
+        },
+        checked,
+    ))
 }
 
 fn scan(
@@ -388,6 +398,108 @@ mod tests {
         let descriptor = File::open("/proc/self").unwrap();
         assert!(capture_workspace_stage_manifest(&descriptor).is_err());
     }
+}
+
+/// Captured source workspace identity, original metadata stamps and content
+/// digests. Unlike a stage manifest, this retains source object identities for
+/// optimistic-concurrency validation. It is not a reusable permission grant.
+#[doc(hidden)]
+pub struct WorkspaceSourceSnapshot {
+    contents: WorkspaceStageManifest,
+    root_stamp: Stamp,
+    stamps: BTreeMap<PathBuf, Stamp>,
+}
+
+impl WorkspaceSourceSnapshot {
+    /// Source properties needed by the later host-owned effect boundary.
+    pub fn entries(&self) -> &BTreeMap<PathBuf, WorkspaceStageEntry> {
+        self.contents.entries()
+    }
+
+    /// Re-open/inspect the source only through its pinned root. Any content,
+    /// mode, identity, membership, link-count or timestamp change invalidates
+    /// this bounded snapshot; direct host writers are not locked by this check.
+    pub fn verify_current(&self, source: &File) -> io::Result<()> {
+        let actual = capture_workspace_source_snapshot(source)?;
+        if self.contents != actual.contents
+            || self.root_stamp != actual.root_stamp
+            || self.stamps != actual.stamps
+        {
+            return Err(invalid("workspace source changed since staged copy"));
+        }
+        Ok(())
+    }
+
+    /// Verify an already pinned original object against the exact captured
+    /// source stamp. The caller still has to check its live parent binding and
+    /// enforce authorization at the host mutation boundary.
+    pub fn verify_source_entry(&self, path: &Path, entry: &File) -> io::Result<()> {
+        let expected = self
+            .stamps
+            .get(path)
+            .ok_or_else(|| invalid("workspace source entry was not captured"))?;
+        expected.check(stat(entry)?)
+    }
+
+    /// Verify that the trusted runner's initial copy has exactly the captured
+    /// source contents and the copy backend's documented metadata normalization.
+    pub fn verify_stage_baseline(&self, stage: &WorkspaceStageManifest) -> io::Result<()> {
+        if self.contents.entries.len() != stage.entries.len() {
+            return Err(invalid("workspace source and stage membership differ"));
+        }
+        for (path, original) in &self.contents.entries {
+            let copied = stage
+                .entries
+                .get(path)
+                .ok_or_else(|| invalid("workspace source entry is missing from stage"))?;
+            let copied_mode = match original.kind {
+                WorkspaceStageKind::Directory => 0o700,
+                WorkspaceStageKind::Regular { .. } => 0o600 | (original.mode & 0o111),
+                WorkspaceStageKind::Symlink { .. } => original.mode,
+            };
+            if original.kind != copied.kind
+                || copied.mode != copied_mode
+                || (copied.kind != WorkspaceStageKind::Directory && copied.links != 1)
+            {
+                return Err(invalid(
+                    "workspace source and stage content or normalized metadata differ",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Capture the actual source descriptor before payload ACK. This shares the
+/// bounded descriptor traversal and fingerprint checks of the existing copy
+/// and stage scanner, but deliberately does not require a tmpfs source.
+#[doc(hidden)]
+pub fn capture_workspace_source_snapshot(source: &File) -> io::Result<WorkspaceSourceSnapshot> {
+    let (contents, checked) = capture_with_stamps(source, PROFILE_LIMITS)?;
+    let mut stamps = BTreeMap::new();
+    fn collect(dir: &Directory, relative: &Path, stamps: &mut BTreeMap<PathBuf, Stamp>) {
+        for (name, entry) in &dir.entries {
+            let path = relative.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+            stamps.insert(path.clone(), entry.stamp);
+            if let Some(children) = &entry.children {
+                collect(children, &path, stamps);
+            }
+        }
+    }
+    collect(&checked, Path::new(""), &mut stamps);
+    Ok(WorkspaceSourceSnapshot {
+        contents,
+        root_stamp: checked.stamp,
+        stamps,
+    })
+}
+
+/// A detached stage's validated source baseline and bounded text candidates.
+/// It is deliberately not serializable or model-visible.
+#[doc(hidden)]
+pub struct WorkspaceStageArtifact {
+    pub source: WorkspaceSourceSnapshot,
+    pub changes: Vec<WorkspaceStageChange>,
 }
 
 /// A bounded, purely descriptive export candidate. It confers no authority to
@@ -754,6 +866,71 @@ mod export_tests {
             host_fs::remove_file(root.join("file")).unwrap();
             symlink("/dev/zero", root.join("file")).unwrap();
             assert!(build_changes(&descriptor, &before, &after).is_err());
+        });
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use std::fs as host_fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn source_snapshot_matches_copy_normalization_and_detects_same_bytes_replacement() {
+        tests::with_stage(|root| {
+            let lower = root.join("source");
+            let upper = root.join("stage");
+            host_fs::create_dir(&lower).unwrap();
+            host_fs::create_dir(&upper).unwrap();
+            let original = lower.join("file");
+            host_fs::write(&original, "content").unwrap();
+            host_fs::set_permissions(&original, host_fs::Permissions::from_mode(0o755)).unwrap();
+            host_fs::hard_link(&original, lower.join("alias")).unwrap();
+            symlink("file", lower.join("link")).unwrap();
+            host_fs::create_dir(lower.join("nested")).unwrap();
+            let source = File::open(&lower).unwrap();
+            let stage = File::open(&upper).unwrap();
+            copy_workspace(&source, &stage, ".", PROFILE_LIMITS).unwrap();
+            let baseline = capture_workspace_source_snapshot(&source).unwrap();
+            let copied = capture(&stage, PROFILE_LIMITS).unwrap();
+            baseline.verify_stage_baseline(&copied).unwrap();
+            baseline.verify_current(&source).unwrap();
+            baseline
+                .verify_source_entry(Path::new("file"), &File::open(&original).unwrap())
+                .unwrap();
+
+            // The ordinary staged copy normalizes hardlinks to independent
+            // files. Source snapshot retains the actual source link topology.
+            assert_eq!(baseline.entries()[Path::new("file")].links, 2);
+            assert_eq!(copied.entries()[Path::new("file")].links, 1);
+
+            let replacement = lower.join("replacement");
+            host_fs::write(&replacement, "content").unwrap();
+            host_fs::set_permissions(&replacement, host_fs::Permissions::from_mode(0o755)).unwrap();
+            host_fs::rename(replacement, &original).unwrap();
+            assert!(baseline
+                .verify_source_entry(Path::new("file"), &File::open(&original).unwrap())
+                .is_err());
+            assert!(baseline.verify_current(&source).is_err());
+        });
+    }
+
+    #[test]
+    fn changed_source_before_ack_cannot_bind_a_stale_stage() {
+        tests::with_stage(|root| {
+            let lower = root.join("source");
+            let upper = root.join("stage");
+            host_fs::create_dir(&lower).unwrap();
+            host_fs::create_dir(&upper).unwrap();
+            host_fs::write(lower.join("file"), "first").unwrap();
+            let source = File::open(&lower).unwrap();
+            let stage = File::open(&upper).unwrap();
+            copy_workspace(&source, &stage, ".", PROFILE_LIMITS).unwrap();
+            host_fs::write(lower.join("file"), "other").unwrap();
+            let changed = capture_workspace_source_snapshot(&source).unwrap();
+            let copied = capture(&stage, PROFILE_LIMITS).unwrap();
+            assert!(changed.verify_stage_baseline(&copied).is_err());
         });
     }
 }
