@@ -60,7 +60,10 @@ mod bounded_workspace;
     )
 ))]
 #[doc(hidden)]
-pub use bounded_workspace::copy_bounded_workspace;
+pub use bounded_workspace::{
+    capture_workspace_stage_manifest, copy_bounded_workspace, export_workspace_stage_changes,
+    WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind, WorkspaceStageManifest,
+};
 #[doc(hidden)]
 pub use runner_contract::WORKSPACE_TMPFS_BYTES;
 
