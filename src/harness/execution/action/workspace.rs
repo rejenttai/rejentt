@@ -109,7 +109,8 @@ pub(super) fn execute_workspace_action_with_revision(
                 Err(
                     error @ (WorkspaceWriteError::File { .. }
                     | WorkspaceWriteError::PlatformUnavailable
-                    | WorkspaceWriteError::CommittedButUnverified),
+                    | WorkspaceWriteError::CommittedButUnverified
+                    | WorkspaceWriteError::CommitUncertain),
                 ) => {
                     let error = GoalTurnError::WorkspaceWrite(error);
                     Ok(ActionExecution::Failed {

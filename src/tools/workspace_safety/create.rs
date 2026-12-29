@@ -16,6 +16,8 @@ use super::syscalls::{
     create_unnamed_file_at, is_regular_file, link_unnamed_file_at, sync_directory, sync_file,
     write_all_to_file,
 };
+#[cfg(target_os = "linux")]
+use super::types::FileStatus;
 use super::types::{CliError, CreateMode, DirHandle, WorkspaceRoot, MAX_FILE_SIZE};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -127,6 +129,8 @@ where
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // Keep the existing single-file create behavior on backends without
+        // unnamed-inode publication; this branch does not claim transaction semantics.
         let file = open_at(
             parent,
             &name,
@@ -187,15 +191,9 @@ where
         return Err(CliError::new("unable to verify file"));
     }
 
-    link_unnamed_file_at(&file, parent, name).map_err(|error| {
-        if is_already_exists(&error) {
-            CliError::new("file already exists")
-        } else if atomic_workspace_link_unavailable(&error) {
-            CliError::PlatformUnavailable
-        } else {
-            CliError::new("unable to create file")
-        }
-    })?;
+    if let Err(error) = link_unnamed_file_at(&file, parent, name) {
+        return Err(reconcile_unnamed_link_error(&error, parent, name, &staged));
+    }
 
     let published =
         stat_at(parent, name).map_err(|_| CliError::WorkspaceMutationCommittedButUnverified)?;
@@ -218,11 +216,57 @@ fn atomic_workspace_create_unavailable(error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn reconcile_unnamed_link_error(
+    link_error: &io::Error,
+    parent: &DirHandle,
+    name: &OsStr,
+    staged: &FileStatus,
+) -> CliError {
+    match stat_at(parent, name) {
+        Ok(published) if same_inode(staged, &published) => {
+            CliError::WorkspaceMutationCommittedButUnverified
+        }
+        Ok(_) if link_error_is_nondefinitive(link_error) => {
+            CliError::WorkspaceMutationOutcomeUnknown
+        }
+        Ok(_) => CliError::new("file already exists"),
+        Err(_) if is_already_exists(link_error) => CliError::WorkspaceMutationOutcomeUnknown,
+        Err(_) if atomic_workspace_link_unavailable(link_error) => CliError::PlatformUnavailable,
+        Err(_) if link_error_is_nondefinitive(link_error) => {
+            CliError::WorkspaceMutationOutcomeUnknown
+        }
+        Err(_) => CliError::new("unable to create file"),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn atomic_workspace_link_unavailable(error: &io::Error) -> bool {
     atomic_workspace_create_unavailable(error)
         || matches!(
             error.raw_os_error(),
             Some(libc::EACCES | libc::EPERM | libc::ENOENT)
+        )
+}
+
+#[cfg(target_os = "linux")]
+fn link_error_is_nondefinitive(error: &io::Error) -> bool {
+    !atomic_workspace_link_unavailable(error)
+        && !is_already_exists(error)
+        && !matches!(
+            error.raw_os_error(),
+            Some(
+                libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EROFS
+                    | libc::EMLINK
+                    | libc::EXDEV
+                    | libc::EBADF
+                    | libc::EFAULT
+                    | libc::ENOTDIR
+                    | libc::EISDIR
+                    | libc::ENAMETOOLONG
+                    | libc::ELOOP
+            )
         )
 }
 

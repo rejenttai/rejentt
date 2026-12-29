@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+use super::super::create::reconcile_unnamed_link_error;
+#[cfg(target_os = "linux")]
+use super::super::syscalls::{create_unnamed_file_at, fstat_file, link_unnamed_file_at, sync_file};
 use super::super::{
     apply_patch_file_at, create_directory_at, create_text_file_at, read_text_file_at,
     replace_text_file_at,
@@ -6,6 +10,8 @@ use super::super::{
 use super::temp_dir;
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
@@ -229,4 +235,45 @@ fn concurrent_file_additions_publish_one_complete_winner() {
         published
     );
     assert_eq!(fs::read_dir(root_path).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ambiguous_link_error_reconciles_a_published_staged_inode() {
+    let directory = temp_dir("rejentt-atomic-add-ambiguous-");
+    let root = workspace_root(directory.path());
+    let target_name = OsStr::new("published.txt");
+    let contents = b"published before the simulated transport error";
+    let mut staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
+    staged.write_all(contents).unwrap();
+    sync_file(&staged).unwrap();
+    let staged_status = fstat_file(&staged).unwrap();
+
+    let injected_error = link_unnamed_file_at(&staged, &root.descriptor, target_name)
+        .and_then(|()| -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(libc::EIO)) })
+        .expect_err("the test injects an error after the real link succeeds");
+    let reconciled = reconcile_unnamed_link_error(
+        &injected_error,
+        &root.descriptor,
+        target_name,
+        &staged_status,
+    );
+
+    assert!(matches!(
+        reconciled,
+        CliError::WorkspaceMutationCommittedButUnverified
+    ));
+    assert_eq!(
+        fs::read(directory.path().join(target_name)).unwrap(),
+        contents
+    );
+
+    let unknown_target = OsStr::new("unknown.txt");
+    let unknown = reconcile_unnamed_link_error(
+        &std::io::Error::from_raw_os_error(libc::EIO),
+        &root.descriptor,
+        unknown_target,
+        &staged_status,
+    );
+    assert!(matches!(unknown, CliError::WorkspaceMutationOutcomeUnknown));
 }

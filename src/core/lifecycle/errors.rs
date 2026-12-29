@@ -292,6 +292,8 @@ pub enum WorkspaceWriteError {
     PlatformUnavailable,
     /// The file was published, but durability or post-commit verification was inconclusive.
     CommittedButUnverified,
+    /// The native publication result was ambiguous; inspect the target before retrying.
+    CommitUncertain,
 }
 
 impl fmt::Display for WorkspaceWriteError {
@@ -324,6 +326,9 @@ impl fmt::Display for WorkspaceWriteError {
             ),
             Self::CommittedButUnverified => formatter.write_str(
                 "workspace file creation committed but could not be verified; inspect it before retrying",
+            ),
+            Self::CommitUncertain => formatter.write_str(
+                "workspace file creation may have committed; inspect it before retrying",
             ),
         }
     }
@@ -359,6 +364,7 @@ impl From<CliError> for WorkspaceWriteError {
     fn from(error: CliError) -> Self {
         match error {
             CliError::WorkspaceMutationCommittedButUnverified => Self::CommittedButUnverified,
+            CliError::WorkspaceMutationOutcomeUnknown => Self::CommitUncertain,
             CliError::PlatformUnavailable => Self::PlatformUnavailable,
             error => Self::File {
                 message: error.message().to_owned(),
@@ -380,6 +386,10 @@ mod workspace_write_error_tests {
         assert!(matches!(
             WorkspaceWriteError::from(CliError::WorkspaceMutationCommittedButUnverified),
             WorkspaceWriteError::CommittedButUnverified
+        ));
+        assert!(matches!(
+            WorkspaceWriteError::from(CliError::WorkspaceMutationOutcomeUnknown),
+            WorkspaceWriteError::CommitUncertain
         ));
     }
 }
@@ -449,7 +459,8 @@ impl From<CliError> for TaskSessionWorkspaceError {
             CliError::PlatformUnavailable => TaskSessionWorkspaceErrorKind::PlatformUnavailable,
             CliError::Message(_)
             | CliError::WorkspaceMetadataMutationDenied
-            | CliError::WorkspaceMutationCommittedButUnverified => {
+            | CliError::WorkspaceMutationCommittedButUnverified
+            | CliError::WorkspaceMutationOutcomeUnknown => {
                 TaskSessionWorkspaceErrorKind::CaptureFailed
             }
         };
