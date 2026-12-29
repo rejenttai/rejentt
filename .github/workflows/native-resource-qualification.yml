@@ -10,6 +10,15 @@ on:
         description: 'Exact candidate tree (40 lowercase hexadecimal characters)'
         type: string
         required: true
+      suite:
+        description: 'Exact reviewed native fixture suite'
+        type: choice
+        required: true
+        default: generic-resources
+        options:
+          - generic-resources
+          - aggregate-cpu-late-attach
+          - bounded-stage-export
 
 permissions:
   contents: read
@@ -25,11 +34,16 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           CANDIDATE_TREE: ${{ inputs.candidate_tree }}
+          NATIVE_SUITE: ${{ inputs.suite }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main ]]
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          case "$NATIVE_SUITE" in
+            generic-resources|aggregate-cpu-late-attach|bounded-stage-export) ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
@@ -38,6 +52,19 @@ jobs:
       - name: Check provisioned native host before compiling the candidate
         shell: bash
         run: bash harness/scripts/qualify-native-linux-resources.sh preflight
+      # Only the reviewed workflow provisions these two standard Verify
+      # prerequisites. The candidate has not been checked out or executed.
+      - name: Provision Linux Bubblewrap test prerequisites
+        if: inputs.suite == 'generic-resources' || inputs.suite == 'bounded-stage-export'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          NATIVE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_RUNNER_ENVIRONMENT" == github-hosted ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.candidate_sha }}
@@ -46,9 +73,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.94.1
-      - name: Verify generic limits, resume, cancellation and cleanup
+      - name: Verify exact native fixture suite and cleanup
         shell: bash
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           CANDIDATE_TREE: ${{ inputs.candidate_tree }}
-        run: bash harness/scripts/qualify-native-linux-resources.sh run candidate "$CANDIDATE_SHA" "$CANDIDATE_TREE"
+          NATIVE_SUITE: ${{ inputs.suite }}
+        run: bash harness/scripts/qualify-native-linux-resources.sh run candidate "$CANDIDATE_SHA" "$CANDIDATE_TREE" "$NATIVE_SUITE"

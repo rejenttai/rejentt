@@ -77,6 +77,96 @@ assert_revision() {
   status="$(git status --porcelain --untracked-files=no)" || die "cannot inspect candidate tracked files"
   [[ -z "$status" ]] || die "candidate tracked files changed"
 }
+# Only these suite identifiers may select a package, feature, executable or
+# fixture. Candidate code can run on this disposable host, so dispatch still
+# requires a reviewed, maintainer-authorized exact revision.
+select_suite() {
+  feature_args=()
+  fixture_environment=(REJENTT_REAL_SANDBOX=1)
+  case "$1" in
+    generic-resources)
+      package=rejentt
+      fixtures=(
+        tools::process::host::linux_resource_tests::real_linux_generic_exec_enforces_cpu_budget
+        tools::process::host::linux_resource_tests::real_linux_generic_exec_enforces_memory_budget
+        tools::process::host::linux_resource_tests::real_linux_generic_exec_enforces_process_count
+        tools::process::host::linux_resource_tests::real_linux_generic_exec_enforces_composed_soft_limits
+        tools::process::host::linux_resource_tests::real_linux_generic_resources_survive_resume_and_cancel_with_cleanup
+      )
+      ;;
+    aggregate-cpu-late-attach)
+      package=rejentt-sandbox
+      fixtures=(
+        linux::exec_resources::late_attach_tests::real_native_budget_denies_payload_after_earlier_members_exhaust_cpu
+      )
+      ;;
+    bounded-stage-export)
+      package=rejentt
+      feature_args=(--features bounded-workspace-host-fixture)
+      fixture_environment+=(REJENTT_REAL_BOUNDED_WORKSPACE=1)
+      fixtures=(
+        tools::process::host_fixtures::bounded_workspace::real_bounded_workspace_writes_are_disposable_and_setup_fails_closed
+        tools::process::host_fixtures::bounded_workspace::real_bounded_workspace_exports_only_after_confirmed_cleanup
+      )
+      ;;
+    *) die "unsupported native qualification suite" ;;
+  esac
+}
+
+prepare_bubblewrap() {
+  # Generic execution accepts its existing compatible system helper or the
+  # same-job digest-pinned bundled helper. The fixed bounded-copy profile
+  # instead requires the already provisioned trusted /usr/bin/bwrap.
+  local bwrap_help="" flag compatible=1
+  if [[ -x /usr/bin/bwrap ]]; then
+    bwrap_help="$(/usr/bin/bwrap --help)" || compatible=0
+    for flag in --ro-bind-fd --bind-fd --json-status-fd --unshare-net; do
+      [[ "$bwrap_help" == *"$flag"* ]] || compatible=0
+    done
+  else
+    compatible=0
+  fi
+  if [[ "$suite" == bounded-stage-export ]]; then
+    (( compatible )) || die "bounded stage requires compatible system Bubblewrap"
+    [[ "$bwrap_help" == *"--size"* ]] || die "bounded stage requires sized tmpfs mounts"
+    [[ -x /usr/bin/gcc ]] || die "bounded stage requires /usr/bin/gcc"
+  fi
+  if (( compatible )); then
+    printf 'System Bubblewrap candidate: '; /usr/bin/bwrap --version
+    unset REJENTT_FORCE_BUNDLED_BWRAP REJENTT_BWRAP_SHA256
+  else
+    pkg-config --exists libcap || die "no compatible system Bubblewrap or provisioned libcap development files"
+    cargo +1.94.1 build --locked -p rejentt-bwrap --bin rejentt-bwrap
+    local digest
+    digest="$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)" || die "cannot hash bundled Bubblewrap"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || die "invalid bundled Bubblewrap digest"
+    export REJENTT_BWRAP_SHA256="$digest"
+    export REJENTT_FORCE_BUNDLED_BWRAP=1
+    printf 'Bundled Bubblewrap digest: %s\n' "$REJENTT_BWRAP_SHA256"
+  fi
+}
+
+prepare_candidate() {
+  if [[ "$suite" != aggregate-cpu-late-attach ]]; then
+    prepare_bubblewrap
+    # Keep the sibling runner available within the default Cargo target layout.
+    cargo +1.94.1 build --locked -p rejentt --bin rejentt-sandbox-runner
+  fi
+  cargo +1.94.1 test --locked -p "$package" --lib "${feature_args[@]}" --no-run
+  if [[ "$suite" == bounded-stage-export ]]; then
+    # The fixed profile requires pinned, real toolchain and registry directories.
+    # Resolve the same installed toolchain and populated registry that compiled
+    # the test. Product validation verifies ELF binaries and disjoint roots.
+    local sysroot toolchain registry
+    sysroot="$(rustc +1.94.1 --print sysroot)" || die "cannot resolve Rust sysroot"
+    toolchain="$(realpath -e -- "$sysroot")" || die "Rust sysroot unavailable"
+    registry="$(realpath -e -- "${CARGO_HOME:-$HOME/.cargo}/registry")" || die "Cargo registry unavailable"
+    [[ -d "$toolchain" && -x "$toolchain/bin/cargo" && -x "$toolchain/bin/rustc" && -d "$registry" ]] ||
+      die "bounded stage requires an installed toolchain and registry"
+    fixture_environment+=("REJENTT_TEST_TOOLCHAIN=$toolchain" "REJENTT_TEST_REGISTRY=$registry")
+  fi
+}
+
 main() {
   case "${1:-}" in
     preflight)
@@ -84,9 +174,11 @@ main() {
       host_environment; assert_clean
       ;;
     run)
-      [[ "$#" == 4 ]] || die "usage: run CANDIDATE SHA TREE"
-      local sha="$3" tree="$4" harness
+      [[ "$#" == 4 || "$#" == 5 ]] || die "usage: run CANDIDATE SHA TREE [SUITE]"
+      local sha="$3" tree="$4" harness suite="${5-generic-resources}" package
+      local -a fixtures feature_args fixture_environment
       [[ "$sha" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] || die "invalid candidate revision"
+      select_suite "$suite"
       harness="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
       cd -- "$2"
       assert_revision
@@ -94,51 +186,21 @@ main() {
       local rust_version
       rust_version="$(rustc +1.94.1 -V | cut -d' ' -f2)" || die "cannot determine Rust version"
       [[ "$rust_version" == 1.94.1 ]] || die "Rust 1.94.1 unavailable"
-      printf 'Candidate SHA: %s\nCandidate tree: %s\n' "$sha" "$tree"
-      # Use the compatible system helper when present, or the existing
-      # same-job digest-pinned bundled helper. Never install host software or
-      # change namespace policy to force an otherwise unsupported host.
-      local bwrap_help="" flag compatible=1
-      if [[ -x /usr/bin/bwrap ]]; then
-        bwrap_help="$(/usr/bin/bwrap --help)" || compatible=0
-        for flag in --ro-bind-fd --bind-fd --json-status-fd --unshare-net; do
-          [[ "$bwrap_help" == *"$flag"* ]] || compatible=0
-        done
-      else
-        compatible=0
-      fi
-      if (( compatible )); then
-        printf 'System Bubblewrap candidate: '; /usr/bin/bwrap --version
-        unset REJENTT_FORCE_BUNDLED_BWRAP REJENTT_BWRAP_SHA256
-      else
-        pkg-config --exists libcap || die "no compatible system Bubblewrap or provisioned libcap development files"
-        cargo +1.94.1 build --locked -p rejentt-bwrap --bin rejentt-bwrap
-        local digest
-        digest="$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)" || die "cannot hash bundled Bubblewrap"
-        [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || die "invalid bundled Bubblewrap digest"
-        export REJENTT_BWRAP_SHA256="$digest"
-        export REJENTT_FORCE_BUNDLED_BWRAP=1
-        printf 'Bundled Bubblewrap digest: %s\n' "$REJENTT_BWRAP_SHA256"
-      fi
-      cargo +1.94.1 build --locked -p rejentt --bin rejentt-sandbox-runner
-      cargo +1.94.1 test --locked -p rejentt --lib --no-run
+      printf 'Candidate SHA: %s\nCandidate tree: %s\nSuite: %s\n' "$sha" "$tree" "$suite"
+      prepare_candidate
       assert_revision
       local fixture failed=0
-      local fixtures=(
-        real_linux_generic_exec_enforces_cpu_budget
-        real_linux_generic_exec_enforces_memory_budget
-        real_linux_generic_exec_enforces_process_count
-        real_linux_generic_exec_enforces_composed_soft_limits
-        real_linux_generic_resources_survive_resume_and_cancel_with_cleanup
-      )
       for fixture in "${fixtures[@]}"; do
-        # The immutable harness wrapper checks the exit code and exactly one
-        # real successful fixture; no skipped/ignored result can qualify.
+        # The immutable harness wrapper verifies an actual single successful
+        # fixture. Fixed environment values opt in to the candidate checks.
+        assert_revision
+        assert_clean
         printf 'Fixture: %s\n' "$fixture"
-        if systemd-run --user --scope --quiet --collect env REJENTT_REAL_SANDBOX=1 \
-            bash "$harness/verify-native-test.sh" cargo +1.94.1 test --locked --offline -p rejentt --lib \
-            "tools::process::host::linux_resource_tests::$fixture" -- --ignored --exact --nocapture --test-threads=1; then
+        if systemd-run --user --scope --quiet --collect env "${fixture_environment[@]}" \
+            bash "$harness/verify-native-test.sh" cargo +1.94.1 test --locked --offline -p "$package" --lib \
+            "${feature_args[@]}" "$fixture" -- --ignored --exact --nocapture --test-threads=1; then
           assert_clean
+          assert_revision
           printf 'PASS %s on %s/%s\n' "$fixture" "$sha" "$tree"
         else
           printf 'NOT QUALIFIED: %s on %s/%s\n' "$fixture" "$sha" "$tree" >&2
@@ -150,7 +212,7 @@ main() {
       assert_revision
       (( failed == 0 )) || die "at least one required native result missing"
       ;;
-    *) die "usage: preflight | run CANDIDATE SHA TREE" ;;
+    *) die "usage: preflight | run CANDIDATE SHA TREE [SUITE]" ;;
   esac
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
