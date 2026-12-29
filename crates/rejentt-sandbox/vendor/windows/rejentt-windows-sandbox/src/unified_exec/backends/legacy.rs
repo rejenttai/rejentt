@@ -90,6 +90,7 @@ fn spawn_legacy_process(
     stderr_tx: Option<mpsc::Sender<Vec<u8>>>,
     writer_rx: mpsc::Receiver<Vec<u8>>,
     logs_base_dir: Option<&Path>,
+    required_job: Option<Arc<JobObject>>,
 ) -> Result<LegacyProcessHandles> {
     let h_token = security.h_token;
     // SAFETY: The caller keeps security.h_token open throughout this synchronous spawn.
@@ -106,8 +107,14 @@ fn spawn_legacy_process(
         )?,
     };
     let (pi, job, output_joins, writer_handle, hpc, conpty_owner, desktop) = if tty {
-        let (pi, mut conpty) =
-            spawn_conpty_process_as_user(token, command, cwd, env_map, launch_desktop)?;
+        let (pi, mut conpty) = spawn_conpty_process_as_user(
+            token,
+            command,
+            cwd,
+            env_map,
+            launch_desktop,
+            required_job,
+        )?;
         let job = conpty
             .job()
             .ok_or_else(|| anyhow::anyhow!("spawned ConPTY is missing its process job"))?;
@@ -142,6 +149,7 @@ fn spawn_legacy_process(
             ConsoleMode::NoWindow,
             launch_desktop,
             logs_base_dir,
+            required_job,
         )?;
         let stdout_join = spawn_output_reader(pipe_handles.stdout_read, stdout_tx);
         let Some(stderr_read) = pipe_handles.stderr_read else {
@@ -357,6 +365,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
     tty: bool,
     stdin_open: bool,
     private_desktop_name: Option<String>,
+    required_job: Option<Arc<JobObject>>,
 ) -> Result<SpawnedProcess> {
     let common = prepare_legacy_spawn_context(
         permission_profile,
@@ -423,6 +432,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
     };
     let (exit_tx, exit_rx) = oneshot::channel::<i32>();
 
+    let strict_tree_cleanup = required_job.is_some();
     let LegacyProcessHandles {
         process: pi,
         job,
@@ -446,6 +456,7 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
         stderr_rx.as_ref().map(|(tx, _rx)| tx.clone()),
         writer_rx,
         common.logs_base_dir.as_deref(),
+        required_job,
     ) {
         Ok(handles) => handles,
         Err(err) => {
@@ -477,10 +488,12 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
         let wait_res =
             unsafe { WaitForSingleObject(wait_process_handle.raw(), timeout.unwrap_or(INFINITE)) };
         let root_exited = wait_res == windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-        if !root_exited {
+        // An explicitly required resource Job cannot detach descendants on
+        // natural exit. Stop the exact Job before draining inherited pipes.
+        if !root_exited || strict_tree_cleanup {
             terminate_job_or_process(&job_for_wait, &wait_handle, wait_logs_base_dir.as_deref());
         }
-        let remaining = if root_exited {
+        let remaining = if root_exited && !strict_tree_cleanup {
             timeout.map(|ms| {
                 std::time::Duration::from_millis(u64::from(ms)).saturating_sub(started.elapsed())
             })
@@ -517,7 +530,10 @@ pub(crate) async fn spawn_windows_sandbox_session_legacy(
             || !readers_ok
             || drain_timed_out
             || cancelled_for_wait.load(std::sync::atomic::Ordering::SeqCst);
-        if !stopped && let Err(err) = job_for_wait.preserve_descendants() {
+        if !stopped
+            && !strict_tree_cleanup
+            && let Err(err) = job_for_wait.preserve_descendants()
+        {
             log_note(
                 &format!(
                     "legacy spawn failed to preserve descendants after session completion: {err}"

@@ -831,6 +831,7 @@ mod windows_impl {
                 Some((in_r, out_w, err_w)),
                 ConsoleMode::NoWindow,
                 desktop,
+                None,
             )
         });
         let created = match spawn_res {

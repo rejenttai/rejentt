@@ -1799,6 +1799,8 @@ impl SandboxIsolationEvidence {
         backend: SandboxBackend,
         workspace_write: bool,
         network_restricted: bool,
+        memory_limit: bool,
+        process_limit: bool,
     ) -> Self {
         debug_assert!(matches!(
             backend,
@@ -1823,6 +1825,12 @@ impl SandboxIsolationEvidence {
         if network_restricted {
             evidence.request(SandboxControl::WindowsFilteringPlatform);
             evidence.request(SandboxControl::RestrictedNetwork);
+        }
+        if memory_limit {
+            evidence.request(SandboxControl::MemoryLimit);
+        }
+        if process_limit {
+            evidence.request(SandboxControl::ProcessLimit);
         }
         evidence
     }
