@@ -61,8 +61,9 @@ mod bounded_workspace;
 ))]
 #[doc(hidden)]
 pub use bounded_workspace::{
-    capture_workspace_stage_manifest, copy_bounded_workspace, export_workspace_stage_changes,
-    hand_workspace_stage_to_host, WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind,
+    capture_workspace_source_snapshot, capture_workspace_stage_manifest, copy_bounded_workspace,
+    export_workspace_stage_changes, hand_workspace_stage_to_host, WorkspaceSourceSnapshot,
+    WorkspaceStageArtifact, WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind,
     WorkspaceStageManifest,
 };
 #[doc(hidden)]
@@ -1237,7 +1238,7 @@ impl DirectoryDescriptors {
     )
 ))]
 #[doc(hidden)]
-pub type WorkspaceStageExportConsumer = Box<dyn FnOnce(io::Result<Vec<WorkspaceStageChange>>)>;
+pub type WorkspaceStageExportConsumer = Box<dyn FnOnce(io::Result<WorkspaceStageArtifact>)>;
 
 /// One bounded process request accepted by the existing sandbox runner.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
