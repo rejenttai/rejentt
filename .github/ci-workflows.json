@@ -45,6 +45,11 @@
       "tier": "operational",
       "selection": "existing-trigger",
       "owner": "CI runner recovery"
+    },
+    "native-resource-qualification.yml": {
+      "tier": "explicit",
+      "selection": "existing-trigger",
+      "owner": "native sandbox resource qualification"
     }
   }
 }
