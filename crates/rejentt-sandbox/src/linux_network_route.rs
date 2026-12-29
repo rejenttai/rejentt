@@ -5,7 +5,10 @@ use std::{
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::Path,
     process::{Command, Stdio},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU8},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -77,7 +80,11 @@ impl LinuxNetworkRoute {
         })
     }
 
-    pub(crate) fn take_broker_command(&mut self, group: &Path) -> io::Result<Command> {
+    pub(crate) fn take_broker_command(
+        &mut self,
+        group: &Path,
+        cpu_state: Arc<AtomicU8>,
+    ) -> io::Result<Command> {
         use std::os::fd::OwnedFd;
         let scope = self
             .scope
@@ -89,7 +96,12 @@ impl LinuxNetworkRoute {
             .ok_or_else(|| io::Error::other("broker already consumed"))?;
         let args = std::iter::once("--rejentt-scoped-connect-broker-v1".to_owned())
             .chain(scope.encoded_rules());
-        let mut command = crate::managed_connect::build_broker_command(&self.runner, args, group)?;
+        let mut command = crate::managed_connect::build_broker_command(
+            &self.runner,
+            args,
+            group,
+            Some(cpu_state),
+        )?;
         command.stdin(Stdio::from(OwnedFd::from(stream)));
         Ok(command)
     }

@@ -419,6 +419,7 @@ fn managed_connect_broker_command(
             &port,
         ],
         group,
+        None,
     )
 }
 

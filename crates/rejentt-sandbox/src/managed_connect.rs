@@ -318,6 +318,7 @@ pub(crate) fn build_broker_command(
     runner: &crate::SandboxRunnerPin,
     arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     group: &std::path::Path,
+    cpu_state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 ) -> std::io::Result<std::process::Command> {
     use crate::runner_contract::MANAGED_CONNECT_BROKER_EXEC_FD;
     use std::os::fd::AsRawFd;
@@ -347,9 +348,13 @@ pub(crate) fn build_broker_command(
         .stderr(Stdio::null());
 
     // SAFETY: only async-signal-safe libc calls operate on stack data and descriptors pinned
-    // before spawn. No allocation, locking, formatting, or Rust synchronization occurs here.
+    // before spawn. The optional lock-free byte atomic follows the same fork snapshot
+    // contract as the generic payload admission. No allocation or locking occurs here.
     unsafe {
         command.pre_exec(move || {
+            if let Some(state) = &cpu_state {
+                crate::linux::exec_resources::check_budget_admission(state)?;
+            }
             // Keep the pinned executable descriptor owned until this closure runs. The
             // `/proc/self/fd` exec path is only valid while this source FD remains open.
             if executable.as_raw_fd() != executable_source_fd {

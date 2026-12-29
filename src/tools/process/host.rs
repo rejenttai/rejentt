@@ -1334,6 +1334,7 @@ fn run_linux_sandboxed_exec_command(
             broker_command,
             broker_slot: Arc::clone(&broker_slot),
             ready: Arc::clone(&route_ready),
+            resource_guard: resource_guard.clone(),
         })
     } else {
         None
@@ -3019,6 +3020,9 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                             io::ErrorKind::TimedOut,
                             "native route startup deadline",
                         ));
+                    }
+                    if let Some(guard) = &launch.resource_guard {
+                        guard.check_route_admission()?;
                     }
                     launch.route.acknowledge()?;
                     ack_sent = true;
