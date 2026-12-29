@@ -247,7 +247,7 @@ mod linux {
         match status {
             RunnerStatus::Failed { .. }
             | RunnerStatus::GeneralLoopbackApplied
-            | RunnerStatus::GeneralScopedConnectApplied { .. } => false,
+            | RunnerStatus::GeneralScopedTcpApplied { .. } => false,
             RunnerStatus::Unavailable { .. } => requirement == Requirement::Optional,
             RunnerStatus::Applied { .. }
             | RunnerStatus::BoundedWorkspaceApplied { .. }
@@ -1030,14 +1030,14 @@ pub fn entry() {
     };
     if arguments
         .get(1)
-        .is_some_and(|arg| arg == "--rejentt-scoped-connect-broker-v1")
+        .is_some_and(|arg| arg == "--rejentt-scoped-tcp-broker-v1")
     {
         let Ok(policy) =
             rejentt_sandbox::ScopedTcpPolicy::parse(arguments[2..].iter().map(String::as_str))
         else {
             std::process::exit(126);
         };
-        let status = match rejentt_sandbox::run_scoped_connect_broker(policy) {
+        let status = match rejentt_sandbox::run_scoped_tcp_broker(policy) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("scoped CONNECT broker stopped: {error}");

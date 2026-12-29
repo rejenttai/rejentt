@@ -179,7 +179,7 @@ pub fn run_managed_connect_broker(hostname: &str, port: u16) -> io::Result<()> {
 /// Entry point for a pinned host broker with a finite validated TCP route policy.
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
-pub fn run_scoped_connect_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
+pub fn run_scoped_tcp_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
     managed_connect::run_scoped_broker_from_stdin(policy)
 }
 

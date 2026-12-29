@@ -322,6 +322,105 @@ print('finite-scope-native-controls',flush=True)
 }
 
 #[test]
+#[ignore = "strict native HTTP and SOCKS policy routing qualification"]
+fn real_linux_generic_http_and_socks_use_only_the_authorized_native_route() {
+    require_native_host();
+    let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = host.local_addr().unwrap().port();
+    let service_listener = host.try_clone().unwrap();
+    let service = std::thread::spawn(move || {
+        let mut http = accept_before(&service_listener, Instant::now() + Duration::from_secs(25));
+        let mut request = Vec::new();
+        let mut byte = [0; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            http.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+            assert!(request.len() < 8192);
+        }
+        assert!(request.starts_with(b"GET /native HTTP/1.1\r\n"));
+        assert!(!request
+            .windows(b"Proxy-Authorization".len())
+            .any(|value| value.eq_ignore_ascii_case(b"Proxy-Authorization")));
+        http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        drop(http);
+
+        let mut tunnel = accept_before(&service_listener, Instant::now() + Duration::from_secs(25));
+        let mut request = [0; 4];
+        tunnel.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"ping");
+        tunnel.write_all(b"pong").unwrap();
+        tunnel.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let fixture = Fixture::with_policy(policy(
+        &format!("scoped:allow-local:127.0.0.1:{port};protocols:http,socks5"),
+        Default::default(),
+    ));
+    let source = r#"
+import os,socket,sys
+port=int(sys.argv[1])
+http_proxy=os.environ['HTTP_PROXY'];assert http_proxy.startswith('http://127.0.0.1:')
+assert 'HTTPS_PROXY' not in os.environ
+socks_proxy=os.environ['ALL_PROXY'];assert socks_proxy.startswith('socks5h://127.0.0.1:')
+def readn(sock,count):
+    value=b''
+    while len(value)<count:
+        part=sock.recv(count-len(value))
+        if not part:raise AssertionError('short proxy response')
+        value+=part
+    return value
+proxy_port=int(http_proxy.rsplit(':',1)[1])
+with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as client:
+    client.sendall(('GET http://127.0.0.1:'+str(port)+'/native HTTP/1.1\r\nHost: 127.0.0.1:'+str(port)+'\r\n\r\n').encode())
+    response=b''
+    while b'\r\n\r\n' not in response: response+=client.recv(1)
+    assert response.startswith(b'HTTP/1.1 200'),response
+    assert readn(client,2)==b'ok'
+with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as denied:
+    target='127.0.0.1:'+str(port)
+    denied.sendall(('CONNECT '+target+' HTTP/1.1\r\nHost: '+target+'\r\n\r\n').encode())
+    head=b''
+    while not head.endswith(b'\r\n\r\n'):
+        head+=denied.recv(1);assert len(head)<8192
+    assert head.startswith(b'HTTP/1.1 403'),head
+socks_port=int(socks_proxy.rsplit(':',1)[1])
+with socket.create_connection(('127.0.0.1',socks_port),timeout=5) as client:
+    client.sendall(b'\x05\x01\x00');assert readn(client,2)==b'\x05\x00'
+    client.sendall(bytes([5,1,0,1,127,0,0,1,port>>8,port&255]))
+    reply=readn(client,10);assert reply[1]==0,reply
+    client.sendall(b'ping');client.shutdown(socket.SHUT_WR)
+    assert readn(client,4)==b'pong'
+denied_port=(port+1)&65535 or 1
+with socket.create_connection(('127.0.0.1',socks_port),timeout=5) as denied:
+    denied.sendall(b'\x05\x01\x00');assert readn(denied,2)==b'\x05\x00'
+    denied.sendall(bytes([5,1,0,1,127,0,0,1,denied_port>>8,denied_port&255]))
+    reply=readn(denied,10);assert reply[1]==2,reply
+for key in list(os.environ):
+    if key.lower().endswith('_proxy'):del os.environ[key]
+try:socket.create_connection(('127.0.0.1',port),timeout=.5).close()
+except OSError:pass
+else:raise AssertionError('direct local bypass succeeded')
+print('native-http-socks-route-enforced',flush=True)
+"#;
+    let result = fixture.finish(fixture.start(
+        "/usr/bin/python3",
+        &["-I", "-c", source, &port.to_string()],
+        WALL_MS,
+    ));
+    assert_settled(&result, ProcessOutcome::Exited(0), true, false);
+    assert!(
+        result.stdout.contains("native-http-socks-route-enforced"),
+        "{result:?}"
+    );
+    service.join().unwrap();
+    host.set_nonblocking(true).unwrap();
+    assert_eq!(
+        host.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 #[ignore = "strict native owner cancellation and aggregate broker process proof"]
 fn real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels() {
     require_native_host();
@@ -393,7 +492,7 @@ with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as tunnel:
         let argv =
             std::fs::read(format!("/proc/{pid}/cmdline")).expect("owned cgroup member identity");
         let args = argv.split(|b| *b == 0).collect::<Vec<_>>();
-        broker |= args.contains(&b"--rejentt-scoped-connect-broker-v1".as_slice());
+        broker |= args.contains(&b"--rejentt-scoped-tcp-broker-v1".as_slice());
         python |= args.first() == Some(&b"/usr/bin/python3".as_slice())
             && args.iter().any(|arg| {
                 arg.windows(b"tunnel-ready".len())

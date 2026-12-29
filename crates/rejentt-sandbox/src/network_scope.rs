@@ -12,6 +12,67 @@ const MAX_RULE_BYTES: usize = 300;
 pub struct ScopedTcpPolicy {
     rules: Vec<Rule>,
     isolated_loopback: bool,
+    protocols: ScopedTcpProtocols,
+}
+
+/// Host-selected proxy protocols accepted by a finite scoped route.
+///
+/// Existing policies retain HTTP CONNECT as the default. HTTP forward and SOCKS5 require
+/// explicit selection in the trusted policy string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScopedTcpProtocols {
+    http_connect: bool,
+    http_forward: bool,
+    socks5: bool,
+}
+
+impl Default for ScopedTcpProtocols {
+    fn default() -> Self {
+        Self {
+            http_connect: true,
+            http_forward: false,
+            socks5: false,
+        }
+    }
+}
+
+impl ScopedTcpProtocols {
+    fn parse(value: &str) -> Result<Self, &'static str> {
+        let mut protocols = Self {
+            http_connect: false,
+            http_forward: false,
+            socks5: false,
+        };
+        for name in value.split(',') {
+            let selected = match name {
+                "connect" => &mut protocols.http_connect,
+                "http" => &mut protocols.http_forward,
+                "socks5" => &mut protocols.socks5,
+                _ => return Err("protocols must be connect, http, or socks5"),
+            };
+            if std::mem::replace(selected, true) {
+                return Err("duplicate scoped network protocol");
+            }
+        }
+        if !protocols.http_connect && !protocols.http_forward && !protocols.socks5 {
+            return Err("at least one scoped network protocol is required");
+        }
+        Ok(protocols)
+    }
+
+    fn encode(self) -> String {
+        let mut names = Vec::new();
+        if self.http_connect {
+            names.push("connect");
+        }
+        if self.http_forward {
+            names.push("http");
+        }
+        if self.socks5 {
+            names.push("socks5");
+        }
+        format!("protocols:{}", names.join(","))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -223,11 +284,20 @@ impl ScopedTcpPolicy {
     pub fn parse<'a>(rules: impl IntoIterator<Item = &'a str>) -> Result<Self, &'static str> {
         let mut parsed = Vec::new();
         let mut isolated_loopback = false;
+        let mut protocols = ScopedTcpProtocols::default();
+        let mut protocols_selected = false;
         for input in rules {
             if input == "isolated-loopback" {
                 if std::mem::replace(&mut isolated_loopback, true) {
                     return Err("duplicate loopback option");
                 }
+                continue;
+            }
+            if let Some(value) = input.strip_prefix("protocols:") {
+                if std::mem::replace(&mut protocols_selected, true) {
+                    return Err("duplicate scoped network protocols");
+                }
+                protocols = ScopedTcpProtocols::parse(value)?;
                 continue;
             }
             if parsed.len() >= MAX_RULES || input.len() > MAX_RULE_BYTES {
@@ -245,20 +315,49 @@ impl ScopedTcpPolicy {
         Ok(Self {
             rules: parsed,
             isolated_loopback,
+            protocols,
         })
     }
 
     /// Canonical serialization of the validated finite rule set.
     pub fn encoded_rules(&self) -> impl Iterator<Item = String> + '_ {
-        self.rules.iter().map(Rule::encode).chain(
-            self.isolated_loopback
-                .then(|| "isolated-loopback".to_owned()),
-        )
+        self.rules
+            .iter()
+            .map(Rule::encode)
+            .chain(
+                self.isolated_loopback
+                    .then(|| "isolated-loopback".to_owned()),
+            )
+            .chain(
+                (self.protocols != ScopedTcpProtocols::default()).then(|| self.protocols.encode()),
+            )
     }
 
     /// Whether private namespace listeners are selected.
     pub fn isolated_loopback_listeners(&self) -> bool {
         self.isolated_loopback
+    }
+
+    /// Whether an HTTP CONNECT tunnel is authorized by the host-selected policy.
+    pub fn allows_http_connect(&self) -> bool {
+        self.protocols.http_connect
+    }
+
+    /// Whether one bounded HTTP/1.1 GET or HEAD forwarding request is authorized.
+    pub fn allows_http_forward(&self) -> bool {
+        self.protocols.http_forward
+    }
+
+    /// Whether SOCKS5 no-authentication TCP CONNECT is authorized.
+    pub fn allows_socks5(&self) -> bool {
+        self.protocols.socks5
+    }
+
+    pub(crate) fn encoded_protocols(&self) -> String {
+        self.protocols
+            .encode()
+            .trim_start_matches("protocols:")
+            .to_owned()
     }
 
     fn matches(&self, decision: Decision, target: &TcpDestination, port: u16) -> bool {
@@ -388,6 +487,39 @@ mod tests {
         assert!(
             ScopedTcpPolicy::parse(["allow:example.com:443", "allow:EXAMPLE.COM.:443"]).is_err()
         );
+    }
+
+    #[test]
+    fn scoped_protocols_are_opt_in_and_canonicalized() {
+        let connect = ScopedTcpPolicy::parse(["allow:example.com:443"]).unwrap();
+        assert!(connect.allows_http_connect());
+        assert!(!connect.allows_http_forward());
+        assert!(!connect.allows_socks5());
+
+        let all =
+            ScopedTcpPolicy::parse(["allow:example.com:443", "protocols:socks5,http,connect"])
+                .unwrap();
+        assert!(all.allows_http_connect());
+        assert!(all.allows_http_forward());
+        assert!(all.allows_socks5());
+        let encoded = all.encoded_rules().collect::<Vec<_>>();
+        assert_eq!(encoded.last().unwrap(), "protocols:connect,http,socks5");
+        assert_eq!(
+            all,
+            ScopedTcpPolicy::parse(encoded.iter().map(String::as_str)).unwrap()
+        );
+
+        for invalid in [
+            "protocols:",
+            "protocols:connect,connect",
+            "protocols:http,",
+            "protocols:udp",
+        ] {
+            assert!(
+                ScopedTcpPolicy::parse(["allow:example.com:443", invalid]).is_err(),
+                "accepted {invalid}"
+            );
+        }
     }
 
     #[test]

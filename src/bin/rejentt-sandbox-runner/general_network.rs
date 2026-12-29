@@ -10,10 +10,10 @@ pub(super) fn run() -> i32 {
         process::Command,
     };
     let arguments = std::env::args_os().collect::<Vec<_>>();
-    if arguments.len() < 6
+    if arguments.len() < 7
         || arguments[0] != rejentt_sandbox::runner_contract::RUNNER_MOUNT_PATH
-        || arguments[4] != "--"
-        || arguments[5].is_empty()
+        || arguments[5] != "--"
+        || arguments[6].is_empty()
     {
         return 126;
     }
@@ -28,6 +28,12 @@ pub(super) fn run() -> i32 {
         Some("scoped-loopback") => (true, true),
         Some("isolated-loopback") => (false, true),
         _ => return 126,
+    };
+    let Some(protocols) = arguments[4]
+        .to_str()
+        .and_then(|value| parse_protocols(value, scoped))
+    else {
+        return 126;
     };
     // SAFETY: check fixed integer descriptors, no pointer arguments.
     if [STATUS_FD, ACK_FD]
@@ -48,7 +54,7 @@ pub(super) fn run() -> i32 {
             let broker =
                 rejentt_sandbox::hand_managed_connect_listener(NETWORK_HANDOFF_FD, &listener)?;
             drop(listener);
-            RunnerStatus::GeneralScopedConnectApplied {
+            RunnerStatus::GeneralScopedTcpApplied {
                 broker,
                 isolated_loopback_listeners: listeners,
             }
@@ -76,19 +82,39 @@ pub(super) fn run() -> i32 {
     }
     drop(status);
     drop(ack);
-    let mut payload = Command::new(&arguments[5]);
-    payload.args(&arguments[6..]);
-    if let RunnerStatus::GeneralScopedConnectApplied { broker, .. } = ready {
-        let proxy = format!("http://127.0.0.1:{}", broker.proxy_port);
-        for key in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
+    let mut payload = Command::new(&arguments[6]);
+    payload.args(&arguments[7..]);
+    if let RunnerStatus::GeneralScopedTcpApplied { broker, .. } = ready {
+        let http_proxy = format!("http://127.0.0.1:{}", broker.proxy_port);
+        let socks_proxy = format!("socks5h://127.0.0.1:{}", broker.proxy_port);
+        for (upper, lower, value) in [
+            (
+                "HTTP_PROXY",
+                "http_proxy",
+                protocols.http_forward.then_some(http_proxy.as_str()),
+            ),
+            (
+                "HTTPS_PROXY",
+                "https_proxy",
+                protocols.http_connect.then_some(http_proxy.as_str()),
+            ),
+            (
+                "ALL_PROXY",
+                "all_proxy",
+                if protocols.socks5 {
+                    Some(socks_proxy.as_str())
+                } else if protocols.http_connect {
+                    Some(http_proxy.as_str())
+                } else {
+                    None
+                },
+            ),
         ] {
-            payload.env(key, &proxy);
+            if let Some(value) = value {
+                payload.env(upper, value).env(lower, value);
+            } else {
+                payload.env_remove(upper).env_remove(lower);
+            }
         }
         payload.env("NO_PROXY", "").env("no_proxy", "");
     }
@@ -107,4 +133,46 @@ pub(super) fn run() -> i32 {
     let error = payload.exec();
     eprintln!("general sandbox payload exec failed: {error}");
     126
+}
+
+fn parse_protocols(value: &str, scoped: bool) -> Option<Protocols> {
+    if !scoped {
+        return value.is_empty().then_some(Protocols::default());
+    }
+    let mut protocols = Protocols {
+        http_connect: false,
+        http_forward: false,
+        socks5: false,
+    };
+    for name in value.split(',') {
+        let flag = match name {
+            "connect" => &mut protocols.http_connect,
+            "http" => &mut protocols.http_forward,
+            "socks5" => &mut protocols.socks5,
+            _ => return None,
+        };
+        if std::mem::replace(flag, true) {
+            return None;
+        }
+    }
+    if !protocols.http_connect && !protocols.http_forward && !protocols.socks5 {
+        return None;
+    }
+    let canonical = [
+        protocols.http_connect.then_some("connect"),
+        protocols.http_forward.then_some("http"),
+        protocols.socks5.then_some("socks5"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(",");
+    (canonical == value).then_some(protocols)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Protocols {
+    http_connect: bool,
+    http_forward: bool,
+    socks5: bool,
 }

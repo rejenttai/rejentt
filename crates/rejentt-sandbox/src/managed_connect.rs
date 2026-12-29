@@ -664,6 +664,21 @@ impl PinnedConnectRoutes {
         }
     }
 
+    fn allows_http_connect(&self) -> bool {
+        match self {
+            Self::Fixed { .. } => true,
+            Self::Scoped { policy, .. } => policy.allows_http_connect(),
+        }
+    }
+
+    fn allows_http_forward(&self) -> bool {
+        matches!(self, Self::Scoped { policy, .. } if policy.allows_http_forward())
+    }
+
+    fn allows_socks5(&self) -> bool {
+        matches!(self, Self::Scoped { policy, .. } if policy.allows_socks5())
+    }
+
     fn parse_request(&self, bytes: &[u8]) -> Result<ConnectRequest, ()> {
         match self {
             Self::Fixed { .. } => parse_connect_request(bytes),
@@ -1688,5 +1703,193 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(client);
         writer.join().unwrap();
+    fn scoped_http_forward_uses_the_same_destination_policy_and_forwards_one_request() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = upstream.local_addr().unwrap();
+        let port = target.port();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let request = read_response_head(&mut stream);
+            assert!(request.starts_with(b"GET /safe?q=1 HTTP/1.1\r\n"));
+            assert!(request
+                .windows(b"Host: 127.0.0.1:".len())
+                .any(|part| { part == b"Host: 127.0.0.1:" }));
+            assert!(request
+                .windows(b"Authorization: user-secret".len())
+                .any(|part| { part == b"Authorization: user-secret" }));
+            assert!(!request
+                .windows(b"Proxy-Authorization".len())
+                .any(|part| part.eq_ignore_ascii_case(b"Proxy-Authorization")));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let route = PinnedConnectRoutes::Scoped {
+            policy: crate::ScopedTcpPolicy::parse([
+                &format!("allow-local:127.0.0.1:{port}"),
+                "protocols:http",
+            ])
+            .unwrap(),
+            domains: vec![],
+        };
+        let connector = TestConnector {
+            answers: vec![],
+            connect_expected: vec![target],
+            upstream: target,
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn({
+            let route = route.clone();
+            let connector = connector.clone();
+            move || handle_connect_routes(server, &route, &AtomicUsize::new(0), &connector)
+        });
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{port}/safe?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: user-secret\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(response.ends_with(b"ok"));
+        handler.join().unwrap();
+        upstream_thread.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+
+        let denied_route = route;
+        let denied_connector = connector.clone();
+        let mut denied = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        denied
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn(move || {
+            handle_connect_routes(
+                server,
+                &denied_route,
+                &AtomicUsize::new(0),
+                &denied_connector,
+            )
+        });
+        denied
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    port + 1,
+                    port + 1
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(read_response_head(&mut denied).starts_with(b"HTTP/1.1 403"));
+        handler.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_socks5_connect_uses_the_same_destination_policy_and_rejects_denied_port() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let route = PinnedConnectRoutes::Scoped {
+            policy: crate::ScopedTcpPolicy::parse([
+                &format!("allow-local:127.0.0.1:{port}"),
+                "protocols:socks5",
+            ])
+            .unwrap(),
+            domains: vec![],
+        };
+        let endpoint: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let connector = TestConnector {
+            answers: vec![],
+            connect_expected: vec![endpoint],
+            upstream: endpoint,
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn({
+            let route = route.clone();
+            let connector = connector.clone();
+            move || handle_connect_routes(server, &route, &AtomicUsize::new(0), &connector)
+        });
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        client.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, (port >> 8) as u8, port as u8])
+            .unwrap();
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0..4], [5, 0, 0, 1]);
+        client.write_all(b"ping").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = [0; 4];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"pong");
+        handler.join().unwrap();
+        upstream_thread.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+
+        let denied_route = route;
+        let denied_connector = connector.clone();
+        let mut denied = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        denied
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn(move || {
+            handle_connect_routes(
+                server,
+                &denied_route,
+                &AtomicUsize::new(0),
+                &denied_connector,
+            )
+        });
+        denied.write_all(&[5, 1, 0]).unwrap();
+        denied.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let denied_port = port.wrapping_add(1).max(1);
+        denied
+            .write_all(&[
+                5,
+                1,
+                0,
+                1,
+                127,
+                0,
+                0,
+                1,
+                (denied_port >> 8) as u8,
+                denied_port as u8,
+            ])
+            .unwrap();
+        denied.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[1], 2);
+        handler.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
     }
 }
