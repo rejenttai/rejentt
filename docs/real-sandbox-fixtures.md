@@ -12,6 +12,15 @@ therefore proves the request/authorization/dispatch contracts and typed failures
 child process was actually namespace-isolated. Mixing both kinds of evidence in one suite is what
 lets a green check be misread as confinement.
 
+The installed Linux package smoke first checks whether the host has the delegated cgroup v2
+resource backend required by adaptive sandboxed execution. If that native preflight is unavailable,
+the smoke submits one workspace-write request and requires a typed fail-closed result, confirmed
+cleanup, and no payload-created file. It reports no allowed/denied sandbox effect as proven on that
+host. The exact native resource qualification remains responsible for proving actual resource
+enforcement on a provisioned systemd 254+ host. A run that explicitly requests native comparison or
+performance measurements fails if that backend is unavailable, rather than passing without those
+results.
+
 PR 11 puts the real-sandbox evidence in `src/tools/process/host_fixtures/`, one fixture per
 boundary, behind a second gate on top of `#[ignore]`.
 

@@ -37,6 +37,63 @@ host_environment() {
   systemd-run --user --scope --quiet --collect /usr/bin/true ||
     die "cannot enter user-manager scope"
 }
+resource_backend_capability() {
+  local os uid version delegation group controllers
+  os="$(uname -s)" || return 2
+  [[ "$os" == Linux ]] || { printf 'UNAVAILABLE: Linux required\n' >&2; return 3; }
+  uid="$(id -u)" || return 2
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || {
+    printf 'UNAVAILABLE: non-root user required\n' >&2
+    return 3
+  }
+  [[ -S "/run/user/$uid/bus" && -S "/run/user/$uid/systemd/private" ]] || {
+    printf 'UNAVAILABLE: existing user systemd manager unavailable\n' >&2
+    return 3
+  }
+  [[ -r /sys/fs/cgroup/cgroup.controllers ]] || {
+    printf 'UNAVAILABLE: cgroup v2 unavailable\n' >&2
+    return 3
+  }
+  version="$(systemd --version 2>/dev/null | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')" || {
+    printf 'UNAVAILABLE: systemd version unavailable\n' >&2
+    return 3
+  }
+  [[ "$version" =~ ^[0-9]+$ ]] || {
+    printf 'UNAVAILABLE: systemd version unavailable\n' >&2
+    return 3
+  }
+  (( version >= 254 )) || {
+    printf 'UNAVAILABLE: systemd 254+ required for DelegateSubgroup\n' >&2
+    return 3
+  }
+  delegation="$(systemctl show "user@$uid.service" --property=Delegate --value 2>/dev/null)" || {
+    printf 'UNAVAILABLE: user manager delegation unavailable\n' >&2
+    return 3
+  }
+  [[ "$delegation" == yes ]] || {
+    printf 'UNAVAILABLE: user manager is not delegated\n' >&2
+    return 3
+  }
+  group="$(systemctl show "user@$uid.service" --property=ControlGroup --value 2>/dev/null)" || {
+    printf 'UNAVAILABLE: user manager cgroup unavailable\n' >&2
+    return 3
+  }
+  [[ "$group" == /user.slice/* && -d "/sys/fs/cgroup$group" ]] || {
+    printf 'UNAVAILABLE: user manager cgroup unavailable\n' >&2
+    return 3
+  }
+  controllers="$(cat "/sys/fs/cgroup$group/cgroup.controllers" 2>/dev/null)" || {
+    printf 'UNAVAILABLE: delegated controllers unavailable\n' >&2
+    return 3
+  }
+  for controller in cpu memory pids; do
+    [[ " $controllers " == *" $controller "* ]] || {
+      printf 'UNAVAILABLE: missing delegated controller: %s\n' "$controller" >&2
+      return 3
+    }
+  done
+  printf 'SUPPORTED: systemd=%s; controllers=%s\n' "$version" "$controllers"
+}
 # The arguments are internal, resolved host directories. Taking them
 # separately lets offline regressions exercise real directory entries without
 # creating services or touching the runner's cgroup or recovery state.
@@ -171,6 +228,10 @@ prepare_candidate() {
 
 main() {
   case "${1:-}" in
+    capability)
+      [[ "$#" == 1 ]] || die "capability accepts no arguments"
+      if resource_backend_capability; then exit 0; else exit "$?"; fi
+      ;;
     preflight)
       [[ "$#" == 1 ]] || die "preflight accepts no arguments"
       host_environment; assert_clean

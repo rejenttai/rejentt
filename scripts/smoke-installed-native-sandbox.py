@@ -449,6 +449,118 @@ def verify_mode(cli, mode, bundle_only, codex, reference_first=False, timing_det
             return elapsed, reference_elapsed
 
 
+def native_resource_backend_ready():
+    preflight = Path(__file__).resolve().with_name("qualify-native-linux-resources.sh")
+    try:
+        capability = subprocess.run(
+            ["bash", str(preflight), "capability"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Native resource capability probe failed: {error}") from error
+    if capability.returncode == 3:
+        detail = (capability.stdout + capability.stderr).strip()
+        print(
+            "Native adaptive resource enforcement is unavailable on this host; "
+            f"the installed CLI will be checked for fail-closed behavior. {detail}",
+            flush=True,
+        )
+        return False
+    if capability.returncode != 0:
+        raise RuntimeError(
+            "Native resource capability probe failed unexpectedly\n"
+            f"{capability.stdout}\n{capability.stderr}"
+        )
+    try:
+        result = subprocess.run(
+            ["bash", str(preflight), "preflight"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Native resource preflight failed: {error}") from error
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Native resource preflight failed after capability detection\n"
+            f"{result.stdout}\n{result.stderr}"
+        )
+    print("Native adaptive resource backend passed its preflight.", flush=True)
+    return True
+
+
+def verify_resource_controls_fail_closed(cli, bundled_bwrap):
+    with tempfile.TemporaryDirectory(prefix="rejentt-resource-unavailable-") as directory:
+        root = Path(directory).resolve()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        effect = workspace / OUTPUT_NAME
+        config = root / "rejentt"
+        config.mkdir(mode=0o700)
+        replies = [("exec_command", {"executable": "/usr/bin/touch", "argv": [OUTPUT_NAME]})]
+        with OllamaFixture(replies, literal_goal=GOAL) as model:
+            profile = config / "provider-profiles.json"
+            descriptor = os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                json.dump({"version": 1, "profiles": [{
+                    "id": "sandbox-fixture", "label": "Sandbox fixture",
+                    "enabled": True, "protocol": "ollama-chat", "endpoint": model.endpoint,
+                }]}, file)
+            env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath}
+            if bundled_bwrap:
+                env["REJENTT_FORCE_BUNDLED_BWRAP"] = "1"
+            child = subprocess.Popen(
+                [str(cli), "task", "--no-config", "--provider", "sandbox-fixture",
+                 "--model", "fixture-model", "--goal", GOAL, "--max-actions", "1",
+                 "--sandbox-mode", "workspace-write", "--network-policy", "restricted",
+                 "--approval-policy", "never"],
+                cwd=workspace,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                model.step(len(replies))
+                stdout, stderr = child.communicate(timeout=15)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                stdout, stderr = stop_fixture_child(child)
+                raise RuntimeError(
+                    f"unsupported-resource fail-closed fixture did not finish\n{stdout}\n{stderr}"
+                ) from error
+            finally:
+                if child.poll() is None:
+                    stop_fixture_child(child)
+
+        typed_resource_failure = any(
+            "sandboxed command " in line
+            and any(outcome in line for outcome in ("SandboxSetupFailed", "HostExecutionUnavailable"))
+            and "cleanup=true recovery_hold=false" in line
+            and any(reason in line for reason in ("delegated resource", "adaptive resource"))
+            for line in stdout.splitlines()
+        )
+        if (
+            child.returncode == 0
+            or effect.exists()
+            or "Task outcome: failed" not in stdout
+            or not typed_resource_failure
+        ):
+            raise RuntimeError(
+                "installed CLI did not fail closed before an unsupported-resource payload effect"
+                f"\n{stdout}\n{stderr}"
+            )
+    print(
+        "Unsupported native resource controls rejected the integrated workspace-write request "
+        "before payload execution; cleanup was confirmed and no file was created.",
+        flush=True,
+    )
+
+
 def active_memory_samples(child, require_descendant, busy=False):
     started = perf_counter_ns()
     samples = []
@@ -1075,6 +1187,14 @@ def main():
     reference = os.environ.get("REJENTT_CODEX_REFERENCE_BINARY")
     if os.environ.get("REJENTT_REQUIRE_CODEX_REFERENCE") == "1" and not reference:
         parser.error("this full-platform comparison requires the pinned Codex reference binary")
+    if sys.platform == "linux" and not native_resource_backend_ready():
+        if args.measure_rounds or os.environ.get("REJENTT_REQUIRE_CODEX_REFERENCE") == "1":
+            raise RuntimeError(
+                "the requested native comparison or performance measurement requires "
+                "the delegated adaptive resource backend"
+            )
+        verify_resource_controls_fail_closed(cli, args.bundled_bwrap)
+        return
     codex = Path(reference).resolve(strict=True) if reference else None
     if codex is not None and args.bundled_bwrap:
         verify_bundled_reference_pin(codex)

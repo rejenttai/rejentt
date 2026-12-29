@@ -28,7 +28,9 @@ not select a workload class or raise a limit. The current adaptive slice covers
 Linux sandboxed generic process execution only; it does not derive disk or I/O
 budgets, and macOS and Windows do not yet have equivalent adaptive limits.
 Native setup requires the existing delegated cgroup enforcement path and fails
-closed if that path cannot apply the selected controls. Native qualification
+closed if that path cannot apply the selected controls. The current Linux
+backend requires delegated cgroup v2 and a user systemd manager with
+`DelegateSubgroup=` support (systemd 254 or later). Native qualification
 still requires the exact-host resource suite. Memory admission requires a
 readable cgroup-v2 capacity snapshot; unknown capacity is unavailable rather
 than replaced with a guessed memory budget. Capacity is sampled when a process
