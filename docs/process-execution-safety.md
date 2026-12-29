@@ -365,6 +365,57 @@ than silently pretending those controls apply. Host admission and the existing
 fixed-profile spawn gate reject that incompatible combination. No configuration
 file, new permission or fallback executor is needed.
 
+## Optional finite TCP network scope for general execution
+
+The same host-owned TaskExecutionPolicy selects an independent network axis.
+Restricted and enabled remain unchanged. Optional scoped modes are Linux
+native read-only/workspace-write policies, not model-supplied fields or
+additional mandatory user settings. The existing fixed offline process
+contract rejects the new combination; the bounded Git operation retains its
+narrower restricted read-only policy.
+
+| Selection | Enforcement boundary |
+| --- | --- |
+| Restricted / enabled | Existing native path with no new managed dependency. |
+| Isolated loopback | Pinned helper proves a distinct network namespace, only up IPv4/IPv6 loopback, no default route, no capabilities, NNP and seccomp. Allows private TCP listeners and connections but not host network or pathname sockets. No broker or extra resource manager. |
+| Scoped TCP CONNECT | Same private namespace and TCP filter, existing confined host broker receives one listener via SCM_RIGHTS. Explicit isolated-loopback token independently permits private listeners; otherwise bound by final denial of bind/listen/accept. |
+
+At most 32 rules, 300 bytes each; exact nonzero TCP ports. Deny precedes allow
+at both requested authority and actual endpoint. A DNS permit does not permit
+IP literals or private answers, and a CIDR permit does not permit arbitrary
+DNS. The trusted broker resolves only finite approved names before
+confinement; at most eight answers per name, any mixed or disallowed result
+fails setup. No model-triggered DNS after setup. Explicit allow-local applies
+only to exact approved private or loopback IP/port, not link-local, known
+infrastructure/metadata addresses (including documented AWS and Google Cloud
+IPv6 metadata endpoints) or broad private CIDRs. A permitted service may
+itself expose sensitive application data; this transport does not authenticate
+a service, approve credentials or enforce HTTP method, URL or TLS identity.
+
+Broker capacity is bounded to 8 KiB and 32 CONNECT headers, four ready
+workers and queue of four, up to 64 accepted connections, 3-second connect
+timeout, 5-second header I/O timeout, 30-second tunnel I/O idle timeout and a
+combined 32 MiB relay budget across both directions/connections. The broker
+and helper count against explicitly selected aggregate hard resource limits.
+These limits are not throughput guarantees. The scoped route needs the
+existing non-root Linux user manager/delegated cgroup v2 cleanup lease,
+compatible Bubblewrap, pinned runner and broker Landlock ABI >=3 even if
+hard resource axes are absent. The same actual creating thread owns broker
+and payload. A reserved registry entry holds the bootstrap before readiness
+but exposes no session ID/stdin. The exact original consumed task grant,
+generation, request, workspace identity/revision and cancellation are
+rechecked under the existing host authority lock at ACK. Unknown/mismatched
+readiness, changed scope, cancellation or absent broker cannot release the
+payload. Termination and recovery retain the exact cleanup owner; no direct
+spawn fallback. Generic scope does not assert payload Landlock.
+
+Unsupported: transparent arbitrary TCP, UDP/DNS/SOCKS/QUIC, forward HTTP,
+proxy chaining, host ingress, credentials and TLS inspection, macOS/Windows
+scoped routes. Existing fixed Managed CONNECT remains independently supported.
+App Server task execution is still unsupported. Actual qualification requires
+strict native Linux effects and cleanup proof; compile/filter/fixture results
+are not native evidence. No Host Security Policy changes.
+
 ## Danger Full Access command execution
 
 `exec_command` is the single provider operation for general command execution and

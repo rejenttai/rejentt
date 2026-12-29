@@ -213,7 +213,7 @@ pub(super) fn parse_task_arguments(
                 }
                 let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
                     return Err(Cow::Borrowed(
-                        "--network-policy needs restricted or enabled",
+                        "--network-policy needs restricted, enabled, isolated-loopback, or scoped:RULES",
                     ));
                 };
                 requested_network_policy =

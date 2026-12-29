@@ -29,7 +29,7 @@ falls back to unrestricted execution. Linux does not require systemd or
 cgroups for the native sandbox path. This migration does not change Host
 Security Policy.
 
-The general native command path does not provide a managed proxy. Rejentt's
+At the migration checkpoint, the general native command path did not provide a managed proxy. Rejentt's
 separate, first-party Linux `managed_connect_read_only_exec` fixed profile
 retains its original exact DNS-host-and-TCP-port approval, read-only sandbox,
 confined broker, and per-run cleanup through the same Runtime. No other fixed
@@ -38,6 +38,8 @@ egress on these profiles remain unsupported. The broker does not implement
 credential brokerage or saved network rules. Its extra host prerequisites and
 strict end-to-end fixture are documented in [the fixed-profile contract](offline-cargo-profile.md)
 and [the real-host fixture inventory](real-sandbox-fixtures.md).
+
+For subsequent optional scoped TCP policies and their distinct prerequisites, see [the current process execution contract](process-execution-safety.md). Historical migration evidence does not establish their native behavior.
 
 ## Source and dependency record
 

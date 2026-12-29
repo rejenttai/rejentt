@@ -110,9 +110,27 @@ rejentt task --goal "Inspect this workspace" --max-actions 5 --approval-policy o
 
 Task-level `--approval-policy untrusted|on-request|granular[:CATEGORIES]|never`,
 `--sandbox-mode read-only|workspace-write|external-sandbox|danger-full-access`, and
-`--network-policy restricted|enabled` select independent policy axes. The former `--permission-mode ask|risk-based` spelling remains a compatibility
+`--network-policy restricted|enabled|isolated-loopback|scoped:RULES` select independent policy axes. The former `--permission-mode ask|risk-based` spelling remains a compatibility
 alias (`ask` maps to `on-request`; `risk-based` maps to granular with all five
 categories enabled); new settings should use `--approval-policy`.
+The ordinary default remains restricted. A trusted Linux host may explicitly select
+private TCP loopback or a finite destination scope, for example:
+
+```sh
+rejentt task --goal "Inspect an approved service" --max-actions 5 \
+  --network-policy 'scoped:allow:example.com:443;deny:8.8.4.0/24:443'
+```
+
+Quote the semicolon-separated rules as one argument. Supported rules are
+`allow:TARGET:PORT`, `deny:TARGET:PORT`, and `allow-local:IP:PORT`. Targets
+are exact DNS names, canonical IP addresses, or CIDRs; bracket IPv6. The
+independent `isolated-loopback` token permits private sandbox-local TCP
+listeners. The route is finite TCP HTTP CONNECT only: no transparent raw TCP,
+arbitrary DNS, UDP/SOCKS/QUIC, HTTP forward, TLS identity or credential
+authorization. Model tool arguments cannot alter the host scope. Full Access,
+external sandbox, the independent fixed offline profile, and unsupported
+platforms refuse the scoped modes. See [process execution safety](process-execution-safety.md).
+
 On Windows, `--windows-sandbox-mode auto|mxc|elevated|unelevated` selects the
 native backend for managed read-only or workspace-write execution. Automatic
 selection checks host availability and policy compatibility before launch;
