@@ -12,6 +12,8 @@ use rejentt_sandbox::{SandboxBackend, SandboxControl, SandboxEvidenceStatus};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+#[path = "linux_network_tests.rs"]
+mod network_tests;
 
 const MIB: u64 = 1024 * 1024;
 const WALL_MS: u64 = 8_000;
@@ -37,13 +39,6 @@ struct Fixture {
 
 impl Fixture {
     fn new(limits: ProcessResourceLimits) -> Self {
-        let workspace = TempDir::with_prefix("rejentt-native-generic-resource-");
-        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
-        let task = session.create_task("qualify native generic resources").id();
-        let owner = session.get_task_mut(task).unwrap();
-        owner.transition(TaskState::Running).unwrap();
-        let turn = owner.create_turn().unwrap();
-        owner.transition_turn(turn, TurnState::Running).unwrap();
         // Simulate independent trusted host constraint sources. The stricter
         // selection must survive the actual snapshot and native spawn.
         let outer = ProcessResourceLimits {
@@ -73,6 +68,17 @@ impl Fixture {
                 ..limits
             }),
         );
+        Self::with_policy(policy)
+    }
+
+    fn with_policy(policy: TaskExecutionPolicy) -> Self {
+        let workspace = TempDir::with_prefix("rejentt-native-generic-resource-");
+        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let task = session.create_task("qualify native generic resources").id();
+        let owner = session.get_task_mut(task).unwrap();
+        owner.transition(TaskState::Running).unwrap();
+        let turn = owner.create_turn().unwrap();
+        owner.transition_turn(turn, TurnState::Running).unwrap();
         session.set_task_execution_policy(task, policy).unwrap();
         Self {
             workspace,

@@ -419,3 +419,28 @@ They do not substitute for the strict native detached-stage fixture.
 Deletions/renames, other platforms, production journal ownership and
 reconciliation, explicit release/finalization and general-purpose
 transactional Runtime activation remain pending.
+
+## Generic optional TCP scope qualification (Linux)
+
+Use the exact candidate revision, Rust 1.94.1 and build the sibling runner:
+`cargo build --locked --bin rejentt-sandbox-runner`. The same non-root
+Bubblewrap, IPv4/IPv6 loopback and native namespace requirements apply.
+Scoped CONNECT additionally needs delegated cgroup v2/user systemd manager
+and broker Landlock ABI >=3. The public-route fixture requires host DNS, but
+not public TCP egress: a permitted route may return 502 when its upstream is
+unreachable; 403 means the policy denied it and fails qualification. Native tests use
+isolated controlled local echo services; no private user data. Never change
+host security policy to make them pass.
+
+Run each separately with `REJENTT_REAL_SANDBOX=1 cargo test --locked --lib EXACT_NAME -- --ignored --exact --nocapture --test-threads=1` in the authorized
+delegated user scope when required:
+
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners`: private v4/v6 TCP allowed, host-local/raw/UDP/pathname socket denied, no broker.
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials`: exact domain/IP/CIDR/port ACL, explicit local byte relay, deny precedence, clearing proxy does not re-enable direct egress, no direct DNS/UDP; actual receipts cleaned.
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels`: actual live broker and payload share cgroup/pids ceiling, compose private listener, resume active tunnel, cancel and verify peer EOF/reset and cgroup/receipt deletion.
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker`: insufficient actual native process limit, kernel PID event, no payload marker/ACK, confirmed cleanup.
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper`: actual native readiness reached then trusted host changes the same task policy before ACK; no payload marker, confirmed cleanup and no route applied claim.
+
+Require actual outcomes and all assertions; ignored/unavailable tests do not
+count as passes. Record exact SHA/tree, prerequisites, outcomes and unchanged
+host policy/cleanup. The code alone is not a native qualification result.
