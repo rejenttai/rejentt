@@ -2067,6 +2067,151 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn expired_retention_rejects_input_and_eof_before_watchdog_termination() {
+        use std::os::unix::process::CommandExt;
+
+        let marker_dir = tempfile::tempdir().expect("create stdin fixture directory");
+        let marker = marker_dir.path().join("stdin-observed");
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "if IFS= read -r line; then printf data > \"$REJENTT_TEST_MARKER\"; else printf eof > \"$REJENTT_TEST_MARKER\"; fi; sleep 30",
+            ])
+            .env("REJENTT_TEST_MARKER", &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn live stdin fixture");
+        let process_group = -(child.id() as i32);
+        // SAFETY: this terminator targets only the process group created above.
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || unsafe {
+                libc::kill(process_group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .expect("adapt live stdin fixture");
+
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let profile = ProcessExecutionProfile::SandboxedExecCommandV1;
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile,
+                    run_id: Uuid::new_v4(),
+                    output_limit: 1_024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    // SAFETY: only query the process group created for this fixture.
+                    cleanup_probe: Arc::new(move || unsafe { libc::kill(process_group, 0) } == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register live stdin fixture");
+        assert!(registry
+            .retain_turn(owner, profile, Some(Duration::from_secs(30)))
+            .expect("retain live stdin fixture"));
+
+        let process = registry
+            .sessions
+            .lock()
+            .expect("lock process registry")
+            .get(&process_id)
+            .expect("registered process")
+            .clone();
+        // Suppress only the asynchronous expiry action. The live handle and
+        // expired deadline remain in the real registry so the poll gate is
+        // exercised deterministically before any forced outcome is recorded.
+        process.retained_background.store(false, Ordering::Release);
+        {
+            let mut state = process.state.lock().expect("lock process state");
+            assert!(state.forced_outcome.is_none());
+            state.retention_deadline = Some(std::time::Instant::now() - Duration::from_millis(1));
+        }
+        assert!(!process.cancellation.load(Ordering::SeqCst));
+        assert!(!process.handle.has_exited());
+
+        let request = |input, close_stdin| ProcessSessionPoll {
+            process_id,
+            owner,
+            input,
+            close_stdin,
+            yield_time: Some(Duration::from_millis(100)),
+            max_output_tokens: None,
+            initial_exec: false,
+            empty_poll: false,
+        };
+        let rejected_input = registry
+            .poll(
+                request(Some(b"must-not-be-written\n"), true),
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("expired lease remains live while input is rejected");
+        assert_eq!(rejected_input.outcome, ProcessOutcome::Running);
+        assert_eq!(rejected_input.stdin_write_queued, Some(false));
+        assert!(!process.handle.has_exited());
+        assert!(
+            process
+                .stdin_writer
+                .lock()
+                .expect("lock stdin writer")
+                .is_some(),
+            "rejected input must not close stdin"
+        );
+        assert!(!marker.exists(), "expired input reached the child");
+
+        let rejected_eof = registry
+            .poll(
+                request(None, true),
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("expired lease remains live while EOF is rejected");
+        assert_eq!(rejected_eof.outcome, ProcessOutcome::Running);
+        assert_eq!(rejected_eof.stdin_write_queued, None);
+        assert!(!process.handle.has_exited());
+        assert!(
+            process
+                .stdin_writer
+                .lock()
+                .expect("lock stdin writer after EOF-only request")
+                .is_some(),
+            "EOF-only request must leave stdin open"
+        );
+        assert!(!marker.exists(), "expired EOF reached the child");
+        assert!(process
+            .state
+            .lock()
+            .expect("lock process state after admission checks")
+            .forced_outcome
+            .is_none());
+        assert!(!process.cancellation.load(Ordering::SeqCst));
+
+        let settled = registry
+            .settle_turn(owner.task_id, owner.turn_id)
+            .expect("terminate fixture through its original owner");
+        assert_eq!(settled.len(), 1);
+        assert!(
+            settled[0].cleanup_confirmed,
+            "fixture cleanup must be confirmed"
+        );
+        assert!(!settled[0].recovery_hold);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn retained_turn_settlement_holds_entry_when_cleanup_cannot_be_confirmed() {
         use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("/bin/sh")
