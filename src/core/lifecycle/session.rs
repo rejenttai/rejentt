@@ -1438,6 +1438,9 @@ impl TaskSession {
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
         owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+        #[cfg(test)] reservation_fixture: Option<
+            &mut dyn FnMut(crate::tools::process::ProcessSessionOwner, Uuid),
+        >,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let task = self.running_workspace_task(task_id, turn_id)?;
         let workspace = task
@@ -1498,6 +1501,10 @@ impl TaskSession {
             guard: Some(Box::new(lease)),
         };
 
+        #[cfg(test)]
+        if let Some(observe) = reservation_fixture {
+            observe(session.owner, session.run_id);
+        }
         let mut result = crate::tools::process::run_host_process_with_session(
             &request,
             resources,
@@ -1543,6 +1550,27 @@ impl TaskSession {
             }
         }
         Ok(result)
+    }
+
+    /// Test-only seam for the inactive durable protocol. It observes the
+    /// actual Core-owned reservation immediately before native preparation,
+    /// and is not a production admission or cleanup authority.
+    #[cfg(all(test, unix))]
+    pub(crate) fn run_full_access_with_reservation_fixture(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::tools::process::HostProcessRequest,
+        reservation_fixture: &mut dyn FnMut(crate::tools::process::ProcessSessionOwner, Uuid),
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.run_danger_full_access_exec_command_with_output_observer(
+            task_id,
+            turn_id,
+            request,
+            &mut crate::tools::process::discard_process_output,
+            None,
+            Some(reservation_fixture),
+        )
     }
 
     /// Run `exec_command` through the shared task policy. Danger Full Access uses its
@@ -1595,7 +1623,13 @@ impl TaskSession {
         };
         if !is_bounded_git_status && task_policy.sandbox == SandboxMode::DangerFullAccess {
             return self.run_danger_full_access_exec_command_with_output_observer(
-                task_id, turn_id, request, observer, owner_wait,
+                task_id,
+                turn_id,
+                request,
+                observer,
+                owner_wait,
+                #[cfg(test)]
+                None,
             );
         }
         let denied = || {

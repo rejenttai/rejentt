@@ -19,6 +19,10 @@ use std::time::Duration;
 
 const PREFIX: &str = "REJENTT_PROCESS_LIFETIME_V2_FIXTURE ";
 const MAX_BYTES: usize = 512;
+// Bound the inactive record by the existing registry capacity. Acknowledged
+// fixture entries are retained rather than reused or silently evicted.
+const MAX_RUNS: usize = 64;
+const MAX_SET_BYTES: usize = MAX_BYTES * MAX_RUNS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CandidateBackend {
@@ -128,13 +132,96 @@ impl CandidateRecord {
                 owner: ProcessSessionOwner {
                     task_id: uuid(task).ok_or_else(held)?,
                     turn_id: uuid(turn).ok_or_else(held)?,
-                    generation: number(generation).ok_or_else(held)?,
+                    generation: number(generation).filter(|n| *n != 0).ok_or_else(held)?,
                 },
                 run: uuid(run).ok_or_else(held)?,
                 backend,
             },
             phase,
         })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CandidateSet {
+    runs: Vec<CandidateRecord>,
+}
+
+impl CandidateSet {
+    fn decode(bytes: &[u8], owner: Uuid) -> io::Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_SET_BYTES {
+            return Err(held());
+        }
+        let mut runs: Vec<CandidateRecord> = Vec::new();
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            let record = CandidateRecord::decode(line)?;
+            if record.identity.chat != owner
+                || runs.len() == MAX_RUNS
+                || runs.iter().any(|r| r.identity.run == record.identity.run)
+            {
+                return Err(held());
+            }
+            runs.push(record);
+        }
+        Ok(Self { runs })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.runs
+            .iter()
+            .flat_map(|record| record.encode())
+            .collect()
+    }
+
+    fn transition(
+        &mut self,
+        identity: RunIdentity,
+        expected: Option<Phase>,
+        next: Phase,
+    ) -> io::Result<()> {
+        let new_record = CandidateRecord {
+            identity,
+            phase: next,
+        };
+        // Validate even locally constructed identities, including nil UUID,
+        // unknown backend/ack pair, and zero/noncanonical generation.
+        if CandidateRecord::decode(&new_record.encode())? != new_record {
+            return Err(held());
+        }
+        let under_capacity = self.runs.len() < MAX_RUNS;
+        let existing = self
+            .runs
+            .iter_mut()
+            .find(|r| r.identity.run == identity.run);
+        match (existing, expected, next) {
+            (None, None, Phase::ReservedBeforePreparation) if under_capacity => {
+                self.runs.push(new_record);
+            }
+            (Some(record), Some(Phase::ReservedBeforePreparation), Phase::BoundReceipt(_))
+                if *record
+                    == (CandidateRecord {
+                        identity,
+                        phase: Phase::ReservedBeforePreparation,
+                    }) =>
+            {
+                *record = new_record;
+            }
+            (
+                Some(record),
+                Some(Phase::BoundReceipt(old)),
+                Phase::FixtureCleanupAcknowledged(new),
+            ) if old == new
+                && *record
+                    == (CandidateRecord {
+                        identity,
+                        phase: Phase::BoundReceipt(old),
+                    }) =>
+            {
+                *record = new_record;
+            }
+            _ => return Err(held()),
+        }
+        Ok(())
     }
 }
 
@@ -147,62 +234,103 @@ fn read_exact_private(path: &Path) -> io::Result<Vec<u8>> {
     ensure_private_permissions_with_source(path, &metadata, "fixture process lifetime")
         .map_err(io::Error::other)?;
     let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
+    file.take((MAX_SET_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SET_BYTES {
         return Err(held());
     }
     Ok(bytes)
 }
 
+// Only called by the live, test-only admission adapter *while the existing
+// workspace owner lock is held*. Unknown bytes are rejected by production.
+pub(super) fn preserve_candidate_details(path: &Path, owner: Uuid) -> io::Result<bool> {
+    let bytes = match read_exact_private(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !bytes.starts_with(PREFIX.as_bytes()) {
+        return Ok(false);
+    }
+    CandidateSet::decode(&bytes, owner)?;
+    Ok(true)
+}
+
 // The same workspace lock and exact existing owner claim protect every
-// transition. This is an extension of the per-owner process detail, not a
+// transition. This extends the existing per-owner process detail, not a
 // new workspace lock, authority, launch API or second process store.
+#[derive(Clone)]
+struct FixtureOwnerClaim {
+    owner: Uuid,
+    marker: PathBuf,
+    detail: PathBuf,
+}
+
+impl FixtureOwnerClaim {
+    fn capture(chat: &ChatSession) -> io::Result<Self> {
+        if !chat.workspace_claimed.get() {
+            return Err(held());
+        }
+        Ok(Self {
+            owner: chat.thread_id(),
+            marker: chat.workspace_lifetime_path()?,
+            detail: chat.process_lifetime_path(),
+        })
+    }
+
+    fn transition(
+        &self,
+        identity: RunIdentity,
+        expected: Option<Phase>,
+        next: Phase,
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.owner != identity.chat {
+            return Err(held());
+        }
+        let _lock = workspace_lifetime_lock(&self.marker)?;
+        if read_workspace_lifetime(&self.marker)?
+            != (WorkspaceLifetimeRecord::Pending {
+                owner: identity.chat,
+                promotion: PromotionReference::None,
+            })
+        {
+            return Err(held());
+        }
+        // Recheck the exact fixture receipt under the owner lock. This is
+        // identity validation only, not a native isolation proof.
+        verify()?;
+        let previous = read_exact_private(&self.detail)?;
+        let mut records = if previous == PROCESS_LIFETIME_PENDING {
+            CandidateSet { runs: Vec::new() }
+        } else {
+            CandidateSet::decode(&previous, self.owner)?
+        };
+        records.transition(identity, expected, next)?;
+        let bytes = records.encode();
+        // Re-parse the exact bytes we intend to persist. Never replace
+        // malformed, duplicate, foreign-owner or over-capacity records.
+        CandidateSet::decode(&bytes, self.owner)?;
+        persist_private_file(&self.detail, &bytes, "fixture process lifetime")
+            .map_err(io::Error::other)
+    }
+}
+
 fn transition(
     chat: &ChatSession,
     identity: RunIdentity,
     expected: Option<Phase>,
     next: Phase,
 ) -> io::Result<()> {
-    if chat.thread_id() != identity.chat || !chat.workspace_claimed.get() {
-        return Err(held());
-    }
-    let marker = chat.workspace_lifetime_path()?;
-    let _lock = workspace_lifetime_lock(&marker)?;
-    if read_workspace_lifetime(&marker)?
-        != (WorkspaceLifetimeRecord::Pending {
-            owner: identity.chat,
-            promotion: PromotionReference::None,
-        })
-    {
-        return Err(held());
-    }
-    // Recheck the exact fixture receipt under the same owner lock before
-    // acknowledging it. This is identity validation, not a native proof.
-    if let Phase::BoundReceipt(expected) | Phase::FixtureCleanupAcknowledged(expected) = next {
-        if exact_receipt_identity(chat, identity)? != expected {
-            return Err(held());
+    FixtureOwnerClaim::capture(chat)?.transition(identity, expected, next, || {
+        if let Phase::BoundReceipt(expected) | Phase::FixtureCleanupAcknowledged(expected) = next {
+            if exact_receipt_identity(chat, identity)? != expected {
+                return Err(held());
+            }
         }
-    }
-    let path = chat.process_lifetime_path();
-    let previous = read_exact_private(&path)?;
-    let matches = if let Some(phase) = expected {
-        CandidateRecord::decode(&previous)? == (CandidateRecord { identity, phase })
-    } else {
-        previous == PROCESS_LIFETIME_PENDING
-    };
-    if !matches {
-        return Err(held());
-    }
-    persist_private_file(
-        &path,
-        &CandidateRecord {
-            identity,
-            phase: next,
-        }
-        .encode(),
-        "fixture process lifetime",
-    )
-    .map_err(io::Error::other)
+        Ok(())
+    })
 }
 
 fn reserve_fixture(chat: &ChatSession, identity: RunIdentity) -> io::Result<()> {
@@ -229,12 +357,19 @@ fn exact_receipt_identity(
         chat.workspace_root()?,
         path.parent().ok_or_else(held)?,
     )?;
-    let file = open_private_file(&path)?;
+    fixture_receipt_identity_at(&path, key)
+}
+
+fn fixture_receipt_identity_at(
+    path: &Path,
+    key: RunIdentity,
+) -> io::Result<crate::tools::FileIdentity> {
+    let file = open_private_file(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(held());
     }
-    ensure_private_permissions_with_source(&path, &metadata, "fixture native receipt")
+    ensure_private_permissions_with_source(path, &metadata, "fixture native receipt")
         .map_err(io::Error::other)?;
     let mut bytes = Vec::new();
     file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
@@ -534,4 +669,254 @@ fn exact_run_fixture_record_survives_interruption_without_releasing_owner() {
         assert_eq!(read_exact_private(&path).unwrap(), raw);
         assert_eq!(read_workspace_lifetime_owner(&marker).unwrap(), Some(owner));
     }
+}
+
+#[test]
+fn candidate_multi_run_set_denies_duplicates_foreign_corrupt_and_capacity() {
+    let identity = RunIdentity {
+        chat: Uuid::new_v4(),
+        owner: ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        },
+        run: Uuid::new_v4(),
+        backend: CandidateBackend::FixtureProcessGroup,
+    };
+    let mut records = CandidateSet { runs: Vec::new() };
+    for n in 0..MAX_RUNS {
+        let key = RunIdentity {
+            run: Uuid::from_u128(n as u128 + 1),
+            ..identity
+        };
+        records
+            .transition(key, None, Phase::ReservedBeforePreparation)
+            .unwrap();
+    }
+    let bytes = records.encode();
+    assert_eq!(
+        CandidateSet::decode(&bytes, identity.chat).unwrap(),
+        records
+    );
+    assert!(records
+        .transition(identity, None, Phase::ReservedBeforePreparation)
+        .is_err());
+    assert!(CandidateSet::decode(&bytes, Uuid::new_v4()).is_err());
+    let mut duplicate = bytes.clone();
+    duplicate.extend(records.runs[0].encode());
+    assert!(CandidateSet::decode(&duplicate, identity.chat).is_err());
+    // Duplicate IDs below capacity must also fail, even with changed owner.
+    let mut one = records.runs[0].encode();
+    let mut wrong = records.runs[0];
+    wrong.identity.owner.generation += 1;
+    one.extend(wrong.encode());
+    assert!(CandidateSet::decode(&one, identity.chat).is_err());
+    let unknown = String::from_utf8(records.runs[0].encode())
+        .unwrap()
+        .replace("fixture-group", "unknown-backend");
+    assert!(CandidateSet::decode(unknown.as_bytes(), identity.chat).is_err());
+    assert!(CandidateSet::decode(&[b'x'; MAX_SET_BYTES + 1], identity.chat).is_err());
+    assert!(CandidateSet::decode(&bytes[..bytes.len() - 1], identity.chat).is_err());
+    assert_eq!(records.encode(), bytes);
+}
+
+#[test]
+fn actual_core_reservations_retain_two_runs_and_acknowledge_independently() {
+    use crate::task_lifecycle::TurnOutcome;
+    use crate::test_support::TempDir;
+    use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+
+    let workspace = TempDir::with_prefix("rejentt-multi-run-workspace-");
+    let state = TempDir::with_prefix("rejentt-multi-run-state-");
+    let directory = state.path().join("sessions");
+    let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+    let chat_id = chat.thread_id();
+    let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+    chat.prepare_background_policy(policy, true).unwrap();
+    let launch = |chat: &mut ChatSession, task, turn, output: &str| {
+        chat.session_mut()
+            .set_task_execution_policy(task, policy)
+            .unwrap();
+        let claim = FixtureOwnerClaim::capture(chat).unwrap();
+        verify_private_state_outside_workspace(
+            chat.workspace_root().unwrap(),
+            claim.detail.parent().unwrap(),
+        )
+        .unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            format!("IFS= read -r line; printf {output}"),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_yield_time_ms(100);
+        let mut captured = None;
+        let result = chat
+            .session()
+            .run_full_access_with_reservation_fixture(task, turn, &request, &mut |owner, run| {
+                let key = RunIdentity {
+                    chat: claim.owner,
+                    owner,
+                    run,
+                    backend: CandidateBackend::FixtureProcessGroup,
+                };
+                assert_eq!(owner.task_id, task);
+                assert_eq!(owner.turn_id, turn);
+                assert_ne!(owner.generation, 0);
+                // Core has reserved identity before the child preparation.
+                claim
+                    .transition(key, None, Phase::ReservedBeforePreparation, || Ok(()))
+                    .unwrap();
+                let receipt_path = claim
+                    .detail
+                    .with_extension(format!("fixture-{}.receipt", key.run));
+                persist_private_file(&receipt_path, &receipt_bytes(key), "fixture native receipt")
+                    .unwrap();
+                let receipt = fixture_receipt_identity_at(&receipt_path, key).unwrap();
+                claim
+                    .transition(
+                        key,
+                        Some(Phase::ReservedBeforePreparation),
+                        Phase::BoundReceipt(receipt),
+                        || {
+                            if fixture_receipt_identity_at(&receipt_path, key)? != receipt {
+                                return Err(held());
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                captured = Some((key, receipt));
+            })
+            .unwrap();
+        let (key, receipt) = captured.expect("actual Core-owned reservation");
+        assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        assert_eq!(result.run_id, key.run);
+        (key, receipt, result.session_id.expect("real child session"))
+    };
+    let finish = |chat: &mut ChatSession, task, turn| {
+        chat.session_mut()
+            .complete_turn(
+                task,
+                turn,
+                TurnOutcome::Success {
+                    result: "fixture reply".into(),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+    };
+
+    let (task1, turn1) = chat
+        .begin_submission("First live retained process")
+        .unwrap();
+    let (key1, receipt1, id1) = launch(&mut chat, task1, turn1, "first");
+    assert!(chat
+        .session()
+        .retain_completed_turn_processes(task1, turn1)
+        .unwrap());
+    finish(&mut chat, task1, turn1);
+    chat.save().unwrap();
+    assert_eq!(chat.background_processes().unwrap().len(), 1);
+    let first_record = CandidateRecord {
+        identity: key1,
+        phase: Phase::BoundReceipt(receipt1),
+    };
+    let path = chat.process_lifetime_path();
+    let marker = chat.workspace_lifetime_path().unwrap();
+    assert_eq!(
+        CandidateSet::decode(&read_exact_private(&path).unwrap(), chat_id)
+            .unwrap()
+            .runs,
+        vec![first_record]
+    );
+
+    let (task2, turn2) = chat.begin_submission("Second live process").unwrap();
+    let (key2, receipt2, id2) = launch(&mut chat, task2, turn2, "second");
+    assert_ne!(key1.run, key2.run);
+    assert_ne!(id1, id2);
+    let second_record = CandidateRecord {
+        identity: key2,
+        phase: Phase::BoundReceipt(receipt2),
+    };
+    assert_eq!(
+        CandidateSet::decode(&read_exact_private(&path).unwrap(), chat_id)
+            .unwrap()
+            .runs,
+        vec![first_record, second_record]
+    );
+
+    let foreign = &mut ChatSession::create_at(workspace.path(), &directory).unwrap();
+    assert!(foreign
+        .begin_submission("Cannot race current owner")
+        .is_err());
+
+    let actual2 = chat
+        .session()
+        .write_stdin(task2, turn2, id2, "finish\n", 3_000, None)
+        .unwrap();
+    assert_eq!(actual2.stdout, "second");
+    assert!(acknowledge_fixture_cleanup(&chat, key1, receipt1, &actual2).is_err());
+    assert!(acknowledge_fixture_cleanup(&chat, key2, receipt1, &actual2).is_err());
+    acknowledge_fixture_cleanup(&chat, key2, receipt2, &actual2).unwrap();
+    std::fs::remove_file(receipt_path(&chat, key2)).unwrap();
+    let second_ack = CandidateRecord {
+        identity: key2,
+        phase: Phase::FixtureCleanupAcknowledged(receipt2),
+    };
+    assert_eq!(
+        CandidateSet::decode(&read_exact_private(&path).unwrap(), chat_id)
+            .unwrap()
+            .runs,
+        vec![first_record, second_ack]
+    );
+    assert!(chat
+        .background_processes()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.run_id == key1.run && !entry.exited));
+
+    chat.session()
+        .authorize_background_interaction_once(task2, turn2, id1, "finish\n", 3_000, None)
+        .unwrap();
+    let actual1 = chat
+        .session()
+        .write_stdin(task2, turn2, id1, "finish\n", 3_000, None)
+        .unwrap();
+    assert_eq!(actual1.stdout, "first");
+    acknowledge_fixture_cleanup(&chat, key1, receipt1, &actual1).unwrap();
+    std::fs::remove_file(receipt_path(&chat, key1)).unwrap();
+    let first_ack = CandidateRecord {
+        identity: key1,
+        phase: Phase::FixtureCleanupAcknowledged(receipt1),
+    };
+    let acknowledged = read_exact_private(&path).unwrap();
+    assert_eq!(
+        CandidateSet::decode(&acknowledged, chat_id).unwrap().runs,
+        vec![first_ack, second_ack]
+    );
+    finish(&mut chat, task2, turn2);
+    assert!(!chat.session().unresolved_retained_process_lifetime());
+    // This is not production cleanup evidence, even though both real test
+    // children were observed and settled. Ordinary save MUST preserve it.
+    assert!(chat.save().is_err());
+    assert_eq!(read_exact_private(&path).unwrap(), acknowledged);
+    assert_eq!(
+        read_workspace_lifetime_owner(&marker).unwrap(),
+        Some(chat_id)
+    );
+    drop(chat);
+    let mut restored = ChatSession::resume_at(chat_id, workspace.path(), &directory).unwrap();
+    assert!(restored.background_cleanup_pending());
+    assert!(restored
+        .begin_submission("Cannot restore prior grant")
+        .is_err());
+    assert!(foreign
+        .begin_submission("Cannot take unresolved ownership")
+        .is_err());
 }

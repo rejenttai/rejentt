@@ -318,19 +318,32 @@ impl ChatSession {
         // every exact native lifetime is verified. A crash between writes
         // leaves the conservative pending marker in place.
         if !self.session.unresolved_retained_process_lifetime() {
-            match std::fs::symlink_metadata(self.process_lifetime_path()) {
-                Ok(_) => persist_private_file(
-                    &self.process_lifetime_path(),
-                    PROCESS_LIFETIME_CLEAR,
-                    "chat process lifetime",
-                )
-                .map_err(io::Error::other)?,
-                Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
-                Err(cause) => return Err(cause),
-            }
+            let path = self.process_lifetime_path();
             if self.workspace_claimed.get() {
-                release_workspace_lifetime(&self.workspace_lifetime_path()?, self.thread_id())?;
+                let marker = self.workspace_lifetime_path()?;
+                let _lock = workspace_lifetime_lock(&marker)?;
+                // Do not erase a detail record unless its exact current owner
+                // claim is present, and no unresolved promotion is attached.
+                if read_workspace_lifetime(&marker)?
+                    != (WorkspaceLifetimeRecord::Pending {
+                        owner: self.thread_id(),
+                        promotion: PromotionReference::None,
+                    })
+                {
+                    return Err(io::Error::other(ChatProcessCleanupPending));
+                }
+                // An unknown or future detail record remains held even if
+                // the live registry has settled. Do not replace it by CLEAR.
+                if process_lifetime_pending(&path)? {
+                    persist_private_file(&path, PROCESS_LIFETIME_CLEAR, "chat process lifetime")
+                        .map_err(io::Error::other)?;
+                }
+                write_workspace_lifetime(&marker, WorkspaceLifetimeRecord::Clear)?;
                 self.workspace_claimed.set(false);
+            } else if process_lifetime_pending(&path)? {
+                // A pending record without the live owner claim cannot be
+                // acknowledged by ordinary checkpoint persistence.
+                return Err(io::Error::other(ChatProcessCleanupPending));
             }
         }
         Ok(())
@@ -361,20 +374,43 @@ impl ChatSession {
     // The durable claim is written first: even a crash between the two
     // markers cannot permit a different thread to acquire stale authority.
     fn mark_process_lifetime_pending(&self) -> io::Result<()> {
-        claim_workspace_lifetime(
+        let was_claimed = self.workspace_claimed.get();
+        let marker = claim_workspace_lifetime(
             &self.path,
             &self.workspace_state,
             self.workspace_root()?,
             self.thread_id(),
-            self.workspace_claimed.get(),
+            was_claimed,
         )?;
         self.workspace_claimed.set(true);
-        persist_private_file(
-            &self.process_lifetime_path(),
-            PROCESS_LIFETIME_PENDING,
-            "chat process lifetime",
-        )
-        .map_err(io::Error::other)
+        let _lock = workspace_lifetime_lock(&marker)?;
+        if read_workspace_lifetime(&marker)?
+            != (WorkspaceLifetimeRecord::Pending {
+                owner: self.thread_id(),
+                promotion: PromotionReference::None,
+            })
+        {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        let path = self.process_lifetime_path();
+        // Only the inactive test protocol may retain its known candidate
+        // records on a subsequent live submission. Production still rejects
+        // every unrecognized detail format.
+        #[cfg(all(test, unix))]
+        if was_claimed
+            && native_run_recovery_fixture::preserve_candidate_details(&path, self.thread_id())?
+        {
+            return Ok(());
+        }
+        if process_lifetime_pending(&path)? {
+            return if was_claimed {
+                Ok(())
+            } else {
+                Err(io::Error::other(ChatProcessCleanupPending))
+            };
+        }
+        persist_private_file(&path, PROCESS_LIFETIME_PENDING, "chat process lifetime")
+            .map_err(io::Error::other)
     }
 
     pub(super) fn session_mut(&mut self) -> &mut TaskSession {
@@ -2039,6 +2075,31 @@ mod tests {
         drop(recovered);
         let mut again = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
         assert!(again.begin_submission("still blocked").is_err());
+    }
+
+    #[test]
+    fn live_owner_does_not_overwrite_unknown_process_detail_on_admission_or_save() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        chat.mark_process_lifetime_pending().unwrap();
+        let path = chat.process_lifetime_path();
+        let marker = chat.workspace_lifetime_path().unwrap();
+        let unknown = b"REJENTT_FUTURE_PROCESS_DETAIL remains unresolved\n";
+        persist_private_file(&path, unknown, "fixture unknown process detail").unwrap();
+        assert!(chat.mark_process_lifetime_pending().is_err());
+        assert!(chat.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), unknown);
+        assert_eq!(
+            read_workspace_lifetime_owner(&marker).unwrap(),
+            Some(chat.thread_id())
+        );
+        drop(chat);
+        let mut foreign = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert!(foreign
+            .begin_submission("Cannot replace unknown ownership")
+            .is_err());
     }
 
     #[test]

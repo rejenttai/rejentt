@@ -77,3 +77,25 @@ reservation, backend receipt, or cleanup proof. A retained owner may have
 multiple live runs across completed turns, so the existing per-owner detail
 record must retain a bounded set of exact pending runs rather than overwrite one
 run with the next. No restart hold is released by this prerequisite.
+
+The ordinary owner-marker transitions now validate the existing detail before
+replacing it and validate the current workspace claim under its existing lock.
+For a live owner, a known generic pending record remains pending on successive
+submissions. A clean checkpoint cannot clear unknown or future detail bytes,
+a pending record without the current live claim, or an unresolved promotion.
+This preserves the existing ordinary pending/clear path without adding a new
+native proof or recognizing the inactive format in production.
+
+The inactive fixture extends the same per-owner detail to a bounded set of
+64 unique run UUIDs, with exact task/turn, nonzero policy generation, backend,
+and ordered per-run reservation, receipt binding and acknowledgement. Its
+test-only live adapter retains earlier entries during the next submission;
+a test-only Core observer captures the actual host-owned reservation before
+the existing Full Access host runner prepares a child. One retained child and
+one current child can coexist. Only the exact terminal result and original
+receipt identity acknowledge their own run, without replacing the other
+record. Even when both fixtures acknowledge, an ordinary save and restart
+must not interpret the fixture record as real cleanup authority. This proves
+the multi-run record/order and live process transport, not native isolation
+or native crash reconciliation. Production remains fail-closed until the
+actual backend receipt integration and qualification are complete.
