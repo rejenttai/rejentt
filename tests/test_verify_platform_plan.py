@@ -318,6 +318,10 @@ class AggregateGateTests(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-24.04", native_job)
         self.assertIn("systemd_version < 254", native_job)
         self.assertIn(
+            "cargo build --locked -p rejentt --bin rejentt-sandbox-runner",
+            native_job,
+        )
+        self.assertIn(
             "real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper",
             native_job,
         )
