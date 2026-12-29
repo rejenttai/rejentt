@@ -20,7 +20,10 @@ impl TaskSession {
             .lock()
             .map_err(|_| "task permission state is unavailable")?
             .get(&task_id)
-            .is_some_and(|snapshot| snapshot.policy.resources.has_explicit_limits())
+            .is_some_and(|snapshot| {
+                snapshot.policy.resources.has_explicit_limits()
+                    || snapshot.policy.network.requires_native_scope()
+            })
         {
             return Err(
                 "fixed offline process profiles cannot compose explicit host process ceilings",

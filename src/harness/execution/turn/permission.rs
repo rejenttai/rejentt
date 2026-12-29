@@ -320,7 +320,7 @@ impl<'a> ActionPermissionGate<'a> {
             // Empty input only collects already-authorized process output.
             if !chars.is_empty() {
                 match decide_exec_command_with_execution_policy(
-                    self.policy,
+                    self.policy.clone(),
                     ExecCommandRisk::Ordinary,
                 ) {
                     PermissionDecision::Allow => {}
@@ -634,11 +634,13 @@ impl<'a> ActionPermissionGate<'a> {
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript
                 | EffectClass::PermissionRequest
-                | EffectClass::McpElicitation => decide_with_execution_policy(self.policy, effect),
+                | EffectClass::McpElicitation => {
+                    decide_with_execution_policy(self.policy.clone(), effect)
+                }
                 _ => decide(mode, effect),
             };
         }
-        decide_with_execution_policy(self.policy, effect)
+        decide_with_execution_policy(self.policy.clone(), effect)
     }
 
     fn decide_action(&self, action: &WorkspaceAction, effect: EffectClass) -> PermissionDecision {
@@ -652,7 +654,7 @@ impl<'a> ActionPermissionGate<'a> {
         }
         if matches!(action, WorkspaceAction::WriteStdin { .. }) {
             return decide_exec_command_with_execution_policy(
-                self.policy,
+                self.policy.clone(),
                 ExecCommandRisk::Unclassified,
             );
         }
@@ -663,7 +665,10 @@ impl<'a> ActionPermissionGate<'a> {
         &self,
         request: &crate::tools::process::HostProcessRequest,
     ) -> PermissionDecision {
-        decide_exec_command_with_execution_policy(self.policy, request.command_approval_risk())
+        decide_exec_command_with_execution_policy(
+            self.policy.clone(),
+            request.command_approval_risk(),
+        )
     }
 }
 
@@ -784,7 +789,9 @@ mod work_mode_tests {
         let policy = TaskExecutionPolicy::danger_full_access(
             crate::tools::permission_policy::ApprovalPolicy::Never,
         );
-        session.set_task_execution_policy(task_id, policy).unwrap();
+        session
+            .set_task_execution_policy(task_id, policy.clone())
+            .unwrap();
         let request = crate::tools::process::HostProcessRequest::new_direct_argv(
             "/bin/sleep".into(),
             vec!["30".into()],
@@ -892,7 +899,7 @@ mod work_mode_tests {
         let mut policy = TaskExecutionPolicy::for_approval(ApprovalPolicy::Never);
         policy.network = NetworkPolicy::Enabled;
         session
-            .set_task_execution_policy(task_id, policy)
+            .set_task_execution_policy(task_id, policy.clone())
             .expect("install task policy");
         let request = crate::tools::process::HostProcessRequest::new(
             "/bin/sh".into(),
@@ -983,7 +990,7 @@ mod work_mode_tests {
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
         session
-            .set_task_execution_policy(task_id, policy)
+            .set_task_execution_policy(task_id, policy.clone())
             .expect("install read-only policy");
         let action = WorkspaceAction::ExecCommand {
             request: crate::tools::process::HostProcessRequest::new_shell(
@@ -1061,7 +1068,7 @@ mod work_mode_tests {
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             };
             session
-                .set_task_execution_policy(task_id, policy)
+                .set_task_execution_policy(task_id, policy.clone())
                 .expect("install approval policy");
             let action = WorkspaceAction::ExecCommand {
                 request: crate::tools::process::HostProcessRequest::new_shell(
@@ -1125,7 +1132,9 @@ mod work_mode_tests {
                 turn_id
             };
             let policy = TaskExecutionPolicy::danger_full_access(approval);
-            session.set_task_execution_policy(task_id, policy).unwrap();
+            session
+                .set_task_execution_policy(task_id, policy.clone())
+                .unwrap();
             let request = crate::tools::process::HostProcessRequest::new(
                 "rm".into(),
                 vec!["-f".into(), "fixture".into()],
@@ -1140,8 +1149,11 @@ mod work_mode_tests {
                 calls.set(calls.get() + 1);
                 Ok(accept)
             };
-            let mut gate =
-                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+            let mut gate = ActionPermissionGate::with_execution_policy(
+                policy.clone(),
+                false,
+                Some(&mut prompt),
+            );
             let authorization =
                 gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
             assert_eq!(authorization.is_ok(), effect, "{approval:?}");

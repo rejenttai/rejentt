@@ -142,7 +142,9 @@ fn git_status_interrupt_uses_task_cancellation_and_is_scoped() {
 
     let (session, _workspace, task_id, turn_id) = running_turn();
     let policy = TaskExecutionPolicy::default();
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let task_cancel = session.task_cancellation_flag(task_id).unwrap();
     let released = Arc::new(AtomicBool::new(false));
     let registered = Cell::new(0);
@@ -179,7 +181,9 @@ fn git_status_interrupt_uses_task_cancellation_and_is_scoped() {
 fn failed_git_status_interrupt_registration_prevents_dispatch() {
     let (mut session, _workspace, task_id, turn_id) = running_turn();
     let policy = TaskExecutionPolicy::default();
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let registered = Cell::new(0);
     let mut registrar = |_: Arc<AtomicBool>| {
         registered.set(registered.get() + 1);
@@ -547,7 +551,9 @@ fn retained_turn_completion_settles_yielded_process_before_next_plan() {
     let (mut session, workspace, task_id, turn_id) = running_turn();
     session.close_processes_on_retained_turn_end();
     let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "printf 'begin'; sleep 2; printf late > delayed-effect.txt".into(),
         None,
@@ -623,7 +629,9 @@ fn retained_turn_completion_collects_naturally_exited_process_output() {
     let (mut session, _workspace, task_id, turn_id) = running_turn();
     session.close_processes_on_retained_turn_end();
     let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "printf 'begin'; sleep 0.6; printf 'retained-tail'".into(),
         None,
@@ -686,7 +694,7 @@ fn untrusted_shell_command_requires_approval_and_never_uses_a_host_bypass() {
         resources: ProcessResourcePolicy::ReferenceDefaults,
     };
     session
-        .set_task_execution_policy(task_id, policy)
+        .set_task_execution_policy(task_id, policy.clone())
         .expect("untrusted policy");
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "touch must-not-exist".into(),
@@ -890,10 +898,12 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
     session.close_processes_on_retained_turn_end();
     let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::UnlessTrusted);
     assert!(session
-        .prepare_retained_background_access(policy, true)
+        .prepare_retained_background_access(policy.clone(), true)
         .unwrap()
         .is_empty());
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "printf 'ready'; IFS= read -r value; printf 'accepted:%s' \"$value\"".into(),
         None,
@@ -920,7 +930,8 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
         }
     };
     let mut approval = |_: Uuid, _: Uuid, _: &WorkspaceAction| Ok(true);
-    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+    let mut gate =
+        ActionPermissionGate::with_execution_policy(policy.clone(), false, Some(&mut approval));
     let result = run_goal_turn_with_budget_and_permission_gate(
         &mut session,
         task_id,
@@ -962,7 +973,7 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
     );
     assert!(restored.unresolved_retained_process_lifetime());
     assert!(session
-        .prepare_retained_background_access(policy, true)
+        .prepare_retained_background_access(policy.clone(), true)
         .unwrap()
         .is_empty());
 
@@ -971,7 +982,9 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
     task.transition(TaskState::Running).unwrap();
     let next_turn = task.create_turn().unwrap();
     task.transition_turn(next_turn, TurnState::Running).unwrap();
-    session.set_task_execution_policy(next, policy).unwrap();
+    session
+        .set_task_execution_policy(next, policy.clone())
+        .unwrap();
     assert!(!session.process_session_is_authorized(next, next_turn, id));
     assert!(session.background_interaction_available(next, next_turn, id));
     let oversized = "é".repeat(4_001);
@@ -1020,7 +1033,8 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
         prompt_count += 1;
         Ok(true)
     };
-    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+    let mut gate =
+        ActionPermissionGate::with_execution_policy(policy.clone(), false, Some(&mut approval));
     let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
         if observations.is_empty() {
             WorkspaceAction::WriteStdin {
@@ -1066,9 +1080,11 @@ fn incompatible_plan_selection_closes_background_before_admission() {
     session.close_processes_on_retained_turn_end();
     let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
     session
-        .prepare_retained_background_access(policy, true)
+        .prepare_retained_background_access(policy.clone(), true)
         .unwrap();
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "printf 'ready'; sleep 3; printf late > background-plan-effect.txt".into(),
         None,
@@ -1130,7 +1146,7 @@ fn two_background_processes_settle_independently_without_releasing_other_mutatio
     session.close_processes_on_retained_turn_end();
     let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
     session
-        .prepare_retained_background_access(policy, true)
+        .prepare_retained_background_access(policy.clone(), true)
         .unwrap();
 
     fn next_turn(session: &mut TaskSession, goal: &str) -> (Uuid, Uuid) {
@@ -1147,13 +1163,15 @@ fn two_background_processes_settle_independently_without_releasing_other_mutatio
     for index in 0..2 {
         if index > 0 {
             assert!(session
-                .prepare_retained_background_access(policy, true)
+                .prepare_retained_background_access(policy.clone(), true)
                 .unwrap()
                 .is_empty());
             current = next_turn(&mut session, "second process");
         }
         let (task_id, turn_id) = current;
-        session.set_task_execution_policy(task_id, policy).unwrap();
+        session
+            .set_task_execution_policy(task_id, policy.clone())
+            .unwrap();
         let request = crate::tools::process::HostProcessRequest::new_shell(
             format!(
                 "printf 'ready:{index}'; IFS= read -r line; printf 'done:{index}:%s' \"$line\""
@@ -1182,7 +1200,7 @@ fn two_background_processes_settle_independently_without_releasing_other_mutatio
         };
         let mut approval = |_: Uuid, _: Uuid, _: &WorkspaceAction| Ok(true);
         let mut gate =
-            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+            ActionPermissionGate::with_execution_policy(policy.clone(), false, Some(&mut approval));
         let result = run_goal_turn_with_budget_and_permission_gate(
             &mut session,
             task_id,
@@ -1203,16 +1221,19 @@ fn two_background_processes_settle_independently_without_releasing_other_mutatio
     assert_ne!(ids[0], ids[1]);
     assert_eq!(session.retained_background_entries().unwrap().len(), 2);
     assert!(session
-        .prepare_retained_background_access(policy, true)
+        .prepare_retained_background_access(policy.clone(), true)
         .unwrap()
         .is_empty());
     let (task_id, turn_id) = next_turn(&mut session, "collect first");
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
 
     // The first process's successful result must not be relabeled unknown
     // solely because a different process still owns its workspace lease.
     let mut approval = |_: Uuid, _: Uuid, _: &WorkspaceAction| Ok(true);
-    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut approval));
+    let mut gate =
+        ActionPermissionGate::with_execution_policy(policy.clone(), false, Some(&mut approval));
     let mut decide = |_: &str, observations: &[WorkspaceObservation]| {
         if observations.is_empty() {
             WorkspaceAction::WriteStdin {
@@ -1296,9 +1317,11 @@ fn matched_background_baseline_authorizes_on_request_and_never_without_extra_pro
         session.close_processes_on_retained_turn_end();
         let policy = TaskExecutionPolicy::danger_full_access(approval_mode);
         session
-            .prepare_retained_background_access(policy, true)
+            .prepare_retained_background_access(policy.clone(), true)
             .unwrap();
-        session.set_task_execution_policy(task_id, policy).unwrap();
+        session
+            .set_task_execution_policy(task_id, policy.clone())
+            .unwrap();
         let request = crate::tools::process::HostProcessRequest::new(
             "cat".into(),
             Vec::new(),
@@ -1327,7 +1350,7 @@ fn matched_background_baseline_authorizes_on_request_and_never_without_extra_pro
             panic!("ordinary matching baseline must not require extra approval");
         };
         let mut gate = ActionPermissionGate::with_execution_policy(
-            policy,
+            policy.clone(),
             false,
             Some(&mut unexpected_prompt),
         );
@@ -1353,7 +1376,7 @@ fn matched_background_baseline_authorizes_on_request_and_never_without_extra_pro
             .transition(TaskState::Succeeded)
             .unwrap();
         assert!(session
-            .prepare_retained_background_access(policy, true)
+            .prepare_retained_background_access(policy.clone(), true)
             .unwrap()
             .is_empty());
         let next = session.create_task("new interaction").id();
@@ -1361,7 +1384,9 @@ fn matched_background_baseline_authorizes_on_request_and_never_without_extra_pro
         task.transition(TaskState::Running).unwrap();
         let next_turn = task.create_turn().unwrap();
         task.transition_turn(next_turn, TurnState::Running).unwrap();
-        session.set_task_execution_policy(next, policy).unwrap();
+        session
+            .set_task_execution_policy(next, policy.clone())
+            .unwrap();
         assert_eq!(
             session
                 .write_stdin(next, next_turn, id, "must-not-write\n", 250, None)

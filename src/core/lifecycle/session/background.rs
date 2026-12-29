@@ -78,9 +78,10 @@ impl TaskSession {
         allow: bool,
     ) -> Result<Vec<ProcessResult>, &'static str> {
         policy.validate()?;
-        let next =
-            (self.close_processes_on_turn_end && allow && retained_profile(policy).is_some())
-                .then_some(policy);
+        let next = (self.close_processes_on_turn_end
+            && allow
+            && retained_profile(policy.clone()).is_some())
+        .then_some(policy);
         let entries = self.process_sessions.background_state()?;
         let origins_valid = entries
             .iter()
@@ -158,10 +159,10 @@ impl TaskSession {
         task_id: Uuid,
         turn_id: Uuid,
     ) -> Result<bool, &'static str> {
-        let Some(policy) = self.background_policy else {
+        let Some(policy) = self.background_policy.clone() else {
             return Ok(false);
         };
-        let Some(profile) = retained_profile(policy) else {
+        let Some(profile) = retained_profile(policy.clone()) else {
             return Ok(false);
         };
         if self.running_workspace_task(task_id, turn_id).is_err() {
@@ -199,10 +200,10 @@ impl TaskSession {
     }
 
     fn background_origin_is_valid(&self, entry: BackgroundProcessState) -> bool {
-        let Some(policy) = self.background_policy else {
+        let Some(policy) = self.background_policy.clone() else {
             return false;
         };
-        if !entry.interaction_allowed || retained_profile(policy) != Some(entry.profile) {
+        if !entry.interaction_allowed || retained_profile(policy.clone()) != Some(entry.profile) {
             return false;
         }
         let Some(origin) = self.get_task(entry.owner.task_id) else {
@@ -235,7 +236,7 @@ impl TaskSession {
         turn_id: Uuid,
         process_id: i32,
     ) -> Option<(ProcessSessionOwner, u64, Arc<AtomicBool>)> {
-        let policy = self.background_policy?;
+        let policy = self.background_policy.clone()?;
         let current = self.running_workspace_task(task_id, turn_id).ok()?;
         let entry = self
             .retained_background_entries()

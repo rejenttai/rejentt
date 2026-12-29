@@ -297,7 +297,7 @@ where
             chat.close_background_for_transition()?;
             return Err(cause);
         }
-        chat.prepare_background_policy(execution_policy, allow_background && !plan_mode)?;
+        chat.prepare_background_policy(execution_policy.clone(), allow_background && !plan_mode)?;
         let mut model_goal = if plan_mode {
             format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.
 
@@ -385,7 +385,7 @@ User request:
             return usage_error(error, Some("task"), message);
         }
     }
-    session.set_task_execution_policy_for_host(task_id, execution_policy)?;
+    session.set_task_execution_policy_for_host(task_id, execution_policy.clone())?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
         bind(Arc::clone(flag))?;
@@ -523,7 +523,7 @@ User request:
             permission_prompter
                 .try_borrow_mut()
                 .map_err(|_| ())?
-                .confirm(action, execution_policy)
+                .confirm(action, execution_policy.clone())
                 .map_err(|_| ())
         }
     };
@@ -533,13 +533,13 @@ User request:
     };
     let mut permission_gate = match offline_process_configuration.as_ref() {
         Some(configuration) => ActionPermissionGate::with_offline_execution_policy(
-            execution_policy,
+            execution_policy.clone(),
             &configuration.policy,
             Some(&mut action_permission_prompt),
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
         None => ActionPermissionGate::with_execution_policy(
-            execution_policy,
+            execution_policy.clone(),
             false,
             Some(&mut action_permission_prompt),
         )

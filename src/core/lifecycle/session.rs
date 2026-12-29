@@ -360,6 +360,7 @@ impl TaskSession {
         }
         if self
             .background_policy
+            .clone()
             .is_some_and(|selected| selected != policy)
         {
             return Err(
@@ -481,7 +482,7 @@ impl TaskSession {
             .lock()
             .ok()?
             .get(&task_id)
-            .map(|snapshot| snapshot.policy)
+            .map(|snapshot| snapshot.policy.clone())
     }
 
     pub(crate) fn process_session_is_authorized(
@@ -569,7 +570,7 @@ impl TaskSession {
         }
         // Some host-owned requests require a narrower native boundary than the task's.
         // Do not leave a pending grant if this request cannot use the installed policy.
-        effective_exec_request_policy(&request, snapshot.policy)
+        effective_exec_request_policy(&request, snapshot.policy.clone())
             .ok_or("the task policy cannot authorize this execution contract")?;
         snapshot.exec_command_grant = Some(ExecCommandGrant {
             turn_id,
@@ -647,7 +648,7 @@ impl TaskSession {
         }
         // Select the actual launch policy under the same lock as the exact grant.
         // A prior routing observation is not authorization to use its resource or filesystem limits.
-        let effective_policy = effective_exec_request_policy(request, snapshot.policy)
+        let effective_policy = effective_exec_request_policy(request, snapshot.policy.clone())
             .ok_or("the task policy cannot authorize this execution contract")?;
         let grant = snapshot
             .exec_command_grant
@@ -677,7 +678,7 @@ impl TaskSession {
         snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
         Ok(ConsumedExecAuthorization {
             effective_policy,
-            policy: snapshot.policy,
+            policy: snapshot.policy.clone(),
             generation,
             cancellation,
         })
@@ -1646,7 +1647,7 @@ impl TaskSession {
             task_id,
             turn_id,
             generation,
-            expected_policy: authorized_policy,
+            expected_policy: authorized_policy.clone(),
             request: request.clone(),
             workspace_identity,
             workspace_revision,
@@ -2195,10 +2196,10 @@ fn process_spawn_gate(context: ProcessSpawnGateContext) -> SpawnAuthorizationGat
         let Ok(snapshots) = permission_modes.lock() else {
             return Err(SpawnGateError::Denied);
         };
-        if snapshots
-            .get(&expected.task_id)
-            .is_some_and(|snapshot| snapshot.policy.resources.has_explicit_limits())
-        {
+        if snapshots.get(&expected.task_id).is_some_and(|snapshot| {
+            snapshot.policy.resources.has_explicit_limits()
+                || snapshot.policy.network.requires_native_scope()
+        }) {
             return Err(SpawnGateError::Denied);
         }
         let Ok(mut state) = state.lock() else {
@@ -2431,7 +2432,7 @@ mod bounded_git_status_policy_tests {
             resources,
         };
 
-        let effective = bounded_git_status_execution_policy(task_policy).unwrap();
+        let effective = bounded_git_status_execution_policy(task_policy.clone()).unwrap();
         assert_eq!(effective.sandbox, SandboxMode::ReadOnly);
         assert_eq!(effective.network, NetworkPolicy::Restricted);
         assert_eq!(effective.approval, task_policy.approval);

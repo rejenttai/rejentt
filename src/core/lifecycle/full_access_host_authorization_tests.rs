@@ -313,7 +313,7 @@ fn retained_policy_replacement_preserves_live_owner_output_and_cleanup_lease() {
     );
     let next_policy = TaskExecutionPolicy::default();
     session
-        .set_task_execution_policy(task_id, next_policy)
+        .set_task_execution_policy(task_id, next_policy.clone())
         .unwrap();
     assert!(cancellation.load(Ordering::SeqCst));
     assert!(
@@ -354,7 +354,7 @@ fn retained_policy_replacement_preserves_live_owner_output_and_cleanup_lease() {
     let next_task = session.create_task("fresh retained admission").id();
     assert!(
         session
-            .set_task_execution_policy(next_task, next_policy)
+            .set_task_execution_policy(next_task, next_policy.clone())
             .is_err(),
         "previous lifetime must settle first"
     );
@@ -446,7 +446,7 @@ fn danger_full_access_is_a_host_selected_sandbox_policy() {
     };
 
     session
-        .set_task_execution_policy(task_id, policy)
+        .set_task_execution_policy(task_id, policy.clone())
         .expect("the trusted host installs the explicitly selected policy");
     assert_eq!(session.task_execution_policy(task_id), Some(policy));
     assert_eq!(

@@ -250,10 +250,12 @@ impl WindowsSandboxMode {
 }
 
 /// Network reachability is selected separately from filesystem access.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NetworkPolicy {
     Restricted,
     Enabled,
+    IsolatedLoopback,
+    Scoped(std::sync::Arc<rejentt_sandbox::ScopedTcpPolicy>),
 }
 
 #[allow(clippy::derivable_impls)]
@@ -264,18 +266,32 @@ impl Default for NetworkPolicy {
 }
 
 impl NetworkPolicy {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(&self) -> &'static str {
         match self {
             Self::Restricted => "restricted",
             Self::Enabled => "enabled",
+            Self::IsolatedLoopback => "isolated-loopback",
+            Self::Scoped(_) => "scoped",
         }
+    }
+
+    pub(crate) fn requires_native_scope(&self) -> bool {
+        matches!(self, Self::IsolatedLoopback | Self::Scoped(_))
     }
 
     pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "restricted" => Ok(Self::Restricted),
             "enabled" => Ok(Self::Enabled),
-            _ => Err("network policy must be restricted or enabled"),
+            "isolated-loopback" => Ok(Self::IsolatedLoopback),
+            value if value.starts_with("scoped:") => {
+                let policy =
+                    rejentt_sandbox::ScopedTcpPolicy::parse(value["scoped:".len()..].split(';'))?;
+                Ok(Self::Scoped(std::sync::Arc::new(policy)))
+            }
+            _ => Err(
+                "network policy must be restricted, enabled, isolated-loopback, or scoped:RULES",
+            ),
         }
     }
 }
@@ -416,7 +432,7 @@ impl ProcessResourcePolicy {
 }
 
 /// The shared task policy presented to Runtime, Harness and the native backend.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TaskExecutionPolicy {
     pub(crate) approval: ApprovalPolicy,
     pub(crate) sandbox: SandboxMode,
@@ -509,9 +525,19 @@ impl TaskExecutionPolicy {
         Ok(self)
     }
 
-    pub(crate) fn validate(self) -> Result<(), &'static str> {
-        match self.network {
-            NetworkPolicy::Restricted | NetworkPolicy::Enabled => {}
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.network.requires_native_scope() {
+            if !matches!(
+                self.sandbox,
+                SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
+            ) {
+                return Err(
+                    "native scoped networking requires read-only or workspace-write sandbox mode",
+                );
+            }
+            if !cfg!(target_os = "linux") {
+                return Err("native scoped networking is unavailable on this platform");
+            }
         }
         if let ProcessResourcePolicy::HostSelected(limits) = self.resources {
             limits.validate()?;
@@ -713,6 +739,39 @@ mod tests {
     };
 
     #[test]
+    fn native_scope_is_host_selected_and_cannot_be_combined_with_unverified_boundaries() {
+        for network in [
+            "isolated-loopback",
+            "scoped:allow:example.com:443;deny:8.8.4.0/24:443",
+        ] {
+            let network = NetworkPolicy::parse(network).unwrap();
+            assert!(network.requires_native_scope());
+            for sandbox in [
+                SandboxMode::ReadOnly,
+                SandboxMode::WorkspaceWrite,
+                SandboxMode::ExternalSandbox,
+                SandboxMode::DangerFullAccess,
+            ] {
+                let policy = TaskExecutionPolicy {
+                    network: network.clone(),
+                    sandbox,
+                    ..TaskExecutionPolicy::default()
+                };
+                assert_eq!(
+                    policy.validate().is_ok(),
+                    cfg!(target_os = "linux")
+                        && matches!(sandbox, SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite)
+                );
+            }
+        }
+        assert!(NetworkPolicy::parse("scoped:deny:example.com:443").is_err());
+        assert_eq!(
+            TaskExecutionPolicy::default().network,
+            NetworkPolicy::Restricted
+        );
+    }
+
+    #[test]
     fn host_resource_ceilings_are_monotonic_and_do_not_change_permission_axes() {
         use super::ProcessResourceLimits;
         for sandbox in [
@@ -730,6 +789,7 @@ mod tests {
                         ..Default::default()
                     };
                     let first = initial
+                        .clone()
                         .with_resource_ceiling(ProcessResourceLimits {
                             timeout_ms: Some(200),
                             memory_bytes: Some(1000),
@@ -755,11 +815,12 @@ mod tests {
                                 process_count: Some(3),
                                 ..Default::default()
                             }),
-                            ..initial
+                            ..initial.clone()
                         }
                     );
                     assert_eq!(
                         second
+                            .clone()
                             .with_resource_ceiling(ProcessResourceLimits::default())
                             .unwrap(),
                         second
@@ -845,11 +906,14 @@ mod tests {
             GranularApprovalPolicy::default(),
         ));
         assert_eq!(
-            decide_exec_command_with_execution_policy(policy, ExecCommandRisk::Dangerous),
+            decide_exec_command_with_execution_policy(policy.clone(), ExecCommandRisk::Dangerous),
             PermissionDecision::Ask
         );
         assert_eq!(
-            decide_exec_command_with_execution_policy(policy, ExecCommandRisk::Unclassified),
+            decide_exec_command_with_execution_policy(
+                policy.clone(),
+                ExecCommandRisk::Unclassified
+            ),
             PermissionDecision::Deny
         );
         assert_eq!(
@@ -866,7 +930,7 @@ mod tests {
         assert_eq!(defaults.network, NetworkPolicy::Restricted);
         assert_eq!(defaults.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_with_execution_policy(defaults, EffectClass::WorkspaceMutation),
+            super::decide_with_execution_policy(defaults.clone(), EffectClass::WorkspaceMutation),
             PermissionDecision::Deny,
             "read-only policy must deny registered workspace mutations"
         );
@@ -1004,7 +1068,7 @@ mod tests {
             let policy = TaskExecutionPolicy::danger_full_access(approval);
             assert_eq!(
                 super::decide_exec_command_with_execution_policy(
-                    policy,
+                    policy.clone(),
                     super::ExecCommandRisk::Ordinary
                 ),
                 safe_expected,
@@ -1031,14 +1095,14 @@ mod tests {
 
         assert_eq!(
             super::decide_exec_command_with_execution_policy(
-                policy,
+                policy.clone(),
                 super::ExecCommandRisk::Ordinary
             ),
             PermissionDecision::Allow
         );
         assert_eq!(
             super::decide_exec_command_with_execution_policy(
-                policy,
+                policy.clone(),
                 super::ExecCommandRisk::Dangerous
             ),
             PermissionDecision::Deny,
@@ -1063,16 +1127,16 @@ mod tests {
         for approval in [ApprovalPolicy::OnRequest, granular, ApprovalPolicy::Never] {
             let policy = TaskExecutionPolicy {
                 approval,
-                ..sandbox
+                ..sandbox.clone()
             };
             assert_eq!(
-                super::decide_with_execution_policy(policy, EffectClass::WorkspaceMutation),
+                super::decide_with_execution_policy(policy.clone(), EffectClass::WorkspaceMutation),
                 PermissionDecision::Allow,
                 "contained writes are decided by the workspace sandbox"
             );
             assert_eq!(
                 super::decide_exec_command_with_execution_policy(
-                    policy,
+                    policy.clone(),
                     super::ExecCommandRisk::Ordinary
                 ),
                 PermissionDecision::Allow,
@@ -1093,11 +1157,11 @@ mod tests {
         }
         let untrusted = TaskExecutionPolicy {
             approval: ApprovalPolicy::UnlessTrusted,
-            ..sandbox
+            ..sandbox.clone()
         };
         assert_eq!(
             super::decide_exec_command_with_execution_policy(
-                untrusted,
+                untrusted.clone(),
                 super::ExecCommandRisk::Ordinary
             ),
             PermissionDecision::Ask
@@ -1111,7 +1175,7 @@ mod tests {
             super::decide_exec_command_with_execution_policy(
                 TaskExecutionPolicy {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
-                    ..sandbox
+                    ..sandbox.clone()
                 },
                 super::ExecCommandRisk::Ordinary,
             ),
@@ -1119,14 +1183,14 @@ mod tests {
             "ordinary contained commands do not need a sandbox override prompt"
         );
         assert_eq!(
-            super::decide_with_execution_policy(sandbox, EffectClass::SandboxEscalation),
+            super::decide_with_execution_policy(sandbox.clone(), EffectClass::SandboxEscalation),
             PermissionDecision::Ask
         );
         assert_eq!(
             super::decide_with_execution_policy(
                 TaskExecutionPolicy {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
-                    ..sandbox
+                    ..sandbox.clone()
                 },
                 EffectClass::SandboxEscalation
             ),
@@ -1136,7 +1200,7 @@ mod tests {
             super::decide_with_execution_policy(
                 TaskExecutionPolicy {
                     approval: ApprovalPolicy::Never,
-                    ..sandbox
+                    ..sandbox.clone()
                 },
                 EffectClass::SandboxEscalation
             ),
@@ -1218,11 +1282,11 @@ mod tests {
         for (settings, allowed_effect) in categories {
             let policy = TaskExecutionPolicy {
                 approval: ApprovalPolicy::Granular(settings),
-                ..sandbox
+                ..sandbox.clone()
             };
             for effect in all_effects {
                 assert_eq!(
-                    super::decide_with_execution_policy(policy, effect),
+                    super::decide_with_execution_policy(policy.clone(), effect),
                     if effect == allowed_effect {
                         PermissionDecision::Ask
                     } else {
@@ -1235,7 +1299,7 @@ mod tests {
 
         for effect in all_effects {
             assert_eq!(
-                super::decide_with_execution_policy(sandbox, effect),
+                super::decide_with_execution_policy(sandbox.clone(), effect),
                 PermissionDecision::Ask,
                 "on-request keeps the prompt available for {effect:?}"
             );
@@ -1243,7 +1307,7 @@ mod tests {
                 super::decide_with_execution_policy(
                     TaskExecutionPolicy {
                         approval: ApprovalPolicy::Never,
-                        ..sandbox
+                        ..sandbox.clone()
                     },
                     effect
                 ),
@@ -1454,24 +1518,27 @@ mod tests {
         let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
 
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::Workspace),
+            super::decide_with_execution_policy(policy.clone(), EffectClass::Workspace),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::TaskControl),
+            super::decide_with_execution_policy(policy.clone(), EffectClass::TaskControl),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
+            super::decide_with_execution_policy(policy.clone(), EffectClass::ProcessExecution),
             PermissionDecision::Deny,
             "a process effect without its exact command cannot bypass classification"
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
+            super::decide_with_execution_policy(policy.clone(), EffectClass::FixedOfflineProcess),
             PermissionDecision::Ask
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::ExternalOrUnclassified),
+            super::decide_with_execution_policy(
+                policy.clone(),
+                EffectClass::ExternalOrUnclassified
+            ),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -1564,7 +1631,7 @@ mod tests {
             EffectClass::FixedOfflineProcess
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
+            super::decide_with_execution_policy(policy.clone(), EffectClass::FixedOfflineProcess),
             PermissionDecision::Ask
         );
         assert_eq!(

@@ -1042,6 +1042,10 @@ fn run_linux_sandboxed_exec_command(
             LinuxExecNetworkAccess::Restricted
         }
         crate::tools::permission_policy::NetworkPolicy::Enabled => LinuxExecNetworkAccess::Enabled,
+        crate::tools::permission_policy::NetworkPolicy::IsolatedLoopback
+        | crate::tools::permission_policy::NetworkPolicy::Scoped(_) => {
+            return setup_failed("native scoped networking startup is not yet integrated".into());
+        }
     };
     let Some(working_directory) = request.working_directory.as_deref() else {
         return setup_failed("task workspace is unavailable for sandboxed execution".into());
@@ -1709,6 +1713,10 @@ fn run_sandboxed_exec_command_with_session_hook(
     let network = match policy.network {
         crate::tools::permission_policy::NetworkPolicy::Restricted => ExecNetworkAccess::Restricted,
         crate::tools::permission_policy::NetworkPolicy::Enabled => ExecNetworkAccess::Enabled,
+        crate::tools::permission_policy::NetworkPolicy::IsolatedLoopback
+        | crate::tools::permission_policy::NetworkPolicy::Scoped(_) => {
+            return setup_failed("native scoped networking is unavailable on macOS".into());
+        }
     };
     let workspace_path = match std::fs::canonicalize(workspace.path()) {
         Ok(path) => path,
@@ -4653,7 +4661,7 @@ mod tests {
         let result = run_sandboxed_exec_command_with_session(
             &request,
             &workspace,
-            policy,
+            policy.clone(),
             Arc::new(AtomicBool::new(false)),
             Box::new(move |command, spawn| {
                 let path = command
@@ -4689,7 +4697,7 @@ mod tests {
         let mut missing = run_sandboxed_exec_command_with_session(
             &request,
             &workspace,
-            policy,
+            policy.clone(),
             Arc::new(AtomicBool::new(false)),
             unrestricted_test_gate(),
             &mut discard_process_output,
@@ -4852,7 +4860,7 @@ mod tests {
         let read_only = run_sandboxed_exec_command_observed(
             &read_only_request,
             &workspace,
-            base_policy,
+            base_policy.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -4914,7 +4922,7 @@ mod tests {
             &race_root,
             TaskExecutionPolicy {
                 sandbox: SandboxMode::WorkspaceWrite,
-                ..base_policy
+                ..base_policy.clone()
             },
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
@@ -4964,7 +4972,7 @@ mod tests {
         let replaced_path = run_sandboxed_exec_command_observed(
             &replaced_path_request,
             &workspace,
-            base_policy,
+            base_policy.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -4985,7 +4993,7 @@ mod tests {
 
         let workspace_write_policy = TaskExecutionPolicy {
             sandbox: SandboxMode::WorkspaceWrite,
-            ..base_policy
+            ..base_policy.clone()
         };
         let workspace_write_request = HostProcessRequest::new(
             "/bin/sh".into(),
@@ -4999,7 +5007,7 @@ mod tests {
         let workspace_write = run_sandboxed_exec_command_observed(
             &workspace_write_request,
             &workspace,
-            workspace_write_policy,
+            workspace_write_policy.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5078,7 +5086,7 @@ mod tests {
                         ..Default::default()
                     },
                 ),
-                ..workspace_write_policy
+                ..workspace_write_policy.clone()
             },
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
@@ -5123,7 +5131,7 @@ mod tests {
         let cancelled = run_sandboxed_exec_command_observed(
             &cancellation_request,
             &workspace,
-            workspace_write_policy,
+            workspace_write_policy.clone(),
             Arc::clone(&cancellation),
             allow_spawn(),
             &mut cancel_after_start,
@@ -5181,7 +5189,7 @@ mod tests {
         let restricted_network = run_sandboxed_exec_command_observed(
             &restricted_network_request,
             &workspace,
-            workspace_write_policy,
+            workspace_write_policy.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5226,7 +5234,7 @@ mod tests {
         });
         let enabled_network_policy = TaskExecutionPolicy {
             network: NetworkPolicy::Enabled,
-            ..workspace_write_policy
+            ..workspace_write_policy.clone()
         };
         let enabled_network_request = HostProcessRequest::new(
             "/usr/bin/curl".into(),
@@ -5247,7 +5255,7 @@ mod tests {
         let enabled_network = run_sandboxed_exec_command_observed(
             &enabled_network_request,
             &workspace,
-            enabled_network_policy,
+            enabled_network_policy.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5668,7 +5676,7 @@ mod tests {
         let read_only = run_sandboxed_exec_command_observed(
             &read_only_request,
             &workspace,
-            read_only_policy,
+            read_only_policy.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5703,7 +5711,7 @@ mod tests {
         let workspace_write = run_sandboxed_exec_command_observed(
             &workspace_write_request,
             &workspace,
-            workspace_write_enabled,
+            workspace_write_enabled.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5748,7 +5756,7 @@ mod tests {
         let denied = run_sandboxed_exec_command_observed(
             &fresh_request,
             &fresh_workspace,
-            workspace_write_enabled,
+            workspace_write_enabled.clone(),
             Arc::new(AtomicBool::new(false)),
             Box::new(|_, _| Err(rejentt_sandbox::SpawnGateError::Denied)),
             &mut discard_process_output,
@@ -5762,7 +5770,7 @@ mod tests {
         let fresh = run_sandboxed_exec_command_observed(
             &fresh_request,
             &fresh_workspace,
-            workspace_write_enabled,
+            workspace_write_enabled.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5794,7 +5802,7 @@ mod tests {
         let hardlink_creation = run_sandboxed_exec_command_observed(
             &hardlink_creation_request,
             &workspace,
-            workspace_write_enabled,
+            workspace_write_enabled.clone(),
             Arc::new(AtomicBool::new(false)),
             allow_spawn(),
             &mut discard_process_output,
@@ -5926,7 +5934,7 @@ mod tests {
         let result = run_sandboxed_exec_command_observed(
             &request,
             &workspace,
-            policy,
+            policy.clone(),
             Arc::new(AtomicBool::new(false)),
             spawn_gate,
             &mut discard_process_output,

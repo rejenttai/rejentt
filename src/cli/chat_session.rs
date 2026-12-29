@@ -1596,11 +1596,14 @@ mod tests {
         let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
         let id = chat.thread_id();
         let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
-        chat.prepare_background_policy(policy, true).unwrap();
+        chat.prepare_background_policy(policy.clone(), true)
+            .unwrap();
         let (first, first_turn) = chat.begin_submission("Background fixture").unwrap();
         let launch = |chat: &mut ChatSession, task, turn, filename: &str| {
             let session = chat.session_mut();
-            session.set_task_execution_policy(task, policy).unwrap();
+            session
+                .set_task_execution_policy(task, policy.clone())
+                .unwrap();
             let request = crate::tools::process::HostProcessRequest::new_shell(
                 format!("sleep 2; printf late > {filename}"),
                 None,
