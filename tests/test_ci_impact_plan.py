@@ -127,7 +127,11 @@ class PathPlanTests(unittest.TestCase):
             "real_linux_generic_exec_enforces_process_count",
             "real_linux_generic_exec_enforces_composed_soft_limits",
             "real_linux_generic_resources_survive_resume_and_cancel_with_cleanup",
+            "real_linux_generic_exec_derives_and_applies_host_resource_limits",
         ]]
+        generic_fixtures.append(
+            "harness::execution::turn::permission::work_mode_tests::write_stdin_reuses_the_currently_authorized_process_session"
+        )
         cpu_fixtures = [
             "linux::exec_resources::late_attach_tests::real_native_budget_denies_payload_after_earlier_members_exhaust_cpu"
         ]
