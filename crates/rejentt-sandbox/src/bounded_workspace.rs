@@ -1,5 +1,11 @@
 //! Descriptor-relative copying for a disposable Linux runner workspace.
 
+mod manifest;
+pub use manifest::{
+    capture_workspace_stage_manifest, export_workspace_stage_changes, WorkspaceStageChange,
+    WorkspaceStageEntry, WorkspaceStageKind, WorkspaceStageManifest,
+};
+
 use crate::runner_contract::WORKSPACE_TMPFS_BYTES;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir, Stat, StatxFlags};
 use std::collections::BTreeMap;
