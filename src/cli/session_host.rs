@@ -2107,6 +2107,7 @@ mod tests {
     fn retained_chat_access_rejects_missing_approval_and_unconfirmed_full_access() {
         use crate::frontend::session_model::SessionModelRoute;
 
+        let _environment = crate::test_support::lock_environment();
         let dir = crate::test_support::TempDir::with_prefix("rejentt-app-server-access-");
         let mut chat = super::super::ChatSession::new(dir.path()).unwrap();
         let route = SessionModelRoute {
