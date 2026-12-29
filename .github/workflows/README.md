@@ -47,3 +47,55 @@ The implementation reuses the relevant architecture patterns from OpenAI Codex w
 ## Required delivery evidence
 
 The aggregate passes only when planning succeeds and every selected job succeeds. The exact PR head must also complete the existing required workflows and receive independent review under repository policy. Manual and post-merge runs are separate evidence and cannot replace a PR-head result. This PR remains subject to existing branch protection; it does not change repository permissions, policy, approvals, or merge state.
+
+## Explicit Linux resource qualification
+
+The manual **Native resource qualification** workflow runs from reviewed `main`,
+with separate exact candidate commit and tree inputs and a closed suite choice.
+It uses the trusted workflow revision's test wrapper and a separate candidate
+checkout (credentials are not persisted). The default invocation is unchanged;
+this selection is not an arbitrary test command, feature or environment input.
+
+| Suite | Exact fixture contract |
+| --- | --- |
+| `generic-resources` (default) | Five named generic resource fixtures: aggregate CPU, memory and process count, composed output and time ceilings, and actual resume/cancellation/cleanup. |
+| `aggregate-cpu-late-attach` | One sandbox-crate fixture: earlier real members exhaust the aggregate CPU budget, late payload admission is denied, a racing late member is revoked and cleanup is confirmed. No Bubblewrap or Product runner is required by this fixture. |
+| `bounded-stage-export` | Two feature-gated Product fixtures: disposable copied-workspace effects/setup denial and detached artifact export only after confirmed cleanup, with unsupported and cancelled stages rejected and original source bytes unchanged. This is not host promotion/rollback or production enablement. |
+
+Each requires exactly one successful test and rejects a fixture's explicit
+`SKIP` diagnostic, even if libtest otherwise reports success. It checks for
+native cleanup receipts, units and cgroups and validates the candidate revision
+and tracked tree before and after each fixture.
+
+The disposable GitHub-hosted Ubuntu 24.04 runner must already provide the
+required non-root delegated systemd user manager and controllers. After the
+initial read-only host preflight, the reviewed workflow provisions the same
+two fixed distribution packages (`bubblewrap` and `libcap-dev`) already used
+by Verify, only for suites that need Bubblewrap, before checking out the
+candidate. This is an ephemeral CI build/runtime prerequisite, not a change
+to Host Security Policy: no sysctl, namespace, AppArmor, cgroup, delegation,
+or user execution privilege settings are modified. Neither the direct CPU
+suite nor any candidate code is run with sudo. The candidate's unprivileged
+run repeats host and cleanup checks and must actually enforce the controls.
+Local reproduction does not install packages.
+
+Generic resources requires either compatible trusted system Bubblewrap or
+the existing bundled-helper build prerequisites. Bounded-stage export specifically requires
+the trusted system `/usr/bin/bwrap` with FD binds and sized tmpfs support,
+`/usr/bin/gcc`, a compatible Landlock ABI, rootless namespace support, the
+installed Rust 1.94.1 sysroot and populated Cargo registry. The harness derives
+the paths after compiling the feature-gated tests; it does not download a
+separate toolchain or modify host policy to accommodate a missing prerequisite.
+Actual payload checks, not the initial preflight, establish confinement.
+
+For local reproduction on an already provisioned compatible host use the same
+trusted script with `run CANDIDATE SHA TREE [SUITE]` (omitting the suite selects
+`generic-resources`). The host scope, exact paths and feature flags are resolved
+by the script; do not substitute a gate that permits skipped results. Dispatch
+only reviewed, maintainer-authorized candidate revisions; the candidate's build
+and test code executes on this runner. This job provides separate
+candidate-specific evidence and does not replace required Verify, independent
+review or other native platform/qualification evidence. Runner capability is
+not established by adding this workflow; only actual completed fixture results
+establish it. Scoped networking requires separate positive route evidence and
+is not included in these suites.
