@@ -328,9 +328,7 @@ pub(crate) fn hand_listener_to_broker(
     handoff_fd: std::os::fd::RawFd,
     listener: &std::net::TcpListener,
 ) -> std::io::Result<crate::runner_protocol::BrokerReady> {
-    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-    use std::io::{IoSlice, Read};
-    use std::mem::MaybeUninit;
+    use std::io::Read;
     use std::os::fd::{AsFd, FromRawFd};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
@@ -340,24 +338,7 @@ pub(crate) fn hand_listener_to_broker(
     let mut handoff = unsafe { UnixStream::from_raw_fd(handoff_fd) };
     handoff.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
     handoff.set_write_timeout(Some(HANDOFF_TIMEOUT))?;
-    let marker = *b"L";
-    let iov = [IoSlice::new(&marker)];
-    let listener_fds = [listener.as_fd()];
-    let mut send_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut send_space);
-    if !control.push(SendAncillaryMessage::ScmRights(&listener_fds)) {
-        return Err(std::io::Error::other(
-            "managed listener descriptor frame overflow",
-        ));
-    }
-    let sent =
-        sendmsg(&handoff, &iov, &mut control, SendFlags::empty()).map_err(std::io::Error::from)?;
-    if sent != marker.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WriteZero,
-            "managed listener handoff was incomplete",
-        ));
-    }
+    crate::runner_handshake::send_single_descriptor(&handoff, b'L', listener.as_fd())?;
     let mut frame = [0u8; crate::runner_protocol::BROKER_READY_FRAME_LEN];
     handoff.read_exact(&mut frame)?;
     let ready = crate::runner_protocol::decode_broker_ready(&frame)?;
@@ -381,49 +362,8 @@ pub(crate) fn hand_listener_to_broker(
 fn receive_listener(
     handoff: &std::os::unix::net::UnixStream,
 ) -> std::io::Result<std::net::TcpListener> {
-    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
-    use std::io::IoSliceMut;
-    use std::mem::MaybeUninit;
-    use std::os::fd::FromRawFd;
-    use std::os::fd::IntoRawFd;
-
-    let mut marker = [0u8; 1];
-    let mut iov = [IoSliceMut::new(&mut marker)];
-    let mut recv_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = RecvAncillaryBuffer::new(&mut recv_space);
-    let message = recvmsg(handoff, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC)
-        .map_err(std::io::Error::from)?;
-    let mut descriptors = Vec::with_capacity(1);
-    let mut unexpected_ancillary = false;
-    for ancillary in control.drain() {
-        match ancillary {
-            RecvAncillaryMessage::ScmRights(received) => descriptors.extend(received),
-            _ => unexpected_ancillary = true,
-        }
-    }
-    if message.bytes != 1
-        || marker != *b"L"
-        || message.flags.contains(ReturnFlags::CTRUNC)
-        || message.flags.contains(ReturnFlags::TRUNC)
-        || unexpected_ancillary
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "managed listener handoff frame is malformed",
-        ));
-    }
-    if descriptors.len() != 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "managed listener handoff must contain exactly one descriptor",
-        ));
-    }
-    let descriptor = descriptors.pop().expect("one descriptor was checked");
-    // SAFETY: the descriptor came from exactly one SCM_RIGHTS message and is validated as the
-    // only transferred descriptor; TcpListener takes unique ownership and verifies its type via
-    // local_addr before the broker signals readiness.
-    let listener = unsafe { std::net::TcpListener::from_raw_fd(descriptor.into_raw_fd()) };
-    Ok(listener)
+    let descriptor = crate::runner_handshake::receive_single_descriptor(handoff, b'L')?;
+    Ok(std::net::TcpListener::from(descriptor))
 }
 
 #[cfg(target_os = "linux")]
