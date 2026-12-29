@@ -66,3 +66,14 @@ terminal evidence until acknowledgement, and qualify each supported
 backend. Do not infer cleanup from missing receipts or reused PIDs.
 Never require cgroups for ordinary Bubblewrap as a side effect of this
 work; unqualified routes and historical pending records remain held.
+
+The in-memory launch identity prerequisite now reserves the run UUID at the
+existing Core authorization decision and carries it with the task/turn and
+policy generation through the existing process launch record. Linux and macOS
+select this ID before metadata or private-directory preparation, and Windows
+and ordinary host session transport use the same ID. It gives streaming and
+retained polls a single host-selected identity; it is not yet a persisted
+reservation, backend receipt, or cleanup proof. A retained owner may have
+multiple live runs across completed turns, so the existing per-owner detail
+record must retain a bounded set of exact pending runs rather than overwrite one
+run with the next. No restart hold is released by this prerequisite.

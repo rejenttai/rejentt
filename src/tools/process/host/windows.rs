@@ -69,7 +69,9 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     };
 
     let started = Instant::now();
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = session
+        .as_ref()
+        .map_or_else(uuid::Uuid::new_v4, |launch| launch.run_id);
     let output_limit_ceiling = HOST_EXEC_OUTPUT_LIMIT.min(MAX_ELEVATED_CAPTURE_OUTPUT_BYTES);
     let (wall_limit, output_limit) =
         match command_resource_limits(request, policy.resources, output_limit_ceiling) {
@@ -87,6 +89,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     let local_registry = crate::tools::process::ProcessSessionRegistry::default();
     let caller_session = session.is_some();
     let mut session = session.unwrap_or(ProcessSessionLaunch {
+        run_id,
         owner_wait: None,
         registry: &local_registry,
         owner: crate::tools::process::ProcessSessionOwner {
@@ -1457,7 +1460,9 @@ pub(super) fn run_with_profile_and_observer(
 ) -> ProcessResult {
     let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = session
+        .as_ref()
+        .map_or_else(uuid::Uuid::new_v4, |launch| launch.run_id);
     if cancelled.load(Ordering::SeqCst) {
         return host_result(HostResultDetails::empty(
             ProcessOutcome::Cancelled,
@@ -3238,6 +3243,7 @@ foreach ($label in @('TEMP','TMP')) {
                 generation: 1,
             };
             let launch = super::super::ProcessSessionLaunch {
+                run_id: uuid::Uuid::new_v4(),
                 owner_wait: None,
                 registry: &registry,
                 owner,
@@ -3938,6 +3944,7 @@ foreach ($label in @('TEMP','TMP')) {
                 generation: 1,
             };
             let session_launch = super::super::ProcessSessionLaunch {
+                run_id: uuid::Uuid::new_v4(),
                 owner_wait: None,
                 registry: &process_registry,
                 owner: session_owner,
@@ -4460,6 +4467,7 @@ foreach ($label in @('TEMP','TMP')) {
                 generation: 1,
             };
             let session_launch = super::super::ProcessSessionLaunch {
+                run_id: uuid::Uuid::new_v4(),
                 owner_wait: None,
                 registry: &session_registry,
                 owner: session_owner,

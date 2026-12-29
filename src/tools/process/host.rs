@@ -57,6 +57,8 @@ const SESSION_CAPACITY_DIAGNOSTIC: &str =
 /// Product-owned authorization and workspace revision state transferred to a
 /// yielded process session at its final spawn boundary.
 pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
+    /// Host-reserved run identity, allocated with the exact task owner before native preparation.
+    pub run_id: uuid::Uuid,
     /// Optional host callback is borrowed only until this initial poll completes.
     pub owner_wait: Option<&'hook mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'hook)>,
     pub registry: &'a super::ProcessSessionRegistry,
@@ -988,12 +990,17 @@ fn run_linux_sandboxed_exec_command(
     use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
     use std::os::fd::AsRawFd;
     let LinuxSandboxLaunch { session } = launch;
+    let run_id = session
+        .as_ref()
+        .map_or_else(uuid::Uuid::new_v4, |launch| launch.run_id);
 
     let empty_sandbox_result = |outcome| {
-        ProcessResult::empty_for_profile(
+        let mut result = ProcessResult::empty_for_profile(
             outcome,
             crate::ProcessExecutionProfile::SandboxedExecCommandV1,
-        )
+        );
+        result.run_id = run_id;
+        result
     };
     let setup_failed = |message: String| {
         let mut result = empty_sandbox_result(ProcessOutcome::SandboxSetupFailed);
@@ -1187,7 +1194,6 @@ fn run_linux_sandboxed_exec_command(
         filesystem,
         network,
     };
-    let run_id = uuid::Uuid::new_v4();
     let built = rejentt_sandbox::build_linux_exec_command(spec);
     let command = match built {
         Ok(command) => command,
@@ -1664,11 +1670,16 @@ fn run_sandboxed_exec_command_with_session_hook(
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
 
+    let run_id = session
+        .as_ref()
+        .map_or_else(uuid::Uuid::new_v4, |launch| launch.run_id);
     let empty_sandbox_result = |outcome| {
-        ProcessResult::empty_for_profile(
+        let mut result = ProcessResult::empty_for_profile(
             outcome,
             crate::ProcessExecutionProfile::SandboxedExecCommandV1,
-        )
+        );
+        result.run_id = run_id;
+        result
     };
     let setup_failed = |message: String| {
         let mut result = empty_sandbox_result(ProcessOutcome::SandboxSetupFailed);
@@ -1940,7 +1951,6 @@ fn run_sandboxed_exec_command_with_session_hook(
         }));
     }
     let started = Instant::now();
-    let run_id = uuid::Uuid::new_v4();
     let mut result = run_prepared_command(PreparedHostProcess {
         command,
         terminal,
@@ -2386,7 +2396,9 @@ fn run_with_profile_and_observer(
     let ProcessExecutionLaunch { profile, session } = launch;
     let host_result = |details| host_result_for_profile(details, profile);
     let started = Instant::now();
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = session
+        .as_ref()
+        .map_or_else(uuid::Uuid::new_v4, |launch| launch.run_id);
     if cancelled.load(Ordering::SeqCst) {
         return host_result(HostResultDetails::empty(
             ProcessOutcome::Cancelled,
@@ -3561,6 +3573,7 @@ mod tests {
         let gate_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&gate_calls);
         let profile = crate::ProcessExecutionProfile::SandboxedExecCommandV1;
+        let reserved_run = Uuid::new_v4();
         let first = std::thread::spawn(move || {
             let mut command = Command::new("/bin/sh");
             command
@@ -3593,12 +3606,13 @@ mod tests {
                 output_limit: 1024,
                 observer: &mut crate::tools::process::discard_process_output,
                 started: Instant::now(),
-                run_id: Uuid::new_v4(),
+                run_id: reserved_run,
                 profile,
                 nested_process_group: None,
                 metadata_guard: None,
                 result_observer: None,
                 session: Some(super::ProcessSessionLaunch {
+                    run_id: reserved_run,
                     owner_wait: None,
                     registry: &test_registry,
                     owner,
@@ -3611,6 +3625,7 @@ mod tests {
                 }),
             });
             assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+            assert_eq!(result.run_id, reserved_run);
             assert!(test_registry.retain_turn(owner, profile).unwrap());
             result.session_id.unwrap()
         })
@@ -3637,6 +3652,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_eq!(result.run_id, reserved_run);
         assert_eq!(result.stdout, "accepted:next-turn");
         assert!(result.cleanup_confirmed);
         assert!(registry.background_state().unwrap().is_empty());
@@ -3667,6 +3683,7 @@ mod tests {
             generation: 1,
         };
         let launch = || super::ProcessSessionLaunch {
+            run_id: Uuid::new_v4(),
             owner_wait: None,
             registry: &registry,
             owner,
@@ -3796,7 +3813,9 @@ mod tests {
             generation: 1,
         };
         let registry = ProcessSessionRegistry::default();
+        let reserved_run = Uuid::new_v4();
         let launch = super::ProcessSessionLaunch {
+            run_id: reserved_run,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -3816,7 +3835,9 @@ mod tests {
             Some(launch),
         );
         assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+        assert_eq!(result.run_id, reserved_run);
         let process_id = result.session_id.expect("running process has a session ID");
+        let mut output_runs = Vec::new();
         let completed = registry
             .poll(
                 crate::tools::process::ProcessSessionPoll {
@@ -3829,9 +3850,15 @@ mod tests {
                     initial_exec: false,
                     empty_poll: false,
                 },
-                &mut crate::tools::process::discard_process_output,
+                &mut |run, _, _, _bytes: &[u8]| {
+                    output_runs.push(run);
+                    std::ops::ControlFlow::Continue(())
+                },
             )
             .expect("resume host process");
+        assert_eq!(completed.run_id, reserved_run);
+        assert!(!output_runs.is_empty());
+        assert!(output_runs.iter().all(|run| *run == reserved_run));
         assert_eq!(
             completed.outcome,
             ProcessOutcome::Exited(0),
@@ -3879,6 +3906,7 @@ mod tests {
                 }),
                 &mut crate::tools::process::discard_process_output,
                 Some(super::ProcessSessionLaunch {
+                    run_id: Uuid::new_v4(),
                     owner_wait: None,
                     registry: &registry,
                     owner: ProcessSessionOwner {
@@ -3934,6 +3962,7 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = super::ProcessSessionLaunch {
+            run_id: Uuid::new_v4(),
             owner_wait: None,
             registry: &registry,
             owner,
@@ -4631,6 +4660,7 @@ mod tests {
         };
         let registry = ProcessSessionRegistry::default();
         let launch = || super::ProcessSessionLaunch {
+            run_id: Uuid::new_v4(),
             owner_wait: None,
             registry: &registry,
             owner,
@@ -5477,7 +5507,9 @@ mod tests {
                 generation: 1,
             };
             let registry = ProcessSessionRegistry::default();
+            let reserved_run = Uuid::new_v4();
             let launch = super::ProcessSessionLaunch {
+                run_id: reserved_run,
                 owner_wait: None,
                 registry: &registry,
                 owner,
@@ -5505,6 +5537,7 @@ mod tests {
                 Some(launch),
             );
             assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
+            assert_eq!(result.run_id, reserved_run);
             assert_eq!(
                 result
                     .sandbox_evidence
@@ -5538,6 +5571,7 @@ mod tests {
                     &mut discard_process_output,
                 )
                 .expect("resume the native sandbox process");
+            assert_eq!(completed.run_id, reserved_run);
             assert_eq!(
                 completed.outcome,
                 ProcessOutcome::Exited(0),

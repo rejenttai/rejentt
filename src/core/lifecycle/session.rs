@@ -127,6 +127,7 @@ impl TaskPermissionSnapshot {
 }
 
 struct ConsumedExecAuthorization {
+    run_id: Uuid,
     effective_policy: crate::tools::permission_policy::TaskExecutionPolicy,
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
@@ -674,6 +675,7 @@ impl TaskSession {
         let cancellation = Arc::clone(&snapshot.task_cancellation);
         snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
         Ok(ConsumedExecAuthorization {
+            run_id: Uuid::new_v4(),
             effective_policy,
             policy: snapshot.policy,
             generation,
@@ -1449,7 +1451,7 @@ impl TaskSession {
             Ok(lease) => lease,
             Err(()) => return Ok(crate::ProcessResult::denied_host_process()),
         };
-        let (generation, cancellation, resources) = {
+        let (run_id, generation, cancellation, resources) = {
             let Ok(mut snapshots) = self.permission_modes.lock() else {
                 return Ok(crate::ProcessResult::denied_host_process());
             };
@@ -1464,7 +1466,12 @@ impl TaskSession {
             }
             let cancellation = Arc::clone(&snapshot.task_cancellation);
             snapshot.active_host_cancellation = Some(Arc::clone(&cancellation));
-            (snapshot.generation, cancellation, snapshot.policy.resources)
+            (
+                Uuid::new_v4(),
+                snapshot.generation,
+                cancellation,
+                snapshot.policy.resources,
+            )
         };
 
         let spawn_gate = full_access_host_spawn_gate(
@@ -1475,6 +1482,7 @@ impl TaskSession {
         );
 
         let session = crate::tools::process::ProcessSessionLaunch {
+            run_id,
             owner_wait,
             registry: &self.process_sessions,
             owner: crate::tools::process::ProcessSessionOwner {
@@ -1498,6 +1506,8 @@ impl TaskSession {
             observer,
             Some(session),
         );
+        // Setup errors have no native process yet, but belong to this exact attempt.
+        result.run_id = run_id;
         if result.outcome != crate::ProcessOutcome::Running
             && process_may_have_changed_workspace(&result.outcome)
             && (!result.cleanup_confirmed
@@ -1625,6 +1635,7 @@ impl TaskSession {
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let ConsumedExecAuthorization {
+            run_id,
             effective_policy: policy,
             policy: authorized_policy,
             generation,
@@ -1664,6 +1675,7 @@ impl TaskSession {
             result
         } else {
             let process_session = crate::tools::process::ProcessSessionLaunch {
+                run_id,
                 owner_wait,
                 registry: &self.process_sessions,
                 owner: crate::tools::process::ProcessSessionOwner {
@@ -1702,6 +1714,9 @@ impl TaskSession {
             }
         };
         drop(revision_lease);
+        if !is_bounded_git_status {
+            result.run_id = run_id;
+        }
 
         if !is_bounded_git_status
             && result.outcome != crate::ProcessOutcome::Running
