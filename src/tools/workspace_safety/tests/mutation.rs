@@ -411,6 +411,30 @@ fn removed_destination_parent_is_not_reported_as_platform_unavailable() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn eexist_is_known_not_committed_when_target_stat_fails() {
+    let directory = temp_dir("rejentt-atomic-add-eexist-stat-error-");
+    let root = workspace_root(directory.path());
+    if !atomic_workspace_creation_available(&root, OsStr::new("availability-probe.txt")) {
+        return;
+    }
+    let staged = create_unnamed_file_at(&root.descriptor, 0o600).unwrap();
+    let staged_status = fstat_file(&staged).unwrap();
+    let target_name = OsStr::new("unpublished.txt");
+    fs::remove_dir(directory.path()).unwrap();
+
+    let result = reconcile_unnamed_link_error(
+        &std::io::Error::from_raw_os_error(libc::EEXIST),
+        &root.descriptor,
+        target_name,
+        &staged_status,
+    );
+
+    assert_eq!(result.message(), "file already exists");
+    assert!(!directory.path().join(target_name).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn ambiguous_link_error_reconciles_a_published_staged_inode() {
     let directory = temp_dir("rejentt-atomic-add-ambiguous-");
     let root = workspace_root(directory.path());

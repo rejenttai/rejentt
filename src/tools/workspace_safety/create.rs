@@ -230,7 +230,7 @@ pub(super) fn reconcile_unnamed_link_error(
             CliError::WorkspaceMutationOutcomeUnknown
         }
         Ok(_) => CliError::new("file already exists"),
-        Err(_) if is_already_exists(link_error) => CliError::WorkspaceMutationOutcomeUnknown,
+        Err(_) if is_already_exists(link_error) => CliError::new("file already exists"),
         Err(_) if atomic_workspace_link_unavailable(link_error) => CliError::PlatformUnavailable,
         Err(_) if link_error_is_nondefinitive(link_error) => {
             CliError::WorkspaceMutationOutcomeUnknown
