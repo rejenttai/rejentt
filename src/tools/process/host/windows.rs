@@ -5266,7 +5266,7 @@ foreach ($label in @('TEMP','TMP')) {
                 workspace,
                 TaskExecutionPolicy {
                     windows_sandbox: mode,
-                    network,
+                    network: network.clone(),
                     sandbox: if payload.starts_with("windows_job_tree_") {
                         SandboxMode::WorkspaceWrite
                     } else {

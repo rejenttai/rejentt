@@ -752,6 +752,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
           cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
+          export REJENTT_BWRAP_SHA256="$bwrap_digest"
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
           cargo build --locked -p rejentt --bin rejentt-sandbox-runner
           artifacts="$RUNNER_TEMP/rejentt-native-test-artifacts.jsonl"
           cargo test --locked --lib --no-run --message-format=json > "$artifacts"

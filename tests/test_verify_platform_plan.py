@@ -317,6 +317,12 @@ class AggregateGateTests(unittest.TestCase):
         )[0]
         self.assertIn("runs-on: ubuntu-24.04", native_job)
         self.assertIn("systemd_version < 254", native_job)
+        digest_pin = native_job.index(
+            'bwrap_digest=$(sha256sum target/debug/rejentt-bwrap'
+        )
+        compile_fixture = native_job.index("cargo test --locked --lib --no-run")
+        self.assertLess(digest_pin, compile_fixture)
+        self.assertIn('export REJENTT_BWRAP_SHA256="$bwrap_digest"', native_job)
         self.assertIn(
             "cargo build --locked -p rejentt --bin rejentt-sandbox-runner",
             native_job,
