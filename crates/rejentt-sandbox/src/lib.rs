@@ -165,6 +165,13 @@ pub fn run_managed_connect_broker(hostname: &str, port: u16) -> io::Result<()> {
     managed_connect::run_broker_from_stdin(hostname, port)
 }
 
+/// Entry point for a pinned host broker with a finite validated TCP route policy.
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn run_scoped_connect_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
+    managed_connect::run_scoped_broker_from_stdin(policy)
+}
+
 /// Transfer the fixed runner's namespace-local loopback listener to its host-side broker.
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
