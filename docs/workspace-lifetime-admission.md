@@ -36,3 +36,31 @@ production promotion, recovery authorization, mount identity or journal
 reconciliation. Those remain required before enabling transactional
 workspace execution. There is no automatic clearing of an unresolved
 promotion or historical process owner.
+
+## Integrated host fixture (not production activation)
+
+The integration branch binds the existing one-shot TaskSession promotion
+permit's operation UUID to Prepared, the exact owner-private recovery
+directory to Bound, and the same operation identifier to the journal.
+An existing owner claim and a live writable TaskSession are both required.
+The same identity-keyed owner lock remains held while the existing
+revision/permission fence performs the bounded synchronous effect.
+Each durable receipt and atomic move rechecks the bound owner/directory;
+the journal is written descriptor-relative, fsynced and atomically
+replaced. A rollback request must match the exact durable journal bytes
+and obtains its own live authorization. Substituted operations and
+journal bytes are denied.
+
+Real test-process interruption before Bound and after exchange before
+the Applied receipt leaves the owner claim unresolved and retained data
+intact. An interrupted staged receipt prevents the host exchange. A
+successful explicit live rollback still does not clear Bound: production
+finalization must separately confirm retained artifacts and native
+cleanup before the existing owner claim can be released. Historical or
+restarted tasks never acquire a recovery grant from the journal alone.
+
+The detached-stage runner's exact native qualification, production
+authorization/admission across frontends, restart process-settlement
+proof, explicit owner-approved recovery and retained-object
+finalization remain required. No public mode or execution tool
+activates this integration fixture.

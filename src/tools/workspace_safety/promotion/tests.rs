@@ -1,5 +1,4 @@
 use super::super::read::capture_workspace_root_at;
-use super::super::syscalls::rename_file_at;
 use super::*;
 use rejentt_sandbox::capture_workspace_source_snapshot;
 use std::fs;
@@ -59,22 +58,7 @@ impl Fixture {
     // fsync, and the existing same-directory atomic replacement helper.
     // Production must use the existing host-owned durable admission path.
     fn write_journal(&self, bytes: &[u8]) -> io::Result<()> {
-        let temporary = format!(".journal-{}", Uuid::new_v4());
-        let temporary = OsStr::new(&temporary);
-        let mut file = open_at(
-            &self.backup.descriptor,
-            temporary,
-            OpenRequest::CreateFile(CreateMode::from_bits(0o600)),
-        )?;
-        file.write_all(bytes)?;
-        sync_file(&file)?;
-        drop(file);
-        rename_file_at(
-            &self.backup.descriptor,
-            temporary,
-            OsStr::new("journal.json"),
-        )
-        .map_err(|_| io::Error::other("fixture journal durability unverified"))
+        persist_fixture_journal_bytes(&self.backup, bytes)
     }
 
     fn journal(&self) -> Vec<u8> {
@@ -439,7 +423,12 @@ fn shared_task_authority_applies_exact_stage_then_separately_authorizes_rollback
         )
         .unwrap();
     let outcome = session
-        .execute_workspace_promotion_fixture(permit, &f.backup, |bytes| f.write_journal(bytes))
+        .execute_workspace_promotion_fixture(
+            permit,
+            &f.backup,
+            |bytes| f.write_journal(bytes),
+            || Ok(()),
+        )
         .unwrap();
     assert_eq!(outcome, PromotionOutcome::AppliedRetained);
     assert_eq!(f.text("nested/first"), "updated first");
@@ -454,7 +443,12 @@ fn shared_task_authority_applies_exact_stage_then_separately_authorizes_rollback
         )
         .unwrap();
     let outcome = session
-        .execute_workspace_promotion_fixture(rollback, &f.backup, |bytes| f.write_journal(bytes))
+        .execute_workspace_promotion_fixture(
+            rollback,
+            &f.backup,
+            |bytes| f.write_journal(bytes),
+            || Ok(()),
+        )
         .unwrap();
     assert_eq!(outcome, PromotionOutcome::RestoredRetained);
     assert_eq!(f.text("nested/first"), "original first");
@@ -481,9 +475,12 @@ fn shared_task_authority_denies_wrong_owner_stale_revision_generation_and_cancel
         let result = match case {
             0 => {
                 let (foreign, _, _) = running_session(&f, writable);
-                foreign.execute_workspace_promotion_fixture(permit, &f.backup, |bytes| {
-                    f.write_journal(bytes)
-                })
+                foreign.execute_workspace_promotion_fixture(
+                    permit,
+                    &f.backup,
+                    |bytes| f.write_journal(bytes),
+                    || Ok(()),
+                )
             }
             1 => {
                 session
@@ -494,9 +491,12 @@ fn shared_task_authority_denies_wrong_owner_stale_revision_generation_and_cancel
                         "updated revision",
                     )
                     .unwrap();
-                session.execute_workspace_promotion_fixture(permit, &f.backup, |bytes| {
-                    f.write_journal(bytes)
-                })
+                session.execute_workspace_promotion_fixture(
+                    permit,
+                    &f.backup,
+                    |bytes| f.write_journal(bytes),
+                    || Ok(()),
+                )
             }
             2 => {
                 session
@@ -505,18 +505,24 @@ fn shared_task_authority_denies_wrong_owner_stale_revision_generation_and_cancel
                         TaskExecutionPolicy::for_approval(ApprovalPolicy::Never),
                     )
                     .unwrap();
-                session.execute_workspace_promotion_fixture(permit, &f.backup, |bytes| {
-                    f.write_journal(bytes)
-                })
+                session.execute_workspace_promotion_fixture(
+                    permit,
+                    &f.backup,
+                    |bytes| f.write_journal(bytes),
+                    || Ok(()),
+                )
             }
             3 => {
                 session
                     .task_cancellation_flag(task)
                     .unwrap()
                     .store(true, Ordering::SeqCst);
-                session.execute_workspace_promotion_fixture(permit, &f.backup, |bytes| {
-                    f.write_journal(bytes)
-                })
+                session.execute_workspace_promotion_fixture(
+                    permit,
+                    &f.backup,
+                    |bytes| f.write_journal(bytes),
+                    || Ok(()),
+                )
             }
             _ => unreachable!(),
         };
@@ -588,8 +594,12 @@ fn shared_task_authority_rejects_unsupported_modes_and_live_descendants() {
             WorkspacePromotionFixtureIntent::Apply(f.artifact()),
         )
         .unwrap();
-    let result = session
-        .execute_workspace_promotion_fixture(permit, &f.backup, |bytes| f.write_journal(bytes));
+    let result = session.execute_workspace_promotion_fixture(
+        permit,
+        &f.backup,
+        |bytes| f.write_journal(bytes),
+        || Ok(()),
+    );
     // Settle the real child even if the fixture detects a regression.
     let cleanup = runner.settle_retained_turn_processes(runner_task, runner_turn);
     assert!(

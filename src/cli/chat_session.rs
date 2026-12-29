@@ -377,8 +377,20 @@ impl ChatSession {
         let applying = matches!(&intent, WorkspacePromotionFixtureIntent::Apply(_));
         let record = read_workspace_lifetime(&marker)?;
         let previous_operation = match (applying, record) {
-            (true, WorkspaceLifetimeRecord::Pending { owner: recorded, promotion: PromotionReference::None }) if owner == recorded => None,
-            (false, WorkspaceLifetimeRecord::Pending { owner: recorded, promotion: PromotionReference::Bound { operation, .. } }) if owner == recorded => Some(operation),
+            (
+                true,
+                WorkspaceLifetimeRecord::Pending {
+                    owner: recorded,
+                    promotion: PromotionReference::None,
+                },
+            ) if owner == recorded => None,
+            (
+                false,
+                WorkspaceLifetimeRecord::Pending {
+                    owner: recorded,
+                    promotion: PromotionReference::Bound { operation, .. },
+                },
+            ) if owner == recorded => Some(operation),
             _ => return Err(denied()),
         };
         // Rollback may only use the exact durable journal, not arbitrary
@@ -387,12 +399,17 @@ impl ChatSession {
             WorkspacePromotionFixtureIntent::Rollback(bytes) => Some(bytes.clone()),
             _ => None,
         };
-        let permit = self.session.authorize_workspace_promotion_fixture(task, turn, intent)?;
+        let permit = self
+            .session
+            .authorize_workspace_promotion_fixture(task, turn, intent)?;
         let operation = permit.operation();
         if previous_operation.is_some_and(|expected| expected != operation) {
             return Err(denied());
         }
-        let directory = marker.parent().ok_or_else(denied)?.join(format!("workspace-promotion-{operation}"));
+        let directory = marker
+            .parent()
+            .ok_or_else(denied)?
+            .join(format!("workspace-promotion-{operation}"));
         if applying {
             verify_private_state_outside_workspace(root, &directory)?;
             prepare_workspace_promotion_marker(&marker, owner, operation)?;
@@ -410,24 +427,46 @@ impl ChatSession {
             .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
         let bound = WorkspaceLifetimeRecord::Pending {
             owner,
-            promotion: PromotionReference::Bound { operation, directory: backup.identity()? },
+            promotion: PromotionReference::Bound {
+                operation,
+                directory: backup.identity()?,
+            },
         };
         if read_workspace_lifetime(&marker)? != bound {
             return Err(denied());
         }
         if let Some(bytes) = rollback_bytes {
-            let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(root, &backup, operation)?;
+            let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(
+                root, &backup, operation,
+            )?;
             if bytes != durable {
                 return Err(denied());
             }
         }
-        self.session.execute_workspace_promotion_fixture(permit, &backup, |bytes| {
+        let verify_binding = || {
             if read_workspace_lifetime(&marker)? != bound {
                 return Err(denied());
             }
-            before_journal_write(bytes)?;
-            crate::tools::persist_bound_workspace_promotion_fixture_journal(root, &backup, operation, bytes)
-        })
+            let current = crate::tools::capture_workspace_root_at(&directory)
+                .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+            if current.identity()? != backup.identity()? {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        self.session.execute_workspace_promotion_fixture(
+            permit,
+            &backup,
+            |bytes| {
+                verify_binding()?;
+                before_journal_write(bytes)?;
+                verify_binding()?;
+                crate::tools::persist_bound_workspace_promotion_fixture_journal(
+                    root, &backup, operation, bytes,
+                )
+            },
+            verify_binding,
+        )
     }
 
     // Write-ahead lifetime marker before any retained task admission. The
@@ -1704,10 +1743,14 @@ mod tests {
         rejentt_sandbox::WorkspaceStageArtifact {
             source: rejentt_sandbox::capture_workspace_source_snapshot(
                 &chat.workspace_root().unwrap().process_descriptor().unwrap(),
-            ).unwrap(),
+            )
+            .unwrap(),
             changes: vec![rejentt_sandbox::WorkspaceStageChange::ReplaceText {
                 path: "file".into(),
-                before_sha256: ring::digest::digest(&ring::digest::SHA256, b"original").as_ref().try_into().unwrap(),
+                before_sha256: ring::digest::digest(&ring::digest::SHA256, b"original")
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
                 contents: "candidate".into(),
             }],
         }
@@ -1716,8 +1759,8 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "bounded-workspace-host-fixture"))]
     #[test]
     fn bound_journal_live_owner_exact_operation_and_explicit_rollback() {
-        use crate::tools::{PromotionOutcome, WorkspacePromotionFixtureIntent};
         use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use crate::tools::{PromotionOutcome, WorkspacePromotionFixtureIntent};
         let _environment = crate::test_support::lock_environment();
         let workspace = TempDir::with_prefix("rejentt-live-bound-promotion-");
         let state = TempDir::with_prefix("rejentt-live-bound-state-");
@@ -1725,32 +1768,94 @@ mod tests {
         std::fs::write(workspace.path().join("file"), "original").unwrap();
         let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
         let (task, turn) = chat.begin_submission("Explicit trusted promotion").unwrap();
-        chat.session().set_task_execution_policy(task, TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest)).unwrap();
+        chat.session()
+            .set_task_execution_policy(
+                task,
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+            )
+            .unwrap();
         let artifact = bound_promotion_artifact(&chat);
-        let outcome = chat.execute_bound_workspace_promotion_fixture(task, turn, WorkspacePromotionFixtureIntent::Apply(artifact), |_| Ok(())).unwrap();
+        let outcome = chat
+            .execute_bound_workspace_promotion_fixture(
+                task,
+                turn,
+                WorkspacePromotionFixtureIntent::Apply(artifact),
+                |_| Ok(()),
+            )
+            .unwrap();
         assert_eq!(outcome, PromotionOutcome::AppliedRetained);
         let marker = chat.workspace_lifetime_path().unwrap();
         let record = read_workspace_lifetime(&marker).unwrap();
-        let WorkspaceLifetimeRecord::Pending { owner, promotion: PromotionReference::Bound { operation, directory: identity } } = record else { panic!("unbound journal"); };
+        let WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion:
+                PromotionReference::Bound {
+                    operation,
+                    directory: identity,
+                },
+        } = record
+        else {
+            panic!("unbound journal");
+        };
         assert_eq!(owner, chat.thread_id());
         let recovery = directory.join(format!("workspace-promotion-{operation}"));
         let backup = crate::tools::capture_workspace_root_at(&recovery).unwrap();
         assert_eq!(backup.identity().unwrap(), identity);
-        let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(chat.workspace_root().unwrap(), &backup, operation).unwrap();
-        assert!(crate::tools::read_bound_workspace_promotion_fixture_journal(chat.workspace_root().unwrap(), &backup, Uuid::new_v4()).is_err());
-        assert_eq!(std::fs::read_to_string(workspace.path().join("file")).unwrap(), "candidate");
+        let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(
+            chat.workspace_root().unwrap(),
+            &backup,
+            operation,
+        )
+        .unwrap();
+        assert!(
+            crate::tools::read_bound_workspace_promotion_fixture_journal(
+                chat.workspace_root().unwrap(),
+                &backup,
+                Uuid::new_v4()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("file")).unwrap(),
+            "candidate"
+        );
         // A valid JSON document with substituted operation or altered bytes
         // cannot acquire this marker's rollback authority.
         for alter_operation in [false, true] {
             let mut altered: serde_json::Value = serde_json::from_slice(&durable).unwrap();
-            if alter_operation { altered["operation_id"] = serde_json::Value::String(Uuid::new_v4().to_string()); }
-            else { altered["entries"][0]["state"] = serde_json::Value::String("unknown".into()); }
-            assert!(chat.execute_bound_workspace_promotion_fixture(task, turn, WorkspacePromotionFixtureIntent::Rollback(serde_json::to_vec(&altered).unwrap()), |_| Ok(())).is_err());
-            assert_eq!(std::fs::read_to_string(workspace.path().join("file")).unwrap(), "candidate");
+            if alter_operation {
+                altered["operation_id"] = serde_json::Value::String(Uuid::new_v4().to_string());
+            } else {
+                altered["entries"][0]["state"] = serde_json::Value::String("unknown".into());
+            }
+            assert!(chat
+                .execute_bound_workspace_promotion_fixture(
+                    task,
+                    turn,
+                    WorkspacePromotionFixtureIntent::Rollback(
+                        serde_json::to_vec(&altered).unwrap()
+                    ),
+                    |_| Ok(())
+                )
+                .is_err());
+            assert_eq!(
+                std::fs::read_to_string(workspace.path().join("file")).unwrap(),
+                "candidate"
+            );
         }
-        let outcome = chat.execute_bound_workspace_promotion_fixture(task, turn, WorkspacePromotionFixtureIntent::Rollback(durable), |_| Ok(())).unwrap();
+        let outcome = chat
+            .execute_bound_workspace_promotion_fixture(
+                task,
+                turn,
+                WorkspacePromotionFixtureIntent::Rollback(durable),
+                |_| Ok(()),
+            )
+            .unwrap();
         assert_eq!(outcome, PromotionOutcome::RestoredRetained);
-        assert_eq!(std::fs::read_to_string(workspace.path().join("file")).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("file")).unwrap(),
+            "original"
+        );
         finish(&mut chat, task, turn);
         assert!(chat.save().is_err());
         assert_eq!(read_workspace_lifetime(&marker).unwrap(), record);
@@ -1759,9 +1864,81 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "bounded-workspace-host-fixture"))]
     #[test]
-    fn bound_journal_actual_exit_after_exchange_preserves_original_and_denies_restart() {
-        use crate::tools::WorkspacePromotionFixtureIntent;
+    fn bound_journal_pre_exchange_failure_keeps_original_and_unresolved_claim() {
         use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use crate::tools::{PromotionOutcome, WorkspacePromotionFixtureIntent};
+        let _environment = crate::test_support::lock_environment();
+        let workspace = TempDir::with_prefix("rejentt-pre-exchange-");
+        let state = TempDir::with_prefix("rejentt-pre-exchange-state-");
+        let directory = state.path().join("sessions");
+        std::fs::write(workspace.path().join("file"), "original").unwrap();
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let (task, turn) = chat
+            .begin_submission("Interrupted pre-exchange write")
+            .unwrap();
+        chat.session()
+            .set_task_execution_policy(
+                task,
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+            )
+            .unwrap();
+        let artifact = bound_promotion_artifact(&chat);
+        let mut writes = 0;
+        let outcome = chat
+            .execute_bound_workspace_promotion_fixture(
+                task,
+                turn,
+                WorkspacePromotionFixtureIntent::Apply(artifact),
+                |_| {
+                    writes += 1;
+                    if writes >= 2 {
+                        return Err(io::Error::other("interrupted staged receipt"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+        let marker = chat.workspace_lifetime_path().unwrap();
+        let record = read_workspace_lifetime(&marker).unwrap();
+        let WorkspaceLifetimeRecord::Pending {
+            owner,
+            promotion: PromotionReference::Bound { operation, .. },
+        } = record
+        else {
+            panic!("unbound journal");
+        };
+        assert_eq!(owner, chat.thread_id());
+        let recovery = directory.join(format!("workspace-promotion-{operation}"));
+        let backup = crate::tools::capture_workspace_root_at(&recovery).unwrap();
+        let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(
+            chat.workspace_root().unwrap(),
+            &backup,
+            operation,
+        )
+        .unwrap();
+        let journal: serde_json::Value = serde_json::from_slice(&durable).unwrap();
+        assert_eq!(journal["entries"][0]["state"], "pending");
+        let retained = journal["entries"][0]["backup"].as_str().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(recovery.join(retained)).unwrap(),
+            "candidate"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("file")).unwrap(),
+            "original"
+        );
+        assert!(release_workspace_lifetime(&marker, owner).is_err());
+        finish(&mut chat, task, turn);
+        assert!(chat.save().is_err());
+        assert_eq!(read_workspace_lifetime(&marker).unwrap(), record);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+    #[test]
+    fn bound_journal_actual_exit_after_exchange_preserves_original_and_denies_restart() {
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use crate::tools::WorkspacePromotionFixtureIntent;
         const CHILD: &str = "REJENTT_TEST_BOUND_JOURNAL_CHILD";
         const WORKSPACE: &str = "REJENTT_TEST_BOUND_JOURNAL_WORKSPACE";
         const STATE: &str = "REJENTT_TEST_BOUND_JOURNAL_STATE";
@@ -1771,15 +1948,29 @@ mod tests {
             let directory = PathBuf::from(std::env::var_os(STATE).unwrap());
             let owner = Uuid::parse_str(&std::env::var(OWNER).unwrap()).unwrap();
             let mut chat = ChatSession::resume_at(owner, &workspace, &directory).unwrap();
-            let (task, turn) = chat.begin_submission("Crash before applied receipt").unwrap();
-            chat.session().set_task_execution_policy(task, TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest)).unwrap();
+            let (task, turn) = chat
+                .begin_submission("Crash before applied receipt")
+                .unwrap();
+            chat.session()
+                .set_task_execution_policy(
+                    task,
+                    TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+                )
+                .unwrap();
             let artifact = bound_promotion_artifact(&chat);
             let mut count = 0;
-            let _ = chat.execute_bound_workspace_promotion_fixture(task, turn, WorkspacePromotionFixtureIntent::Apply(artifact), |_| {
-                count += 1;
-                if count == 3 { std::process::exit(42); }
-                Ok(())
-            });
+            let _ = chat.execute_bound_workspace_promotion_fixture(
+                task,
+                turn,
+                WorkspacePromotionFixtureIntent::Apply(artifact),
+                |_| {
+                    count += 1;
+                    if count == 3 {
+                        std::process::exit(42);
+                    }
+                    Ok(())
+                },
+            );
             panic!("fixture failed to exit after exchange");
         }
         let _environment = crate::test_support::lock_environment();
@@ -1796,18 +1987,36 @@ mod tests {
             .env(CHILD, "1").env(WORKSPACE, workspace.path()).env(STATE, &directory).env(OWNER, owner.to_string()).output().unwrap();
         assert_eq!(result.status.code(), Some(42), "{result:?}");
         let record = read_workspace_lifetime(&marker).unwrap();
-        let WorkspaceLifetimeRecord::Pending { owner: actual, promotion: PromotionReference::Bound { operation, directory: identity } } = record else { panic!("unbound journal"); };
+        let WorkspaceLifetimeRecord::Pending {
+            owner: actual,
+            promotion:
+                PromotionReference::Bound {
+                    operation,
+                    directory: identity,
+                },
+        } = record
+        else {
+            panic!("unbound journal");
+        };
         assert_eq!(actual, owner);
         let recovery = directory.join(format!("workspace-promotion-{operation}"));
         let backup = crate::tools::capture_workspace_root_at(&recovery).unwrap();
         assert_eq!(backup.identity().unwrap(), identity);
         let root = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
-        let durable = crate::tools::read_bound_workspace_promotion_fixture_journal(&root, &backup, operation).unwrap();
+        let durable =
+            crate::tools::read_bound_workspace_promotion_fixture_journal(&root, &backup, operation)
+                .unwrap();
         let journal: serde_json::Value = serde_json::from_slice(&durable).unwrap();
         assert_eq!(journal["entries"][0]["state"], "staged");
         let retained = journal["entries"][0]["backup"].as_str().unwrap();
-        assert_eq!(std::fs::read_to_string(recovery.join(retained)).unwrap(), "original");
-        assert_eq!(std::fs::read_to_string(workspace.path().join("file")).unwrap(), "candidate");
+        assert_eq!(
+            std::fs::read_to_string(recovery.join(retained)).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("file")).unwrap(),
+            "candidate"
+        );
         let mut restored = ChatSession::resume_at(owner, workspace.path(), &directory).unwrap();
         assert!(restored.background_cleanup_pending());
         assert!(restored.recover_after_host_failure().is_err());
@@ -1816,7 +2025,10 @@ mod tests {
         assert!(foreign.begin_submission("No foreign permit").is_err());
         assert!(release_workspace_lifetime(&marker, owner).is_err());
         assert_eq!(read_workspace_lifetime(&marker).unwrap(), record);
-        assert_eq!(std::fs::read_to_string(recovery.join(retained)).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(recovery.join(retained)).unwrap(),
+            "original"
+        );
     }
 
     #[test]
@@ -1967,12 +2179,15 @@ mod tests {
             std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(bind_workspace_promotion_marker(&marker, owner, operation, root).is_err());
             std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if mode == "created" {
+                std::process::exit(41);
+            }
             assert!(bind_workspace_promotion_marker(&marker, owner, Uuid::new_v4(), root).is_err());
             bind_workspace_promotion_marker(&marker, owner, operation, root).unwrap();
             std::fs::write(recovery.join("retained-original"), "user data").unwrap();
             std::process::exit(41);
         }
-        for mode in ["claim", "prepared", "bound"] {
+        for mode in ["claim", "prepared", "created", "bound"] {
             let workspace = TempDir::with_prefix("rejentt-exit-marker-workspace-");
             let state = TempDir::with_prefix("rejentt-exit-marker-state-");
             let directory = state.path().join("sessions");
@@ -1997,7 +2212,7 @@ mod tests {
                     },
                 ) => assert_eq!(actual, owner),
                 (
-                    "prepared",
+                    "prepared" | "created",
                     WorkspaceLifetimeRecord::Pending {
                         owner: actual,
                         promotion:
@@ -2031,6 +2246,11 @@ mod tests {
                     );
                 }
                 _ => panic!("unexpected persisted state: {record:?}"),
+            }
+            if mode == "created" {
+                assert!(directory
+                    .join(format!("workspace-promotion-{operation}"))
+                    .is_dir());
             }
             let mut resumed = ChatSession::resume_at(owner, workspace.path(), &directory).unwrap();
             assert!(resumed.background_cleanup_pending());

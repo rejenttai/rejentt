@@ -776,10 +776,17 @@ pub(crate) fn persist_bound_workspace_promotion_fixture_journal(
     if record.operation_id != operation.to_string() {
         return Err(invalid("workspace promotion journal operation changed"));
     }
+    persist_fixture_journal_bytes(backup, bytes)
+}
+
+// Both the existing low-level fixture and the bound integration use the
+// same descriptor-relative private persistence, never separate ledgers.
+fn persist_fixture_journal_bytes(backup: &WorkspaceRoot, bytes: &[u8]) -> io::Result<()> {
     let temporary = format!(".journal-{}", Uuid::new_v4());
     let temporary = OsStr::new(&temporary);
     let mut file = open_at(
-        &backup.descriptor, temporary,
+        &backup.descriptor,
+        temporary,
         OpenRequest::CreateFile(CreateMode::from_bits(0o600)),
     )?;
     file.write_all(bytes)?;
@@ -796,17 +803,30 @@ pub(crate) fn read_bound_workspace_promotion_fixture_journal(
     backup: &WorkspaceRoot,
     operation: Uuid,
 ) -> io::Result<Vec<u8>> {
-    let file = open_at(&backup.descriptor, OsStr::new("journal.json"), OpenRequest::ReadFile)?;
+    let file = open_at(
+        &backup.descriptor,
+        OsStr::new("journal.json"),
+        OpenRequest::ReadFile,
+    )?;
     let expected = fstat_file(&file)?;
     let metadata = file.metadata()?;
     let user = crate::tools::owner_settings::private_files::current_user_id();
-    if !metadata.is_file() || metadata.uid() != user || metadata.mode() & 0o7777 != 0o600 || metadata.nlink() != 1 {
+    if !metadata.is_file()
+        || metadata.uid() != user
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.nlink() != 1
+    {
         return Err(invalid("workspace promotion journal is not owner-private"));
     }
     let mut bytes = Vec::new();
-    (&file).take((MAX_JOURNAL_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    (&file)
+        .take((MAX_JOURNAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
     if !same_file_snapshot(&expected, &fstat_file(&file)?)
-        || !same_file_snapshot(&expected, &stat_at(&backup.descriptor, OsStr::new("journal.json"))?)
+        || !same_file_snapshot(
+            &expected,
+            &stat_at(&backup.descriptor, OsStr::new("journal.json"))?,
+        )
         || file.metadata()?.mode() != metadata.mode()
     {
         return Err(invalid("workspace promotion journal changed during read"));
@@ -876,9 +896,22 @@ fn apply_with_exchange(
     backup: &WorkspaceRoot,
     artifact: &WorkspaceStageArtifact,
     write_journal: impl FnMut(&[u8]) -> io::Result<()>,
-    exchange: impl FnMut(PromotionRename, &DirHandle, &OsStr, &DirHandle, &OsStr) -> Result<(), RenameFileError>,
+    exchange: impl FnMut(
+        PromotionRename,
+        &DirHandle,
+        &OsStr,
+        &DirHandle,
+        &OsStr,
+    ) -> Result<(), RenameFileError>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
-    apply_with_operation(root, backup, artifact, Uuid::new_v4(), write_journal, exchange)
+    apply_with_operation(
+        root,
+        backup,
+        artifact,
+        Uuid::new_v4(),
+        write_journal,
+        exchange,
+    )
 }
 
 fn apply_with_operation(
@@ -887,7 +920,13 @@ fn apply_with_operation(
     artifact: &WorkspaceStageArtifact,
     operation: Uuid,
     mut write_journal: impl FnMut(&[u8]) -> io::Result<()>,
-    mut exchange: impl FnMut(PromotionRename, &DirHandle, &OsStr, &DirHandle, &OsStr) -> Result<(), RenameFileError>,
+    mut exchange: impl FnMut(
+        PromotionRename,
+        &DirHandle,
+        &OsStr,
+        &DirHandle,
+        &OsStr,
+    ) -> Result<(), RenameFileError>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
     let mut record = prepare(root, backup, artifact, operation)?;
     persist(&record, &mut write_journal)?;

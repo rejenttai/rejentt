@@ -474,7 +474,9 @@ pub(crate) struct WorkspacePromotionFixturePermit {
 
 #[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
 impl WorkspacePromotionFixturePermit {
-    pub(crate) fn operation(&self) -> Uuid { self.operation }
+    pub(crate) fn operation(&self) -> Uuid {
+        self.operation
+    }
 }
 
 #[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
@@ -542,6 +544,7 @@ impl TaskSession {
         permit: WorkspacePromotionFixturePermit,
         backup: &WorkspaceRoot,
         write_journal: impl FnMut(&[u8]) -> std::io::Result<()>,
+        mut verify_host_binding: impl FnMut() -> std::io::Result<()>,
     ) -> std::io::Result<crate::tools::PromotionOutcome> {
         use crate::tools::permission_policy::SandboxMode;
         use std::sync::atomic::Ordering;
@@ -604,7 +607,7 @@ impl TaskSession {
                 {
                     Err(denied())
                 } else {
-                    Ok(())
+                    verify_host_binding()
                 }
             },
         )
