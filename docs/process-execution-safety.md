@@ -509,6 +509,20 @@ lower-source and out-of-scope denial, host-tree immutability, quota failure and
 cleanup on a compatible Linux host. Until that fixture passes on provisioned
 infrastructure, generic CI and source review do not establish host confinement.
 
+## Optional retained background lifetime
+
+The trusted live chat host can tighten its maximum retained background
+lifetime through `ChatSession::tighten_background_lifetime`. It is optional
+and does not authorize a process or enable retention. The duration starts
+at original retention, is independent of the original process timeout, and
+can only be shortened; resumed interactions do not renew it. The existing
+session supervisor requests termination when either applicable deadline is
+reached, even without another input/output poll. New input and EOF cannot
+be admitted once the retention deadline has elapsed. Terminal output and
+cleanup evidence stay with the original owner and existing recovery-hold
+contract until collected. The live selection is not serialized or restored.
+Explicit revocation and close still use the existing lifecycle path.
+
 ## Primary platform references
 
 These references describe candidate OS mechanisms, not product guarantees:

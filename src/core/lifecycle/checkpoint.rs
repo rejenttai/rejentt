@@ -887,6 +887,7 @@ impl TaskSession {
             process_sessions: Default::default(),
             close_processes_on_turn_end: false,
             recovered_process_cleanup_pending: false,
+            background_lifetime: None,
             background_policy: None,
             background_interaction: Default::default(),
             #[cfg(test)]

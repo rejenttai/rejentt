@@ -419,6 +419,7 @@ impl ProcessSessionRegistry {
         let interaction_interrupted = process.cancellation.load(Ordering::SeqCst)
             || interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
             || state.forced_outcome.is_some()
+            || state.retention_expired(Instant::now())
             || process.handle.has_exited();
         let (stdin_write_queued, stdin_write_rejection) = if interaction_interrupted {
             (input.filter(|bytes| !bytes.is_empty()).map(|_| false), None)
@@ -747,6 +748,7 @@ impl ProcessSessionRegistry {
         &self,
         owner: ProcessSessionOwner,
         profile: ProcessExecutionProfile,
+        lifetime: Option<Duration>,
     ) -> Result<bool, &'static str> {
         let sessions = self
             .sessions
@@ -766,10 +768,96 @@ impl ProcessSessionRegistry {
         }) {
             return Ok(false);
         }
+        let now = Instant::now();
         for process in matching {
+            let mut state = process
+                .state
+                .lock()
+                .map_err(|_| "process state unavailable")?;
+            // A repeated retention request cannot start a new lease.
+            state.retained_at.get_or_insert(now);
+            if let Some(lifetime) = lifetime {
+                state.tighten_retention(lifetime, now);
+            }
             process.retained_background.store(true, Ordering::Release);
         }
         Ok(true)
+    }
+
+    /// Shorten existing retention leases from their original admission instant.
+    /// Never restart the lease when policy changes or a later turn resumes.
+    pub(crate) fn tighten_background_lifetime(
+        &self,
+        lifetime: Duration,
+    ) -> Result<(), &'static str> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "process registry unavailable")?;
+        let now = Instant::now();
+        for process in sessions
+            .values()
+            .filter(|p| p.retained_background.load(Ordering::Acquire))
+        {
+            let mut state = process
+                .state
+                .lock()
+                .map_err(|_| "process state unavailable")?;
+            state.tighten_retention(lifetime, now);
+        }
+        Ok(())
+    }
+
+    /// Native qualification only: observe watchdog expiry without any process
+    /// I/O poll, then consume the real terminal result from the original registry.
+    #[cfg(test)]
+    pub(crate) fn verify_native_retention_expiry(
+        &self,
+        owner: ProcessSessionOwner,
+        started: ProcessResult,
+        backend: rejentt_sandbox::SandboxBackend,
+    ) -> Result<(), String> {
+        let id = started
+            .session_id
+            .ok_or_else(|| format!("native lease missing handle: {started:?}"))?;
+        if started.outcome != ProcessOutcome::Running
+            || started.sandbox_evidence.as_ref().and_then(|e| e.backend()) != Some(backend)
+        {
+            return Err(format!("native lease missing running backend: {started:?}"));
+        }
+        if !self.retain_turn(owner, started.profile, Some(Duration::from_millis(100)))? {
+            return Err("native lease retention denied".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let entries = self.background_state()?;
+            let entry = entries
+                .iter()
+                .find(|entry| entry.process_id == id && entry.owner == owner)
+                .ok_or("native lease lost its original owner before settlement")?;
+            if entry.cleanup_confirmed {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("idle native lease did not confirm cleanup".into());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let results = self.settle_background(Some(id))?;
+        if results.len() != 1 || results[0].0 != owner {
+            return Err("native lease did not settle exactly once for its owner".into());
+        }
+        let result = &results[0].1;
+        if result.outcome != ProcessOutcome::TimedOut
+            || !result.cleanup_confirmed
+            || result.recovery_hold
+            || result.session_id.is_some()
+            || result.sandbox_evidence.as_ref().and_then(|e| e.backend()) != Some(backend)
+            || !self.background_state()?.is_empty()
+        {
+            return Err(format!("native lease expiry or cleanup failed: {result:?}"));
+        }
+        Ok(())
     }
 
     pub(crate) fn background_state(&self) -> Result<Vec<BackgroundProcessState>, &'static str> {
@@ -1006,6 +1094,8 @@ impl std::fmt::Debug for ManagedProcess {
 struct SessionOutput {
     pending: StreamOutputBuffer,
     streams_closed: usize,
+    retained_at: Option<Instant>,
+    retention_deadline: Option<Instant>,
     forced_outcome: Option<ProcessOutcome>,
     diagnostic: Option<String>,
 }
@@ -1174,9 +1264,28 @@ impl SessionOutput {
         Self {
             pending: StreamOutputBuffer::new(output_limit),
             streams_closed: 0,
+            retained_at: None,
+            retention_deadline: None,
             forced_outcome: None,
             diagnostic: None,
         }
+    }
+
+    fn tighten_retention(&mut self, lifetime: Duration, now: Instant) {
+        // Overflow or missing admission evidence cannot create an unlimited lease.
+        let deadline = self
+            .retained_at
+            .and_then(|start| start.checked_add(lifetime))
+            .unwrap_or(now);
+        self.retention_deadline = Some(
+            self.retention_deadline
+                .map_or(deadline, |old| old.min(deadline)),
+        );
+    }
+
+    fn retention_expired(&self, now: Instant) -> bool {
+        self.retention_deadline
+            .is_some_and(|deadline| now >= deadline)
     }
 }
 
@@ -1250,7 +1359,13 @@ fn watch_process(process: Arc<ManagedProcess>) {
         if process.cancellation.load(Ordering::SeqCst) {
             process.request_termination(ProcessOutcome::Cancelled);
         }
-        if process.deadline.is_some_and(|deadline| now >= deadline) {
+        if process.deadline.is_some_and(|deadline| now >= deadline)
+            || (process.retained_background.load(Ordering::Acquire)
+                && process
+                    .state
+                    .lock()
+                    .map_or(true, |state| state.retention_expired(now)))
+        {
             process.request_termination(ProcessOutcome::TimedOut);
         }
         if process.handle.has_exited() {
@@ -1288,7 +1403,9 @@ impl ManagedProcess {
             // Exit/EOF can become visible before the native cleanup
             // watchdog records its proof. Never transfer that terminal
             // pending state as an ordinarily resumable background handle.
-            !self.handle.has_exited() && state.forced_outcome.is_none()
+            !self.handle.has_exited()
+                && state.forced_outcome.is_none()
+                && !state.retention_expired(Instant::now())
         })
     }
 
@@ -1435,6 +1552,29 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
+
+    #[test]
+    fn retention_deadline_uses_original_admission_and_only_tightens() {
+        let mut state = SessionOutput::new(64);
+        let admitted = std::time::Instant::now();
+        assert!(!state.retention_expired(admitted));
+        state.retained_at = Some(admitted);
+        state.tighten_retention(Duration::from_secs(10), admitted);
+        let update = admitted + Duration::from_secs(5);
+        assert!(!state.retention_expired(update));
+        state.tighten_retention(Duration::from_secs(4), update);
+        assert_eq!(
+            state.retention_deadline,
+            Some(admitted + Duration::from_secs(4))
+        );
+        assert!(state.retention_expired(update));
+        state.tighten_retention(Duration::from_secs(40), update);
+        assert_eq!(
+            state.retention_deadline,
+            Some(admitted + Duration::from_secs(4))
+        );
+        assert!(state.retention_expired(update));
+    }
 
     #[test]
     fn concurrent_reservations_never_oversubscribe_and_release_on_drop() {
@@ -1927,6 +2067,151 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn expired_retention_rejects_input_and_eof_before_watchdog_termination() {
+        use std::os::unix::process::CommandExt;
+
+        let marker_dir = tempfile::tempdir().expect("create stdin fixture directory");
+        let marker = marker_dir.path().join("stdin-observed");
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "if IFS= read -r line; then printf data > \"$REJENTT_TEST_MARKER\"; else printf eof > \"$REJENTT_TEST_MARKER\"; fi; sleep 30",
+            ])
+            .env("REJENTT_TEST_MARKER", &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn live stdin fixture");
+        let process_group = -(child.id() as i32);
+        // SAFETY: this terminator targets only the process group created above.
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || unsafe {
+                libc::kill(process_group, libc::SIGKILL);
+            }),
+            false,
+        )
+        .expect("adapt live stdin fixture");
+
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let profile = ProcessExecutionProfile::SandboxedExecCommandV1;
+        let process_id = registry
+            .insert(
+                spawned,
+                ProcessSessionInsert {
+                    owner,
+                    profile,
+                    run_id: Uuid::new_v4(),
+                    output_limit: 1_024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    // SAFETY: only query the process group created for this fixture.
+                    cleanup_probe: Arc::new(move || unsafe { libc::kill(process_group, 0) } == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register live stdin fixture");
+        assert!(registry
+            .retain_turn(owner, profile, Some(Duration::from_secs(30)))
+            .expect("retain live stdin fixture"));
+
+        let process = registry
+            .sessions
+            .lock()
+            .expect("lock process registry")
+            .get(&process_id)
+            .expect("registered process")
+            .clone();
+        // Suppress only the asynchronous expiry action. The live handle and
+        // expired deadline remain in the real registry so the poll gate is
+        // exercised deterministically before any forced outcome is recorded.
+        process.retained_background.store(false, Ordering::Release);
+        {
+            let mut state = process.state.lock().expect("lock process state");
+            assert!(state.forced_outcome.is_none());
+            state.retention_deadline = Some(std::time::Instant::now() - Duration::from_millis(1));
+        }
+        assert!(!process.cancellation.load(Ordering::SeqCst));
+        assert!(!process.handle.has_exited());
+
+        let request = |input, close_stdin| ProcessSessionPoll {
+            process_id,
+            owner,
+            input,
+            close_stdin,
+            yield_time: Some(Duration::from_millis(100)),
+            max_output_tokens: None,
+            initial_exec: false,
+            empty_poll: false,
+        };
+        let rejected_input = registry
+            .poll(
+                request(Some(b"must-not-be-written\n"), true),
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("expired lease remains live while input is rejected");
+        assert_eq!(rejected_input.outcome, ProcessOutcome::Running);
+        assert_eq!(rejected_input.stdin_write_queued, Some(false));
+        assert!(!process.handle.has_exited());
+        assert!(
+            process
+                .stdin_writer
+                .lock()
+                .expect("lock stdin writer")
+                .is_some(),
+            "rejected input must not close stdin"
+        );
+        assert!(!marker.exists(), "expired input reached the child");
+
+        let rejected_eof = registry
+            .poll(
+                request(None, true),
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("expired lease remains live while EOF is rejected");
+        assert_eq!(rejected_eof.outcome, ProcessOutcome::Running);
+        assert_eq!(rejected_eof.stdin_write_queued, None);
+        assert!(!process.handle.has_exited());
+        assert!(
+            process
+                .stdin_writer
+                .lock()
+                .expect("lock stdin writer after EOF-only request")
+                .is_some(),
+            "EOF-only request must leave stdin open"
+        );
+        assert!(!marker.exists(), "expired EOF reached the child");
+        assert!(process
+            .state
+            .lock()
+            .expect("lock process state after admission checks")
+            .forced_outcome
+            .is_none());
+        assert!(!process.cancellation.load(Ordering::SeqCst));
+
+        let settled = registry
+            .settle_turn(owner.task_id, owner.turn_id)
+            .expect("terminate fixture through its original owner");
+        assert_eq!(settled.len(), 1);
+        assert!(
+            settled[0].cleanup_confirmed,
+            "fixture cleanup must be confirmed"
+        );
+        assert!(!settled[0].recovery_hold);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn retained_turn_settlement_holds_entry_when_cleanup_cannot_be_confirmed() {
         use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("/bin/sh")
@@ -2040,7 +2325,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(registry.retain_turn(owner, profile).unwrap());
+        assert!(registry.retain_turn(owner, profile, None).unwrap());
         assert!(!registry.has_unsettled_nonbackground());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let entry = loop {

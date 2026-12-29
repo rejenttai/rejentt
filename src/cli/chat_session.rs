@@ -144,6 +144,16 @@ impl ChatSession {
         &self.session
     }
 
+    /// Set or tighten the maximum lifetime of retained background processes
+    /// in this live chat. Measured from original retention, never from a
+    /// resumed interaction. This host-only selection cannot grant retention
+    /// or increase another process limit and is never checkpointed.
+    pub fn tighten_background_lifetime(&mut self, lifetime: std::time::Duration) -> io::Result<()> {
+        self.session
+            .tighten_background_lifetime(lifetime)
+            .map_err(io::Error::other)
+    }
+
     /// Only the trusted retained host can list native process handles bound
     /// to this live chat. No authority or handle is restored from disk.
     pub fn background_processes(&self) -> io::Result<Vec<ChatBackgroundProcess>> {
@@ -1504,6 +1514,76 @@ mod tests {
         let (next, _) = chat.begin_submission("Try another read").unwrap();
         assert_ne!(next, task);
         assert_eq!(chat.thread_id(), id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_background_lifetime_expires_without_poll_and_cannot_be_reset() {
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        use std::time::{Duration, Instant};
+        let workspace = TempDir::with_prefix("rejentt-retained-lease-workspace-");
+        let state = TempDir::with_prefix("rejentt-retained-lease-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert!(chat.tighten_background_lifetime(Duration::ZERO).is_err());
+        chat.tighten_background_lifetime(Duration::from_secs(5))
+            .unwrap();
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+        chat.prepare_background_policy(policy, true).unwrap();
+        let (task, turn) = chat.begin_submission("Retained lifetime fixture").unwrap();
+        let session = chat.session_mut();
+        session.set_task_execution_policy(task, policy).unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            "printf 'ready'; sleep 3; printf late > lease-late.txt".into(),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_yield_time_ms(100);
+        let started = session.run_exec_command(task, turn, &request).unwrap();
+        assert_eq!(started.outcome, crate::ProcessOutcome::Running);
+        let id = started.session_id.unwrap();
+        assert!(chat
+            .session()
+            .retain_completed_turn_processes(task, turn)
+            .unwrap());
+        finish(&mut chat, task, turn);
+        chat.save().unwrap();
+        assert!(chat.background_processes().unwrap()[0].interaction_allowed);
+
+        // Tightening after time elapsed must use original retention, not
+        // the update time. No process I/O poll or new task triggers expiry.
+        std::thread::sleep(Duration::from_millis(400));
+        chat.tighten_background_lifetime(Duration::from_millis(250))
+            .unwrap();
+        assert!(chat
+            .tighten_background_lifetime(Duration::from_secs(5))
+            .is_err());
+        // Repeating the exact limit is idempotent, not a new lease.
+        chat.tighten_background_lifetime(Duration::from_millis(250))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let entries = chat.background_processes().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].process_id, id);
+            if entries[0].cleanup_confirmed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle lease failed to confirm cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let results = chat.close_background_processes(Some(id)).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, crate::ProcessOutcome::TimedOut);
+        assert!(results[0].cleanup_confirmed && !results[0].recovery_hold);
+        assert!(chat.background_processes().unwrap().is_empty());
+        assert!(!workspace.path().join("lease-late.txt").exists());
+        assert!(!chat.background_cleanup_pending());
     }
 
     #[cfg(unix)]

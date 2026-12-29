@@ -3472,6 +3472,33 @@ foreach ($label in @('TEMP','TMP')) {
                     "unelevated session failed to resume: {completed:?}"
                 ));
             }
+            let expiring = super::run_sandboxed_exec_command_with_session(
+                &request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    ..session_policy
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_session_spawn(),
+                &mut observer,
+                Some(super::super::ProcessSessionLaunch {
+                    owner_wait: None,
+                    registry: &registry,
+                    owner,
+                    yield_time: Duration::from_millis(250),
+                    max_output_tokens: None,
+                    cleanup_barrier: None,
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                }),
+            );
+            registry.verify_native_retention_expiry(
+                owner,
+                expiring,
+                rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
+            )?;
 
             verify_native_job_limits(&workspace, &workspace_path, WindowsSandboxMode::Unelevated)?;
             Ok(())
@@ -4760,6 +4787,33 @@ foreach ($label in @('TEMP','TMP')) {
                     "native Windows session did not resume cleanly: {resumed_session:?}"
                 ));
             }
+            let expiring = super::run_sandboxed_exec_command_with_session(
+                &session_request,
+                &workspace,
+                TaskExecutionPolicy {
+                    sandbox: SandboxMode::WorkspaceWrite,
+                    ..session_policy
+                },
+                Arc::new(AtomicBool::new(false)),
+                allow_session_spawn(),
+                &mut observer,
+                Some(super::super::ProcessSessionLaunch {
+                    owner_wait: None,
+                    registry: &session_registry,
+                    owner: session_owner,
+                    yield_time: Duration::from_millis(250),
+                    max_output_tokens: None,
+                    cleanup_barrier: None,
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                }),
+            );
+            session_registry.verify_native_retention_expiry(
+                session_owner,
+                expiring,
+                rejentt_sandbox::SandboxBackend::WindowsMxc,
+            )?;
             if let Some(codex) = &codex_reference {
                 let codex_session = run_pinned_codex_sandbox_with_input(
                     codex,
