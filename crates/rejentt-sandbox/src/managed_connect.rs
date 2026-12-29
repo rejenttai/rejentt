@@ -5,7 +5,6 @@
 //! broker; callers must use the existing Tools authorization boundary before selecting it.
 
 use std::net::IpAddr;
-#[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 
@@ -185,7 +184,6 @@ fn parse_authority(value: &str) -> Result<(String, u16), ()> {
 ///
 /// This is intentionally conservative. Explicit private/local exceptions require a distinct
 /// host-owned policy and are not implied by a hostname allow rule.
-#[cfg(target_os = "linux")]
 pub(crate) fn is_public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_ipv4(address),
@@ -193,7 +191,6 @@ pub(crate) fn is_public_address(address: IpAddr) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn is_public_ipv4(address: Ipv4Addr) -> bool {
     let octets = address.octets();
     let (a, b, c, d) = (octets[0], octets[1], octets[2], octets[3]);
@@ -215,7 +212,6 @@ fn is_public_ipv4(address: Ipv4Addr) -> bool {
         || (a == 255 && b == 255 && c == 255 && d == 255))
 }
 
-#[cfg(target_os = "linux")]
 fn is_public_ipv6(address: Ipv6Addr) -> bool {
     let segments = address.segments();
     let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;

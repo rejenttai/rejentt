@@ -83,6 +83,8 @@ mod linux_exec;
 mod linux_metadata;
 mod macos_exec;
 mod managed_connect;
+mod network_scope;
+pub use network_scope::{split_tcp_authority, ScopedTcpPolicy, TcpDestination};
 mod process_output;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
