@@ -238,6 +238,19 @@ transaction. [TaskSession revision behavior](../src/core/task.rs#L827-L837),
 [`rename(2)` atomicity](https://man7.org/linux/man-pages/man2/rename.2.html),
 [`std::fs::rename`](https://doc.rust-lang.org/std/fs/fn.rename.html)
 
+## Managed workspace read-fence prerequisite
+
+TaskSession now takes the existing workspace identity-scoped read lease for
+file contents, directory listings, immediate and recursive searches, advisory
+search, and root/target project guidance. This coordinates those synchronous
+reads with the existing managed mutation write lease, including across task
+sessions for the same workspace identity. No additional permission authority
+or lock registry is introduced. It does not make multiple reads a single
+snapshot, stop direct host writers, fence other Product processes, make
+file batches atomic, or retain a sandbox's disposable staging tree. The
+transactional exporter, authorization, journal, promotion, rollback and
+recovery operations remain separate open work.
+
 ## Host evidence limits and open requirements
 
 Product documents the fixed host contract as a non-root Linux user service,
