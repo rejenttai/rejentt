@@ -2,9 +2,12 @@
 
 mod manifest;
 pub use manifest::{
-    capture_workspace_stage_manifest, export_workspace_stage_changes, WorkspaceStageChange,
-    WorkspaceStageEntry, WorkspaceStageKind, WorkspaceStageManifest,
+    capture_workspace_stage_manifest, export_workspace_stage_changes, hand_workspace_stage_to_host,
+    WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind, WorkspaceStageManifest,
 };
+
+#[cfg(feature = "bounded-workspace-host-fixture")]
+pub(crate) use manifest::receive_workspace_stage;
 
 use crate::runner_contract::WORKSPACE_TMPFS_BYTES;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir, Stat, StatxFlags};
