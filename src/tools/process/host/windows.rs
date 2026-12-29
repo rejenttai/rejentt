@@ -8,6 +8,9 @@
 
 use super::{command_resource_limits, HOST_EXEC_OUTPUT_LIMIT};
 
+#[cfg(test)]
+#[path = "windows/cpu_accounting_tests.rs"]
+mod cpu_accounting_tests;
 #[path = "windows/job_limits.rs"]
 mod job_limits;
 use super::{host_result_for_profile, HostProcessRequest, HostResultDetails, ProcessSessionLaunch};
