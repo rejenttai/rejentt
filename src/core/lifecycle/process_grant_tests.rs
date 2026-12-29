@@ -163,6 +163,7 @@ fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn failed_adaptive_admission_releases_the_consumed_exec_grant_for_retry() {
     use crate::tools::permission_policy::TaskExecutionPolicy;
     use crate::tools::process::HostProcessRequest;
