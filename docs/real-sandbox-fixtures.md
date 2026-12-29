@@ -339,16 +339,17 @@ revision at the effect boundary. A live process lease on the same captured
 workspace forbids mutation. The model Tools registry and the normal Runtime
 do not expose this fixture path.
 
-The initial Linux host effect supports **existing regular UTF-8 file
-replacements only**. It rejects the whole candidate before applying if any
-entry is a creation, deletion, rename, protected path, unsupported mode,
+The bounded Linux host effect supports **existing regular UTF-8 file
+replacements and new regular UTF-8 files or directories**. It rejects
+the whole candidate before applying if any entry is a deletion, rename,
+protected path, unsupported mode,
 hardlink, nontext file, extended attribute/ACL, or unsupported owner/group.
 An explicitly selected private recovery directory must be disjoint from the
 workspace, owned by the invoking user with mode 0700, and suitable for an
 atomic descriptor-relative same-filesystem exchange. There is no ordinary
 rename fallback. A versioned bounded journal records the exact root/parent
 mount identities, original and staged fingerprints and the operation state
-before each exchange. Durability failures or ambiguous physical states
+before each exchange or no-replace move. Durability failures or ambiguous physical states
 yield a recovery hold. The fixture writes its journal using the existing
 descriptor-relative atomic replacement and fsync primitives; production
 still needs to bind that journal to the existing host durable admission
@@ -367,6 +368,21 @@ an unsafe automatic rollback. This is not all-or-nothing multi-file
 atomicity or a guarantee that direct host readers cannot observe partial
 promotion.
 
+A version-2 fixture journal supports additions with the same retained
+recovery and authorization path. Its parent binding references either an
+exact captured directory or an earlier staged directory identity. New
+regular files and directories are first created privately with normal host
+umask, fsynced, recorded, and moved using Linux `RENAME_NOREPLACE`. An
+unexpected destination cannot be overwritten. Unsupported inherited ACLs
+or special permission modes are rejected. Explicit reverse-order rollback
+only moves an exact added object into an absent private destination; a
+created directory must be empty after rolling back its planned children.
+If a concurrent direct writer adds a child in the final move interval,
+the child stays intact in the retained directory and the operation reports
+recovery hold. No recursive deletion or automatic retry is permitted. A
+partial rollback may be observable; full multi-file atomicity is not
+claimed.
+
 Run the host effect and existing TaskSession authorization regressions on
 Linux, with the fixture feature explicitly selected:
 
@@ -379,8 +395,10 @@ These tests exercise real files and a retained child, durable intent
 interruption, exchange and rollback, stale owner/generation/revision,
 unsupported permissions/modes, protected metadata, journal/recovery
 directory substitution, and a direct write through an already-open
-original descriptor at the final exchange interval. They do not substitute
-for the strict native detached-stage fixture. New-file/directory promotion,
-deletions/renames, other platforms, production journal ownership and
+original descriptor at the final exchange interval. Additional tests
+cover nested addition/rollback, no-clobber races, concurrent user children,
+created-parent replacement and interruption before an applied receipt.
+They do not substitute for the strict native detached-stage fixture.
+Deletions/renames, other platforms, production journal ownership and
 reconciliation, explicit release/finalization and general-purpose
 transactional Runtime activation remain pending.
