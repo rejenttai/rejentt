@@ -212,7 +212,7 @@ fn fingerprint(file: &File) -> io::Result<Fingerprint> {
         || metadata.nlink() != 1
         || metadata.uid() != user
         || metadata.gid() != group
-        || first.mode.bits() & !0o777 != 0
+        || metadata.mode() & 0o7000 != 0
         || file_has_extended_metadata(file)?
     {
         return Err(invalid("unsupported workspace source metadata"));
@@ -225,13 +225,14 @@ fn fingerprint(file: &File) -> io::Result<Fingerprint> {
     if contents.len() as u64 != first.size
         || std::str::from_utf8(&contents).is_err()
         || !same_file_snapshot(&first, &fstat_file(file)?)
+        || file.metadata()?.mode() != metadata.mode()
     {
         return Err(invalid("workspace source changed or is not bounded UTF-8"));
     }
     Ok(Fingerprint {
         device: first.identity.volume,
         inode: first.identity.file,
-        mode: first.mode.bits(),
+        mode: metadata.mode() & 0o777,
         size: first.size,
         uid: metadata.uid(),
         gid: metadata.gid(),
@@ -300,10 +301,11 @@ fn open_directory_fingerprinted(
     // SAFETY: getegid has no arguments or preconditions.
     let group = unsafe { libc::getegid() };
     if !same_file_snapshot(&expected, &current)
-        || current.mode.bits() & !0o777 != 0
+        || metadata.mode() & 0o7000 != 0
         || metadata.uid() != user
         || metadata.gid() != group
         || file_has_extended_metadata(&file)?
+        || file.metadata()?.mode() != metadata.mode()
     {
         return Err(invalid(
             "workspace promotion directory metadata is unsupported or changed",
@@ -314,7 +316,7 @@ fn open_directory_fingerprinted(
         file,
         DirectoryFingerprint {
             identity,
-            mode: current.mode.bits(),
+            mode: metadata.mode() & 0o777,
             uid: metadata.uid(),
             gid: metadata.gid(),
         },
@@ -399,7 +401,7 @@ fn validate_recovery_root(root: &WorkspaceRoot, backup: &WorkspaceRoot) -> io::R
     let data = backup.descriptor.file().metadata()?;
     let user = crate::tools::owner_settings::private_files::current_user_id();
     if data.uid() != user
-        || data.mode() & 0o777 != 0o700
+        || data.mode() & 0o7777 != 0o700
         || root.identity()?.volume != backup.identity()?.volume
         || crate::tools::process::paths_overlap_with_mounts(root.path(), backup.path())
             .map_err(io::Error::other)?

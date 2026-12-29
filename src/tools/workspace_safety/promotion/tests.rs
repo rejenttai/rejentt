@@ -805,3 +805,80 @@ fn unsupported_inherited_directory_metadata_rejects_creation_before_effect() {
     assert!(!f.root_path.join("nested/new").exists());
     assert!(fs::read_dir(&f.backup_path).unwrap().next().is_none());
 }
+
+#[test]
+fn rollback_rejects_special_mode_acquired_by_retained_original_or_replacement() {
+    for special in [0o4000, 0o2000, 0o1000] {
+        for retained in [false, true] {
+            let f = Fixture::new();
+            let artifact = f.artifact();
+            let (status, record) = apply(&f.root, &f.backup, &artifact, |bytes| {
+                f.write_journal(bytes)
+            })
+            .unwrap();
+            assert_eq!(status, PromotionOutcome::AppliedRetained);
+            let path = if retained {
+                f.backup_path.join(&record.entries[0].backup)
+            } else {
+                f.root_path.join("nested/first")
+            };
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | special)).unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & special,
+                special
+            );
+            let (status, _) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
+                f.write_journal(bytes)
+            })
+            .unwrap();
+            assert_eq!(status, PromotionOutcome::RecoveryHold);
+            assert_eq!(f.text("nested/first"), "updated first");
+            assert_eq!(f.text("second"), "updated second");
+            assert_eq!(f.backup_text(&record.entries[0]), "original first");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & special,
+                special
+            );
+        }
+    }
+}
+
+#[test]
+fn rollback_rejects_special_mode_acquired_by_created_directory() {
+    for special in [0o2000, 0o1000] {
+        let f = Fixture::new();
+        let mut artifact = f.artifact();
+        artifact.changes = vec![
+            WorkspaceStageChange::CreateDirectory {
+                path: "newdir".into(),
+            },
+            WorkspaceStageChange::CreateText {
+                path: "newdir/new".into(),
+                contents: "candidate".into(),
+            },
+        ];
+        let (outcome, _) = apply(&f.root, &f.backup, &artifact, |bytes| {
+            f.write_journal(bytes)
+        })
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::AppliedRetained);
+        let path = f.root_path.join("newdir");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode | special)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & special,
+            special
+        );
+        let (outcome, _) = rollback(&f.root, &f.backup, &f.journal(), |bytes| {
+            f.write_journal(bytes)
+        })
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::RecoveryHold);
+        assert_eq!(f.text("newdir/new"), "candidate");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & special,
+            special
+        );
+    }
+}
