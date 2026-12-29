@@ -469,6 +469,12 @@ pub(crate) struct WorkspacePromotionFixturePermit {
     generation: u64,
     expires_at: std::time::Instant,
     intent: crate::tools::WorkspacePromotionFixtureIntent,
+    operation: Uuid,
+}
+
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+impl WorkspacePromotionFixturePermit {
+    pub(crate) fn operation(&self) -> Uuid { self.operation }
 }
 
 #[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
@@ -526,6 +532,7 @@ impl TaskSession {
                 .ok_or_else(|| {
                     std::io::Error::other("workspace promotion expiry is unavailable")
                 })?,
+            operation: intent.operation_id()?,
             intent,
         })
     }
@@ -589,6 +596,7 @@ impl TaskSession {
             root,
             backup,
             permit.intent,
+            permit.operation,
             write_journal,
             || {
                 if snapshot.task_cancellation.load(Ordering::SeqCst)

@@ -594,6 +594,7 @@ fn prepare(
     root: &WorkspaceRoot,
     backup: &WorkspaceRoot,
     artifact: &WorkspaceStageArtifact,
+    operation: Uuid,
 ) -> io::Result<Journal> {
     validate_recovery_root(root, backup)?;
     artifact
@@ -602,7 +603,7 @@ fn prepare(
     if artifact.changes.is_empty() || artifact.changes.len() > MAX_CHANGES {
         return Err(invalid("workspace promotion exceeds change limits"));
     }
-    let operation_id = Uuid::new_v4().to_string();
+    let operation_id = operation.to_string();
     let identity = root.identity()?;
     let backup_identity = backup.identity()?;
     let mut entries = Vec::new();
@@ -742,12 +743,88 @@ pub(crate) enum WorkspacePromotionFixtureIntent {
     Rollback(Vec<u8>),
 }
 
+impl WorkspacePromotionFixtureIntent {
+    /// Identity allocated by the trusted permit, never by a model. Recovery
+    /// carries the original journal operation and is validated again at effect.
+    pub(crate) fn operation_id(&self) -> io::Result<Uuid> {
+        match self {
+            Self::Apply(_) => Ok(Uuid::new_v4()),
+            Self::Rollback(bytes) => {
+                if bytes.len() > MAX_JOURNAL_BYTES {
+                    return Err(invalid("workspace promotion journal exceeds limit"));
+                }
+                let journal: Journal = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+                let operation = Uuid::parse_str(&journal.operation_id).map_err(io::Error::other)?;
+                if operation.to_string() != journal.operation_id {
+                    return Err(invalid("workspace promotion operation is invalid"));
+                }
+                Ok(operation)
+            }
+        }
+    }
+}
+
+/// Persist only an exact matching journal under its pinned private directory.
+/// The surrounding host holds the existing workspace owner marker lock.
+pub(crate) fn persist_bound_workspace_promotion_fixture_journal(
+    root: &WorkspaceRoot,
+    backup: &WorkspaceRoot,
+    operation: Uuid,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let record = Journal::decode(bytes, root, backup)?;
+    if record.operation_id != operation.to_string() {
+        return Err(invalid("workspace promotion journal operation changed"));
+    }
+    let temporary = format!(".journal-{}", Uuid::new_v4());
+    let temporary = OsStr::new(&temporary);
+    let mut file = open_at(
+        &backup.descriptor, temporary,
+        OpenRequest::CreateFile(CreateMode::from_bits(0o600)),
+    )?;
+    file.write_all(bytes)?;
+    sync_file(&file)?;
+    drop(file);
+    super::syscalls::rename_file_at(&backup.descriptor, temporary, OsStr::new("journal.json"))
+        .map_err(|_| io::Error::other("workspace promotion journal durability unverified"))
+}
+
+/// Reopen the exact durable journal from the captured recovery descriptor,
+/// not from an arbitrary path or caller-supplied JSON.
+pub(crate) fn read_bound_workspace_promotion_fixture_journal(
+    root: &WorkspaceRoot,
+    backup: &WorkspaceRoot,
+    operation: Uuid,
+) -> io::Result<Vec<u8>> {
+    let file = open_at(&backup.descriptor, OsStr::new("journal.json"), OpenRequest::ReadFile)?;
+    let expected = fstat_file(&file)?;
+    let metadata = file.metadata()?;
+    let user = crate::tools::owner_settings::private_files::current_user_id();
+    if !metadata.is_file() || metadata.uid() != user || metadata.mode() & 0o7777 != 0o600 || metadata.nlink() != 1 {
+        return Err(invalid("workspace promotion journal is not owner-private"));
+    }
+    let mut bytes = Vec::new();
+    (&file).take((MAX_JOURNAL_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if !same_file_snapshot(&expected, &fstat_file(&file)?)
+        || !same_file_snapshot(&expected, &stat_at(&backup.descriptor, OsStr::new("journal.json"))?)
+        || file.metadata()?.mode() != metadata.mode()
+    {
+        return Err(invalid("workspace promotion journal changed during read"));
+    }
+    let record = Journal::decode(&bytes, root, backup)?;
+    if record.operation_id != operation.to_string() {
+        return Err(invalid("workspace promotion journal operation changed"));
+    }
+    Ok(bytes)
+}
+
 /// The existing TaskSession owns the authorization checks and exclusive
 /// revision lease. Recheck its cancellation token at each exchange.
 pub(crate) fn execute_workspace_promotion_fixture(
     root: &WorkspaceRoot,
     backup: &WorkspaceRoot,
     intent: WorkspacePromotionFixtureIntent,
+    operation: Uuid,
     write_journal: impl FnMut(&[u8]) -> io::Result<()>,
     mut before_exchange: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PromotionOutcome> {
@@ -761,10 +838,13 @@ pub(crate) fn execute_workspace_promotion_fixture(
     };
     match intent {
         WorkspacePromotionFixtureIntent::Apply(artifact) => {
-            apply_with_exchange(root, backup, &artifact, write_journal, exchange)
+            apply_with_operation(root, backup, &artifact, operation, write_journal, exchange)
                 .map(|(outcome, _)| outcome)
         }
         WorkspacePromotionFixtureIntent::Rollback(bytes) => {
+            if Journal::decode(&bytes, root, backup)?.operation_id != operation.to_string() {
+                return Err(invalid("workspace promotion journal operation changed"));
+            }
             rollback_with_exchange(root, backup, &bytes, write_journal, exchange)
                 .map(|(outcome, _)| outcome)
         }
@@ -795,16 +875,21 @@ fn apply_with_exchange(
     root: &WorkspaceRoot,
     backup: &WorkspaceRoot,
     artifact: &WorkspaceStageArtifact,
-    mut write_journal: impl FnMut(&[u8]) -> io::Result<()>,
-    mut exchange: impl FnMut(
-        PromotionRename,
-        &DirHandle,
-        &OsStr,
-        &DirHandle,
-        &OsStr,
-    ) -> Result<(), RenameFileError>,
+    write_journal: impl FnMut(&[u8]) -> io::Result<()>,
+    exchange: impl FnMut(PromotionRename, &DirHandle, &OsStr, &DirHandle, &OsStr) -> Result<(), RenameFileError>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
-    let mut record = prepare(root, backup, artifact)?;
+    apply_with_operation(root, backup, artifact, Uuid::new_v4(), write_journal, exchange)
+}
+
+fn apply_with_operation(
+    root: &WorkspaceRoot,
+    backup: &WorkspaceRoot,
+    artifact: &WorkspaceStageArtifact,
+    operation: Uuid,
+    mut write_journal: impl FnMut(&[u8]) -> io::Result<()>,
+    mut exchange: impl FnMut(PromotionRename, &DirHandle, &OsStr, &DirHandle, &OsStr) -> Result<(), RenameFileError>,
+) -> io::Result<(PromotionOutcome, Journal)> {
+    let mut record = prepare(root, backup, artifact, operation)?;
     persist(&record, &mut write_journal)?;
     for index in 0..record.entries.len() {
         let result = (|| -> io::Result<()> {

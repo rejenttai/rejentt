@@ -18,7 +18,7 @@ mod workspace_safety;
 
 #[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
 pub(crate) use workspace_safety::{
-    execute_workspace_promotion_fixture, PromotionOutcome, WorkspacePromotionFixtureIntent,
+    execute_workspace_promotion_fixture, persist_bound_workspace_promotion_fixture_journal, read_bound_workspace_promotion_fixture_journal, PromotionOutcome, WorkspacePromotionFixtureIntent,
 };
 
 pub(crate) use workspace_safety::{
