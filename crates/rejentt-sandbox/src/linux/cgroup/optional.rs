@@ -25,6 +25,7 @@ pub(in crate::linux) struct OptionalCgroupControls {
     pub(in crate::linux) memory_bytes: Option<u64>,
     pub(in crate::linux) processes: Option<u64>,
     pub(in crate::linux) cpu_budget_usec: Option<u64>,
+    pub(in crate::linux) managed_route: bool,
 }
 
 impl OptionalCgroupControls {
@@ -468,6 +469,17 @@ fn verify_controls(group: &Path, controls: OptionalCgroupControls) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_only_route_requires_no_unselected_resource_controller() {
+        assert!(OptionalCgroupControls::default().validate().is_err());
+        let controls = OptionalCgroupControls {
+            managed_route: true,
+            ..Default::default()
+        };
+        assert!(controls.validate().is_ok());
+        assert!(controls.required_controllers().is_empty());
+    }
 
     #[test]
     fn optional_service_keeper_has_no_implicit_runtime_or_resource_ceiling() {

@@ -11,9 +11,8 @@ use super::super::{
 use super::{ActiveRun, PreparedRun};
 use crate::sandbox::{sandbox, SandboxLaunch};
 use crate::{
-    runner_contract::MANAGED_CONNECT_BROKER_EXEC_FD, runner_handshake::RunnerHandshakePipes,
-    runner_protocol::RunnerStatus, LandlockRequirement, ProcessOutputObserver, SandboxOutcome,
-    SandboxRunResult, SandboxRunnerPin, SpawnGateError,
+    runner_handshake::RunnerHandshakePipes, runner_protocol::RunnerStatus, LandlockRequirement,
+    ProcessOutputObserver, SandboxOutcome, SandboxRunResult, SandboxRunnerPin, SpawnGateError,
 };
 use std::io;
 use std::process::{Command, Stdio};
@@ -559,107 +558,18 @@ fn managed_connect_broker_command(
     policy: &crate::ManagedConnectPolicy,
     group: &std::path::Path,
 ) -> io::Result<Command> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-
-    let executable = runner.executable().try_clone()?;
-    let executable_source_fd = executable.as_raw_fd();
-    let cgroup_attach = std::fs::OpenOptions::new()
-        .write(true)
-        .open(group.join("cgroup.procs"))?;
-    // SAFETY: getpid has no pointer arguments or preconditions.
-    let expected_parent_pid = unsafe { libc::getpid() };
-    let executable_path = format!("/proc/self/fd/{MANAGED_CONNECT_BROKER_EXEC_FD}");
     let port = policy.port().to_string();
-    let mut command = Command::new(executable_path);
-    command
-        .args([
+    crate::managed_connect::build_broker_command(
+        runner,
+        [
             "--rejentt-managed-connect-broker-v1",
             "--hostname",
             policy.hostname(),
             "--port",
             &port,
-        ])
-        .env_clear()
-        .env("LANG", "C")
-        // Bound common libc DNS retries. The supervisor's wall limit remains authoritative.
-        .env("RES_OPTIONS", "attempts:1 timeout:2")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    // SAFETY: only async-signal-safe libc calls operate on stack data and descriptors pinned
-    // before spawn. No allocation, locking, formatting, or Rust synchronization occurs here.
-    unsafe {
-        command.pre_exec(move || {
-            // Keep the pinned executable descriptor owned until this closure runs. The
-            // `/proc/self/fd` exec path is only valid while this source FD remains open.
-            if executable.as_raw_fd() != executable_source_fd {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "managed broker executable descriptor changed before spawn",
-                ));
-            }
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != expected_parent_pid {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "managed network broker parent exited during spawn",
-                ));
-            }
-
-            let pid = libc::getpid();
-            let mut digits = [0u8; 20];
-            let mut value = pid as u32;
-            let mut start = digits.len();
-            loop {
-                start -= 1;
-                digits[start] = b'0' + (value % 10) as u8;
-                value /= 10;
-                if value == 0 {
-                    break;
-                }
-            }
-            let length = digits.len() - start;
-            if libc::write(
-                cgroup_attach.as_raw_fd(),
-                digits[start..].as_ptr().cast(),
-                length,
-            ) != length as isize
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::dup2(executable_source_fd, MANAGED_CONNECT_BROKER_EXEC_FD) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(MANAGED_CONNECT_BROKER_EXEC_FD, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // Retain only stdin/stdout/stderr and the pinned executable across exec.
-            if libc::syscall(
-                libc::SYS_close_range,
-                3u32,
-                (MANAGED_CONNECT_BROKER_EXEC_FD - 1) as u32,
-                0u32,
-            ) != 0
-                || libc::syscall(
-                    libc::SYS_close_range,
-                    (MANAGED_CONNECT_BROKER_EXEC_FD + 1) as u32,
-                    u32::MAX,
-                    0u32,
-                ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    Ok(command)
+        ],
+        group,
+    )
 }
 
 fn stop_after_runner_handshake_failure(

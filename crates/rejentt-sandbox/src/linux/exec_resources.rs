@@ -87,7 +87,27 @@ impl LinuxExecResourceGuard {
         workspace: &File,
         command: &mut Command,
     ) -> Result<Self, LinuxExecResourceError> {
-        if limits == LinuxExecResourceLimits::default()
+        Self::prepare_inner(id, limits, workspace, command, false)
+    }
+
+    /// A scoped host broker needs the same cleanup lease even without hard resource axes.
+    pub fn prepare_managed_route(
+        id: Uuid,
+        limits: LinuxExecResourceLimits,
+        workspace: &File,
+        command: &mut Command,
+    ) -> Result<Self, LinuxExecResourceError> {
+        Self::prepare_inner(id, limits, workspace, command, true)
+    }
+
+    fn prepare_inner(
+        id: Uuid,
+        limits: LinuxExecResourceLimits,
+        workspace: &File,
+        command: &mut Command,
+        managed_route: bool,
+    ) -> Result<Self, LinuxExecResourceError> {
+        if (!managed_route && limits == LinuxExecResourceLimits::default())
             || limits.memory_bytes == Some(0)
             || limits.process_count == Some(0)
             || limits.cpu_ms == Some(0)
@@ -114,6 +134,7 @@ impl LinuxExecResourceGuard {
                 memory_bytes: limits.memory_bytes,
                 processes: limits.process_count,
                 cpu_budget_usec: budget,
+                managed_route,
             },
         )
         .map_err(|error| LinuxExecResourceError {
@@ -228,6 +249,21 @@ impl LinuxExecResourceGuard {
                 })
             }
         }
+    }
+
+    /// Build the pinned broker launch against this owner's exact live aggregate cgroup.
+    pub fn prepare_route_broker(
+        &self,
+        route: &mut crate::LinuxNetworkRoute,
+    ) -> io::Result<Command> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("native resource owner unavailable"))?;
+        if inner.finish.is_some() {
+            return Err(io::Error::other("native resource owner settled"));
+        }
+        route.take_broker_command(inner.supervisor.group())
     }
 
     /// Called by the existing process-session cleanup probe and on prelaunch error paths.

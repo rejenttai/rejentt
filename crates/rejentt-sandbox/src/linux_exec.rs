@@ -7,6 +7,7 @@
 //! not require systemd, cgroups, or Landlock.
 
 use crate::bubblewrap_runtime::{resolve_compatible_bubblewrap, ExecBubblewrapPolicy};
+use crate::LinuxNetworkBootstrap;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir, Stat, StatxFlags};
 use std::collections::HashMap;
 use std::ffi::{CStr, OsStr, OsString};
@@ -333,6 +334,22 @@ fn invalid_workspace_entry(reason: &'static str) -> io::Error {
 /// compiled. Callers must fail closed on every error.
 #[doc(hidden)]
 pub fn build_linux_exec_command(spec: LinuxExecCommandSpec) -> io::Result<Command> {
+    build_linux_exec_command_inner(spec, None)
+}
+
+/// Compose a verified private TCP route with the existing Linux filesystem/supervision command.
+#[doc(hidden)]
+pub fn build_linux_exec_command_with_route(
+    spec: LinuxExecCommandSpec,
+    route: LinuxNetworkBootstrap,
+) -> io::Result<Command> {
+    build_linux_exec_command_inner(spec, Some(route))
+}
+
+fn build_linux_exec_command_inner(
+    spec: LinuxExecCommandSpec,
+    route: Option<LinuxNetworkBootstrap>,
+) -> io::Result<Command> {
     let workspace_root =
         std::fs::read_link(format!("/proc/self/fd/{}", spec.workspace_fd.as_raw_fd()))?;
     if !workspace_root.is_absolute() {
@@ -351,7 +368,7 @@ pub fn build_linux_exec_command(spec: LinuxExecCommandSpec) -> io::Result<Comman
         read_only_paths: &read_only_paths,
     };
     let bwrap = resolve_compatible_bubblewrap(Some(policy))?;
-    let mut command = build_linux_exec_command_with_path(&bwrap.program, spec)?;
+    let mut command = build_linux_exec_command_with_path_and_route(&bwrap.program, spec, route)?;
     if let Some(pinned_file) = bwrap.pinned_file {
         // Keep the verified, sealed memfd alive until exec resolves /proc/self/fd/N. The
         // descriptor is marked close-on-exec by the normal fixed descriptor setup below.
@@ -365,9 +382,18 @@ pub fn build_linux_exec_command(spec: LinuxExecCommandSpec) -> io::Result<Comman
     Ok(command)
 }
 
+#[cfg(test)]
 fn build_linux_exec_command_with_path(
     bwrap: &Path,
     spec: LinuxExecCommandSpec,
+) -> io::Result<Command> {
+    build_linux_exec_command_with_path_and_route(bwrap, spec, None)
+}
+
+fn build_linux_exec_command_with_path_and_route(
+    bwrap: &Path,
+    spec: LinuxExecCommandSpec,
+    route: Option<LinuxNetworkBootstrap>,
 ) -> io::Result<Command> {
     let LinuxExecCommandSpec {
         executable,
@@ -380,6 +406,12 @@ fn build_linux_exec_command_with_path(
         filesystem,
         network,
     } = spec;
+    if route.is_some() && network != LinuxExecNetworkAccess::Restricted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "native scoped route cannot inherit host network",
+        ));
+    }
     let executable = OsStr::new(&executable);
     validate_workspace_relative_path(&working_directory)?;
     if (working_directory == ".") != working_directory_fd.is_none() {
@@ -392,7 +424,7 @@ fn build_linux_exec_command_with_path(
         validate_workspace_path(&protected_path.relative_path)?;
     }
     let filter = crate::seccomp::compile_general_exec_filter(
-        network == LinuxExecNetworkAccess::Restricted,
+        network == LinuxExecNetworkAccess::Restricted && route.is_none(),
         filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
     )?;
     let filter_fd = sealed_filter_fd(&filter)?;
@@ -411,6 +443,37 @@ fn build_linux_exec_command_with_path(
         })
         .collect::<io::Result<Vec<_>>>()?;
 
+    use crate::{
+        runner_contract::{RUNNER_MOUNT_FD, RUNNER_MOUNT_PATH},
+        runner_protocol::{ACK_FD, NETWORK_HANDOFF_FD, STATUS_FD as RUNNER_STATUS_FD},
+    };
+    let pinned_route_fds = route
+        .as_ref()
+        .map(|setup| -> io::Result<Vec<(OwnedFd, RawFd)>> {
+            let mut fds = vec![
+                (
+                    duplicate_fd_at_or_above(setup.runner.as_raw_fd(), FIRST_PINNED_FD)?,
+                    RUNNER_MOUNT_FD,
+                ),
+                (
+                    duplicate_fd_at_or_above(setup.status.as_raw_fd(), FIRST_PINNED_FD)?,
+                    RUNNER_STATUS_FD,
+                ),
+                (
+                    duplicate_fd_at_or_above(setup.ack.as_raw_fd(), FIRST_PINNED_FD)?,
+                    ACK_FD,
+                ),
+            ];
+            if let Some(handoff) = &setup.handoff {
+                fds.push((
+                    duplicate_fd_at_or_above(handoff.as_raw_fd(), FIRST_PINNED_FD)?,
+                    NETWORK_HANDOFF_FD,
+                ));
+            }
+            Ok(fds)
+        })
+        .transpose()?
+        .unwrap_or_default();
     let mut command = Command::new(bwrap);
     command
         .env_clear()
@@ -497,6 +560,15 @@ fn build_linux_exec_command_with_path(
     } else {
         format!("/workspace/{working_directory}")
     };
+    if route.is_some() {
+        command.args([
+            "--dir",
+            "/run",
+            "--ro-bind-fd",
+            &RUNNER_MOUNT_FD.to_string(),
+            RUNNER_MOUNT_PATH,
+        ]);
+    }
     let seccomp_fd = SECCOMP_FD.to_string();
     let status_fd = STATUS_FD.to_string();
     command
@@ -510,6 +582,21 @@ fn build_linux_exec_command_with_path(
         .args(["--json-status-fd", &status_fd])
         .args(["--seccomp", &seccomp_fd])
         .arg("--");
+    if let Some(setup) = &route {
+        command.args([
+            RUNNER_MOUNT_PATH,
+            "--rejentt-general-network-v1",
+            &setup.parent_namespace,
+            if setup.scoped && setup.listeners {
+                "scoped-loopback"
+            } else if setup.scoped {
+                "scoped"
+            } else {
+                "isolated-loopback"
+            },
+            "--",
+        ]);
+    }
     command.arg(executable).args(arguments);
 
     // Keep source descriptors out of the child namespace and install only the fixed Bubblewrap
@@ -531,6 +618,11 @@ fn build_linux_exec_command_with_path(
                 || libc::dup2(pinned_status.as_raw_fd(), STATUS_FD) < 0
             {
                 return Err(io::Error::last_os_error());
+            }
+            for (source, target) in &pinned_route_fds {
+                if libc::dup2(source.as_raw_fd(), *target) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             for (_, descriptor) in &pinned_read_only_paths {
                 if libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, 0) < 0 {
@@ -722,6 +814,67 @@ mod tests {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[test]
+    fn scoped_bootstrap_requires_private_namespace() {
+        use super::build_linux_exec_command_with_path_and_route;
+        let workspace =
+            std::env::temp_dir().join(format!("rejentt-scoped-launch-{}", Uuid::new_v4()));
+        fs::create_dir(&workspace).unwrap();
+        let spec = |network| LinuxExecCommandSpec {
+            executable: "/usr/bin/true".into(),
+            arguments: vec![],
+            workspace_fd: File::open(&workspace).unwrap(),
+            working_directory_fd: None,
+            status_fd: File::open("/dev/null").unwrap(),
+            working_directory: ".".into(),
+            read_only_paths: vec![],
+            filesystem: LinuxExecFilesystemAccess::ReadOnly,
+            network,
+        };
+        let bootstrap = || crate::LinuxNetworkBootstrap {
+            parent_namespace: "1:2".into(),
+            scoped: false,
+            listeners: true,
+            runner: File::open("/usr/bin/true").unwrap(),
+            status: File::open("/dev/null").unwrap(),
+            ack: File::open("/dev/null").unwrap(),
+            handoff: None,
+        };
+        assert!(build_linux_exec_command_with_path_and_route(
+            Path::new("/usr/bin/bwrap"),
+            spec(LinuxExecNetworkAccess::Enabled),
+            Some(bootstrap())
+        )
+        .is_err());
+        let command = build_linux_exec_command_with_path_and_route(
+            Path::new("/usr/bin/bwrap"),
+            spec(LinuxExecNetworkAccess::Restricted),
+            Some(bootstrap()),
+        )
+        .unwrap();
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--unshare-net"));
+        assert!(args.windows(3).any(|args| args
+            == [
+                "--ro-bind-fd",
+                "206",
+                crate::runner_contract::RUNNER_MOUNT_PATH
+            ]));
+        assert!(args.windows(5).any(|args| args
+            == [
+                crate::runner_contract::RUNNER_MOUNT_PATH,
+                "--rejentt-general-network-v1",
+                "1:2",
+                "isolated-loopback",
+                "--"
+            ]));
+        drop(command);
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
