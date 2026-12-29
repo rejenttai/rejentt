@@ -8,71 +8,18 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::JobObjects::{
-    JobObjectBasicAccountingInformation, QueryInformationJobObject,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+    QueryInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes,
 };
 
-const TICKS_PER_MS: u64 = 10_000;
+#[path = "cpu_accounting.rs"]
+mod cpu_accounting;
+use cpu_accounting::{CpuBudget, CpuTicks, SampleStatus, budget_ticks, observe};
+
 const CHILD_CPU_MS: u64 = 75;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct CpuTicks {
-    user: u64,
-    kernel: u64,
-}
-
-impl CpuTicks {
-    fn from_signed(user: i64, kernel: i64) -> io::Result<Self> {
-        Ok(Self {
-            user: u64::try_from(user)
-                .map_err(|_| io::Error::other("negative Job user CPU accounting"))?,
-            kernel: u64::try_from(kernel)
-                .map_err(|_| io::Error::other("negative Job kernel CPU accounting"))?,
-        })
-    }
-    fn total(self) -> io::Result<u64> {
-        self.user
-            .checked_add(self.kernel)
-            .ok_or_else(|| io::Error::other("aggregate Job CPU accounting overflow"))
-    }
-    fn covers(self, previous: Self) -> bool {
-        self.user >= previous.user && self.kernel >= previous.kernel
-    }
-}
-
-fn budget_ticks(ms: u64) -> io::Result<u64> {
-    ms.checked_mul(TICKS_PER_MS)
-        .filter(|ticks| *ticks != 0)
-        .ok_or_else(|| io::Error::other("invalid aggregate Job CPU budget"))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SampleStatus {
-    Below,
-    Reached,
-    Unavailable,
-}
-
-fn observe(previous: &mut CpuTicks, selected: u64, next: io::Result<CpuTicks>) -> SampleStatus {
-    let Ok(next) = next else {
-        return SampleStatus::Unavailable;
-    };
-    if !next.covers(*previous) {
-        return SampleStatus::Unavailable;
-    }
-    let Ok(total) = next.total() else {
-        return SampleStatus::Unavailable;
-    };
-    *previous = next;
-    if total >= selected {
-        SampleStatus::Reached
-    } else {
-        SampleStatus::Below
-    }
-}
 
 // Microsoft documents TotalUserTime and TotalKernelTime as aggregate
 // accounting for active and terminated/reaped Job members, in 100 ns ticks.
@@ -107,12 +54,14 @@ fn cpu_budget_probe_combines_both_counters_and_fails_closed_on_regression() {
     assert!(budget_ticks(u64::MAX).is_err());
     assert!(CpuTicks::from_signed(-1, 1).is_err());
     assert!(CpuTicks::from_signed(1, -1).is_err());
-    assert!(CpuTicks {
-        user: u64::MAX,
-        kernel: 1
-    }
-    .total()
-    .is_err());
+    assert!(
+        CpuTicks {
+            user: u64::MAX,
+            kernel: 1
+        }
+        .total()
+        .is_err()
+    );
     let mut previous = CpuTicks::default();
     let budget = budget_ticks(10).unwrap();
     assert_eq!(
@@ -322,5 +271,17 @@ fn real_windows_job_cpu_accounting_includes_reaped_descendants() {
         total >= budget_ticks(CHILD_CPU_MS * 2).unwrap(),
         "aggregate accounting lost reaped child CPU: {sample:?}"
     );
-    println!("native Job total CPU accounting: user_ticks={}, kernel_ticks={}, total_ticks={total}, total_members={count}, active={active}", sample.user, sample.kernel);
+    // The exact owned Job is still pinned and independently empty here. A
+    // final aggregate sample detects CPU of short-lived/reaped descendants;
+    // the detached receipt remains available after releasing the Job handle.
+    let mut budget = CpuBudget::new(CHILD_CPU_MS * 2).unwrap();
+    let settlement = budget.settle(Ok(sample), Some(active)).unwrap();
+    drop(job);
+    assert_eq!(settlement.total_ticks, Some(total));
+    assert!(settlement.exhausted);
+    assert!(!settlement.accounting_failed);
+    println!(
+        "native Job total CPU accounting: user_ticks={}, kernel_ticks={}, total_ticks={total}, total_members={count}, active={active}",
+        sample.user, sample.kernel
+    );
 }
