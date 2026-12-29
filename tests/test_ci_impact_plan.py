@@ -37,6 +37,25 @@ class PathPlanTests(unittest.TestCase):
             (root / ".github/ci-workflows.json").write_text(json.dumps({"version": 1, "workflows": entries}))
             self.assertIn("new.yml", PLANNER.workflow_contract(root))
 
+    def test_native_resource_qualification_is_explicit_and_rejects_wrong_revision(self):
+        entries = PLANNER.workflow_contract(ROOT)
+        self.assertEqual(entries["native-resource-qualification.yml"]["tier"], "explicit")
+        self.assertEqual(entries["native-resource-qualification.yml"]["selection"], "existing-trigger")
+        script = ROOT / "scripts/qualify-native-linux-resources.sh"
+        for args, diagnostic in [
+            (["run", ".", "main", "0" * 40], "invalid candidate revision"),
+            (["run", ".", "0" * 40, "0" * 40], "candidate commit mismatch"),
+            (["preflight", "unexpected"], "preflight accepts no arguments"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    ["bash", str(script), *args], cwd=ROOT,
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("PASS ", result.stdout)
+
     def test_cargo_reverse_graph_includes_all_transitive_local_consumers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -47,3 +47,23 @@ The implementation reuses the relevant architecture patterns from OpenAI Codex w
 ## Required delivery evidence
 
 The aggregate passes only when planning succeeds and every selected job succeeds. The exact PR head must also complete the existing required workflows and receive independent review under repository policy. Manual and post-merge runs are separate evidence and cannot replace a PR-head result. This PR remains subject to existing branch protection; it does not change repository permissions, policy, approvals, or merge state.
+
+## Explicit Linux resource qualification
+
+The manual **Native resource qualification** workflow runs from reviewed `main`,
+with separate exact candidate commit and tree inputs. It uses the trusted
+workflow revision's test wrapper and a separate candidate checkout (credentials
+are not persisted). The five named generic resource fixtures verify aggregate
+CPU, memory and process count, composed output and time ceilings, and actual
+resume/cancellation/cleanup. Each requires exactly one successful test, never a
+skip. It checks for native cleanup receipts, units and cgroups before and after
+each fixture, and verifies candidate revision and tracked tree before and after.
+The disposable Ubuntu 24.04 runner must already provide the required non-root
+delegated systemd user manager, controllers and either compatible trusted system
+Bubblewrap or the existing bundled-helper build prerequisites. It fails explicitly
+on an unavailable prerequisite; no host security settings are changed. Dispatch
+only reviewed, maintainer-authorized candidate revisions; the candidate's build
+and test code executes on this runner. This job provides separate candidate-specific evidence
+and does not replace required Verify, the independent review, or other native
+platform/qualification evidence. Runner capability is not established merely by
+adding this workflow; only actual completed fixture results establish it.
