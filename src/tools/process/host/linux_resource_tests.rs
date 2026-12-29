@@ -6,7 +6,7 @@ use crate::contracts::process_execution::{ProcessOutcome, ProcessResource, Proce
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
 use crate::test_support::TempDir;
 use crate::tools::permission_policy::{
-    ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy,
+    NetworkPolicy, ProcessResourceLimits, ProcessResourcePolicy, TaskExecutionPolicy,
 };
 use rejentt_sandbox::{SandboxBackend, SandboxControl, SandboxEvidenceStatus};
 use std::ops::ControlFlow;
@@ -53,7 +53,14 @@ impl Fixture {
             memory_bytes: limits.memory_bytes.map(|bytes| bytes * 2),
             process_count: limits.process_count.map(|count| count * 2),
         };
-        let policy = TaskExecutionPolicy::default()
+        // These fixtures qualify resource controls, not the unrelated restricted-network
+        // namespace. Keep the payload on the host network so the resource suite can run on a
+        // host that has delegated cgroups but does not permit Bubblewrap loopback setup.
+        let policy = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..TaskExecutionPolicy::default()
+        };
+        let policy = policy
             .with_resource_ceiling(outer)
             .unwrap()
             .with_resource_ceiling(limits)
@@ -472,4 +479,53 @@ fn real_linux_generic_resources_survive_resume_and_cancel_with_cleanup() {
     );
     assert_native_cleanup(&cancelled, &controls);
     assert!(!cancelled.stdout.contains("received:"), "{cancelled:?}");
+}
+
+#[test]
+#[ignore = "strict native qualification of automatically planned generic resource limits"]
+fn real_linux_generic_exec_derives_and_applies_host_resource_limits() {
+    require_native_host();
+    let workspace = TempDir::with_prefix("rejentt-native-adaptive-resource-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task = session
+        .create_task("qualify adaptive native resources")
+        .id();
+    let owner = session.get_task_mut(task).unwrap();
+    owner.transition(TaskState::Running).unwrap();
+    let turn = owner.create_turn().unwrap();
+    owner.transition_turn(turn, TurnState::Running).unwrap();
+    let policy = TaskExecutionPolicy {
+        network: NetworkPolicy::Enabled,
+        ..TaskExecutionPolicy::default()
+    };
+    session.set_task_execution_policy(task, policy).unwrap();
+    let request = HostProcessRequest::new_direct_argv(
+        "/usr/bin/python3".into(),
+        vec![
+            "-I".into(),
+            "-c".into(),
+            "print('adaptive-native-ready')".into(),
+        ],
+        Some(workspace.path().display().to_string()),
+    )
+    .unwrap()
+    .with_timeout_ms(Some(WALL_MS))
+    .with_yield_time_ms(WALL_MS);
+    session
+        .authorize_exec_command_once(task, turn, request.clone(), Duration::from_secs(30))
+        .unwrap();
+    let result = session.run_exec_command(task, turn, &request).unwrap();
+    assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+    assert!(
+        result.stdout.contains("adaptive-native-ready"),
+        "{result:?}"
+    );
+    assert_native_cleanup(
+        &result,
+        &[
+            SandboxControl::CpuLimit,
+            SandboxControl::MemoryLimit,
+            SandboxControl::ProcessLimit,
+        ],
+    );
 }

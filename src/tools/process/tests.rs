@@ -378,7 +378,9 @@ fn exercise_git_status(require_native: bool) {
     } else {
         assert!(matches!(
             result.outcome,
-            crate::ProcessOutcome::SandboxUnavailable | crate::ProcessOutcome::SandboxSetupFailed
+            crate::ProcessOutcome::SandboxUnavailable
+                | crate::ProcessOutcome::SandboxSetupFailed
+                | crate::ProcessOutcome::HostExecutionUnavailable
         ));
         assert!(result.stdout.is_empty());
         assert!(result.stderr.is_empty());

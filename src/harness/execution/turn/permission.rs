@@ -868,10 +868,14 @@ mod work_mode_tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "native process session qualification requires delegated Linux cgroups and a compatible sandbox host"
+    )]
     #[test]
     fn write_stdin_reuses_the_currently_authorized_process_session() {
         use crate::core::task::{TaskState, TurnState};
-        use crate::tools::permission_policy::TaskExecutionPolicy;
+        use crate::tools::permission_policy::{NetworkPolicy, TaskExecutionPolicy};
 
         let workspace = tempfile::tempdir().expect("workspace fixture");
         let mut session =
@@ -885,7 +889,8 @@ mod work_mode_tests {
                 .expect("running turn");
             turn_id
         };
-        let policy = TaskExecutionPolicy::for_approval(ApprovalPolicy::Never);
+        let mut policy = TaskExecutionPolicy::for_approval(ApprovalPolicy::Never);
+        policy.network = NetworkPolicy::Enabled;
         session
             .set_task_execution_policy(task_id, policy)
             .expect("install task policy");

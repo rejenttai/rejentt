@@ -19,6 +19,24 @@ Sandboxed general `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
 and the native Windows sandbox when its required setup is available. See the
 [process-execution safety record](docs/process-execution-safety.md) and
 [profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
+On Linux, the existing TaskSession process path derives bounded CPU, memory,
+and process-count ceilings from the host's available capacity, the trusted
+process profile, and user-selected ceilings. Its shared in-process reservation
+pool holds each budget through the existing process-session cleanup guard and
+backpressures later starts when capacity is exhausted. Model-supplied argv does
+not select a workload class or raise a limit. The current adaptive slice covers
+Linux sandboxed generic process execution only; it does not derive disk or I/O
+budgets, and macOS and Windows do not yet have equivalent adaptive limits.
+Native setup requires the existing delegated cgroup enforcement path and fails
+closed if that path cannot apply the selected controls. The current Linux
+backend requires delegated cgroup v2 and a user systemd manager with
+`DelegateSubgroup=` support (systemd 254 or later). Native qualification
+still requires the exact-host resource suite. Memory admission requires a
+readable cgroup-v2 capacity snapshot; unknown capacity is unavailable rather
+than replaced with a guessed memory budget. Capacity is sampled when a process
+is admitted. Running processes keep their applied hard cgroup ceilings; later
+external pressure does not trigger live budget changes or cancellation, while
+new admissions sample capacity again and may be backpressured.
 
 ## Platform support
 
