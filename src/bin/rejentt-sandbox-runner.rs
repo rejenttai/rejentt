@@ -1,6 +1,9 @@
 //! Applies the fixed optional filesystem-write policy before the fixed Cargo payload.
 
 #[cfg(target_os = "linux")]
+#[path = "rejentt-sandbox-runner/general_network.rs"]
+mod general_network;
+#[cfg(target_os = "linux")]
 #[path = "rejentt-sandbox-runner/loopback_verify.rs"]
 mod loopback_verify;
 
@@ -233,7 +236,9 @@ mod linux {
 
     fn runner_setup_allows_payload(status: RunnerStatus, requirement: Requirement) -> bool {
         match status {
-            RunnerStatus::Failed { .. } => false,
+            RunnerStatus::Failed { .. }
+            | RunnerStatus::GeneralLoopbackApplied
+            | RunnerStatus::GeneralScopedConnectApplied { .. } => false,
             RunnerStatus::Unavailable { .. } => requirement == Requirement::Optional,
             RunnerStatus::Applied { .. }
             | RunnerStatus::BoundedWorkspaceApplied { .. }
@@ -958,7 +963,38 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 pub fn entry() {
-    let arguments = std::env::args().collect::<Vec<_>>();
+    let args_os = std::env::args_os().collect::<Vec<_>>();
+    if args_os
+        .get(1)
+        .is_some_and(|arg| arg == "--rejentt-general-network-v1")
+    {
+        std::process::exit(general_network::run());
+    }
+    let Ok(arguments) = args_os
+        .into_iter()
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        std::process::exit(126);
+    };
+    if arguments
+        .get(1)
+        .is_some_and(|arg| arg == "--rejentt-scoped-connect-broker-v1")
+    {
+        let Ok(policy) =
+            rejentt_sandbox::ScopedTcpPolicy::parse(arguments[2..].iter().map(String::as_str))
+        else {
+            std::process::exit(126);
+        };
+        let status = match rejentt_sandbox::run_scoped_connect_broker(policy) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("scoped CONNECT broker stopped: {error}");
+                125
+            }
+        };
+        std::process::exit(status);
+    }
     if arguments
         .get(1)
         .is_some_and(|argument| argument == "--rejentt-managed-connect-broker-v1")
