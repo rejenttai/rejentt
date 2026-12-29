@@ -548,3 +548,64 @@ fn real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper(
                 && record.status == SandboxEvidenceStatus::Applied
         ));
 }
+
+/// Three interleaved same-host samples per policy; not a timing requirement.
+/// Only actual successful payload/cleanup samples are recorded.
+#[test]
+#[ignore = "opt-in same-host restricted/loopback/scoped setup overhead measurement"]
+fn measure_linux_generic_scoped_network_startup_overhead() {
+    require_native_host();
+    let service = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = service.local_addr().unwrap().port();
+    let scoped = format!("scoped:allow-local:127.0.0.1:{port}");
+    let modes = ["restricted", "isolated-loopback", scoped.as_str()];
+    let names = ["restricted", "isolated-loopback", "scoped-connect"];
+    let mut samples = [Vec::<u128>::new(), Vec::new(), Vec::new()];
+    let mut product_samples = [Vec::<u64>::new(), Vec::new(), Vec::new()];
+    for round in 0..3 {
+        for position in 0..modes.len() {
+            let index = (position + round) % modes.len();
+            // Allocate the same fresh fixture and no optional hard axes before
+            // starting the wall clock for native task admission, spawn and cleanup.
+            let fixture = Fixture::with_policy(policy(modes[index], Default::default()));
+            let started = Instant::now();
+            let result = fixture.finish(fixture.start(
+                "/usr/bin/printf",
+                &["native-measurement-marker"],
+                WALL_MS,
+            ));
+            let elapsed = started.elapsed().as_micros();
+            assert_eq!(result.stdout, "native-measurement-marker", "{result:?}");
+            assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+            assert!(
+                result.cleanup_confirmed && !result.recovery_hold && result.session_id.is_none(),
+                "{result:?}"
+            );
+            if index != 0 {
+                assert_settled(&result, ProcessOutcome::Exited(0), index == 2, false);
+            } else {
+                let evidence = result
+                    .sandbox_evidence
+                    .as_ref()
+                    .expect("native restricted evidence");
+                assert_eq!(evidence.backend(), Some(SandboxBackend::Bubblewrap));
+                assert!(!evidence.controls().iter().any(|control| matches!(
+                    control.control,
+                    SandboxControl::ManagedConnectProxy | SandboxControl::CgroupCleanup
+                )));
+            }
+            samples[index].push(elapsed);
+            product_samples[index].push(result.elapsed_ms);
+        }
+    }
+    for index in 0..names.len() {
+        let mut sorted = samples[index].clone();
+        sorted.sort_unstable();
+        println!("same-host native mode={} wall_us_samples={:?} median_wall_us={} reported_elapsed_ms={:?}", names[index], samples[index], sorted[1], product_samples[index]);
+    }
+    service.set_nonblocking(true).unwrap();
+    assert_eq!(
+        service.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

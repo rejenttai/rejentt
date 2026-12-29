@@ -295,3 +295,13 @@ delegated user scope when required:
 Require actual outcomes and all assertions; ignored/unavailable tests do not
 count as passes. Record exact SHA/tree, prerequisites, outcomes and unchanged
 host policy/cleanup. The code alone is not a native qualification result.
+
+Optional same-host startup measurement (not a latency threshold): run
+`tools::process::host::linux_resource_tests::network_tests::measure_linux_generic_scoped_network_startup_overhead`
+under the native scope prerequisites, with the same strict fixture opt-in.
+It interleaves three identical marker workloads in each of restricted,
+private-loopback and finite scoped CONNECT modes, with no optional hard-resource
+limits. Each sample requires payload completion and confirmed scope-specific
+cleanup. It prints caller-observed wall microseconds and Product-reported
+elapsed milliseconds per mode; it does not measure aggregate CPU/RAM or
+package size. Report only actually executed samples.
