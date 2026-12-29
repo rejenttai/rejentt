@@ -1,4 +1,4 @@
-//! Initial host-only transactional text replacement fixture.
+//! Host-only transactional text replacement and no-clobber addition fixture.
 //!
 //! The existing TaskSession mutation fence and durable owner admission must
 //! surround a production caller. No normal Runtime path calls this module.
@@ -7,9 +7,10 @@
 
 use super::paths::{open_workspace_parent, verify_root_descriptor};
 use super::syscalls::{
-    exchange_file_at, file_has_extended_metadata, fstat_file, is_regular_file, open_at,
-    promotion_mount_identity, same_file_snapshot, set_mode, stat_at, sync_directory, sync_file,
-    try_lock_file_exclusive, OpenRequest, RenameFileError,
+    exchange_file_at, file_has_extended_metadata, fstat_file, is_directory, is_regular_file,
+    mkdir_at, move_promotion_noreplace, open_at, promotion_mount_identity, same_file_snapshot,
+    set_mode, stat_at, sync_directory, sync_file, try_lock_file_exclusive, DirectoryStream,
+    OpenRequest, RenameFileError,
 };
 use super::types::{CreateMode, DirHandle, WorkspaceRoot, MAX_FILE_SIZE};
 use rejentt_sandbox::{WorkspaceStageArtifact, WorkspaceStageChange, WorkspaceStageKind};
@@ -22,7 +23,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use uuid::Uuid;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_CHANGES: usize = 256;
 const MAX_TOTAL_TEXT: usize = 16 * 1024 * 1024;
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
@@ -42,6 +43,66 @@ struct Fingerprint {
     digest: [u8; 32],
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+    mount: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryFingerprint {
+    identity: DirectoryIdentity,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ObjectFingerprint {
+    File(Fingerprint),
+    Directory(DirectoryFingerprint),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryKind {
+    ReplaceText,
+    CreateText,
+    CreateDirectory,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ParentBinding {
+    Captured { identity: DirectoryIdentity },
+    Created { entry_index: usize },
+}
+
+#[derive(Clone, Copy)]
+enum PromotionRename {
+    Exchange,
+    NoReplace,
+}
+
+impl PromotionRename {
+    fn execute(
+        self,
+        left: &DirHandle,
+        left_name: &OsStr,
+        right: &DirHandle,
+        right_name: &OsStr,
+    ) -> Result<(), RenameFileError> {
+        match self {
+            Self::Exchange => exchange_file_at(left, left_name, right, right_name),
+            Self::NoReplace => move_promotion_noreplace(left, left_name, right, right_name),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum IntentState {
@@ -58,12 +119,11 @@ enum IntentState {
 struct Entry {
     path: String,
     backup: String,
-    parent_device: u64,
-    parent_inode: u64,
-    parent_mount: u64,
-    before: Fingerprint,
-    after_digest: [u8; 32],
-    staged: Option<Fingerprint>,
+    kind: EntryKind,
+    parent: ParentBinding,
+    before: Option<Fingerprint>,
+    after_digest: Option<[u8; 32]>,
+    staged: Option<ObjectFingerprint>,
     state: IntentState,
 }
 
@@ -213,13 +273,114 @@ fn workspace_parent(
         .map_err(|_| invalid("workspace promotion parent is unavailable"))
 }
 
-fn verify_parent(parent: &DirHandle, entry: &Entry) -> io::Result<()> {
-    let metadata = parent.file().metadata()?;
-    if metadata.dev() != entry.parent_device
-        || metadata.ino() != entry.parent_inode
-        || promotion_mount_identity(parent.file())? != entry.parent_mount
+fn directory_identity(file: &File) -> io::Result<DirectoryIdentity> {
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() {
+        return Err(invalid("workspace promotion parent is not a directory"));
+    }
+    Ok(DirectoryIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        mount: promotion_mount_identity(file)?,
+    })
+}
+
+fn open_directory_fingerprinted(
+    parent: &DirHandle,
+    name: &OsStr,
+) -> io::Result<(File, DirectoryFingerprint)> {
+    let expected = stat_at(parent, name)?;
+    if !is_directory(&expected) {
+        return Err(invalid("workspace promotion object is not a directory"));
+    }
+    let file = open_at(parent, name, OpenRequest::ReadDirectory)?;
+    let current = fstat_file(&file)?;
+    let metadata = file.metadata()?;
+    let user = crate::tools::owner_settings::private_files::current_user_id();
+    // SAFETY: getegid has no arguments or preconditions.
+    let group = unsafe { libc::getegid() };
+    if !same_file_snapshot(&expected, &current)
+        || current.mode.bits() & !0o777 != 0
+        || metadata.uid() != user
+        || metadata.gid() != group
+        || file_has_extended_metadata(&file)?
     {
+        return Err(invalid(
+            "workspace promotion directory metadata is unsupported or changed",
+        ));
+    }
+    let identity = directory_identity(&file)?;
+    Ok((
+        file,
+        DirectoryFingerprint {
+            identity,
+            mode: current.mode.bits(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+        },
+    ))
+}
+
+fn open_object(
+    parent: &DirHandle,
+    name: &OsStr,
+    kind: EntryKind,
+) -> io::Result<Option<(File, ObjectFingerprint)>> {
+    match stat_at(parent, name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let (file, fingerprint) = match kind {
+        EntryKind::ReplaceText | EntryKind::CreateText => {
+            let (file, fingerprint) = open_fingerprinted(parent, name)?;
+            (file, ObjectFingerprint::File(fingerprint))
+        }
+        EntryKind::CreateDirectory => {
+            let (file, fingerprint) = open_directory_fingerprinted(parent, name)?;
+            (file, ObjectFingerprint::Directory(fingerprint))
+        }
+    };
+    Ok(Some((file, fingerprint)))
+}
+
+fn directory_empty(file: File) -> io::Result<bool> {
+    let mut stream = DirectoryStream::open(file)?;
+    while let Some((name, _)) = stream.next_entry()? {
+        if name != OsStr::new(".") && name != OsStr::new("..") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn verify_parent(parent: &DirHandle, record: &Journal, index: usize) -> io::Result<()> {
+    let expected = match &record.entries[index].parent {
+        ParentBinding::Captured { identity } => identity,
+        ParentBinding::Created { entry_index } => {
+            let Some(ObjectFingerprint::Directory(directory)) =
+                record.entries[*entry_index].staged.as_ref()
+            else {
+                return Err(invalid("workspace promotion parent was not staged"));
+            };
+            &directory.identity
+        }
+    };
+    if directory_identity(parent.file())? != *expected {
         return Err(invalid("workspace promotion parent identity changed"));
+    }
+    Ok(())
+}
+
+// Creation in a disjoint private directory cannot reproduce inherited
+// destination ACLs or setgid group inheritance. Reject such parents before
+// constructing or moving an object; normal host umask remains authoritative.
+fn validate_addition_parent(parent: &File) -> io::Result<()> {
+    let metadata = parent.metadata()?;
+    if metadata.mode() & 0o7000 != 0 || file_has_extended_metadata(parent)? {
+        return Err(invalid(
+            "workspace addition parent has unsupported inherited metadata",
+        ));
     }
     Ok(())
 }
@@ -283,20 +444,57 @@ impl Journal {
         }
         let mut paths = BTreeSet::new();
         for (index, entry) in record.entries.iter().enumerate() {
+            let valid_kind = match (&entry.kind, &entry.before, &entry.after_digest) {
+                (EntryKind::ReplaceText, Some(before), Some(_)) => {
+                    before.links == 1
+                        && before.size <= MAX_FILE_SIZE as u64
+                        && before.mode & !0o777 == 0
+                }
+                (EntryKind::CreateText, None, Some(_)) => true,
+                (EntryKind::CreateDirectory, None, None) => true,
+                _ => false,
+            };
+            let valid_stage = match (&entry.kind, &entry.staged, &entry.before) {
+                (_, None, _) => true,
+                (EntryKind::ReplaceText, Some(ObjectFingerprint::File(staged)), Some(before)) => {
+                    Some(staged.digest) == entry.after_digest
+                        && staged.links == 1
+                        && staged.mode == before.mode
+                        && staged.uid == before.uid
+                        && staged.gid == before.gid
+                        && staged.size <= MAX_FILE_SIZE as u64
+                }
+                (EntryKind::CreateText, Some(ObjectFingerprint::File(staged)), None) => {
+                    Some(staged.digest) == entry.after_digest
+                        && staged.links == 1
+                        && staged.mode & !0o777 == 0
+                        && staged.size <= MAX_FILE_SIZE as u64
+                }
+                (EntryKind::CreateDirectory, Some(ObjectFingerprint::Directory(staged)), None) => {
+                    staged.mode & !0o777 == 0
+                }
+                _ => false,
+            };
+            let parent_path = Path::new(&entry.path)
+                .parent()
+                .unwrap_or_else(|| Path::new(""));
+            let valid_parent = match &entry.parent {
+                ParentBinding::Captured { identity } => {
+                    identity.device == record.workspace_device
+                        && identity.mount == record.workspace_mount
+                }
+                ParentBinding::Created { entry_index } => {
+                    *entry_index < index
+                        && record.entries[*entry_index].kind == EntryKind::CreateDirectory
+                        && Path::new(&record.entries[*entry_index].path) == parent_path
+                }
+            };
             if !safe_path(&entry.path)
                 || !paths.insert(&entry.path)
                 || entry.backup != backup_name(&record.operation_id, index)
-                || entry.before.links != 1
-                || entry.before.size > MAX_FILE_SIZE as u64
-                || entry.before.mode & !0o777 != 0
-                || entry.staged.as_ref().is_some_and(|staged| {
-                    staged.digest != entry.after_digest
-                        || staged.links != 1
-                        || staged.mode != entry.before.mode
-                        || staged.uid != entry.before.uid
-                        || staged.gid != entry.before.gid
-                        || staged.size > MAX_FILE_SIZE as u64
-                })
+                || !valid_kind
+                || !valid_stage
+                || !valid_parent
                 || (entry.state == IntentState::Pending && entry.staged.is_some())
                 || (entry.state != IntentState::Pending
                     && entry.state != IntentState::Unknown
@@ -316,39 +514,76 @@ fn persist(
     write_journal(&record.encode()?)
 }
 
-fn inspect(root: &WorkspaceRoot, backup: &WorkspaceRoot, entry: &Entry) -> ObservedState {
+fn inspect(
+    root: &WorkspaceRoot,
+    backup: &WorkspaceRoot,
+    record: &Journal,
+    index: usize,
+) -> ObservedState {
+    let entry = &record.entries[index];
     let result = (|| -> io::Result<ObservedState> {
         validate_recovery_root(root, backup)?;
-        let (parent, name) = workspace_parent(root, &entry.path)?;
-        verify_parent(&parent, entry)?;
-        let (_, current) = open_fingerprinted(&parent, &name)?;
-        let backup_name = OsStr::new(&entry.backup);
-        let retained = match stat_at(&backup.descriptor, backup_name) {
-            Ok(_) => Some(open_fingerprinted(&backup.descriptor, backup_name)?.1),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        match (&entry.staged, retained) {
-            (None, None) if entry.state == IntentState::Pending && current == entry.before => {
-                Ok(ObservedState::NotApplied)
+        // A pending/restored child can be absent because its planned parent
+        // was never applied or has already been restored. Verify that parent
+        // through its own recorded dependency, not a path-only assumption.
+        let current = match workspace_parent(root, &entry.path) {
+            Ok((parent, name)) => {
+                verify_parent(&parent, record, index)?;
+                open_object(&parent, &name, entry.kind)?.map(|(_, fingerprint)| fingerprint)
             }
-            (Some(staged), Some(retained)) if current == entry.before && &retained == staged => Ok(
-                if matches!(
-                    entry.state,
-                    IntentState::Restored | IntentState::RollbackIntent
-                ) {
-                    ObservedState::Restored
-                } else if entry.state == IntentState::Staged {
-                    ObservedState::NotApplied
+            Err(error) => {
+                if let ParentBinding::Created { entry_index } = &entry.parent {
+                    if matches!(
+                        inspect(root, backup, record, *entry_index),
+                        ObservedState::NotApplied | ObservedState::Restored
+                    ) {
+                        None
+                    } else {
+                        return Err(error);
+                    }
                 } else {
-                    ObservedState::Unknown
-                },
-            ),
-            (Some(staged), Some(retained)) if &current == staged && retained == entry.before => {
-                Ok(ObservedState::Applied)
+                    return Err(error);
+                }
             }
-            _ => Ok(ObservedState::Unknown),
+        };
+        let retained = open_object(&backup.descriptor, OsStr::new(&entry.backup), entry.kind)?;
+        if entry.kind == EntryKind::CreateDirectory {
+            if let Some((file, _)) = &retained {
+                if !directory_empty(file.try_clone()?)? {
+                    return Ok(ObservedState::Unknown);
+                }
+            }
         }
+        let retained = retained.map(|(_, fingerprint)| fingerprint);
+        let before = entry.before.clone().map(ObjectFingerprint::File);
+        let staged = entry.staged.as_ref();
+        if entry.state == IntentState::Pending
+            && staged.is_none()
+            && retained.is_none()
+            && current == before
+        {
+            return Ok(ObservedState::NotApplied);
+        }
+        if let Some(staged) = staged {
+            if current == before && retained.as_ref() == Some(staged) {
+                return Ok(
+                    if matches!(
+                        entry.state,
+                        IntentState::Restored | IntentState::RollbackIntent
+                    ) {
+                        ObservedState::Restored
+                    } else if entry.state == IntentState::Staged {
+                        ObservedState::NotApplied
+                    } else {
+                        ObservedState::Unknown
+                    },
+                );
+            }
+            if current.as_ref() == Some(staged) && retained == before {
+                return Ok(ObservedState::Applied);
+            }
+        }
+        Ok(ObservedState::Unknown)
     })();
     result.unwrap_or(ObservedState::Unknown)
 }
@@ -372,60 +607,115 @@ fn prepare(
     let mut paths = BTreeSet::new();
     let mut total = 0usize;
     for (index, change) in artifact.changes.iter().enumerate() {
-        let WorkspaceStageChange::ReplaceText {
-            path,
-            before_sha256,
-            contents,
-        } = change
-        else {
-            return Err(invalid(
-                "initial host promotion supports existing text replacements only",
-            ));
+        let (kind, path, before_digest, contents) = match change {
+            WorkspaceStageChange::ReplaceText {
+                path,
+                before_sha256,
+                contents,
+            } => (
+                EntryKind::ReplaceText,
+                path,
+                Some(*before_sha256),
+                Some(contents),
+            ),
+            WorkspaceStageChange::CreateText { path, contents } => {
+                (EntryKind::CreateText, path, None, Some(contents))
+            }
+            WorkspaceStageChange::CreateDirectory { path } => {
+                (EntryKind::CreateDirectory, path, None, None)
+            }
         };
         let path_text = path
             .to_str()
             .filter(|path| safe_path(path))
             .ok_or_else(|| invalid("protected or invalid workspace promotion path"))?;
-        if !paths.insert(path_text) || contents.len() > MAX_FILE_SIZE {
+        if !paths.insert(path_text)
+            || contents.is_some_and(|contents| contents.len() > MAX_FILE_SIZE)
+        {
             return Err(invalid("invalid or oversized workspace promotion change"));
         }
         total = total
-            .checked_add(contents.len())
+            .checked_add(contents.map_or(0, String::len))
             .filter(|total| *total <= MAX_TOTAL_TEXT)
             .ok_or_else(|| invalid("workspace promotion total exceeds limit"))?;
-        let source = artifact
-            .source
-            .entries()
-            .get(path)
-            .ok_or_else(|| invalid("workspace source target was not captured"))?;
-        if source.links != 1
-            || source.mode & !0o777 != 0
-            || !matches!(&source.kind, WorkspaceStageKind::Regular { sha256, .. } if sha256 == before_sha256)
-        {
-            return Err(invalid(
-                "workspace promotion source is unsupported or inconsistent",
-            ));
-        }
-        let (parent, name) = workspace_parent(root, path_text)?;
-        artifact.source.verify_source_directory_identity(
-            path.parent().unwrap_or_else(|| Path::new("")),
-            parent.file(),
-        )?;
-        let (original, before) = open_fingerprinted(&parent, &name)?;
-        artifact.source.verify_source_entry(path, &original)?;
-        if before.digest != *before_sha256 || before.digest == digest(contents.as_bytes()) {
-            return Err(invalid(
-                "workspace promotion before/after contents are invalid",
-            ));
-        }
+        let parent_path = path.parent().unwrap_or_else(|| Path::new(""));
+        let source = artifact.source.entries().get(path);
+        let existing_parent = parent_path.as_os_str().is_empty()
+            || artifact
+                .source
+                .entries()
+                .get(parent_path)
+                .is_some_and(|entry| entry.kind == WorkspaceStageKind::Directory);
+        let (parent_binding, original) = if existing_parent {
+            let (parent, name) = workspace_parent(root, path_text)?;
+            artifact
+                .source
+                .verify_source_directory_identity(parent_path, parent.file())?;
+            if kind != EntryKind::ReplaceText {
+                validate_addition_parent(parent.file())?;
+                validate_addition_parent(backup.descriptor.file())?;
+            }
+            let original = open_object(&parent, &name, kind)?;
+            (
+                ParentBinding::Captured {
+                    identity: directory_identity(parent.file())?,
+                },
+                original,
+            )
+        } else {
+            let parent_index = entries
+                .iter()
+                .position(|entry: &Entry| {
+                    entry.kind == EntryKind::CreateDirectory
+                        && Path::new(&entry.path) == parent_path
+                })
+                .ok_or_else(|| invalid("workspace promotion parent is not captured or planned"))?;
+            (
+                ParentBinding::Created {
+                    entry_index: parent_index,
+                },
+                None,
+            )
+        };
+        let before = match kind {
+            EntryKind::ReplaceText => {
+                let source =
+                    source.ok_or_else(|| invalid("workspace source target was not captured"))?;
+                if source.links != 1
+                    || source.mode & !0o777 != 0
+                    || !matches!(&source.kind, WorkspaceStageKind::Regular { sha256, .. } if Some(*sha256) == before_digest)
+                {
+                    return Err(invalid(
+                        "workspace promotion source is unsupported or inconsistent",
+                    ));
+                }
+                let Some((file, ObjectFingerprint::File(before))) = original else {
+                    return Err(invalid("workspace promotion target is unavailable"));
+                };
+                artifact.source.verify_source_entry(path, &file)?;
+                if Some(before.digest) != before_digest
+                    || contents.is_some_and(|contents| before.digest == digest(contents.as_bytes()))
+                {
+                    return Err(invalid(
+                        "workspace promotion before/after contents are invalid",
+                    ));
+                }
+                Some(before)
+            }
+            EntryKind::CreateText | EntryKind::CreateDirectory => {
+                if source.is_some() || original.is_some() {
+                    return Err(invalid("workspace addition target already exists"));
+                }
+                None
+            }
+        };
         entries.push(Entry {
             path: path_text.to_owned(),
             backup: backup_name(&operation_id, index),
-            parent_device: parent.file().metadata()?.dev(),
-            parent_inode: parent.file().metadata()?.ino(),
-            parent_mount: promotion_mount_identity(parent.file())?,
+            kind,
+            parent: parent_binding,
             before,
-            after_digest: digest(contents.as_bytes()),
+            after_digest: contents.map(|contents| digest(contents.as_bytes())),
             staged: None,
             state: IntentState::Pending,
         });
@@ -459,9 +749,13 @@ pub(crate) fn execute_workspace_promotion_fixture(
     write_journal: impl FnMut(&[u8]) -> io::Result<()>,
     mut before_exchange: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PromotionOutcome> {
-    let exchange = |left: &DirHandle, left_name: &OsStr, right: &DirHandle, right_name: &OsStr| {
+    let exchange = |action: PromotionRename,
+                    left: &DirHandle,
+                    left_name: &OsStr,
+                    right: &DirHandle,
+                    right_name: &OsStr| {
         before_exchange().map_err(|_| RenameFileError::NotCommitted)?;
-        exchange_file_at(left, left_name, right, right_name)
+        action.execute(left, left_name, right, right_name)
     };
     match intent {
         WorkspacePromotionFixtureIntent::Apply(artifact) => {
@@ -484,7 +778,13 @@ fn apply(
     artifact: &WorkspaceStageArtifact,
     write_journal: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
-    apply_with_exchange(root, backup, artifact, write_journal, exchange_file_at)
+    apply_with_exchange(
+        root,
+        backup,
+        artifact,
+        write_journal,
+        PromotionRename::execute,
+    )
 }
 
 // Test-only substitution point for an actual direct host edit during the
@@ -494,84 +794,138 @@ fn apply_with_exchange(
     backup: &WorkspaceRoot,
     artifact: &WorkspaceStageArtifact,
     mut write_journal: impl FnMut(&[u8]) -> io::Result<()>,
-    mut exchange: impl FnMut(&DirHandle, &OsStr, &DirHandle, &OsStr) -> Result<(), RenameFileError>,
+    mut exchange: impl FnMut(
+        PromotionRename,
+        &DirHandle,
+        &OsStr,
+        &DirHandle,
+        &OsStr,
+    ) -> Result<(), RenameFileError>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
     let mut record = prepare(root, backup, artifact)?;
     persist(&record, &mut write_journal)?;
     for index in 0..record.entries.len() {
         let result = (|| -> io::Result<()> {
             validate_recovery_root(root, backup)?;
-            let WorkspaceStageChange::ReplaceText { path, contents, .. } = &artifact.changes[index]
-            else {
-                return Err(invalid("inconsistent prepared workspace promotion"));
+            let entry = &record.entries[index];
+            let backup_name = OsStr::new(&entry.backup);
+            let (path, contents) = match &artifact.changes[index] {
+                WorkspaceStageChange::ReplaceText { path, contents, .. } => (path, Some(contents)),
+                WorkspaceStageChange::CreateText { path, contents } => (path, Some(contents)),
+                WorkspaceStageChange::CreateDirectory { path } => (path, None),
             };
-            let backup_name = OsStr::new(&record.entries[index].backup);
-            let mut staged = open_at(
-                &backup.descriptor,
-                backup_name,
-                OpenRequest::CreateFile(CreateMode::from_bits(0o600)),
-            )?;
-            staged.write_all(contents.as_bytes())?;
-            set_mode(
-                &staged,
-                CreateMode::from_bits(record.entries[index].before.mode),
-            )?;
-            sync_file(&staged)?;
-            sync_directory(&backup.descriptor)?;
-            // The creation handle may be write-only; fingerprint the pinned
-            // stage again through the private directory and compare identity.
-            let staged_identity = fstat_file(&staged)?.identity;
-            drop(staged);
-            let (_, staged) = open_fingerprinted(&backup.descriptor, backup_name)?;
-            if staged.device != staged_identity.volume
-                || staged.inode != staged_identity.file
-                || staged.digest != record.entries[index].after_digest
-                || staged.mode != record.entries[index].before.mode
-                || staged.uid != record.entries[index].before.uid
-                || staged.gid != record.entries[index].before.gid
-            {
-                return Err(invalid("private staged replacement changed"));
-            }
+            let staged = if entry.kind == EntryKind::CreateDirectory {
+                mkdir_at(
+                    &backup.descriptor,
+                    backup_name,
+                    CreateMode::from_bits(0o777),
+                )?;
+                let (directory, fingerprint) =
+                    open_directory_fingerprinted(&backup.descriptor, backup_name)?;
+                sync_file(&directory)?;
+                sync_directory(&backup.descriptor)?;
+                ObjectFingerprint::Directory(fingerprint)
+            } else {
+                let mode = if entry.kind == EntryKind::ReplaceText {
+                    0o600
+                } else {
+                    0o666
+                };
+                let mut staged = open_at(
+                    &backup.descriptor,
+                    backup_name,
+                    OpenRequest::CreateFile(CreateMode::from_bits(mode)),
+                )?;
+                staged.write_all(contents.expect("validated text change").as_bytes())?;
+                if let Some(before) = &entry.before {
+                    set_mode(&staged, CreateMode::from_bits(before.mode))?;
+                }
+                sync_file(&staged)?;
+                sync_directory(&backup.descriptor)?;
+                let staged_identity = fstat_file(&staged)?.identity;
+                drop(staged);
+                let (_, staged) = open_fingerprinted(&backup.descriptor, backup_name)?;
+                if staged.device != staged_identity.volume
+                    || staged.inode != staged_identity.file
+                    || Some(staged.digest) != entry.after_digest
+                    || entry.before.as_ref().is_some_and(|before| {
+                        staged.mode != before.mode
+                            || staged.uid != before.uid
+                            || staged.gid != before.gid
+                    })
+                {
+                    return Err(invalid("private staged replacement changed"));
+                }
+                ObjectFingerprint::File(staged)
+            };
             record.entries[index].staged = Some(staged);
             record.entries[index].state = IntentState::Staged;
             persist(&record, &mut write_journal)?;
 
             let entry = &record.entries[index];
             let (parent, name) = workspace_parent(root, &entry.path)?;
-            verify_parent(&parent, entry)?;
-            artifact.source.verify_source_directory_identity(
-                path.parent().unwrap_or_else(|| Path::new("")),
-                parent.file(),
-            )?;
-            let (original, current) = open_fingerprinted(&parent, &name)?;
-            try_lock_file_exclusive(&original)?;
-            artifact.source.verify_source_entry(path, &original)?;
-            if current != entry.before || inspect(root, backup, entry) != ObservedState::NotApplied
-            {
-                return Err(invalid("workspace source changed before exchange"));
+            verify_parent(&parent, &record, index)?;
+            if entry.kind != EntryKind::ReplaceText {
+                validate_addition_parent(parent.file())?;
+                validate_addition_parent(backup.descriptor.file())?;
             }
-            match exchange(
-                &parent,
-                &name,
-                &backup.descriptor,
-                OsStr::new(&entry.backup),
-            ) {
+            if matches!(entry.parent, ParentBinding::Captured { .. }) {
+                artifact.source.verify_source_directory_identity(
+                    path.parent().unwrap_or_else(|| Path::new("")),
+                    parent.file(),
+                )?;
+            }
+            let original = if let Some(before) = &entry.before {
+                let (original, current) = open_fingerprinted(&parent, &name)?;
+                try_lock_file_exclusive(&original)?;
+                artifact.source.verify_source_entry(path, &original)?;
+                if current != *before {
+                    return Err(invalid("workspace source changed before exchange"));
+                }
+                Some(original)
+            } else {
+                if open_object(&parent, &name, entry.kind)?.is_some() {
+                    return Err(invalid("workspace addition target already exists"));
+                }
+                None
+            };
+            if inspect(root, backup, &record, index) != ObservedState::NotApplied {
+                return Err(invalid("workspace promotion target or stage changed"));
+            }
+            let renamed = if entry.kind == EntryKind::ReplaceText {
+                exchange(
+                    PromotionRename::Exchange,
+                    &parent,
+                    &name,
+                    &backup.descriptor,
+                    OsStr::new(&entry.backup),
+                )
+            } else {
+                exchange(
+                    PromotionRename::NoReplace,
+                    &backup.descriptor,
+                    OsStr::new(&entry.backup),
+                    &parent,
+                    &name,
+                )
+            };
+            match renamed {
                 Ok(()) => {}
                 Err(RenameFileError::NotCommitted) => {
-                    return Err(io::Error::other("workspace exchange was not committed"))
+                    return Err(io::Error::other("workspace promotion was not committed"))
                 }
                 Err(RenameFileError::CommittedButUnverified) => {
                     return Err(io::Error::other(
-                        "workspace exchange durability is unverified",
+                        "workspace promotion durability is unverified",
                     ))
                 }
             }
-            // A direct host writer can race the last check. Unlike rename,
-            // exchange preserves the actual displaced inode in private state;
-            // on mismatch do not delete either object or replay blindly.
-            if inspect(root, backup, entry) != ObservedState::Applied {
+            // A direct writer may race this check; exchange retains the
+            // displaced original, while no-replace cannot destroy an
+            // unexpectedly created destination.
+            if inspect(root, backup, &record, index) != ObservedState::Applied {
                 return Err(invalid(
-                    "workspace exchange result contains an unexpected object",
+                    "workspace promotion result contains an unexpected object",
                 ));
             }
             drop(original);
@@ -596,7 +950,7 @@ fn rollback(
     bytes: &[u8],
     write_journal: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
-    rollback_with_exchange(root, backup, bytes, write_journal, exchange_file_at)
+    rollback_with_exchange(root, backup, bytes, write_journal, PromotionRename::execute)
 }
 
 fn rollback_with_exchange(
@@ -604,13 +958,17 @@ fn rollback_with_exchange(
     backup: &WorkspaceRoot,
     bytes: &[u8],
     mut write_journal: impl FnMut(&[u8]) -> io::Result<()>,
-    mut exchange: impl FnMut(&DirHandle, &OsStr, &DirHandle, &OsStr) -> Result<(), RenameFileError>,
+    mut exchange: impl FnMut(
+        PromotionRename,
+        &DirHandle,
+        &OsStr,
+        &DirHandle,
+        &OsStr,
+    ) -> Result<(), RenameFileError>,
 ) -> io::Result<(PromotionOutcome, Journal)> {
     let mut record = Journal::decode(bytes, root, backup)?;
-    let observations: Vec<_> = record
-        .entries
-        .iter()
-        .map(|entry| inspect(root, backup, entry))
+    let observations: Vec<_> = (0..record.entries.len())
+        .map(|index| inspect(root, backup, &record, index))
         .collect();
     if observations.contains(&ObservedState::Unknown) {
         return Ok((PromotionOutcome::RecoveryHold, record));
@@ -624,22 +982,38 @@ fn rollback_with_exchange(
             persist(&record, &mut write_journal)?;
             let entry = &record.entries[index];
             let (parent, name) = workspace_parent(root, &entry.path)?;
-            verify_parent(&parent, entry)?;
-            let (current_file, current) = open_fingerprinted(&parent, &name)?;
-            try_lock_file_exclusive(&current_file)?;
+            verify_parent(&parent, &record, index)?;
+            let Some((current_file, current)) = open_object(&parent, &name, entry.kind)? else {
+                return Err(invalid("workspace rollback target disappeared"));
+            };
+            if entry.kind == EntryKind::CreateDirectory {
+                // Planned children were restored first. Do not move a
+                // directory containing a concurrent unplanned user child.
+                if !directory_empty(current_file.try_clone()?)? {
+                    return Err(invalid("created directory has concurrent children"));
+                }
+            } else {
+                try_lock_file_exclusive(&current_file)?;
+            }
             if entry.staged.as_ref() != Some(&current)
-                || inspect(root, backup, entry) != ObservedState::Applied
+                || inspect(root, backup, &record, index) != ObservedState::Applied
             {
                 return Err(invalid("workspace changed before explicit rollback"));
             }
+            let action = if entry.kind == EntryKind::ReplaceText {
+                PromotionRename::Exchange
+            } else {
+                PromotionRename::NoReplace
+            };
             exchange(
+                action,
                 &parent,
                 &name,
                 &backup.descriptor,
                 OsStr::new(&entry.backup),
             )
-            .map_err(|_| io::Error::other("workspace rollback exchange is unverified"))?;
-            if inspect(root, backup, entry) != ObservedState::Restored {
+            .map_err(|_| io::Error::other("workspace rollback rename is unverified"))?;
+            if inspect(root, backup, &record, index) != ObservedState::Restored {
                 return Err(invalid(
                     "workspace rollback result contains an unexpected object",
                 ));
