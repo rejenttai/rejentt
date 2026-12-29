@@ -290,6 +290,11 @@ fn constrain_cpu_slots(
     }
     loop {
         let value = match cpu_max_at(&path)? {
+            Some(_) if path == root => {
+                // A visible controller at the mount root may have a stricter
+                // ancestor outside this mount or cgroup namespace.
+                return None;
+            }
             Some(value) => value,
             None if path == root => return Some(slots),
             None => return None,
@@ -307,10 +312,6 @@ fn constrain_cpu_slots(
             }
             let quota_slots = usize::try_from(quota.div_ceil(period)).unwrap_or(usize::MAX);
             slots = slots.min(quota_slots);
-        } else if path == root {
-            // A present, unbounded controller file at a mount root may hide a
-            // finite ancestor outside the visible cgroup namespace.
-            return None;
         }
         if path == root || !path.pop() {
             break;
@@ -360,9 +361,14 @@ fn memory_limit_remaining(
     current: Option<u64>,
     is_mount_root: bool,
 ) -> Option<Option<u64>> {
+    if is_mount_root {
+        // A visible controller at the mount root may have a stricter ancestor
+        // outside this mount or cgroup namespace.
+        return None;
+    }
     let maximum = maximum.trim();
     if maximum == "max" {
-        return (!is_mount_root).then_some(None);
+        return Some(None);
     }
     let maximum = maximum.parse::<u64>().ok()?;
     Some(Some(maximum.saturating_sub(current?)))
@@ -458,7 +464,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn slash_mount_root_with_cpu_controller_file_constrains_namespace_child() {
+    fn slash_mount_root_with_cpu_controller_file_fails_closed_on_hidden_ancestors() {
         use std::{collections::BTreeMap, path::Path};
 
         let mount_point = Path::new("/fixture/mount");
@@ -471,7 +477,7 @@ mod tests {
         ]);
         assert_eq!(
             constrain_cpu_slots(Some(8), child, &root, |path| limits.get(path).cloned()),
-            Some(1)
+            None
         );
     }
 
@@ -506,6 +512,7 @@ mod tests {
         let root = PathBuf::from("/fixture/mount");
         let child = root.join("task");
         assert_eq!(memory_limit_remaining("max", None, true), None);
+        assert_eq!(memory_limit_remaining("96", Some(10), true), None);
         assert_eq!(memory_limit_remaining("max", None, false), Some(None));
         assert_eq!(
             constrain_cpu_slots(Some(8), child, &root, |_| {
@@ -517,18 +524,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn delegated_mount_root_memory_ceiling_constrains_child_availability() {
-        use std::{collections::BTreeMap, path::PathBuf};
+    fn delegated_mount_root_with_controller_file_fails_closed() {
+        use std::path::PathBuf;
 
         let root = PathBuf::from("/fixture/delegated");
         let child = root.join("task");
         let root_remaining = 128 * MIB;
-        let observations =
-            BTreeMap::from([(root.clone(), Some(root_remaining)), (child.clone(), None)]);
+        assert_eq!(
+            memory_limit_remaining(&root_remaining.to_string(), Some(0), true),
+            None
+        );
         let constrained = constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, |path| {
-            observations.get(path).copied()
+            if path == root {
+                None
+            } else {
+                Some(None)
+            }
         });
-        assert_eq!(constrained, Some(root_remaining));
+        assert_eq!(constrained, None);
     }
 
     #[cfg(target_os = "linux")]
@@ -553,21 +566,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn slash_mount_root_with_controller_files_keeps_namespace_root_limit() {
-        use std::{collections::BTreeMap, path::Path};
+    fn slash_mount_root_with_controller_files_fails_closed_on_hidden_ancestors() {
+        use std::path::Path;
 
         let mount_point = Path::new("/fixture/mount");
         let root = mount_point.to_path_buf();
         let child = cgroup_path_for_mount(Path::new("/worker"), Path::new("/"), mount_point)
             .expect("namespace-relative cgroup path");
         let root_remaining = 96 * MIB;
-        let observations =
-            BTreeMap::from([(root.clone(), Some(root_remaining)), (child.clone(), None)]);
+        assert_eq!(
+            memory_limit_remaining(&root_remaining.to_string(), Some(0), true),
+            None
+        );
         assert_eq!(
             constrain_available_by_cgroups(8 * 1024 * MIB, child, &root, |path| {
-                observations.get(path).copied()
+                if path == root {
+                    None
+                } else {
+                    Some(None)
+                }
             }),
-            Some(root_remaining)
+            None
         );
     }
 
