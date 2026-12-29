@@ -260,8 +260,8 @@ fn linux_cgroup_path() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
             return None;
         }
         let fields = before_mount.split_whitespace().collect::<Vec<_>>();
-        let mount_root = decode_mount_path(*fields.get(3)?)?;
-        let mount_point = decode_mount_path(*fields.get(4)?)?;
+        let mount_root = decode_mount_path(fields.get(3)?)?;
+        let mount_point = decode_mount_path(fields.get(4)?)?;
         let current = cgroup_path_for_mount(membership, &mount_root, &mount_point)?;
         if !current.is_dir() {
             return None;
@@ -285,7 +285,7 @@ fn constrain_cpu_slots(
     let mut slots = observed
         .filter(|slots| *slots > 0)
         .unwrap_or(FALLBACK_CPU_SLOTS);
-    if !path.starts_with(&root) {
+    if !path.starts_with(root) {
         return None;
     }
     loop {
@@ -307,6 +307,10 @@ fn constrain_cpu_slots(
             }
             let quota_slots = usize::try_from(quota.div_ceil(period)).unwrap_or(usize::MAX);
             slots = slots.min(quota_slots);
+        } else if path == root {
+            // A present, unbounded controller file at a mount root may hide a
+            // finite ancestor outside the visible cgroup namespace.
+            return None;
         }
         if path == root || !path.pop() {
             break;
@@ -351,6 +355,20 @@ fn constrain_available_by_cgroups(
 }
 
 #[cfg(target_os = "linux")]
+fn memory_limit_remaining(
+    maximum: &str,
+    current: Option<u64>,
+    is_mount_root: bool,
+) -> Option<Option<u64>> {
+    let maximum = maximum.trim();
+    if maximum == "max" {
+        return (!is_mount_root).then_some(None);
+    }
+    let maximum = maximum.parse::<u64>().ok()?;
+    Some(Some(maximum.saturating_sub(current?)))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_memory_available_bytes() -> Option<u64> {
     use std::path::Path;
 
@@ -374,17 +392,16 @@ fn linux_memory_available_bytes() -> Option<u64> {
             }
             Err(_) => return None,
         };
-        let maximum = maximum.trim();
-        if maximum == "max" {
-            return Some(None);
+        let is_mount_root = path == root;
+        if maximum.trim() == "max" {
+            return memory_limit_remaining(&maximum, None, is_mount_root);
         }
-        let maximum = maximum.parse::<u64>().ok()?;
         let current = std::fs::read_to_string(path.join("memory.current"))
             .ok()?
             .trim()
             .parse::<u64>()
             .ok()?;
-        Some(Some(maximum.saturating_sub(current)))
+        memory_limit_remaining(&maximum, Some(current), is_mount_root)
     }
 
     let available = read_mem_available()?;
@@ -477,6 +494,23 @@ mod tests {
         );
         assert_eq!(
             constrain_cpu_slots(Some(8), child, &root, |_| Some(None)),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unbounded_namespace_root_controller_values_fail_closed() {
+        use std::path::PathBuf;
+
+        let root = PathBuf::from("/fixture/mount");
+        let child = root.join("task");
+        assert_eq!(memory_limit_remaining("max", None, true), None);
+        assert_eq!(memory_limit_remaining("max", None, false), Some(None));
+        assert_eq!(
+            constrain_cpu_slots(Some(8), child, &root, |_| {
+                Some(Some("max 100000".to_owned()))
+            }),
             None
         );
     }
