@@ -36,3 +36,33 @@ production promotion, recovery authorization, mount identity or journal
 reconciliation. Those remain required before enabling transactional
 workspace execution. There is no automatic clearing of an unresolved
 promotion or historical process owner.
+
+### Inactive native-run recovery qualification
+
+The test-only candidate extends the existing per-owner process-lifetime
+record under the same exact workspace owner lock. It names the chat,
+task, turn, policy generation, run UUID and proposed backend before any
+fixture preparation, binds the exact private receipt identity, and
+retains a fixture-only cleanup acknowledgement before deleting the
+fixture receipt. Wrong run, owner, generation, receipt identity, unknown
+outcome, and missing receipt are not proof. A real test child settles
+through the shared process registry; the actual test-host process then
+exits between protocol phases. The original and foreign chats remain
+blocked after restart, including after the fixture acknowledgement.
+
+A separate Linux sandbox-crate test exercises the *existing* per-run
+ExecutionLease receipt and registry lock: a simulated manager absence
+answer can produce a test-only tombstone retained across real owner
+process exit. Current production admission rejects that unknown format
+and does not consume it. This is receipt ordering evidence, **not** a real
+systemd/cgroup qualification or native cleanup acknowledgement.
+
+Neither candidate format is accepted by production. Neither fixture
+authorizes recovery, restores a grant or creates a second workspace
+admission lock. Production integration must reserve the exact native
+run identity before *all* preparation (including Linux metadata masks),
+bind the actual backend/cleanup identities, preserve authoritative
+terminal evidence until acknowledgement, and qualify each supported
+backend. Do not infer cleanup from missing receipts or reused PIDs.
+Never require cgroups for ordinary Bubblewrap as a side effect of this
+work; unqualified routes and historical pending records remain held.

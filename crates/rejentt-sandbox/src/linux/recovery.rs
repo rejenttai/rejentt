@@ -774,6 +774,85 @@ mod execution_lease_tests {
         Ok("LoadState=loaded\nActiveState=inactive\nControlGroup=\n".into())
     }
 
+    // Inactive candidate protocol: use the actual per-run ExecutionLease
+    // receipt and its registry lock. The manager answer is a simulated
+    // fixture, not real systemd/cgroup cleanup evidence. Production never
+    // writes or accepts this test tombstone.
+    fn fixture_retain_absence_proof(
+        lease: &mut ExecutionLease,
+        run: Uuid,
+        query: impl Fn(&str) -> io::Result<String>,
+    ) -> io::Result<()> {
+        if lease.cleared || lease.unit() != execution_unit(run) {
+            return Err(io::Error::other("fixture run identity mismatch"));
+        }
+        let _admission = RegistryAdmission::acquire(&lease.registry)?;
+        confirm_lock_identity(
+            &directory_fd_path(&lease.registry).join(&lease.lock_name),
+            &lease.lease._lock,
+        )?;
+        // Same exact initial receipt and absent-unit parser as the current
+        // release path. A group-bound receipt would need whole-tree proof.
+        let receipt = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&lease.lease.receipt)?;
+        let metadata = receipt.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != effective_uid()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o077 != 0
+            || metadata.len() > 4096
+        {
+            return Err(io::Error::other("untrusted fixture receipt"));
+        }
+        let mut contents = String::new();
+        receipt.take(4097).read_to_string(&mut contents)?;
+        if contents != format!("{}\n", lease.unit()) {
+            return Err(io::Error::other("fixture requires initial receipt"));
+        }
+        confirm_unit_absent(&query(lease.unit())?)?;
+        // Do not delete evidence before the owning marker can acknowledge
+        // this exact run. No workspace lock is acquired while the native
+        // registry lock is held (avoid admission/cleanup lock inversion).
+        let proof = format!("{}\nfixture-confirmed-absent {run}\n", lease.unit());
+        lease.lease.record(&proof)
+    }
+
+    #[test]
+    fn candidate_existing_native_receipt_retains_exact_proof_across_owner_exit() {
+        const MODE: &str = "REJENTT_TEST_NATIVE_RECEIPT_TOMBSTONE";
+        const RUNTIME: &str = "REJENTT_TEST_NATIVE_RECEIPT_RUNTIME";
+        const RUN: &str = "REJENTT_TEST_NATIVE_RECEIPT_RUN";
+        if std::env::var_os(MODE).is_some() {
+            let runtime = PathBuf::from(std::env::var_os(RUNTIME).unwrap());
+            let run = Uuid::parse_str(&std::env::var(RUN).unwrap()).unwrap();
+            let mut lease = ExecutionLease::acquire_in(&runtime, run, not_loaded).unwrap();
+            assert!(fixture_retain_absence_proof(&mut lease, Uuid::new_v4(), not_loaded).is_err());
+            // A stopped-but-loaded unit is not positive absence.
+            assert!(fixture_retain_absence_proof(&mut lease, run, stopped).is_err());
+            fixture_retain_absence_proof(&mut lease, run, not_loaded).unwrap();
+            std::process::exit(41);
+        }
+        let runtime = TempRuntime::new();
+        let run = Uuid::new_v4();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux::recovery::execution_lease_tests::candidate_existing_native_receipt_retains_exact_proof_across_owner_exit", "--nocapture"])
+            .env(MODE, "1").env(RUNTIME, &runtime.0).env(RUN, run.to_string())
+            .output().unwrap();
+        assert_eq!(output.status.code(), Some(41), "{output:?}");
+        let receipt = runtime.registry().join(format!("{}.receipt", run.simple()));
+        let expected = format!("{}\nfixture-confirmed-absent {run}\n", execution_unit(run));
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), expected);
+        // Existing production admission rejects an unknown receipt format;
+        // it must not consume or automatically clear the fixture tombstone.
+        assert!(matches!(
+            ExecutionLease::acquire_in(&runtime.0, Uuid::new_v4(), not_loaded),
+            Err(HostLeaseError::CleanupUnconfirmed(_))
+        ));
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), expected);
+    }
+
     #[test]
     fn live_execution_leases_are_independent_and_durably_recorded() {
         let runtime = TempRuntime::new();

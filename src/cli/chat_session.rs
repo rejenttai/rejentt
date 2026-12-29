@@ -23,6 +23,9 @@ const PROCESS_LIFETIME_PENDING: &[u8] = b"REJENTT_PROCESS_LIFETIME_PENDING_V1
 const PROCESS_LIFETIME_CLEAR: &[u8] = b"REJENTT_PROCESS_LIFETIME_CLEAR_V1
 ";
 
+#[cfg(all(test, unix))]
+mod native_run_recovery_fixture;
+
 /// Read-only metadata from a validated, saved thread in the selected workspace.
 pub struct ChatSessionSummary {
     pub thread_id: Uuid,
