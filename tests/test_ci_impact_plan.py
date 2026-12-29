@@ -59,6 +59,38 @@ class PathPlanTests(unittest.TestCase):
                 self.assertIn(diagnostic, result.stderr)
                 self.assertNotIn("PASS ", result.stdout)
 
+    def test_native_workflow_provisions_fixed_packages_only_on_hosted_bwrap_suites(self):
+        workflow = (ROOT / ".github/workflows/native-resource-qualification.yml").read_text()
+        verify = (ROOT / ".github/workflows/verify.yml").read_text()
+        # Assert the trusted, static package commands and all preceding gates;
+        # no candidate checkout or build may precede this privileged step.
+        preflight = "run: bash harness/scripts/qualify-native-linux-resources.sh preflight"
+        provision = "      - name: Provision Linux Bubblewrap test prerequisites\n"
+        candidate_ref = "ref: ${{ inputs.candidate_sha }}"
+        candidate_run = "run: bash harness/scripts/qualify-native-linux-resources.sh run candidate"
+        self.assertLess(workflow.index(preflight), workflow.index(provision))
+        self.assertLess(workflow.index(provision), workflow.index(candidate_ref))
+        self.assertLess(workflow.index(candidate_ref), workflow.index(candidate_run))
+        self.assertIn("runs-on: ubuntu-24.04", workflow)
+        self.assertIn('[[ "$GITHUB_REF" == refs/heads/main ]]', workflow)
+        self.assertIn("default: generic-resources", workflow)
+        step = workflow.split(provision, 1)[1].split("      - ", 1)[0]
+        self.assertEqual(step, """        if: inputs.suite == 'generic-resources' || inputs.suite == 'bounded-stage-export'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          NATIVE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_RUNNER_ENVIRONMENT" == github-hosted ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+""")
+        commands = ["sudo apt-get update", "sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev"]
+        self.assertEqual([line.strip() for line in workflow.splitlines() if "sudo " in line], commands)
+        for command in commands:
+            self.assertIn(command, verify)
+
     def test_native_suite_selection_fixed_package_features_arguments_and_cleanup(self):
         script = ROOT / "scripts/qualify-native-linux-resources.sh"
         # Exercise the actual dispatcher and commands using a recording host

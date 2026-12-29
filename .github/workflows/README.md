@@ -67,10 +67,20 @@ Each requires exactly one successful test and rejects a fixture's explicit
 native cleanup receipts, units and cgroups and validates the candidate revision
 and tracked tree before and after each fixture.
 
-The disposable Ubuntu 24.04 runner must already provide the required non-root
-delegated systemd user manager and controllers. Generic resources additionally
-requires either compatible trusted system Bubblewrap or the existing
-bundled-helper build prerequisites. Bounded-stage export specifically requires
+The disposable GitHub-hosted Ubuntu 24.04 runner must already provide the
+required non-root delegated systemd user manager and controllers. After the
+initial read-only host preflight, the reviewed workflow provisions the same
+two fixed distribution packages (`bubblewrap` and `libcap-dev`) already used
+by Verify, only for suites that need Bubblewrap, before checking out the
+candidate. This is an ephemeral CI build/runtime prerequisite, not a change
+to Host Security Policy: no sysctl, namespace, AppArmor, cgroup, delegation,
+or user execution privilege settings are modified. Neither the direct CPU
+suite nor any candidate code is run with sudo. The candidate's unprivileged
+run repeats host and cleanup checks and must actually enforce the controls.
+Local reproduction does not install packages.
+
+Generic resources requires either compatible trusted system Bubblewrap or
+the existing bundled-helper build prerequisites. Bounded-stage export specifically requires
 the trusted system `/usr/bin/bwrap` with FD binds and sized tmpfs support,
 `/usr/bin/gcc`, a compatible Landlock ABI, rootless namespace support, the
 installed Rust 1.94.1 sysroot and populated Cargo registry. The harness derives
