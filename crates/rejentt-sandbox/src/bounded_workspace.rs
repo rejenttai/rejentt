@@ -1,5 +1,16 @@
 //! Descriptor-relative copying for a disposable Linux runner workspace.
 
+mod manifest;
+pub use manifest::{
+    capture_workspace_source_snapshot, capture_workspace_stage_manifest,
+    export_workspace_stage_changes, hand_workspace_stage_to_host, WorkspaceSourceSnapshot,
+    WorkspaceStageArtifact, WorkspaceStageChange, WorkspaceStageEntry, WorkspaceStageKind,
+    WorkspaceStageManifest,
+};
+
+#[cfg(feature = "bounded-workspace-host-fixture")]
+pub(crate) use manifest::receive_workspace_stage;
+
 use crate::runner_contract::WORKSPACE_TMPFS_BYTES;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir, Stat, StatxFlags};
 use std::collections::BTreeMap;
@@ -79,6 +90,14 @@ impl Budget {
 
 #[derive(Clone, Copy)]
 struct Stamp(Stat, u64);
+
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(other)
+    }
+}
+
+impl Eq for Stamp {}
 
 impl Stamp {
     fn kind(&self) -> FileType {

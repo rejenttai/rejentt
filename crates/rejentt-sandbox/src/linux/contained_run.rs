@@ -88,6 +88,17 @@ struct PreparedRun {
     spawn_gate: Option<crate::SpawnAuthorizationGate>,
     runner: Option<SandboxRunnerPin>,
     filter: Vec<u8>,
+    #[cfg(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    workspace_stage_export: Option<crate::WorkspaceStageExportConsumer>,
 }
 
 impl PreparedRun {
@@ -103,6 +114,17 @@ impl PreparedRun {
             spawn_gate,
             #[cfg(feature = "bounded-workspace-host-fixture")]
                 bounded_workspace_host_fixture: _,
+            #[cfg(all(
+                feature = "bounded-workspace-host-fixture",
+                target_os = "linux",
+                target_endian = "little",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            ))]
+            workspace_stage_export,
         } = request;
         let mut evidence = SandboxIsolationEvidence::new(Some(SandboxBackend::Bubblewrap));
         evidence.request(crate::SandboxControl::LandlockFilesystemWrites);
@@ -189,6 +211,17 @@ impl PreparedRun {
             spawn_gate,
             runner,
             filter,
+            #[cfg(all(
+                feature = "bounded-workspace-host-fixture",
+                target_os = "linux",
+                target_endian = "little",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            ))]
+            workspace_stage_export,
         })
     }
 
@@ -225,6 +258,21 @@ pub(super) struct ActiveRun {
     prepared: PreparedRun,
     started: Instant,
     launched: bool,
+    #[cfg(all(
+        feature = "bounded-workspace-host-fixture",
+        target_os = "linux",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    retained_stage: Option<(
+        std::fs::File,
+        crate::WorkspaceStageManifest,
+        crate::WorkspaceSourceSnapshot,
+    )>,
 }
 
 impl ActiveRun {
@@ -270,6 +318,17 @@ impl ActiveRun {
             prepared,
             started,
             launched: false,
+            #[cfg(all(
+                feature = "bounded-workspace-host-fixture",
+                target_os = "linux",
+                target_endian = "little",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            ))]
+            retained_stage: None,
         })
     }
 
@@ -298,6 +357,40 @@ impl ActiveRun {
         }
         if self.prepared.result.cleanup_confirmed {
             let _ = self.lease.clear_receipt();
+        }
+
+        #[cfg(all(
+            feature = "bounded-workspace-host-fixture",
+            target_os = "linux",
+            target_endian = "little",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        if let Some(consumer) = self.prepared.workspace_stage_export.take() {
+            let export = match self.retained_stage.take() {
+                Some((stage, baseline, source))
+                    if self.prepared.result.outcome == SandboxOutcome::Exited(0)
+                        && self.prepared.result.cleanup_confirmed
+                        && !self.prepared.result.recovery_hold
+                        && !self.prepared.cancelled.load(Ordering::SeqCst) =>
+                {
+                    source
+                        .verify_current(
+                            self.prepared
+                                .directories
+                                .for_resource(crate::PinnedResourceId::Workspace),
+                        )
+                        .and_then(|()| crate::export_workspace_stage_changes(&stage, &baseline))
+                        .map(|changes| crate::WorkspaceStageArtifact { source, changes })
+                }
+                _ => Err(io::Error::other(
+                    "workspace stage discarded without successful payload and confirmed cleanup",
+                )),
+            };
+            consumer(export);
         }
 
         let Self {

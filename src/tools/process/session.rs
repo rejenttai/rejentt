@@ -409,9 +409,17 @@ impl ProcessSessionRegistry {
             .lock()
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
         // Revocation preserves the old registry entry for settlement, not
-        // permission to queue input. Also check the current cross-turn scope.
+        // permission to queue input. A timeout can request termination without
+        // setting the task cancellation flag. Serialize that decision with a
+        // nonblocking queue admission so a forced stop cannot accept new input.
+        let state = process
+            .state
+            .lock()
+            .map_err(|_| ProcessOutcome::OutcomeUnknown)?;
         let interaction_interrupted = process.cancellation.load(Ordering::SeqCst)
-            || interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
+            || interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            || state.forced_outcome.is_some()
+            || process.handle.has_exited();
         let (stdin_write_queued, stdin_write_rejection) = if interaction_interrupted {
             (input.filter(|bytes| !bytes.is_empty()).map(|_| false), None)
         } else {
@@ -422,6 +430,7 @@ impl ProcessSessionRegistry {
             process.handle.close_stdin();
             stdin_writer.take();
         }
+        drop(state);
         drop(stdin_writer);
 
         let min_wait = if empty_poll {
@@ -510,17 +519,21 @@ impl ProcessSessionRegistry {
                         }
                     }
                     process.release_guard();
-                } else if completed {
-                    // Exited pipes are not proof of the native containment cleanup.
-                    // Keep the exact owned handle until the host can verify cleanup;
-                    // its original grant and workspace lease cannot be transferred.
+                } else if completed || result.outcome != ProcessOutcome::Running {
+                    // Neither exited pipes nor a forced terminal outcome proves
+                    // native containment cleanup. Keep the exact owned handle
+                    // and workspace lease until the host can verify cleanup.
                     process.request_termination(ProcessOutcome::OutcomeUnknown);
                     result.outcome = ProcessOutcome::OutcomeUnknown;
                     result.session_id = None;
                     result.recovery_hold = true;
                     result.diagnostic = Some(
-                        "process exited but native cleanup could not be confirmed; session held for recovery"
-                            .into(),
+                        if completed {
+                            "process exited but native cleanup could not be confirmed; session held for recovery"
+                        } else {
+                            "process termination requested but native cleanup could not be confirmed; session held for recovery"
+                        }
+                        .into(),
                     );
                 }
                 return Ok(result);
@@ -569,6 +582,68 @@ impl ProcessSessionRegistry {
                 return Err(ProcessOutcome::OutcomeUnknown);
             }
         }
+    }
+
+    /// A direct one-shot caller has no resumable session to return. Give
+    /// the exact terminating process the existing bounded cleanup settlement
+    /// before that caller drops its local registry. Preserve the already
+    /// delivered result bytes; only verified cleanup can clear the hold.
+    #[cfg(any(windows, test))]
+    pub(crate) fn settle_unconfirmed_one_shot(
+        &self,
+        process_id: i32,
+        owner: ProcessSessionOwner,
+        mut result: ProcessResult,
+    ) -> ProcessResult {
+        if result.outcome == ProcessOutcome::Running || result.cleanup_confirmed {
+            return result;
+        }
+        result.outcome = ProcessOutcome::OutcomeUnknown;
+        result.recovery_hold = true;
+        result.session_id = None;
+        let process = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&process_id).cloned())
+            .filter(|process| process.owner == owner && process.run_id == result.run_id);
+        let Some(process) = process else {
+            return result;
+        };
+        let Ok(mut settled) = self.settle_selected(vec![process]) else {
+            return result;
+        };
+        let Some((_, mut terminal)) = settled.pop() else {
+            return result;
+        };
+        // An earlier unconfirmed terminal result must not become success.
+        // The original forced timeout/cancellation may become known once
+        // the same child and its native containment are proven settled.
+        if matches!(terminal.outcome, ProcessOutcome::Exited(_)) {
+            terminal.outcome = ProcessOutcome::OutcomeUnknown;
+        }
+        if terminal.output_bytes <= result.output_limit.saturating_sub(result.output_bytes) {
+            terminal.stdout.insert_str(0, &result.stdout);
+            terminal.stderr.insert_str(0, &result.stderr);
+            if let Some(previous) = result.combined_output {
+                terminal.combined_output =
+                    Some(previous + terminal.combined_output.as_deref().unwrap_or_default());
+            }
+            terminal.output_bytes = terminal.output_bytes.saturating_add(result.output_bytes);
+        } else {
+            // The previous poll already retained/delivered these bytes. Do
+            // not exceed its output ceiling to append a late cleanup chunk
+            // or silently present the omitted suffix as complete.
+            terminal.stdout = result.stdout;
+            terminal.stderr = result.stderr;
+            terminal.combined_output = result.combined_output;
+            terminal.output_bytes = result.output_bytes;
+            terminal.truncated = true;
+        }
+        terminal.truncated |= result.truncated;
+        terminal.stdin_write_queued = result.stdin_write_queued;
+        apply_output_token_budget(&mut terminal, DEFAULT_MAX_OUTPUT_TOKENS);
+        terminal
     }
 
     /// Finish only the process handles owned by a closing task turn. The
@@ -1990,6 +2065,190 @@ mod tests {
         assert_eq!(settled[0].1.stdout, "background-tail");
         assert!(!registry.has_unsettled_nonbackground());
         assert!(registry.background_state().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_stop_pending_exit_never_reports_terminal_without_recovery_hold() {
+        use std::os::unix::process::CommandExt;
+
+        for (forced, one_shot, output_limit) in [
+            (ProcessOutcome::TimedOut, false, 1_024),
+            (ProcessOutcome::Cancelled, false, 1_024),
+            (ProcessOutcome::TimedOut, true, 1_024),
+            (ProcessOutcome::Cancelled, true, b"before-stop".len()),
+        ] {
+            // A real blocked child stands for a native process whose termination
+            // acknowledgement is delayed. The transport's test terminator only
+            // records the request; the fixture performs actual cleanup below.
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "printf 'before-stop'; IFS= read -r line"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn delayed-stop fixture");
+            let group = -(child.id() as i32);
+            struct CleanupGuard(Option<i32>);
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    if let Some(group) = self.0 {
+                        // SAFETY: only the group owned by this fixture.
+                        unsafe { libc::kill(group, libc::SIGKILL) };
+                    }
+                }
+            }
+            let mut cleanup = CleanupGuard(Some(group));
+            let termination_requested = Arc::new(AtomicBool::new(false));
+            let requested = Arc::clone(&termination_requested);
+            let spawned = spawn_from_std_child_blocking(
+                child,
+                Box::new(move || requested.store(true, Ordering::Release)),
+                false,
+            )
+            .expect("adapt delayed-stop fixture");
+            struct LeaseGuard(Arc<AtomicBool>);
+            impl Drop for LeaseGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let released = Arc::new(AtomicBool::new(false));
+            let registry = ProcessSessionRegistry::default();
+            let owner = ProcessSessionOwner {
+                task_id: Uuid::new_v4(),
+                turn_id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let (writer, mut queued) = tokio::sync::mpsc::channel(1);
+            let id = registry
+                .insert_with_stdin_writer(
+                    spawned,
+                    ProcessSessionInsert {
+                        owner,
+                        profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                        run_id: Uuid::new_v4(),
+                        output_limit,
+                        timeout: None,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cleanup_probe: Arc::new(|| true),
+                        finalizer: None,
+                        sandbox_evidence: None,
+                        guard: Some(Box::new(LeaseGuard(Arc::clone(&released)))),
+                    },
+                    writer,
+                )
+                .expect("register delayed-stop fixture");
+            let process = registry.sessions.lock().unwrap().get(&id).unwrap().clone();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while process.state.lock().unwrap().pending.retained_bytes() < b"before-stop".len() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child did not publish readiness"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(registry.terminate(id, owner, forced));
+            assert!(termination_requested.load(Ordering::Acquire));
+            let pending = registry
+                .poll(
+                    ProcessSessionPoll {
+                        process_id: id,
+                        owner,
+                        input: Some(b"must-not-queue"),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_millis(250)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut crate::tools::process::discard_process_output,
+                )
+                .unwrap();
+            let retained = registry.contains(id, owner) && registry.has_unsettled();
+            let input_rejected = queued.try_recv().is_err();
+            let guard_retained = !released.load(Ordering::Acquire);
+            let one_shot_pending = one_shot.then(|| {
+                // The first bounded settlement cannot prove exit: it must
+                // retain the same owner and guard, not convert to success.
+                let held = registry.settle_unconfirmed_one_shot(id, owner, pending.clone());
+                let retained = registry.contains(id, owner) && registry.has_unsettled();
+                let guard_retained = !released.load(Ordering::Acquire);
+                // Simulate a final collector chunk arriving after the poll.
+                // No new input is sent to the real stopped child.
+                process
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .push_chunk(rejentt_sandbox::ProcessOutputStream::Stdout, b"late");
+                (held, retained, guard_retained)
+            });
+
+            // The exact child really exits and is reaped before assertions.
+            // SAFETY: signal only the group created for this fixture.
+            assert_eq!(unsafe { libc::kill(group, libc::SIGKILL) }, 0);
+            let settled = if one_shot {
+                registry.settle_unconfirmed_one_shot(
+                    id,
+                    owner,
+                    one_shot_pending.as_ref().unwrap().0.clone(),
+                )
+            } else {
+                let mut results = registry.settle_turn(owner.task_id, owner.turn_id).unwrap();
+                assert_eq!(results.len(), 1);
+                results.pop().unwrap()
+            };
+            assert!(settled.cleanup_confirmed);
+            cleanup.0 = None;
+
+            assert!(
+                pending.outcome == ProcessOutcome::OutcomeUnknown
+                    && !pending.cleanup_confirmed
+                    && pending.recovery_hold
+                    && pending.session_id.is_none()
+                    && pending.stdin_write_queued == Some(false)
+                    && input_rejected,
+                "pending stop was not held safely: {pending:?}; queue rejected={input_rejected}"
+            );
+            assert!(!pending.cleanup_confirmed);
+            assert!(pending.recovery_hold);
+            assert_eq!(pending.session_id, None);
+            assert_eq!(pending.stdin_write_queued, Some(false));
+            assert!(input_rejected);
+            assert!(retained);
+            assert!(guard_retained);
+            assert_eq!(pending.stdout, "before-stop");
+            assert_eq!(settled.outcome, forced);
+            assert!(!settled.recovery_hold);
+            if let Some((held, retained, guard_retained)) = one_shot_pending {
+                assert_eq!(held.outcome, ProcessOutcome::OutcomeUnknown);
+                assert!(!held.cleanup_confirmed);
+                assert!(held.recovery_hold);
+                assert_eq!(held.session_id, None);
+                assert_eq!(held.stdout, "before-stop");
+                assert!(retained && guard_retained);
+                let expected = if output_limit == b"before-stop".len() {
+                    assert!(settled.truncated);
+                    "before-stop"
+                } else {
+                    "before-stoplate"
+                };
+                assert_eq!(settled.stdout, expected);
+                assert_eq!(settled.combined_output.as_deref(), Some(expected));
+                assert_eq!(settled.output_bytes, expected.len());
+                assert!(settled.output_bytes <= output_limit);
+            } else {
+                assert!(
+                    settled.stdout.is_empty(),
+                    "delivered output must not replay"
+                );
+            }
+            assert!(released.load(Ordering::Acquire));
+            assert!(!registry.contains(id, owner));
+            assert!(!registry.has_unsettled());
+        }
     }
 
     #[cfg(unix)]

@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 const SECCOMP_FD: RawFd = 203;
 use crate::runner_contract::FIRST_PINNED_FD;
 const NETWORK_HANDOFF_FD: RawFd = crate::runner_protocol::NETWORK_HANDOFF_FD;
+const WORKSPACE_HANDOFF_FD: RawFd = crate::runner_protocol::WORKSPACE_HANDOFF_FD;
 const MAX_BPF_INSTRUCTIONS: usize = 4096;
 const BPF_INSTRUCTION_BYTES: usize = 8;
 const MFD_CLOEXEC: libc::c_uint = 0x0001;
@@ -33,6 +34,7 @@ pub(super) struct SandboxLaunch<'a> {
     pub(super) runner: Option<&'a SandboxRunnerPin>,
     pub(super) handshake: Option<&'a RunnerHandshakePipes>,
     pub(super) network_handoff: Option<&'a std::os::unix::net::UnixStream>,
+    pub(super) workspace_handoff: Option<&'a std::os::unix::net::UnixStream>,
 }
 
 // Reap on every error path too. A stuck kernel wait is never allowed to block the caller.
@@ -51,6 +53,7 @@ pub(super) fn sandbox(
         runner,
         handshake,
         network_handoff,
+        workspace_handoff,
     } = launch;
     let bounded_copy = requirements.workspace() == WorkspaceRequirement::BoundedCopyV1;
     // The setup probe shares this builder and intentionally has no runner handshake.
@@ -76,6 +79,12 @@ pub(super) fn sandbox(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "network handoff channel is outside the managed CONNECT profile",
+        ));
+    }
+    if workspace_handoff.is_some() && (!bounded_copy || handshake.is_none()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace handoff requires the bounded-copy runner handshake",
         ));
     }
     let filter_file = sealed_filter_fd(filter)?;
@@ -136,6 +145,9 @@ pub(super) fn sandbox(
         })
         .transpose()?;
     let pinned_network_handoff = network_handoff
+        .map(|stream| duplicate_fd_at_or_above(stream.as_raw_fd(), FIRST_PINNED_FD))
+        .transpose()?;
+    let pinned_workspace_handoff = workspace_handoff
         .map(|stream| duplicate_fd_at_or_above(stream.as_raw_fd(), FIRST_PINNED_FD))
         .transpose()?;
     let attach = OpenOptions::new()
@@ -469,6 +481,11 @@ pub(super) fn sandbox(
                     return Err(io::Error::last_os_error());
                 }
             }
+            if let Some(workspace_handoff) = &pinned_workspace_handoff {
+                if libc::dup2(workspace_handoff.as_raw_fd(), WORKSPACE_HANDOFF_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             for (resource, value) in [
                 (libc::RLIMIT_NOFILE, 256),
                 (libc::RLIMIT_FSIZE, 64 * 1024 * 1024),
@@ -731,6 +748,7 @@ mod tests {
                 runner: None,
                 handshake: None,
                 network_handoff: None,
+                workspace_handoff: None,
             },
             &mut evidence,
         )
@@ -812,6 +830,7 @@ mod tests {
                 runner: None,
                 handshake: None,
                 network_handoff: None,
+                workspace_handoff: None,
             },
             &mut evidence,
         )
@@ -869,6 +888,7 @@ mod tests {
             runner,
             handshake,
             network_handoff: None,
+            workspace_handoff: None,
         };
         let mut evidence = SandboxIsolationEvidence::new(Some(SandboxBackend::Bubblewrap));
         assert!(sandbox(
@@ -990,6 +1010,7 @@ mod tests {
                 runner: Some(&runner),
                 handshake: None,
                 network_handoff: None,
+                workspace_handoff: None,
             },
             &mut evidence,
         )

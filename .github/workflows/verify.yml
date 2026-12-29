@@ -762,7 +762,9 @@ jobs:
           }
       - name: Capture Windows host security state before native sandbox tests
         id: host-state-capture
-        timeout-minutes: 15
+        # The bounded 900-second preflight leaves five minutes for the full
+        # snapshot and final pre-effect comparison.
+        timeout-minutes: 20
         shell: pwsh
         # A dedicated script status distinguishes a typed, pre-effect stability
         # timeout from malformed snapshots or other failures. The following
