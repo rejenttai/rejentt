@@ -419,6 +419,7 @@ impl ProcessSessionRegistry {
         let interaction_interrupted = process.cancellation.load(Ordering::SeqCst)
             || interaction_cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
             || state.forced_outcome.is_some()
+            || state.retention_expired(Instant::now())
             || process.handle.has_exited();
         let (stdin_write_queued, stdin_write_rejection) = if interaction_interrupted {
             (input.filter(|bytes| !bytes.is_empty()).map(|_| false), None)
@@ -747,6 +748,7 @@ impl ProcessSessionRegistry {
         &self,
         owner: ProcessSessionOwner,
         profile: ProcessExecutionProfile,
+        lifetime: Option<Duration>,
     ) -> Result<bool, &'static str> {
         let sessions = self
             .sessions
@@ -766,10 +768,44 @@ impl ProcessSessionRegistry {
         }) {
             return Ok(false);
         }
+        let now = Instant::now();
         for process in matching {
+            let mut state = process
+                .state
+                .lock()
+                .map_err(|_| "process state unavailable")?;
+            // A repeated retention request cannot start a new lease.
+            state.retained_at.get_or_insert(now);
+            if let Some(lifetime) = lifetime {
+                state.tighten_retention(lifetime, now);
+            }
             process.retained_background.store(true, Ordering::Release);
         }
         Ok(true)
+    }
+
+    /// Shorten existing retention leases from their original admission instant.
+    /// Never restart the lease when policy changes or a later turn resumes.
+    pub(crate) fn tighten_background_lifetime(
+        &self,
+        lifetime: Duration,
+    ) -> Result<(), &'static str> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "process registry unavailable")?;
+        let now = Instant::now();
+        for process in sessions
+            .values()
+            .filter(|p| p.retained_background.load(Ordering::Acquire))
+        {
+            let mut state = process
+                .state
+                .lock()
+                .map_err(|_| "process state unavailable")?;
+            state.tighten_retention(lifetime, now);
+        }
+        Ok(())
     }
 
     pub(crate) fn background_state(&self) -> Result<Vec<BackgroundProcessState>, &'static str> {
@@ -1006,6 +1042,8 @@ impl std::fmt::Debug for ManagedProcess {
 struct SessionOutput {
     pending: StreamOutputBuffer,
     streams_closed: usize,
+    retained_at: Option<Instant>,
+    retention_deadline: Option<Instant>,
     forced_outcome: Option<ProcessOutcome>,
     diagnostic: Option<String>,
 }
@@ -1174,9 +1212,28 @@ impl SessionOutput {
         Self {
             pending: StreamOutputBuffer::new(output_limit),
             streams_closed: 0,
+            retained_at: None,
+            retention_deadline: None,
             forced_outcome: None,
             diagnostic: None,
         }
+    }
+
+    fn tighten_retention(&mut self, lifetime: Duration, now: Instant) {
+        // Overflow or missing admission evidence cannot create an unlimited lease.
+        let deadline = self
+            .retained_at
+            .and_then(|start| start.checked_add(lifetime))
+            .unwrap_or(now);
+        self.retention_deadline = Some(
+            self.retention_deadline
+                .map_or(deadline, |old| old.min(deadline)),
+        );
+    }
+
+    fn retention_expired(&self, now: Instant) -> bool {
+        self.retention_deadline
+            .is_some_and(|deadline| now >= deadline)
     }
 }
 
@@ -1250,7 +1307,12 @@ fn watch_process(process: Arc<ManagedProcess>) {
         if process.cancellation.load(Ordering::SeqCst) {
             process.request_termination(ProcessOutcome::Cancelled);
         }
-        if process.deadline.is_some_and(|deadline| now >= deadline) {
+        if process.deadline.is_some_and(|deadline| now >= deadline)
+            || process
+                .state
+                .lock()
+                .map_or(true, |state| state.retention_expired(now))
+        {
             process.request_termination(ProcessOutcome::TimedOut);
         }
         if process.handle.has_exited() {
@@ -1288,7 +1350,9 @@ impl ManagedProcess {
             // Exit/EOF can become visible before the native cleanup
             // watchdog records its proof. Never transfer that terminal
             // pending state as an ordinarily resumable background handle.
-            !self.handle.has_exited() && state.forced_outcome.is_none()
+            !self.handle.has_exited()
+                && state.forced_outcome.is_none()
+                && !state.retention_expired(Instant::now())
         })
     }
 
@@ -2040,7 +2104,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(registry.retain_turn(owner, profile).unwrap());
+        assert!(registry.retain_turn(owner, profile, None).unwrap());
         assert!(!registry.has_unsettled_nonbackground());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let entry = loop {

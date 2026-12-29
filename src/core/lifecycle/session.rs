@@ -50,6 +50,7 @@ pub struct TaskSession {
     /// process handle, approval, or ability to claim native cleanup.
     pub(super) recovered_process_cleanup_pending: bool,
     /// Host-selected live session background policy, never serialized.
+    pub(super) background_lifetime: Option<Duration>,
     pub(super) background_policy: Option<crate::tools::permission_policy::TaskExecutionPolicy>,
     pub(super) background_interaction: Mutex<Option<background::BackgroundInteractionGrant>>,
     #[cfg(test)]
@@ -156,6 +157,7 @@ impl TaskSession {
             process_sessions: Default::default(),
             close_processes_on_turn_end: false,
             recovered_process_cleanup_pending: false,
+            background_lifetime: None,
             background_policy: None,
             background_interaction: Mutex::new(None),
             #[cfg(test)]

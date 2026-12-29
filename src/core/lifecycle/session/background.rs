@@ -43,6 +43,24 @@ fn retained_profile(policy: TaskExecutionPolicy) -> Option<ProcessExecutionProfi
 }
 
 impl TaskSession {
+    /// Trusted live host only. Subsequent calls cannot extend an existing
+    /// limit, including across changes of selected task policy. Not persisted.
+    pub(crate) fn tighten_background_lifetime(
+        &mut self,
+        lifetime: Duration,
+    ) -> Result<(), &'static str> {
+        if lifetime.is_zero() || std::time::Instant::now().checked_add(lifetime).is_none() {
+            return Err("invalid retained background lifetime");
+        }
+        if self.background_lifetime.is_some_and(|old| lifetime > old) {
+            return Err("retained background lifetime cannot be increased");
+        }
+        self.process_sessions
+            .tighten_background_lifetime(lifetime)?;
+        self.background_lifetime = Some(lifetime);
+        Ok(())
+    }
+
     /// Called only by a retained host after checking its actual connection and
     /// before admitting the next task. Selection changes close old processes
     /// rather than transferring their wider policy to the new turn.
@@ -171,7 +189,9 @@ impl TaskSession {
             turn_id,
             generation: snapshot.generation,
         };
-        let retained = self.process_sessions.retain_turn(owner, profile)?;
+        let retained =
+            self.process_sessions
+                .retain_turn(owner, profile, self.background_lifetime)?;
         if retained {
             snapshot.exec_command_grant = None;
         }

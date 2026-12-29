@@ -3611,7 +3611,7 @@ mod tests {
                 }),
             });
             assert_eq!(result.outcome, ProcessOutcome::Running, "{result:?}");
-            assert!(test_registry.retain_turn(owner, profile).unwrap());
+            assert!(test_registry.retain_turn(owner, profile, None).unwrap());
             result.session_id.unwrap()
         })
         .join()
