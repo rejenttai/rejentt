@@ -373,27 +373,6 @@ impl From<CliError> for WorkspaceWriteError {
     }
 }
 
-#[cfg(test)]
-mod workspace_write_error_tests {
-    use super::{CliError, WorkspaceWriteError};
-
-    #[test]
-    fn write_errors_preserve_unavailable_and_uncertain_commit_states() {
-        assert!(matches!(
-            WorkspaceWriteError::from(CliError::PlatformUnavailable),
-            WorkspaceWriteError::PlatformUnavailable
-        ));
-        assert!(matches!(
-            WorkspaceWriteError::from(CliError::WorkspaceMutationCommittedButUnverified),
-            WorkspaceWriteError::CommittedButUnverified
-        ));
-        assert!(matches!(
-            WorkspaceWriteError::from(CliError::WorkspaceMutationOutcomeUnknown),
-            WorkspaceWriteError::CommitUncertain
-        ));
-    }
-}
-
 /// An error while replacing text in a workspace file for a task turn.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkspaceReplaceError {
@@ -482,3 +461,24 @@ impl fmt::Display for TaskSessionWorkspaceError {
 }
 
 impl std::error::Error for TaskSessionWorkspaceError {}
+
+#[cfg(test)]
+mod workspace_write_error_tests {
+    use super::{CliError, WorkspaceWriteError};
+
+    #[test]
+    fn write_errors_preserve_unavailable_and_uncertain_commit_states() {
+        assert!(matches!(
+            WorkspaceWriteError::from(CliError::PlatformUnavailable),
+            WorkspaceWriteError::PlatformUnavailable
+        ));
+        assert!(matches!(
+            WorkspaceWriteError::from(CliError::WorkspaceMutationCommittedButUnverified),
+            WorkspaceWriteError::CommittedButUnverified
+        ));
+        assert!(matches!(
+            WorkspaceWriteError::from(CliError::WorkspaceMutationOutcomeUnknown),
+            WorkspaceWriteError::CommitUncertain
+        ));
+    }
+}
