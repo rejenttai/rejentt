@@ -46,6 +46,8 @@ resource_backend_capability() {
     printf 'UNAVAILABLE: non-root user required\n' >&2
     return 3
   }
+  export XDG_RUNTIME_DIR="/run/user/$uid"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
   [[ -S "/run/user/$uid/bus" && -S "/run/user/$uid/systemd/private" ]] || {
     printf 'UNAVAILABLE: existing user systemd manager unavailable\n' >&2
     return 3
