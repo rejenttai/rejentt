@@ -460,6 +460,7 @@ pub(crate) fn compile_general_exec_filter(
 pub(super) enum GeneralNetworkMode {
     Restricted,
     Enabled,
+    IsolatedTcp { allow_listeners: bool },
 }
 
 #[cfg(all(
@@ -474,6 +475,21 @@ pub(super) fn compile_general_exec_filter_mode(
     network: GeneralNetworkMode,
     workspace_write: bool,
 ) -> io::Result<Vec<u8>> {
+    serialize_program(&compile_general_exec_program(network, workspace_write)?)
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+fn compile_general_exec_program(
+    network: GeneralNetworkMode,
+    workspace_write: bool,
+) -> io::Result<BpfProgram> {
     use std::collections::BTreeMap;
 
     fn deny(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, syscall: i64) {
@@ -568,6 +584,61 @@ pub(super) fn compile_general_exec_filter_mode(
         socket_rules.extend(denied_unix_types.iter().cloned());
         socketpair_rules.extend(denied_unix_types);
     }
+    if let GeneralNetworkMode::IsolatedTcp { allow_listeners } = network {
+        // The trusted runner has verified a private namespace with only loopback.
+        // Reject non-TCP families/protocols and host pathname sockets. Anonymous
+        // Unix stream/seqpacket socketpairs remain useful for process-local IPC.
+        let condition = |argument, comparison, value| {
+            SeccompCondition::new(argument, SeccompCmpArgLen::Dword, comparison, value)
+                .map_err(|error| io::Error::other(error.to_string()))
+        };
+        let rule = |conditions| {
+            SeccompRule::new(conditions).map_err(|error| io::Error::other(error.to_string()))
+        };
+        socket_rules.push(rule(vec![
+            condition(0, SeccompCmpOp::Ne, libc::AF_INET as u64)?,
+            condition(0, SeccompCmpOp::Ne, libc::AF_INET6 as u64)?,
+        ])?);
+        for kind in (0..=SOCKET_BASE_TYPE_MASK).filter(|kind| *kind != libc::SOCK_STREAM as u64) {
+            socket_rules.push(rule(vec![condition(
+                1,
+                SeccompCmpOp::MaskedEq(SOCKET_BASE_TYPE_MASK),
+                kind,
+            )?])?);
+        }
+        socket_rules.push(rule(vec![
+            condition(2, SeccompCmpOp::Ne, 0)?,
+            condition(2, SeccompCmpOp::Ne, libc::IPPROTO_TCP as u64)?,
+        ])?);
+        socketpair_rules.push(rule(vec![condition(
+            0,
+            SeccompCmpOp::Ne,
+            libc::AF_UNIX as u64,
+        )?])?);
+        socketpair_rules.extend(unix_connection_socket_deny_rules()?);
+        for syscall in [
+            libc::SYS_setns,
+            libc::SYS_unshare,
+            libc::SYS_bpf,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_name_to_handle_at,
+            libc::SYS_keyctl,
+            libc::SYS_add_key,
+        ] {
+            deny(&mut rules, syscall);
+        }
+        if !allow_listeners {
+            for syscall in [
+                libc::SYS_bind,
+                libc::SYS_listen,
+                libc::SYS_accept,
+                libc::SYS_accept4,
+            ] {
+                deny(&mut rules, syscall);
+            }
+        }
+    }
     add_socket_rules(&mut rules, libc::SYS_socket, socket_rules);
     add_socket_rules(&mut rules, libc::SYS_socketpair, socketpair_rules);
 
@@ -591,12 +662,63 @@ pub(super) fn compile_general_exec_filter_mode(
     {
         let mut program = program;
         prepend_x86_64_abi_guard(&mut program)?;
-        serialize_program(&program)
+        Ok(program)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        serialize_program(&program)
+        Ok(program)
     }
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+pub(crate) fn install_general_tcp_scope_filter(allow_listeners: bool) -> io::Result<()> {
+    let program =
+        compile_general_exec_program(GeneralNetworkMode::IsolatedTcp { allow_listeners }, false)?;
+    // SAFETY: prctl sets no_new_privs for this trusted runner before it execs payload.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut filter = libc::sock_fprog {
+        len: u16::try_from(program.len())
+            .map_err(|_| io::Error::other("scope filter too large"))?,
+        filter: program.as_ptr() as *mut libc::sock_filter,
+    };
+    // SAFETY: the kernel synchronously copies the still-live BPF array.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &mut filter as *mut libc::sock_fprog as libc::c_ulong,
+            0,
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(all(
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+)))]
+pub(crate) fn install_general_tcp_scope_filter(_allow_listeners: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TCP scope filter unavailable",
+    ))
 }
 
 #[cfg(not(all(
@@ -823,6 +945,106 @@ mod tests {
                 ]),
             })
             .collect()
+    }
+
+    #[test]
+    fn generic_tcp_scope_denies_non_tcp_and_host_socket_families() {
+        use super::{compile_general_exec_filter_mode, GeneralNetworkMode};
+        for allow_listeners in [false, true] {
+            let program = decode_filter(
+                &compile_general_exec_filter_mode(
+                    GeneralNetworkMode::IsolatedTcp { allow_listeners },
+                    false,
+                )
+                .unwrap(),
+            );
+            for family in [libc::AF_INET, libc::AF_INET6] {
+                assert_eq!(
+                    action(
+                        &program,
+                        libc::SYS_socket as u32,
+                        [
+                            family as u64,
+                            (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64,
+                            libc::IPPROTO_TCP as u64,
+                            0,
+                            0,
+                            0
+                        ]
+                    ),
+                    libc::SECCOMP_RET_ALLOW
+                );
+                for (kind, protocol) in [
+                    (libc::SOCK_DGRAM, 0),
+                    (libc::SOCK_RAW, 0),
+                    (libc::SOCK_STREAM, libc::IPPROTO_UDP),
+                ] {
+                    assert_eq!(
+                        action(
+                            &program,
+                            libc::SYS_socket as u32,
+                            [family as u64, kind as u64, protocol as u64, 0, 0, 0]
+                        ),
+                        denied()
+                    );
+                }
+            }
+            for family in [
+                libc::AF_UNIX,
+                libc::AF_NETLINK,
+                libc::AF_VSOCK,
+                libc::AF_PACKET,
+            ] {
+                assert_eq!(
+                    action(
+                        &program,
+                        libc::SYS_socket as u32,
+                        [family as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+                    ),
+                    denied()
+                );
+            }
+            assert_eq!(
+                action(
+                    &program,
+                    libc::SYS_socketpair as u32,
+                    [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+                ),
+                libc::SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                action(
+                    &program,
+                    libc::SYS_socketpair as u32,
+                    [libc::AF_UNIX as u64, libc::SOCK_DGRAM as u64, 0, 0, 0, 0]
+                ),
+                denied()
+            );
+            for syscall in [
+                libc::SYS_bind,
+                libc::SYS_listen,
+                libc::SYS_accept,
+                libc::SYS_accept4,
+            ] {
+                assert_eq!(
+                    action(&program, syscall as u32, [0; 6]),
+                    if allow_listeners {
+                        libc::SECCOMP_RET_ALLOW
+                    } else {
+                        denied()
+                    }
+                );
+            }
+            for syscall in [
+                libc::SYS_setns,
+                libc::SYS_unshare,
+                libc::SYS_pidfd_getfd,
+                libc::SYS_io_uring_setup,
+                libc::SYS_bpf,
+            ] {
+                assert_eq!(action(&program, syscall as u32, [0; 6]), denied());
+            }
+        }
     }
 
     #[test]

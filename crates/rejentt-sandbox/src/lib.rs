@@ -177,6 +177,13 @@ pub fn run_scoped_connect_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
     managed_connect::run_scoped_broker_from_stdin(policy)
 }
 
+/// Install final TCP-only process syscall policy inside the trusted private namespace runner.
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn install_general_tcp_scope_filter(allow_listeners: bool) -> io::Result<()> {
+    seccomp::install_general_tcp_scope_filter(allow_listeners)
+}
+
 /// Transfer the fixed runner's namespace-local loopback listener to its host-side broker.
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
