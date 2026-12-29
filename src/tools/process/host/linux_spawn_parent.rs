@@ -104,7 +104,15 @@ mod tests {
     fn parent_death_command() -> Command {
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "IFS= read -r line; printf 'accepted:%s' \"$line\""])
+            // `Child::wait` closes the parent-side stdin handle. If EOF made
+            // this fixture exit normally, that could race the parent-death
+            // signal and make this test pass or fail depending on scheduling.
+            // Keep the child alive on EOF so the observed exit proves the
+            // kernel delivered the configured signal.
+            .args([
+                "-c",
+                "IFS= read -r line || exec /bin/sleep 3; printf 'accepted:%s' \"$line\"",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
