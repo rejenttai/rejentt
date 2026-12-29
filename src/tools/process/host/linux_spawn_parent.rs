@@ -6,7 +6,7 @@
 
 use std::io;
 use std::process::{Child, Command};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub(super) struct LinuxSpawnParent {
@@ -15,13 +15,32 @@ pub(super) struct LinuxSpawnParent {
 }
 
 impl LinuxSpawnParent {
-    pub(super) fn spawn(mut command: Command) -> io::Result<(Child, Self)> {
+    #[cfg(test)]
+    pub(super) fn spawn(command: Command) -> io::Result<(Child, Self)> {
+        Self::spawn_with_broker(command, None)
+    }
+
+    pub(super) fn spawn_with_broker(
+        mut command: Command,
+        broker: Option<(Command, Arc<Mutex<Option<Child>>>)>,
+    ) -> io::Result<(Child, Self)> {
         let (result, receive_result) = mpsc::sync_channel(0);
         let (stop, hold_parent) = mpsc::channel::<()>();
         let worker = thread::Builder::new()
             .name("rejentt-native-spawn-parent".into())
             .spawn(move || {
-                let spawned = command.spawn();
+                let spawned = (|| {
+                    if let Some((mut broker, slot)) = broker {
+                        let mut slot = slot
+                            .lock()
+                            .map_err(|_| io::Error::other("native broker owner unavailable"))?;
+                        if slot.is_some() {
+                            return Err(io::Error::other("native broker already started"));
+                        }
+                        *slot = Some(broker.spawn()?);
+                    }
+                    command.spawn()
+                })();
                 // The command owns pre-exec descriptors, including the native
                 // status writer. Release them after exec, before keeping this
                 // thread alive for parent-death protection. Otherwise EOF on

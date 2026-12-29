@@ -120,6 +120,7 @@ struct SessionEvictionCandidate {
     process_id: i32,
     last_used_sequence: u64,
     exit_and_streams_closed: bool,
+    startup_pending: bool,
     active_interaction: bool,
     recovery_held: bool,
     eviction_requested: bool,
@@ -143,6 +144,7 @@ fn select_session_eviction_candidate(
         .collect::<Vec<_>>();
     candidates.retain(|candidate| {
         !candidate.active_interaction
+            && !candidate.startup_pending
             && !candidate.recovery_held
             && !candidate.eviction_requested
             && !protected.contains(&candidate.process_id)
@@ -168,6 +170,7 @@ pub(crate) struct ProcessSessionReservation<'a> {
     // Some native backends report readiness after the wrapper is registered.
     // Observe every snapshot, including later polls of a yielded session.
     result_observer: Option<ProcessSessionFinalizer>,
+    startup_pending: bool,
     registry: &'a ProcessSessionRegistry,
     owner: ProcessSessionOwner,
     eviction_candidate: Option<Arc<ManagedProcess>>,
@@ -178,6 +181,12 @@ impl ProcessSessionReservation<'_> {
     #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn observe_results(mut self, observer: ProcessSessionFinalizer) -> Self {
         self.result_observer = Some(observer);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn defer_startup(mut self) -> Self {
+        self.startup_pending = true;
         self
     }
 
@@ -318,7 +327,9 @@ impl ProcessSessionRegistry {
             .lock()
             .ok()
             .and_then(|sessions| sessions.get(&process_id).cloned())
-            .is_some_and(|process| process.owner == owner)
+            .is_some_and(|process| {
+                process.owner == owner && !process.startup_pending.load(Ordering::Acquire)
+            })
     }
 
     /// Keep 64 retained process sessions as a soft target. Completed work is
@@ -357,6 +368,7 @@ impl ProcessSessionRegistry {
                                 && state
                                     .as_ref()
                                     .is_some_and(|state| state.streams_closed == 2),
+                            startup_pending: process.startup_pending.load(Ordering::Acquire),
                             active_interaction: process.active_interactions.load(Ordering::Acquire)
                                 != 0,
                             recovery_held: state.as_ref().is_none_or(|state| {
@@ -383,6 +395,7 @@ impl ProcessSessionRegistry {
         self.reserved.fetch_add(1, Ordering::Relaxed);
         Some(ProcessSessionReservation {
             result_observer: None,
+            startup_pending: false,
             registry: self,
             owner,
             eviction_candidate,
@@ -463,6 +476,11 @@ impl ProcessSessionRegistry {
         };
 
         let process = Arc::new(ManagedProcess {
+            startup_pending: AtomicBool::new(
+                reservation
+                    .as_ref()
+                    .is_some_and(|slot| slot.startup_pending),
+            ),
             retained_background: AtomicBool::new(false),
             last_used_sequence: AtomicU64::new(self.next_access_sequence()),
             active_interactions: AtomicUsize::new(0),
@@ -594,6 +612,9 @@ impl ProcessSessionRegistry {
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?
             .ok_or(ProcessOutcome::Denied)?;
         let process = Arc::clone(&_interaction.process);
+        if process.startup_pending.load(Ordering::Acquire) {
+            return Err(ProcessOutcome::Denied);
+        }
         let _poll = process
             .poll_lock
             .lock()
@@ -1179,16 +1200,49 @@ impl ProcessSessionRegistry {
         true
     }
 
-    /// A yielded process without its native startup acknowledgement cannot remain usable.
-    /// Settle just this handle, not other processes belonging to the same task or turn.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn settle_failed_startup(&self, id: i32, owner: ProcessSessionOwner) -> bool {
-        let Some(interaction) = self.pin_process(id, owner).ok().flatten() else {
+    /// Publish only the exact still-authorized pending startup after host ACK.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn confirm_startup(&self, id: i32, owner: ProcessSessionOwner) -> bool {
+        let Ok(sessions) = self.sessions.lock() else {
             return false;
         };
-        self.settle_selected(vec![interaction]).is_ok_and(
-            |results| matches!(results.as_slice(), [(_, result)] if result.cleanup_confirmed),
-        )
+        sessions.get(&id).is_some_and(|process| {
+            process.owner == owner
+                && !process.cancellation.load(Ordering::SeqCst)
+                && process.state.lock().is_ok_and(|state| {
+                    state.forced_outcome.is_none()
+                        && process
+                            .startup_pending
+                            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                })
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn settle_startup_result(&self, id: i32, owner: ProcessSessionOwner) -> Option<ProcessResult> {
+        let interaction = self.pin_process(id, owner).ok().flatten()?;
+        self.settle_selected(vec![interaction])
+            .ok()?
+            .into_iter()
+            .next()
+            .map(|(_, result)| result)
+    }
+
+    /// No model-visible handle is returned for denied or unconfirmed native setup.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_failed_network_startup(
+        &self,
+        id: i32,
+        owner: ProcessSessionOwner,
+    ) -> Option<ProcessResult> {
+        self.settle_startup_result(id, owner)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn settle_failed_startup(&self, id: i32, owner: ProcessSessionOwner) -> bool {
+        self.settle_startup_result(id, owner)
+            .is_some_and(|result| result.cleanup_confirmed)
     }
 
     #[cfg(target_os = "macos")]
@@ -1283,6 +1337,7 @@ pub(crate) struct BackgroundProcessState {
 }
 
 struct ManagedProcess {
+    startup_pending: AtomicBool,
     retained_background: AtomicBool,
     last_used_sequence: AtomicU64,
     active_interactions: AtomicUsize,
@@ -1626,6 +1681,9 @@ fn watch_process(process: Arc<ManagedProcess>) {
 
 impl ManagedProcess {
     fn can_retain(&self) -> bool {
+        if self.startup_pending.load(Ordering::Acquire) {
+            return false;
+        }
         self.state.lock().is_ok_and(|state| {
             if self.cleanup_confirmed.load(Ordering::Acquire) {
                 return true;
@@ -1747,7 +1805,9 @@ impl ManagedProcess {
         result.output_bytes = output.retained_bytes();
         result.truncated |= output_truncated;
         result.run_id = self.run_id;
-        result.session_id = (outcome == ProcessOutcome::Running).then_some(self.process_id);
+        result.session_id = (outcome == ProcessOutcome::Running
+            && !self.startup_pending.load(Ordering::Acquire))
+        .then_some(self.process_id);
         result.cleanup_confirmed = completed && self.confirm_cleanup();
         result.sandbox_evidence = self
             .sandbox_evidence
@@ -1783,6 +1843,100 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_native_startup_blocks_stdin_and_retains_unconfirmed_cleanup() {
+        use std::os::unix::process::CommandExt;
+        for approve in [true, false] {
+            let registry = ProcessSessionRegistry::default();
+            let owner = ProcessSessionOwner {
+                task_id: Uuid::new_v4(),
+                turn_id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "IFS= read -r input; printf 'received:%s' \"$input\""])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            let child = command.spawn().unwrap();
+            let group = -(child.id() as i32);
+            let spawned = spawn_from_std_child_blocking(
+                child,
+                // SAFETY: this fixture owns the child and its newly-created process group.
+                Box::new(move || unsafe {
+                    libc::kill(group, libc::SIGKILL);
+                }),
+                false,
+            )
+            .unwrap();
+            let can_verify = Arc::new(AtomicBool::new(approve));
+            let barrier = Arc::clone(&can_verify);
+            let id = registry
+                .try_reserve(owner)
+                .unwrap()
+                .defer_startup()
+                .insert(
+                    spawned,
+                    ProcessSessionInsert {
+                        owner,
+                        profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                        run_id: Uuid::new_v4(),
+                        output_limit: 128,
+                        timeout: None,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cleanup_probe: Arc::new(move || barrier.load(Ordering::Acquire)),
+                        finalizer: None,
+                        sandbox_evidence: None,
+                        guard: None,
+                    },
+                )
+                .unwrap();
+            let poll = |input: &[u8]| {
+                registry.poll(
+                    ProcessSessionPoll {
+                        process_id: id,
+                        owner,
+                        input: Some(input),
+                        close_stdin: false,
+                        yield_time: Some(Duration::from_secs(1)),
+                        max_output_tokens: None,
+                        initial_exec: false,
+                        empty_poll: false,
+                    },
+                    &mut crate::tools::process::discard_process_output,
+                )
+            };
+            assert!(!registry.contains(id, owner));
+            assert!(matches!(poll(b"premature\n"), Err(ProcessOutcome::Denied)));
+            if approve {
+                assert!(registry.confirm_startup(id, owner));
+                assert!(registry.contains(id, owner));
+                let result = poll(b"approved\n").unwrap();
+                assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+                assert_eq!(result.stdout, "received:approved");
+                assert!(result.cleanup_confirmed && !result.recovery_hold);
+            } else {
+                let result = registry.settle_failed_network_startup(id, owner).unwrap();
+                assert!(
+                    !result.cleanup_confirmed
+                        && result.recovery_hold
+                        && result.session_id.is_none(),
+                    "{result:?}"
+                );
+                assert!(!registry.contains(id, owner));
+                assert!(!registry.confirm_startup(id, owner));
+                assert_eq!(registry.len(), 1);
+                can_verify.store(true, Ordering::Release);
+                let result = registry.settle_failed_network_startup(id, owner).unwrap();
+                assert!(result.cleanup_confirmed && !result.recovery_hold);
+                assert_eq!(registry.len(), 0);
+            }
+        }
+    }
 
     #[test]
     fn retention_deadline_uses_original_admission_and_only_tightens() {
@@ -1875,6 +2029,7 @@ mod tests {
             process_id,
             last_used_sequence: process_id as u64,
             exit_and_streams_closed: process_id == 3,
+            startup_pending: false,
             active_interaction: false,
             recovery_held: false,
             eviction_requested: false,
@@ -1885,6 +2040,7 @@ mod tests {
             process_id,
             last_used_sequence: process_id as u64,
             exit_and_streams_closed: false,
+            startup_pending: false,
             active_interaction: false,
             recovery_held: false,
             eviction_requested: false,
@@ -1898,11 +2054,26 @@ mod tests {
             process_id,
             last_used_sequence: process_id as u64,
             exit_and_streams_closed: false,
+            startup_pending: false,
             active_interaction: process_id == 1,
             recovery_held: process_id == 2,
             eviction_requested: false,
         });
         assert_eq!(select_session_eviction_candidate(candidates), None);
+    }
+
+    #[test]
+    fn eviction_preserves_pending_native_startup() {
+        let candidates = (1..=11).map(|process_id| SessionEvictionCandidate {
+            process_id,
+            last_used_sequence: process_id as u64,
+            exit_and_streams_closed: false,
+            startup_pending: process_id == 1,
+            active_interaction: false,
+            recovery_held: false,
+            eviction_requested: false,
+        });
+        assert_eq!(select_session_eviction_candidate(candidates), Some(2));
     }
 
     #[cfg(unix)]
@@ -3301,8 +3472,6 @@ mod tests {
         assert!(result.cleanup_confirmed, "{result:?}");
     }
 
-    #[cfg(unix)]
-    #[test]
     fn session_observer_cannot_block_timeout_or_lose_terminal_output() {
         use std::ops::ControlFlow;
         use std::os::unix::process::CommandExt;
@@ -3611,6 +3780,7 @@ mod tests {
         // from its elapsed-time fallback and avoid scheduler-dependent races.
         // The controlled cleanup probe is not native sandbox proof.
         let process = Arc::new(super::ManagedProcess {
+            startup_pending: AtomicBool::new(false),
             retained_background: AtomicBool::new(true),
             last_used_sequence: AtomicU64::new(1),
             active_interactions: AtomicUsize::new(0),

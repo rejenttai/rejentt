@@ -1478,6 +1478,8 @@ impl TaskSession {
         );
 
         let session = crate::tools::process::ProcessSessionLaunch {
+            #[cfg(target_os = "linux")]
+            network_acknowledgement: None,
             owner_wait,
             registry: &self.process_sessions,
             owner: crate::tools::process::ProcessSessionOwner {
@@ -1734,6 +1736,13 @@ impl TaskSession {
             result
         } else {
             let process_session = crate::tools::process::ProcessSessionLaunch {
+                #[cfg(target_os = "linux")]
+                network_acknowledgement: policy.network.requires_native_scope().then(|| {
+                    let context = spawn_gate_context.clone();
+                    Box::new(move |ack: &mut dyn FnMut() -> std::io::Result<()>| {
+                        context.run_authorized(ack)
+                    }) as _
+                }),
                 owner_wait,
                 registry: &self.process_sessions,
                 owner: crate::tools::process::ProcessSessionOwner {
@@ -2299,6 +2308,7 @@ fn full_access_host_spawn_gate(
     })
 }
 
+#[derive(Clone)]
 struct ExecCommandSpawnGateContext {
     permission_modes: Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
     task_id: Uuid,
@@ -2312,53 +2322,49 @@ struct ExecCommandSpawnGateContext {
     cancellation: Arc<AtomicBool>,
 }
 
-fn exec_command_spawn_gate<T: 'static>(
-    context: ExecCommandSpawnGateContext,
-) -> SpawnAuthorizationGate<T> {
-    let ExecCommandSpawnGateContext {
-        permission_modes,
-        task_id,
-        turn_id,
-        generation,
-        expected_policy,
-
-        request,
-        workspace_identity,
-        workspace_revision,
-        cancellation,
-    } = context;
-    Box::new(move |command, spawn_action| {
-        let Ok(snapshots) = permission_modes.lock() else {
+impl ExecCommandSpawnGateContext {
+    /// Both initial native spawn and final scoped payload acknowledgement use this same
+    /// original consumed request and generation while the authoritative snapshot is locked.
+    fn run_authorized<T>(
+        &self,
+        action: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<T, SpawnGateError> {
+        let Ok(snapshots) = self.permission_modes.lock() else {
             return Err(SpawnGateError::Denied);
         };
-        let authorized = snapshots.get(&task_id).is_some_and(|snapshot| {
-            snapshot.generation == generation
-                && snapshot.policy == expected_policy
+        let authorized = snapshots.get(&self.task_id).is_some_and(|snapshot| {
+            snapshot.generation == self.generation
+                && snapshot.policy == self.expected_policy
                 && snapshot.policy.sandbox
                     != crate::tools::permission_policy::SandboxMode::DangerFullAccess
                 && !snapshot.task_cancellation.load(Ordering::SeqCst)
                 && snapshot
                     .active_host_cancellation
                     .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &cancellation))
+                    .is_some_and(|active| Arc::ptr_eq(active, &self.cancellation))
                 && !snapshot.host_process_recovery_hold
                 && snapshot.exec_command_grant.as_ref().is_some_and(|grant| {
-                    grant.turn_id == turn_id
-                        && grant.request == request
-                        && grant.workspace_identity == workspace_identity
-                        && grant.workspace_revision == workspace_revision
-                        && grant.generation == generation
+                    grant.turn_id == self.turn_id
+                        && grant.request == self.request
+                        && grant.workspace_identity == self.workspace_identity
+                        && grant.workspace_revision == self.workspace_revision
+                        && grant.generation == self.generation
                         && grant.consumed
                         && std::time::Instant::now() < grant.expires_at
                 })
-                && !cancellation.load(Ordering::SeqCst)
+                && !self.cancellation.load(Ordering::SeqCst)
         });
         if !authorized {
             return Err(SpawnGateError::Denied);
         }
-        // Keep the snapshot locked through spawn so mode changes cannot race the final check.
-        spawn_action(command).map_err(SpawnGateError::Spawn)
-    })
+        action().map_err(SpawnGateError::Spawn)
+    }
+}
+
+fn exec_command_spawn_gate<T: 'static>(
+    context: ExecCommandSpawnGateContext,
+) -> SpawnAuthorizationGate<T> {
+    Box::new(move |command, spawn_action| context.run_authorized(|| spawn_action(command)))
 }
 
 fn full_access_host_start_available(snapshot: &TaskPermissionSnapshot) -> bool {
