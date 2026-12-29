@@ -204,9 +204,33 @@ fn live_command_retains_isolated_configuration_until_reaped() {
         .collect();
     assert_eq!(markers.len(), 1);
     let marker = &markers[0];
-    assert!(fs::read_to_string(marker)
-        .unwrap()
-        .starts_with("REJENTT_WORKSPACE_PROCESS_PENDING_V1 "));
+    // The standalone host holds the exact live V2 owner record with no
+    // unresolved promotion. Do not accept legacy, malformed, or partial
+    // markers, and keep the same ownership through the live action.
+    let pending = fs::read_to_string(marker).unwrap();
+    let owner = pending
+        .strip_prefix("REJENTT_WORKSPACE_PROCESS_PENDING_V2 ")
+        .and_then(|record| record.strip_suffix(" none\n"))
+        .and_then(|owner| uuid::Uuid::parse_str(owner).ok())
+        .expect("canonical V2 workspace owner with no promotion");
+    assert!(!owner.is_nil());
+    assert_eq!(
+        pending,
+        format!("REJENTT_WORKSPACE_PROCESS_PENDING_V2 {owner} none\n")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = fs::metadata(workspace.path()).unwrap();
+        assert_eq!(
+            marker.file_name().unwrap(),
+            std::ffi::OsStr::new(&format!(
+                "workspace-{:016x}-{:016x}.process-workspace",
+                root.dev(),
+                root.ino()
+            ))
+        );
+    }
     input.write_all(b"create first.txt marker\n").unwrap();
     input.flush().unwrap();
     read_task_cli_until_prompt(&receiver, &mut stdout, &mut stderr, 2, 2);
@@ -214,6 +238,7 @@ fn live_command_retains_isolated_configuration_until_reaped() {
         fs::read_to_string(workspace.path().join("first.txt")).unwrap(),
         "marker"
     );
+    assert_eq!(fs::read_to_string(marker).unwrap(), pending);
     input.write_all(b"complete done\n").unwrap();
     drop(input);
     let status = live.child.wait().expect("reap live Rejentt");
