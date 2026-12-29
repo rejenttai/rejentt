@@ -276,10 +276,16 @@ fn linux_cgroup_path() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
 }
 
 #[cfg(target_os = "linux")]
+fn root_controller_missing_is_unbounded(current: &std::path::Path, root: &std::path::Path) -> bool {
+    current != root
+}
+
+#[cfg(target_os = "linux")]
 fn constrain_cpu_slots(
     observed: Option<usize>,
     mut path: std::path::PathBuf,
     root: &std::path::Path,
+    root_missing_is_unbounded: bool,
     mut cpu_max_at: impl FnMut(&std::path::Path) -> Option<Option<String>>,
 ) -> Option<usize> {
     let mut slots = observed
@@ -296,7 +302,7 @@ fn constrain_cpu_slots(
                 return None;
             }
             Some(value) => value,
-            None if path == root => return Some(slots),
+            None if path == root && root_missing_is_unbounded => return Some(slots),
             None => return None,
         };
         let mut fields = value.split_whitespace();
@@ -323,12 +329,19 @@ fn constrain_cpu_slots(
 #[cfg(target_os = "linux")]
 fn linux_cpu_slots(observed: Option<usize>) -> Option<usize> {
     let (root, path) = linux_cgroup_path()?;
-    constrain_cpu_slots(observed, path, &root, |path| match std::fs::read_to_string(
-        path.join("cpu.max"),
-    ) {
-        Ok(value) => Some(Some(value)),
-        Err(error) if path == root && error.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None,
+    let root_missing_is_unbounded = root_controller_missing_is_unbounded(&path, &root);
+    constrain_cpu_slots(observed, path, &root, root_missing_is_unbounded, |path| {
+        match std::fs::read_to_string(path.join("cpu.max")) {
+            Ok(value) => Some(Some(value)),
+            Err(error)
+                if path == root
+                    && root_missing_is_unbounded
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Some(None)
+            }
+            Err(_) => None,
+        }
     })
 }
 
@@ -390,10 +403,18 @@ fn linux_memory_available_bytes() -> Option<u64> {
         value.checked_mul(1024)
     }
 
-    fn available_under_cgroup(path: &Path, root: &Path) -> Option<Option<u64>> {
+    fn available_under_cgroup(
+        path: &Path,
+        root: &Path,
+        root_missing_is_unbounded: bool,
+    ) -> Option<Option<u64>> {
         let maximum = match std::fs::read_to_string(path.join("memory.max")) {
             Ok(maximum) => maximum,
-            Err(error) if path == root && error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if path == root
+                    && root_missing_is_unbounded
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
                 return Some(None);
             }
             Err(_) => return None,
@@ -415,8 +436,9 @@ fn linux_memory_available_bytes() -> Option<u64> {
     // Missing membership, a mismatched mount, or unreadable controller files therefore makes
     // the resource plan unavailable instead of using a potentially optimistic host value.
     let (root, path) = linux_cgroup_path()?;
+    let root_missing_is_unbounded = root_controller_missing_is_unbounded(&path, &root);
     constrain_available_by_cgroups(available, path, &root, |path| {
-        available_under_cgroup(path, &root)
+        available_under_cgroup(path, &root, root_missing_is_unbounded)
     })
 }
 
@@ -464,6 +486,17 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn missing_mount_root_controller_requires_a_visible_child_cgroup() {
+        use std::path::Path;
+
+        let root = Path::new("/fixture/cgroup");
+        let child = root.join("task");
+        assert!(root_controller_missing_is_unbounded(&child, root));
+        assert!(!root_controller_missing_is_unbounded(root, root));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn slash_mount_root_with_cpu_controller_file_fails_closed_on_hidden_ancestors() {
         use std::{collections::BTreeMap, path::Path};
 
@@ -476,7 +509,9 @@ mod tests {
             (child.clone(), Some("max 100000".to_owned())),
         ]);
         assert_eq!(
-            constrain_cpu_slots(Some(8), child, &root, |path| limits.get(path).cloned()),
+            constrain_cpu_slots(Some(8), child, &root, true, |path| {
+                limits.get(path).cloned()
+            }),
             None
         );
     }
@@ -493,13 +528,17 @@ mod tests {
             (child.clone(), Some("max 100000".to_owned())),
         ]);
         assert_eq!(
-            constrain_cpu_slots(Some(8), child.clone(), &root, |path| limits
-                .get(path)
-                .cloned()),
+            constrain_cpu_slots(Some(8), child.clone(), &root, true, |path| {
+                limits.get(path).cloned()
+            }),
             Some(8)
         );
         assert_eq!(
-            constrain_cpu_slots(Some(8), child, &root, |_| Some(None)),
+            constrain_cpu_slots(Some(8), child, &root, true, |_| Some(None)),
+            None
+        );
+        assert_eq!(
+            constrain_cpu_slots(Some(8), root.clone(), &root, false, |_| Some(None)),
             None
         );
     }
@@ -515,7 +554,7 @@ mod tests {
         assert_eq!(memory_limit_remaining("96", Some(10), true), None);
         assert_eq!(memory_limit_remaining("max", None, false), Some(None));
         assert_eq!(
-            constrain_cpu_slots(Some(8), child, &root, |_| {
+            constrain_cpu_slots(Some(8), child, &root, true, |_| {
                 Some(Some("max 100000".to_owned()))
             }),
             None
