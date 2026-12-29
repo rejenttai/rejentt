@@ -6,7 +6,7 @@ use crate::{
     CgroupMemoryEventEvidence, SandboxControl, SandboxEvidenceStatus, SandboxIsolationEvidence,
 };
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -130,10 +130,15 @@ impl LinuxExecResourceGuard {
             let attach = pin(&attach)?;
             let (reader, writer) = acknowledgement_pipe()?;
             let ack = pin(&writer)?;
-            // SAFETY: only async-signal-safe write and errno inspection occur in the child.
+            let state = Arc::new(AtomicU8::new(0));
+            let admission = Arc::clone(&state);
+            // SAFETY: lock-free byte-atomic load, async-signal-safe writes and
+            // errno inspection only. Child sees the owner's state at fork;
+            // the host monitor stays armed for a concurrent failure.
             // Command owns both close-on-exec descriptors until spawn returns.
             unsafe {
                 command.pre_exec(move || {
+                    check_budget_admission(&admission)?;
                     if libc::write(attach.as_raw_fd(), c"0".as_ptr().cast(), 1) != 1
                         || libc::write(ack.as_raw_fd(), c"1".as_ptr().cast(), 1) != 1
                     {
@@ -146,9 +151,10 @@ impl LinuxExecResourceGuard {
                 supervisor.capture_memory_event_baseline();
             }
             let stopped = Arc::new(AtomicBool::new(false));
-            let state = Arc::new(AtomicU8::new(0));
             let monitor = if let Some(budget) = budget {
                 let unit = lease.unit().to_owned();
+                // Pin the exact delegated kill control before arming. Reset
+                // its offset for later revocations on this same descriptor.
                 let mut kill = OpenOptions::new()
                     .write(true)
                     .open(group.join("cgroup.kill"))?;
@@ -159,29 +165,37 @@ impl LinuxExecResourceGuard {
                         .name("rejentt-cpu-budget".into())
                         .spawn(move || {
                             while !stop.load(Ordering::Acquire) {
-                                let cause = match cpu_usage_usec(&group) {
-                                    Ok(used) if used < budget => 0,
-                                    Ok(_) => 1,
-                                    Err(_) => 2,
-                                };
-                                if cause != 0 {
-                                    if result.load(Ordering::Acquire) == 0 {
+                                if result.load(Ordering::Acquire) == 0 {
+                                    let cause = match cpu_usage_usec(&group) {
+                                        Ok(used) if used < budget => 0,
+                                        Ok(_) => 1,
+                                        Err(_) => 2,
+                                    };
+                                    if cause != 0 {
                                         result.store(cause, Ordering::Release);
                                     }
-                                    if kill.write_all(b"1").is_ok() {
-                                        break;
-                                    }
+                                }
+                                // Do not retire after killing the current
+                                // members. A prepared payload or broker may
+                                // still attach concurrently with this sample.
+                                // Keep revocation armed until owner cleanup.
+                                if result.load(Ordering::Acquire) != 0
+                                    && !std::fs::read_to_string(group.join("cgroup.events"))
+                                        .is_ok_and(|events| {
+                                            events.lines().any(|line| line == "populated 0")
+                                        })
+                                    && kill
+                                        .seek(SeekFrom::Start(0))
+                                        .and_then(|_| kill.write_all(b"1"))
+                                        .is_err()
+                                {
                                     result.store(2, Ordering::Release);
                                     // The delegated controller can disappear. Use the same
                                     // manager-owned unit to stop all payload descendants.
-                                    if super::process::bounded_host(
+                                    let _ = super::process::bounded_host(
                                         crate::host::host_command("/usr/bin/systemctl")
                                             .args(["--user", "stop", &unit]),
-                                    )
-                                    .is_ok()
-                                    {
-                                        break;
-                                    }
+                                    );
                                 }
                                 std::thread::sleep(Duration::from_millis(10));
                             }
@@ -343,6 +357,14 @@ impl LinuxExecResourceGuard {
     }
 }
 
+fn check_budget_admission(state: &AtomicU8) -> io::Result<()> {
+    if state.load(Ordering::Acquire) == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
+}
+
 impl Drop for LinuxExecResourceGuard {
     fn drop(&mut self) {
         self.finish();
@@ -406,4 +428,179 @@ fn mount_id(file: &File) -> io::Result<u64> {
         .lines()
         .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
         .ok_or_else(|| io::Error::other("workspace mount identity unavailable"))
+}
+
+#[cfg(test)]
+mod late_attach_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    struct FixtureDir(PathBuf);
+    impl FixtureDir {
+        fn new() -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("rejentt-late-attach-{}", Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            Self(directory)
+        }
+    }
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn marker_command(marker: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf admitted > \"$1\"", "fixture"])
+            .arg(marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[test]
+    fn terminal_budget_fork_snapshot_denies_real_child_before_exec() {
+        let fixture = FixtureDir::new();
+        let marker = fixture.0.join("marker");
+        for state in [0, 1, 2] {
+            let mut command = marker_command(&marker);
+            let admission = AtomicU8::new(state);
+            // SAFETY: lock-free byte load and errno; no allocation or lock.
+            unsafe {
+                command.pre_exec(move || check_budget_admission(&admission));
+            }
+            match command.spawn() {
+                Ok(mut child) => {
+                    assert!(child.wait().unwrap().success());
+                    assert_eq!(state, 0);
+                    assert_eq!(std::fs::read(&marker).unwrap(), b"admitted");
+                    std::fs::remove_file(&marker).unwrap();
+                }
+                Err(error) => {
+                    assert_ne!(state, 0);
+                    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+                    assert!(!marker.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires provisioned non-root delegated systemd/cgroup v2 host"]
+    fn real_native_budget_denies_payload_after_earlier_members_exhaust_cpu() {
+        assert_eq!(std::env::var("REJENTT_REAL_SANDBOX").as_deref(), Ok("1"));
+        assert_ne!(crate::host::effective_uid(), 0);
+        let fixture = FixtureDir::new();
+        let workspace = File::open(&fixture.0).unwrap();
+        let marker = fixture.0.join("marker");
+        // Positive control: same real trusted marker command can execute with
+        // a fresh admitted budget, and the exact cgroup/lease cleanup succeeds.
+        let mut positive = marker_command(&marker);
+        let positive_guard = LinuxExecResourceGuard::prepare(
+            Uuid::new_v4(),
+            LinuxExecResourceLimits {
+                cpu_ms: Some(1500),
+                ..Default::default()
+            },
+            &workspace,
+            &mut positive,
+        )
+        .unwrap();
+        assert!(positive.status().unwrap().success());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"admitted");
+        assert!(positive_guard.finish());
+        let mut evidence = SandboxIsolationEvidence::new(None);
+        positive_guard.record_evidence(&mut evidence);
+        for control in [SandboxControl::CpuLimit, SandboxControl::CgroupCleanup] {
+            assert!(evidence
+                .controls()
+                .iter()
+                .any(|entry| entry.control == control
+                    && entry.status == SandboxEvidenceStatus::Applied));
+        }
+        std::fs::remove_file(&marker).unwrap();
+
+        // Prepare the late payload first, then admit only a fixture-owned
+        // prior member to actually consume aggregate CPU in the exact cgroup.
+        // The independent trusted fixture phase makes the existing
+        // prepare-to-spawn race reproducible without changing host policy.
+        let mut late = marker_command(&marker);
+        let guard = LinuxExecResourceGuard::prepare(
+            Uuid::new_v4(),
+            LinuxExecResourceLimits {
+                cpu_ms: Some(30),
+                ..Default::default()
+            },
+            &workspace,
+            &mut late,
+        )
+        .unwrap();
+        let group = guard.inner.lock().unwrap().supervisor.group().to_owned();
+        let spawn_member = || {
+            let attach = OpenOptions::new()
+                .write(true)
+                .open(group.join("cgroup.procs"))
+                .unwrap();
+            let attach = pin(&attach).unwrap();
+            let mut member = Command::new("/bin/sh");
+            member
+                .args(["-c", "while :; do :; done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: exact pinned delegated membership fd, one async-signal-safe write.
+            // Fixture-only bypass of the fork state check to model a trusted
+            // child forked just before a concurrent budget state change.
+            unsafe {
+                member.pre_exec(move || {
+                    if libc::write(attach.as_raw_fd(), c"0".as_ptr().cast(), 1) == 1 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
+            }
+            member.spawn().expect("actual preflight cgroup member")
+        };
+        let await_revoked = |mut member: std::process::Child| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while member.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if member.try_wait().unwrap().is_none() {
+                let _ = member.kill();
+                member.wait().unwrap();
+                panic!("terminal aggregate CPU budget did not stop the cgroup member");
+            }
+        };
+        await_revoked(spawn_member());
+        assert_eq!(
+            guard.cpu_state.load(Ordering::Acquire),
+            1,
+            "earlier member must exhaust CPU, not fail setup"
+        );
+        assert!(check_budget_admission(&guard.cpu_state).is_err());
+        let denied = match late.spawn() {
+            Err(error) => error,
+            Ok(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("late payload was admitted after terminal sampled budget");
+            }
+        };
+        assert_eq!(denied.raw_os_error(), Some(libc::EPERM));
+        assert!(!marker.exists());
+        // Actual delayed cgroup membership after the first kill models the
+        // fork/attach race. The monitor must not have retired on the first
+        // kill, and the fixture proves a new member is also revoked.
+        await_revoked(spawn_member());
+        assert!(guard.finish());
+        assert!(guard.outcome().unwrap().cpu_exceeded);
+        assert!(check_budget_admission(&guard.cpu_state).is_err());
+    }
 }
