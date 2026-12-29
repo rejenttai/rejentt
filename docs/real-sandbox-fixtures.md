@@ -319,3 +319,70 @@ mode changes and binary updates fail closed. A candidate is not an approval,
 a host write, a durable journal, a transactional commit or rollback proof.
 Rejentt does not currently enable this export fixture through normal Runtime
 execution. macOS/Windows export is not implemented.
+
+### Draft-only source-bound text promotion and explicit rollback
+
+The detached staging artifact now retains a bounded snapshot of the original
+source descriptor, including per-entry object/mount identity, content
+digest, permissions, link counts and timestamps. The initial stage must
+match the captured source contents and the existing copy normalization
+before runner ACK. The original source is rechecked after confirmed cleanup
+before an artifact can be returned. The strict native fixture above also
+changes the original file from the trusted host while the payload runs and
+requires the artifact to be discarded while preserving that concurrent edit.
+A successful export remains a candidate, not permission to apply it.
+
+The separate fixture-only host promotion path uses the shared TaskSession
+workspace identity and managed revision fence. The explicit trusted host
+selects an exact, owned non-clone permit for the staged artifact or an exact
+rollback journal. It checks the original task/turn/session, current writable
+permission generation, cancellation/cleanup state, expiry, and workspace
+revision at the effect boundary. A live process lease on the same captured
+workspace forbids mutation. The model Tools registry and the normal Runtime
+do not expose this fixture path.
+
+The initial Linux host effect supports **existing regular UTF-8 file
+replacements only**. It rejects the whole candidate before applying if any
+entry is a creation, deletion, rename, protected path, unsupported mode,
+hardlink, nontext file, extended attribute/ACL, or unsupported owner/group.
+An explicitly selected private recovery directory must be disjoint from the
+workspace, owned by the invoking user with mode 0700, and suitable for an
+atomic descriptor-relative same-filesystem exchange. There is no ordinary
+rename fallback. A versioned bounded journal records the exact root/parent
+mount identities, original and staged fingerprints and the operation state
+before each exchange. Durability failures or ambiguous physical states
+yield a recovery hold. The fixture writes its journal using the existing
+descriptor-relative atomic replacement and fsync primitives; production
+still needs to bind that journal to the existing host durable admission
+and release contract.
+
+The original inode is retained in the private recovery directory. Explicit
+rollback is a separate trusted operation and rechecks every target and
+backup before exchanging back. A crash-like interruption after the exchange
+but before its receipt is reconciled from actual identities and fingerprints,
+not blindly replayed. Retained original/replacement artifacts are never
+automatically deleted by the fixture. An arbitrary non-cooperating host
+writer cannot be excluded by the in-process fence; if such a writer changes
+the displaced inode in the final exchange interval, the fixture preserves
+the changed bytes privately and reports recovery hold, without attempting
+an unsafe automatic rollback. This is not all-or-nothing multi-file
+atomicity or a guarantee that direct host readers cannot observe partial
+promotion.
+
+Run the host effect and existing TaskSession authorization regressions on
+Linux, with the fixture feature explicitly selected:
+
+```bash
+cargo test --locked --lib --features bounded-workspace-host-fixture \
+  tools::workspace_safety::promotion -- --nocapture --test-threads=1
+```
+
+These tests exercise real files and a retained child, durable intent
+interruption, exchange and rollback, stale owner/generation/revision,
+unsupported permissions/modes, protected metadata, journal/recovery
+directory substitution, and a direct write through an already-open
+original descriptor at the final exchange interval. They do not substitute
+for the strict native detached-stage fixture. New-file/directory promotion,
+deletions/renames, other platforms, production journal ownership and
+reconciliation, explicit release/finalization and general-purpose
+transactional Runtime activation remain pending.

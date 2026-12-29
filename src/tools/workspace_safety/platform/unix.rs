@@ -238,6 +238,79 @@ where
     sync(parent).map_err(|_| RenameFileError::CommittedButUnverified)
 }
 
+/// Atomically exchange two descriptor-relative regular-file names. The
+/// original stays in the private recovery directory; no ordinary rename
+/// fallback can discard unexpectedly changed source bytes.
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) fn exchange_file_at(
+    left: &DirHandle,
+    left_name: &OsStr,
+    right: &DirHandle,
+    right_name: &OsStr,
+) -> Result<(), RenameFileError> {
+    let left_name = c_string(left_name).map_err(|_| RenameFileError::NotCommitted)?;
+    let right_name = c_string(right_name).map_err(|_| RenameFileError::NotCommitted)?;
+    // SAFETY: both open directories and NUL-terminated names remain valid
+    // for this syscall. RENAME_EXCHANGE keeps both displaced entries.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            left.file().as_raw_fd(),
+            left_name.as_ptr(),
+            right.file().as_raw_fd(),
+            right_name.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    } != 0
+    {
+        return Err(RenameFileError::NotCommitted);
+    }
+    sync_directory(left)
+        .and_then(|()| sync_directory(right))
+        .map_err(|_| RenameFileError::CommittedButUnverified)
+}
+
+/// Verify the exact Linux mount identity, not only device and inode
+/// (a bind alias can share both without being the captured workspace path).
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) fn promotion_mount_identity(file: &File) -> io::Result<u64> {
+    // SAFETY: zero is a valid initial statx output; the buffer and fixed
+    // empty path remain live while the kernel inspects the owned descriptor.
+    let mut status = unsafe { std::mem::zeroed::<libc::statx>() };
+    // SAFETY: file is open, the path is NUL terminated, and status is writable.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut status,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if status.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::other("workspace mount identity unavailable"));
+    }
+    Ok(status.stx_mnt_id)
+}
+
+/// The conservative initial promotion path cannot reproduce arbitrary
+/// xattrs or ACLs. Do not normalize away existing metadata silently.
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) fn file_has_extended_metadata(file: &File) -> io::Result<bool> {
+    // SAFETY: flistxattr with a null zero-length buffer returns a size
+    // without writing any memory; the file descriptor remains live.
+    let bytes = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if bytes < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(bytes != 0)
+    }
+}
+
 pub(crate) fn unlink_created_file(
     parent: &DirHandle,
     name: &OsStr,

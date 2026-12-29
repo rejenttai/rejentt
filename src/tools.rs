@@ -16,6 +16,11 @@ pub(crate) mod registry;
 pub(crate) mod skills;
 mod workspace_safety;
 
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) use workspace_safety::{
+    execute_workspace_promotion_fixture, PromotionOutcome, WorkspacePromotionFixtureIntent,
+};
+
 pub(crate) use workspace_safety::{
     apply_patch_file_at_with_revision, capture_workspace_root, capture_workspace_root_at,
     capture_workspace_root_at_with_error, create_directory_at, create_text_file,

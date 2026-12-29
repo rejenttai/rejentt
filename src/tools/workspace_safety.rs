@@ -10,6 +10,12 @@ mod create;
 mod listing;
 mod patch;
 mod paths;
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+mod promotion;
+#[cfg(all(test, target_os = "linux", feature = "bounded-workspace-host-fixture"))]
+pub(crate) use promotion::{
+    execute_workspace_promotion_fixture, PromotionOutcome, WorkspacePromotionFixtureIntent,
+};
 mod read;
 mod replace;
 mod search;
