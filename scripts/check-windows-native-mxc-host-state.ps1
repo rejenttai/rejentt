@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 $stateDir = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-host-state'
 $testRoot = Join-Path $env:RUNNER_TEMP 'rejentt-native-mxc-sandbox'
 $script:WfpPreflightStableSeconds = 300
-$script:WfpPreflightTimeoutSeconds = 600
+$script:WfpPreflightTimeoutSeconds = 900
 $script:WfpPreflightDiagnosticLimit = 8
 
 # Only deliberate pre-effect stability exhaustion carries the retryable code.
@@ -579,7 +579,7 @@ function New-WfpPreflightExhaustionException {
     if ($SampleCount -lt 3 -or $TransitionCount -le 0) {
         return [System.InvalidOperationException]::new('WFP preflight samples were insufficient to establish a stability timeout; native qualification was not started.')
     }
-    return [WfpPreflightStabilityTimeout]::new('WFP inventory did not sustain matching samples spanning 300 seconds within the 600-second preflight deadline; native qualification was not started.')
+    return [WfpPreflightStabilityTimeout]::new(('WFP inventory did not sustain matching samples spanning {0} seconds within the {1}-second preflight deadline; native qualification was not started.' -f $script:WfpPreflightStableSeconds, $script:WfpPreflightTimeoutSeconds))
 }
 
 function Test-WfpPreflightStability {
@@ -625,13 +625,30 @@ function Test-WfpPreflightStability {
         throw 'WFP preflight reused an earlier interval across changing inventories.'
     }
 
+    # Hosted admission has observed inventory transitions near 345 seconds.
+    # Allow the entire new stable window, never reuse an earlier interval.
+    $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds 0
+    $window = Update-WfpPreflightWindow -Hash 'B' -ElapsedSeconds 57 -Previous $window
+    $window = Update-WfpPreflightWindow -Hash 'C' -ElapsedSeconds 329 -Previous $window
+    $window = Update-WfpPreflightWindow -Hash 'D' -ElapsedSeconds 344 -Previous $window
+    $window = Update-WfpPreflightWindow -Hash 'D' -ElapsedSeconds 600 -Previous $window
+    $window = Update-WfpPreflightWindow -Hash 'D' -ElapsedSeconds 643 -Previous $window
+    if (Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds 643) {
+        throw 'WFP preflight accepted a late transition before its full new interval.'
+    }
+    $window = Update-WfpPreflightWindow -Hash 'D' -ElapsedSeconds 644 -Previous $window
+    if (!(Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds 644)) {
+        throw 'WFP preflight failed to accept a complete late stable window.'
+    }
+
+    $lastAdmissibleSecond = $script:WfpPreflightTimeoutSeconds - 1
     $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds 0
     $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds 300 -Previous $window
-    $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds 599 -Previous $window
-    if (!(Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds 599)) {
+    $window = Update-WfpPreflightWindow -Hash 'A' -ElapsedSeconds $lastAdmissibleSecond -Previous $window
+    if (!(Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds $lastAdmissibleSecond)) {
         throw 'WFP preflight failed to admit matching inventory samples within its deadline.'
     }
-    if (Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds 600) {
+    if (Test-WfpPreflightWindowReady -Window $window -ElapsedSeconds $script:WfpPreflightTimeoutSeconds) {
         throw 'WFP preflight accepted a sample after its bounded deadline.'
     }
 }
@@ -640,7 +657,7 @@ function Get-WfpPreflightCandidate {
     # Hosted Windows policy can change before a native sandbox has run. Do not
     # turn a brief initial observation into a cleanup baseline: sample the
     # complete semantic inventory for at least 300 seconds of matching samples,
-    # refusing admission if no such window is observed within 600 seconds. A
+    # refusing admission if no such window is observed within 900 seconds. A
     # standalone runner control observed drift after a quiet first minute, even
     # before its socket probes and without launching any native sandbox. Admission
     # happens strictly before native fixture effects; the baseline is never rebased.
@@ -1490,7 +1507,7 @@ if ($Action -eq 'Capture') {
         }
         Write-WfpDiagnosticCheckpoint -Phase IdleControl -RequireBaseline
         if (Test-Path -LiteralPath $testRoot) { throw 'Native MXC fixture directory appeared during preflight; native qualification was not started.' }
-        'WFP preflight observed matching inventory samples spanning at least 300 seconds, confirmed against the complete pre-test host snapshot before native qualification.' >> $env:GITHUB_STEP_SUMMARY
+        ('WFP preflight observed matching inventory samples spanning at least {0} seconds, confirmed against the complete pre-test host snapshot before native qualification.' -f $script:WfpPreflightStableSeconds) >> $env:GITHUB_STEP_SUMMARY
         "REJENTT_WINDOWS_SANDBOX_TEST_ROOT=$testRoot" >> $env:GITHUB_ENV
         "REJENTT_WINDOWS_SANDBOX_STATE_DIR=$stateDir" >> $env:GITHUB_ENV
         'Native x64 Windows MXC run is isolated; account, ACL, firewall, and WFP policy state were captured.' >> $env:GITHUB_STEP_SUMMARY
