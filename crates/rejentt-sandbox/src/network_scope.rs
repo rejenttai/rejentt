@@ -353,6 +353,7 @@ impl ScopedTcpPolicy {
         self.protocols.socks5
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn encoded_protocols(&self) -> String {
         self.protocols
             .encode()
