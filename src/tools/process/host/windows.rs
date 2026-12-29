@@ -2268,22 +2268,71 @@ mod tests {
                 Ok(selected)
             );
         }
-        for selected in [WindowsSandboxMode::Elevated, WindowsSandboxMode::Unelevated] {
-            assert!(resource_compatible_windows_selection(selected, true).is_err());
+        assert!(resource_compatible_windows_selection(WindowsSandboxMode::Elevated, true).is_err());
+        for selected in [
+            WindowsSandboxMode::Automatic,
+            WindowsSandboxMode::Mxc,
+            WindowsSandboxMode::Unelevated,
+        ] {
+            assert_eq!(
+                resource_compatible_windows_selection(selected, true),
+                Ok(selected)
+            );
         }
-        for selected in [WindowsSandboxMode::Automatic, WindowsSandboxMode::Mxc] {
-            let resolved = resource_compatible_windows_selection(selected, true).unwrap();
-            assert_eq!(resolved, WindowsSandboxMode::Mxc);
-            for network in [NetworkPolicy::Enabled, NetworkPolicy::Restricted] {
-                assert_eq!(
-                    select_windows_sandbox_backend(resolved, network.clone(), true, true, true),
-                    Ok(SelectedWindowsSandboxBackend::Mxc)
-                );
-                assert!(
-                    select_windows_sandbox_backend(resolved, network, false, true, true).is_err()
-                );
-            }
+        assert_eq!(
+            select_windows_sandbox_backend(
+                WindowsSandboxMode::Unelevated,
+                NetworkPolicy::Enabled,
+                false,
+                false,
+                true,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Unelevated)
+        );
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Unelevated,
+            NetworkPolicy::Restricted,
+            true,
+            false,
+            true,
+        )
+        .is_err());
+        for network in [NetworkPolicy::Enabled, NetworkPolicy::Restricted] {
+            assert_eq!(
+                select_windows_sandbox_backend(
+                    WindowsSandboxMode::Mxc,
+                    network.clone(),
+                    true,
+                    false,
+                    true,
+                ),
+                Ok(SelectedWindowsSandboxBackend::Mxc)
+            );
+            assert!(select_windows_sandbox_backend(
+                WindowsSandboxMode::Mxc,
+                network,
+                false,
+                false,
+                true,
+            )
+            .is_err());
         }
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Automatic,
+            NetworkPolicy::Enabled,
+            false,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Automatic,
+            NetworkPolicy::Restricted,
+            false,
+            false,
+            true,
+        )
+        .is_err());
         assert_eq!(
             select_windows_sandbox_backend(
                 WindowsSandboxMode::Automatic,
