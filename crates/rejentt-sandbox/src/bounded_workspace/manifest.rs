@@ -55,6 +55,45 @@ impl WorkspaceStageManifest {
     }
 }
 
+const WORKSPACE_STAGE_MARKER: u8 = b'W';
+
+/// Transfer the pinned private staging directory from the trusted runner.
+/// The separate stream is consumed before payload execution.
+#[doc(hidden)]
+pub fn hand_workspace_stage_to_host(
+    handoff: std::os::unix::net::UnixStream,
+    stage: &File,
+) -> io::Result<()> {
+    use std::time::Duration;
+    handoff.set_write_timeout(Some(Duration::from_secs(10)))?;
+    crate::runner_handshake::send_single_descriptor(
+        &handoff,
+        WORKSPACE_STAGE_MARKER,
+        stage.as_fd(),
+    )?;
+    // The receiver checks EOF in addition to the exact descriptor frame.
+    handoff.shutdown(std::net::Shutdown::Write)?;
+    Ok(())
+}
+
+#[cfg(any(test, feature = "bounded-workspace-host-fixture"))]
+pub(crate) fn receive_workspace_stage(
+    mut handoff: std::os::unix::net::UnixStream,
+) -> io::Result<(File, WorkspaceStageManifest)> {
+    use std::time::Duration;
+    handoff.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let stage = File::from(crate::runner_handshake::receive_single_descriptor(
+        &handoff,
+        WORKSPACE_STAGE_MARKER,
+    )?);
+    let mut trailing = [0u8; 1];
+    if handoff.read(&mut trailing)? != 0 {
+        return Err(invalid("workspace stage handoff returned trailing data"));
+    }
+    let manifest = capture_workspace_stage_manifest(&stage)?;
+    Ok((stage, manifest))
+}
+
 /// Reads a bounded content manifest through the original staging descriptor.
 /// The mount must be the writable private tmpfs established by the trusted
 /// runner. This function does not prove quiescence: the caller must hold a
@@ -317,6 +356,31 @@ mod tests {
                 .to_string()
                 .contains("special files"));
         });
+    }
+
+    #[test]
+    fn stage_handoff_rejects_an_ambient_descriptor_or_trailing_data() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let original = File::open("/proc/self").unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        hand_workspace_stage_to_host(sender, &original).unwrap();
+        assert!(receive_workspace_stage(receiver).is_err());
+
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        crate::runner_handshake::send_single_descriptor(
+            &sender,
+            WORKSPACE_STAGE_MARKER,
+            original.as_fd(),
+        )
+        .unwrap();
+        sender.write_all(b"extra").unwrap();
+        drop(sender);
+        assert!(receive_workspace_stage(receiver)
+            .unwrap_err()
+            .to_string()
+            .contains("trailing data"));
     }
 
     #[test]
@@ -613,7 +677,7 @@ mod export_tests {
                         )
                         .unwrap();
                     }
-                    5 => host_fs::write(root.join("existing"), &[0xff]).unwrap(),
+                    5 => host_fs::write(root.join("existing"), [0xff]).unwrap(),
                     6 => host_fs::write(
                         root.join("existing"),
                         vec![b'x'; MAX_EXPORTED_TEXT_BYTES + 1],
@@ -628,6 +692,33 @@ mod export_tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn exported_candidate_has_independent_change_and_total_text_limits() {
+        tests::with_stage(|root| {
+            let descriptor = File::open(root).unwrap();
+            let before = capture(&descriptor, PROFILE_LIMITS).unwrap();
+            for index in 0..=MAX_EXPORTED_CHANGES {
+                let path = root.join(format!("file-{index:04}"));
+                host_fs::write(&path, "x").unwrap();
+                host_fs::set_permissions(path, host_fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let after = capture(&descriptor, PROFILE_LIMITS).unwrap();
+            assert!(build_changes(&descriptor, &before, &after).is_err());
+        });
+        tests::with_stage(|root| {
+            let descriptor = File::open(root).unwrap();
+            let before = capture(&descriptor, PROFILE_LIMITS).unwrap();
+            let text = vec![b'x'; MAX_EXPORTED_TEXT_BYTES];
+            for index in 0..=MAX_EXPORTED_TOTAL_BYTES / MAX_EXPORTED_TEXT_BYTES {
+                let path = root.join(format!("file-{index:04}"));
+                host_fs::write(&path, &text).unwrap();
+                host_fs::set_permissions(path, host_fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let after = capture(&descriptor, PROFILE_LIMITS).unwrap();
+            assert!(build_changes(&descriptor, &before, &after).is_err());
+        });
     }
 
     #[test]
