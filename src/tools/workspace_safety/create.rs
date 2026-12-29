@@ -208,10 +208,10 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn atomic_workspace_create_unavailable(error: &io::Error) -> bool {
+pub(super) fn atomic_workspace_create_unavailable(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EISDIR)
     ) || error.kind() == io::ErrorKind::Unsupported
 }
 

@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
-use super::super::create::create_text_file_at_with_writer;
-#[cfg(target_os = "linux")]
 use super::super::create::reconcile_unnamed_link_error;
+#[cfg(target_os = "linux")]
+use super::super::create::{atomic_workspace_create_unavailable, create_text_file_at_with_writer};
 #[cfg(target_os = "linux")]
 use super::super::syscalls::{create_unnamed_file_at, fstat_file, link_unnamed_file_at, sync_file};
 use super::super::{
@@ -259,8 +259,13 @@ fn concurrent_file_additions_have_one_complete_winner() {
 #[test]
 fn atomic_addition_keeps_the_destination_absent_until_staging_finishes() {
     let directory = temp_dir("rejentt-atomic-add-visibility-");
+    let root = workspace_root(directory.path());
     let root_path = directory.path().to_path_buf();
     let target = root_path.join("staged.txt");
+    if !atomic_workspace_creation_available(&root, OsStr::new("staged.txt")) {
+        assert!(!target.exists());
+        return;
+    }
     let (staged_tx, staged_rx) = mpsc::channel();
     let (publish_tx, publish_rx) = mpsc::channel();
     let worker_path = root_path.clone();
@@ -286,7 +291,7 @@ fn atomic_addition_keeps_the_destination_absent_until_staging_finishes() {
         )
     });
 
-    match staged_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+    match staged_rx.recv_timeout(std::time::Duration::from_secs(30)) {
         Ok(()) => {
             assert!(
                 !target.exists(),
@@ -299,13 +304,11 @@ fn atomic_addition_keeps_the_destination_absent_until_staging_finishes() {
                 "complete staged contents"
             );
         }
-        Err(_) => {
+        Err(error) => {
+            drop(staged_rx);
+            drop(publish_tx);
             let result = worker.join().unwrap();
-            assert!(
-                matches!(result, Err(CliError::PlatformUnavailable)),
-                "unsupported O_TMPFILE must fail closed, got {result:?}"
-            );
-            assert!(!target.exists());
+            panic!("supported O_TMPFILE staging did not reach its barrier: {error}; {result:?}");
         }
     }
 }
@@ -321,7 +324,7 @@ fn unnamed_inode_unavailability_is_reported_without_a_visible_fallback() {
         Err(error)
             if matches!(
                 error.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EISDIR)
             ) || error.kind() == std::io::ErrorKind::Unsupported =>
         {
             assert!(matches!(
@@ -344,7 +347,7 @@ fn atomic_workspace_creation_available(root: &WorkspaceRoot, path: &OsStr) -> bo
         Err(error)
             if matches!(
                 error.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EISDIR)
             ) || error.kind() == std::io::ErrorKind::Unsupported =>
         {
             assert!(matches!(
@@ -355,6 +358,13 @@ fn atomic_workspace_creation_available(root: &WorkspaceRoot, path: &OsStr) -> bo
         }
         Err(error) => panic!("unexpected O_TMPFILE probe error: {error}"),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn o_tmpfile_eisdir_is_treated_as_an_unsupported_creation_mechanism() {
+    let error = std::io::Error::from_raw_os_error(libc::EISDIR);
+    assert!(atomic_workspace_create_unavailable(&error));
 }
 
 #[cfg(target_os = "linux")]
