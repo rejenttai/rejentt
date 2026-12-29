@@ -6,6 +6,10 @@
 //! frontend-owned process or sandbox.
 
 use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+use crate::tools::adaptive_resources::{
+    AdaptiveResourceReservation, ExecutionWorkload, HostResourceCapacity,
+};
+use crate::tools::permission_policy::{ProcessResourcePolicy, ProcessResourceSupport};
 use crate::tools::process::ProcessSessionInsertError;
 use rejentt_pty::{ProcessHandle, SpawnedProcess};
 use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream};
@@ -150,6 +154,20 @@ impl std::fmt::Debug for ProcessSessionRegistry {
 }
 
 impl ProcessSessionRegistry {
+    pub(crate) fn reserve_adaptive_resources(
+        &self,
+        workload: ExecutionWorkload,
+        user_policy: ProcessResourcePolicy,
+        support: ProcessResourceSupport,
+    ) -> Result<AdaptiveResourceReservation, &'static str> {
+        crate::tools::adaptive_resources::runtime_pool().reserve(
+            workload,
+            user_policy,
+            HostResourceCapacity::discover(),
+            support,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_worker_start(&self, before_failure: impl FnOnce() + Send + 'static) {
         *self.registration_failure.lock().unwrap() = Some(Box::new(before_failure));

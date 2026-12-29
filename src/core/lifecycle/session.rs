@@ -1627,7 +1627,7 @@ impl TaskSession {
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let ConsumedExecAuthorization {
-            effective_policy: policy,
+            effective_policy: mut policy,
             policy: authorized_policy,
             generation,
             cancellation,
@@ -1652,6 +1652,69 @@ impl TaskSession {
             workspace_revision,
             cancellation: Arc::clone(&cancellation),
         };
+
+        // Resource planning uses only the host-selected process contract. Command text, argv and
+        // model output do not select a larger workload class or policy.
+        #[cfg(target_os = "linux")]
+        let adaptive_reservation = if matches!(
+            policy.sandbox,
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
+        ) {
+            let workload = if is_bounded_git_status {
+                crate::tools::adaptive_resources::ExecutionWorkload::BoundedGitStatus
+            } else {
+                crate::tools::adaptive_resources::ExecutionWorkload::GeneralCommand
+            };
+            match self.process_sessions.reserve_adaptive_resources(
+                workload,
+                policy.resources,
+                crate::tools::permission_policy::ProcessResourceSupport {
+                    cpu: true,
+                    memory: true,
+                    processes: true,
+                },
+            ) {
+                Ok(reservation) => {
+                    policy = match policy.with_resource_ceiling(reservation.limits()) {
+                        Ok(policy) => policy,
+                        Err(error) => {
+                            let profile = if is_bounded_git_status {
+                                crate::ProcessExecutionProfile::GitStatusV1
+                            } else {
+                                crate::ProcessExecutionProfile::SandboxedExecCommandV1
+                            };
+                            let mut result = crate::ProcessResult::empty_for_profile(
+                                crate::ProcessOutcome::HostExecutionUnavailable,
+                                profile,
+                            );
+                            result.diagnostic = Some(error.into());
+                            return Ok(result);
+                        }
+                    };
+                    Some(reservation)
+                }
+                Err(error) => {
+                    let profile = if is_bounded_git_status {
+                        crate::ProcessExecutionProfile::GitStatusV1
+                    } else {
+                        crate::ProcessExecutionProfile::SandboxedExecCommandV1
+                    };
+                    let mut result = crate::ProcessResult::empty_for_profile(
+                        crate::ProcessOutcome::HostExecutionUnavailable,
+                        profile,
+                    );
+                    result.diagnostic = Some(error.into());
+                    return Ok(result);
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let adaptive_reservation: Option<
+            crate::tools::adaptive_resources::AdaptiveResourceReservation,
+        > = None;
+
         let process_guard = revision_lease.process_lease();
         let mut result = if is_bounded_git_status {
             let spawn_gate = exec_command_spawn_gate(spawn_gate_context);
@@ -1662,7 +1725,7 @@ impl TaskSession {
                 spawn_gate,
                 observer,
             );
-            drop(process_guard);
+            drop((process_guard, adaptive_reservation));
             result
         } else {
             let process_session = crate::tools::process::ProcessSessionLaunch {
@@ -1678,7 +1741,7 @@ impl TaskSession {
                 cleanup_barrier: None,
                 finalizer: None,
                 sandbox_evidence: None,
-                guard: Some(Box::new(process_guard)),
+                guard: Some(Box::new((process_guard, adaptive_reservation))),
             };
             if authorized_policy.sandbox == SandboxMode::ExternalSandbox {
                 let spawn_gate = exec_command_spawn_gate(spawn_gate_context);

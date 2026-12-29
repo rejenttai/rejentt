@@ -92,6 +92,8 @@ select_suite() {
         tools::process::host::linux_resource_tests::real_linux_generic_exec_enforces_process_count
         tools::process::host::linux_resource_tests::real_linux_generic_exec_enforces_composed_soft_limits
         tools::process::host::linux_resource_tests::real_linux_generic_resources_survive_resume_and_cancel_with_cleanup
+        tools::process::host::linux_resource_tests::real_linux_generic_exec_derives_and_applies_host_resource_limits
+        harness::execution::turn::permission::work_mode_tests::write_stdin_reuses_the_currently_authorized_process_session
       )
       ;;
     aggregate-cpu-late-attach)
