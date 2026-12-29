@@ -163,6 +163,52 @@ fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
 }
 
 #[test]
+fn failed_adaptive_admission_releases_the_consumed_exec_grant_for_retry() {
+    use crate::tools::permission_policy::TaskExecutionPolicy;
+    use crate::tools::process::HostProcessRequest;
+
+    let workspace = TempDir::with_prefix("adaptive-admission-retry-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session
+        .create_task("retry after adaptive admission refusal")
+        .id();
+    let turn_id = running_turn(&mut session, task_id);
+    session
+        .set_task_execution_policy(task_id, TaskExecutionPolicy::default())
+        .unwrap();
+    let request = HostProcessRequest::bounded_git_status();
+    session
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
+        .unwrap();
+
+    let task = session.get_task(task_id).unwrap();
+    let identity = task.workspace_root.as_ref().unwrap().identity().unwrap();
+    let (_lease, revision) = task.workspace_revision.begin_read().unwrap();
+    let consumed = session
+        .consume_exec_command_authorization(task_id, turn_id, &request, identity, revision)
+        .unwrap();
+    let unavailable = session.failed_exec_command_admission(
+        task_id,
+        consumed.generation,
+        &consumed.cancellation,
+        crate::ProcessExecutionProfile::GitStatusV1,
+        "injected adaptive resource backpressure".into(),
+    );
+    assert_eq!(
+        unavailable.outcome,
+        crate::ProcessOutcome::HostExecutionUnavailable
+    );
+
+    session
+        .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
+        .expect("a rejected admission releases the task execution slot");
+    let retry = session
+        .consume_exec_command_authorization(task_id, turn_id, &request, identity, revision)
+        .expect("the next approved attempt can consume its new grant");
+    assert_eq!(retry.generation, consumed.generation);
+}
+
+#[test]
 fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     let workspace = TempDir::with_prefix("process-observer-authority-workspace-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();

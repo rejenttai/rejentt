@@ -1683,12 +1683,13 @@ impl TaskSession {
                             } else {
                                 crate::ProcessExecutionProfile::SandboxedExecCommandV1
                             };
-                            let mut result = crate::ProcessResult::empty_for_profile(
-                                crate::ProcessOutcome::HostExecutionUnavailable,
+                            return Ok(self.failed_exec_command_admission(
+                                task_id,
+                                generation,
+                                &cancellation,
                                 profile,
-                            );
-                            result.diagnostic = Some(error.into());
-                            return Ok(result);
+                                error.into(),
+                            ));
                         }
                     };
                     Some(reservation)
@@ -1699,12 +1700,13 @@ impl TaskSession {
                     } else {
                         crate::ProcessExecutionProfile::SandboxedExecCommandV1
                     };
-                    let mut result = crate::ProcessResult::empty_for_profile(
-                        crate::ProcessOutcome::HostExecutionUnavailable,
+                    return Ok(self.failed_exec_command_admission(
+                        task_id,
+                        generation,
+                        &cancellation,
                         profile,
-                    );
-                    result.diagnostic = Some(error.into());
-                    return Ok(result);
+                        error.into(),
+                    ));
                 }
             }
         } else {
@@ -1805,6 +1807,44 @@ impl TaskSession {
             }
         }
         Ok(result)
+    }
+
+    /// Retire the consumed one-shot grant when planning fails before a native process session is
+    /// created. The ordinary process completion path performs this cleanup after launch; an
+    /// admission refusal must release the same task slot so a later approved attempt can retry.
+    fn failed_exec_command_admission(
+        &self,
+        task_id: Uuid,
+        generation: u64,
+        cancellation: &Arc<AtomicBool>,
+        profile: crate::ProcessExecutionProfile,
+        diagnostic: String,
+    ) -> crate::ProcessResult {
+        if let Ok(mut snapshots) = self.permission_modes.lock() {
+            if let Some(snapshot) = snapshots.get_mut(&task_id) {
+                let owns_active_slot = snapshot.generation == generation
+                    && snapshot
+                        .active_host_cancellation
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, cancellation));
+                if owns_active_slot {
+                    snapshot.active_host_cancellation = None;
+                    if snapshot
+                        .exec_command_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.generation == generation && grant.consumed)
+                    {
+                        snapshot.exec_command_grant = None;
+                    }
+                }
+            }
+        }
+        let mut result = crate::ProcessResult::empty_for_profile(
+            crate::ProcessOutcome::HostExecutionUnavailable,
+            profile,
+        );
+        result.diagnostic = Some(diagnostic);
+        result
     }
 
     /// Continue one exact task and turn bound native sandbox process session.
