@@ -465,7 +465,8 @@ def native_resource_backend_ready():
         detail = (capability.stdout + capability.stderr).strip()
         print(
             "Native adaptive resource enforcement is unavailable on this host; "
-            f"the installed CLI will be checked for fail-closed behavior. {detail}",
+            "ordinary execution and explicit-limit fail-closed behavior will be "
+            f"checked separately. {detail}",
             flush=True,
         )
         return False
@@ -493,7 +494,12 @@ def native_resource_backend_ready():
     return True
 
 
-def verify_resource_controls_fail_closed(cli, bundled_bwrap):
+def verify_resource_defaults_without_backend(cli, bundled_bwrap):
+    # Ordinary commands must keep working when the host does not delegate a
+    # cgroup solely for resource quotas. verify_mode checks the actual installed
+    # sandbox, workspace write effect, completion and native cleanup.
+    verify_mode(cli, "workspace-write", bundled_bwrap, None)
+
     with tempfile.TemporaryDirectory(prefix="rejentt-resource-unavailable-") as directory:
         root = Path(directory).resolve()
         workspace = root / "workspace"
@@ -516,6 +522,7 @@ def verify_resource_controls_fail_closed(cli, bundled_bwrap):
             child = subprocess.Popen(
                 [str(cli), "task", "--no-config", "--provider", "sandbox-fixture",
                  "--model", "fixture-model", "--goal", GOAL, "--max-actions", "1",
+                 "--process-limit", "memory-bytes=16777216",
                  "--sandbox-mode", "workspace-write", "--network-policy", "restricted",
                  "--approval-policy", "never"],
                 cwd=workspace,
@@ -531,7 +538,7 @@ def verify_resource_controls_fail_closed(cli, bundled_bwrap):
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 stdout, stderr = stop_fixture_child(child)
                 raise RuntimeError(
-                    f"unsupported-resource fail-closed fixture did not finish\n{stdout}\n{stderr}"
+                    f"explicit-resource fail-closed fixture did not finish\n{stdout}\n{stderr}"
                 ) from error
             finally:
                 if child.poll() is None:
@@ -556,12 +563,13 @@ def verify_resource_controls_fail_closed(cli, bundled_bwrap):
             or not typed_resource_failure
         ):
             raise RuntimeError(
-                "installed CLI did not fail closed before an unsupported-resource payload effect"
+                "installed CLI did not fail closed before an explicitly limited payload effect"
                 f"\n{stdout}\n{stderr}"
             )
     print(
-        "Unsupported native resource controls rejected the integrated workspace-write request "
-        "before payload execution; cleanup was confirmed and no file was created.",
+        "Ordinary installed CLI execution succeeded without resource delegation; an explicit "
+        "hard memory limit was rejected before payload execution, with confirmed cleanup and "
+        "no file created.",
         flush=True,
     )
 
@@ -1198,7 +1206,7 @@ def main():
                 "the requested native comparison or performance measurement requires "
                 "the delegated adaptive resource backend"
             )
-        verify_resource_controls_fail_closed(cli, args.bundled_bwrap)
+        verify_resource_defaults_without_backend(cli, args.bundled_bwrap)
         return
     codex = Path(reference).resolve(strict=True) if reference else None
     if codex is not None and args.bundled_bwrap:
