@@ -364,6 +364,7 @@ impl From<CliError> for WorkspaceWriteError {
     fn from(error: CliError) -> Self {
         match error {
             CliError::WorkspaceMutationCommittedButUnverified => Self::CommittedButUnverified,
+            #[cfg(target_os = "linux")]
             CliError::WorkspaceMutationOutcomeUnknown => Self::CommitUncertain,
             CliError::PlatformUnavailable => Self::PlatformUnavailable,
             error => Self::File {
@@ -438,8 +439,11 @@ impl From<CliError> for TaskSessionWorkspaceError {
             CliError::PlatformUnavailable => TaskSessionWorkspaceErrorKind::PlatformUnavailable,
             CliError::Message(_)
             | CliError::WorkspaceMetadataMutationDenied
-            | CliError::WorkspaceMutationCommittedButUnverified
-            | CliError::WorkspaceMutationOutcomeUnknown => {
+            | CliError::WorkspaceMutationCommittedButUnverified => {
+                TaskSessionWorkspaceErrorKind::CaptureFailed
+            }
+            #[cfg(target_os = "linux")]
+            CliError::WorkspaceMutationOutcomeUnknown => {
                 TaskSessionWorkspaceErrorKind::CaptureFailed
             }
         };
@@ -476,6 +480,7 @@ mod workspace_write_error_tests {
             WorkspaceWriteError::from(CliError::WorkspaceMutationCommittedButUnverified),
             WorkspaceWriteError::CommittedButUnverified
         ));
+        #[cfg(target_os = "linux")]
         assert!(matches!(
             WorkspaceWriteError::from(CliError::WorkspaceMutationOutcomeUnknown),
             WorkspaceWriteError::CommitUncertain

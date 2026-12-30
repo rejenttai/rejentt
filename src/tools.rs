@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 pub(crate) mod adaptive_resources;
 pub mod capability_policy;
 pub(crate) mod extension_authorization;
