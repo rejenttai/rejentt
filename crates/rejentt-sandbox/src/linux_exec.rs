@@ -594,6 +594,7 @@ fn build_linux_exec_command_with_path_and_route(
             } else {
                 "isolated-loopback"
             },
+            &setup.protocols,
             "--",
         ]);
     }
@@ -837,6 +838,7 @@ mod tests {
             parent_namespace: "1:2".into(),
             scoped: false,
             listeners: true,
+            protocols: String::new(),
             runner: File::open("/usr/bin/true").unwrap(),
             status: File::open("/dev/null").unwrap(),
             ack: File::open("/dev/null").unwrap(),
@@ -865,12 +867,13 @@ mod tests {
                 "206",
                 crate::runner_contract::RUNNER_MOUNT_PATH
             ]));
-        assert!(args.windows(5).any(|args| args
+        assert!(args.windows(6).any(|args| args
             == [
                 crate::runner_contract::RUNNER_MOUNT_PATH,
                 "--rejentt-general-network-v1",
                 "1:2",
                 "isolated-loopback",
+                "",
                 "--"
             ]));
         drop(command);

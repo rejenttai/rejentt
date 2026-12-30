@@ -803,6 +803,7 @@ jobs:
           for fixture in \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials \
+            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_http_and_socks_use_only_the_authorized_native_route \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels \
             tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper \
             tools::process::host::linux_resource_tests::network_tests::real_linux_stale_scoped_authority_before_dns_denies_payload_and_cleans_broker; do

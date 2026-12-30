@@ -630,6 +630,7 @@ fn serve_connect(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct PinnedDomain {
     hostname: String,
     port: u16,
@@ -637,6 +638,7 @@ struct PinnedDomain {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 enum PinnedConnectRoutes {
     Fixed {
         policy: ManagedConnectPolicy,
@@ -664,6 +666,21 @@ impl PinnedConnectRoutes {
         }
     }
 
+    fn allows_http_connect(&self) -> bool {
+        match self {
+            Self::Fixed { .. } => true,
+            Self::Scoped { policy, .. } => policy.allows_http_connect(),
+        }
+    }
+
+    fn allows_http_forward(&self) -> bool {
+        matches!(self, Self::Scoped { policy, .. } if policy.allows_http_forward())
+    }
+
+    fn allows_socks5(&self) -> bool {
+        matches!(self, Self::Scoped { policy, .. } if policy.allows_socks5())
+    }
+
     fn parse_request(&self, bytes: &[u8]) -> Result<ConnectRequest, ()> {
         match self {
             Self::Fixed { .. } => parse_connect_request(bytes),
@@ -682,32 +699,43 @@ impl PinnedConnectRoutes {
         &self,
         request: &ConnectRequest,
     ) -> Option<std::borrow::Cow<'_, [std::net::SocketAddr]>> {
+        let target = crate::TcpDestination::parse(&request.hostname).ok()?;
+        self.addresses_for(&target, request.port)
+    }
+
+    fn addresses_for(
+        &self,
+        target: &crate::TcpDestination,
+        port: u16,
+    ) -> Option<std::borrow::Cow<'_, [std::net::SocketAddr]>> {
         use std::borrow::Cow;
         match self {
-            Self::Fixed { policy, addresses } => policy
-                .permits(&request.hostname, request.port)
-                .then_some(Cow::Borrowed(addresses)),
+            Self::Fixed { policy, addresses } => match target {
+                crate::TcpDestination::Dns(name) => policy
+                    .permits(name, port)
+                    .then_some(Cow::Borrowed(addresses)),
+                crate::TcpDestination::Address(_) => None,
+            },
             Self::Scoped { policy, domains } => {
-                let target = crate::TcpDestination::parse(&request.hostname).ok()?;
-                if !policy.permits_request(&target, request.port) {
+                if !policy.permits_request(target, port) {
                     return None;
                 }
                 let addresses = match &target {
                     crate::TcpDestination::Dns(name) => Cow::Borrowed(
                         domains
                             .iter()
-                            .find(|domain| domain.hostname == *name && domain.port == request.port)?
+                            .find(|domain| domain.hostname == *name && domain.port == port)?
                             .addresses
                             .as_slice(),
                     ),
                     crate::TcpDestination::Address(ip) => {
-                        Cow::Owned(vec![std::net::SocketAddr::new(*ip, request.port)])
+                        Cow::Owned(vec![std::net::SocketAddr::new(*ip, port)])
                     }
                 };
                 (!addresses.is_empty()
                     && addresses
                         .iter()
-                        .all(|endpoint| policy.permits_endpoint(&target, *endpoint, request.port)))
+                        .all(|endpoint| policy.permits_endpoint(target, *endpoint, port)))
                 .then_some(addresses)
             }
         }
@@ -874,8 +902,25 @@ fn handle_connect_routes(
         return;
     }
     let _ = client.set_write_timeout(Some(HEADER_TIMEOUT));
-    let request = match read_connect_request(&mut client, routes, header_deadline) {
-        Ok(request) => request,
+    let mut first = [0; 1];
+    if client.peek(&mut first).is_err() {
+        return;
+    }
+    if first[0] == 5 {
+        handle_socks5_request(
+            client,
+            routes,
+            bytes,
+            backend,
+            CONNECT_TIMEOUT,
+            IDLE_TIMEOUT,
+            header_deadline,
+        );
+        return;
+    }
+
+    let request_bytes = match read_proxy_header(&mut client, header_deadline) {
+        Ok(bytes) => bytes,
         Err(()) => {
             let _ = client.write_all(
                 b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -883,12 +928,74 @@ fn handle_connect_routes(
             return;
         }
     };
-    let Some(addresses) = routes.addresses(&request) else {
-        let _ = client
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    if request_bytes.starts_with(b"CONNECT ") {
+        if !routes.allows_http_connect() {
+            let _ = write_http_proxy_denied(&mut client);
+            return;
+        }
+        let request = match routes.parse_request(&request_bytes) {
+            Ok(request) => request,
+            Err(()) => {
+                let _ = client.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+                return;
+            }
+        };
+        let Some(addresses) = routes.addresses(&request) else {
+            let _ = write_http_proxy_denied(&mut client);
+            return;
+        };
+        let upstream = match backend.connect(&addresses, CONNECT_TIMEOUT) {
+            Ok(upstream) => upstream,
+            Err(_) => {
+                let _ = client.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+                return;
+            }
+        };
+        if client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .is_err()
+        {
+            return;
+        }
+        relay_tunnel(
+            client,
+            upstream,
+            bytes,
+            IDLE_TIMEOUT,
+            routes.relay_byte_limit(),
+        );
+        return;
+    }
+
+    if !routes.allows_http_forward() {
+        let _ = write_http_proxy_denied(&mut client);
+        return;
+    }
+    let request = match crate::network_transport::parse_http_forward_request(&request_bytes) {
+        Ok(request) => request,
+        Err(error) => {
+            let response = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    .as_slice()
+            } else {
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    .as_slice()
+            };
+            let _ = client.write_all(response);
+            return;
+        }
+    };
+    let Some(addresses) =
+        routes.addresses_for(&request.destination.target, request.destination.port.get())
+    else {
+        let _ = write_http_proxy_denied(&mut client);
         return;
     };
-    let upstream = match backend.connect(&addresses, CONNECT_TIMEOUT) {
+    let mut upstream = match backend.connect(&addresses, CONNECT_TIMEOUT) {
         Ok(upstream) => upstream,
         Err(_) => {
             let _ = client.write_all(
@@ -897,18 +1004,174 @@ fn handle_connect_routes(
             return;
         }
     };
-    let _ = upstream.set_nodelay(true);
-    let _ = client.set_nodelay(true);
-    let _ = client.set_read_timeout(Some(IDLE_TIMEOUT));
-    let _ = client.set_write_timeout(Some(IDLE_TIMEOUT));
     let _ = upstream.set_read_timeout(Some(IDLE_TIMEOUT));
-    let _ = upstream.set_write_timeout(Some(IDLE_TIMEOUT));
-    if client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .is_err()
-    {
+    let _ = upstream.set_write_timeout(Some(HEADER_TIMEOUT));
+    if upstream.write_all(request.origin_request()).is_err() {
+        let _ = client.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
         return;
     }
+    let _ = upstream.shutdown(std::net::Shutdown::Write);
+    let _ = client.set_read_timeout(Some(IDLE_TIMEOUT));
+    let _ = client.set_write_timeout(Some(IDLE_TIMEOUT));
+    // The forwarding mode never relays client bytes after the single parsed request. This
+    // prevents pipelined requests from inheriting the first request's destination approval.
+    let _ = relay_direction(upstream, client, bytes, routes.relay_byte_limit());
+}
+
+#[cfg(target_os = "linux")]
+fn write_http_proxy_denied(client: &mut std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::Write;
+    client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+}
+
+#[cfg(target_os = "linux")]
+fn read_proxy_header(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, ()> {
+    use std::io::Read;
+    const MAX_HEADER_BYTES: usize = 8 * 1024;
+    let mut bytes = Vec::with_capacity(1024);
+    let mut byte = [0; 1];
+    let mut reader = DeadlineTcpReader { stream, deadline };
+    loop {
+        if bytes.len() >= MAX_HEADER_BYTES {
+            return Err(());
+        }
+        reader.read_exact(&mut byte).map_err(|_| ())?;
+        bytes.push(byte[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            return Ok(bytes);
+        }
+        if bytes.ends_with(b"\n\n") {
+            return Err(());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_socks5_request(
+    mut client: std::net::TcpStream,
+    routes: &PinnedConnectRoutes,
+    bytes: &std::sync::atomic::AtomicUsize,
+    backend: &impl ConnectBackend,
+    connect_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+    header_deadline: std::time::Instant,
+) {
+    use std::io::Write;
+    if !routes.allows_socks5() {
+        let _ = client.write_all(&[5, 0xff]);
+        return;
+    }
+    if !matches!(
+        read_socks5_no_auth_greeting_before_deadline(&mut client, header_deadline),
+        Ok(true)
+    ) {
+        let _ = client.write_all(&[5, 0xff]);
+        return;
+    }
+    if client.write_all(&[5, 0]).is_err() {
+        return;
+    }
+    let destination =
+        match read_socks5_tcp_destination_before_deadline(&mut client, header_deadline) {
+            Ok(destination) => destination,
+            Err(_) => {
+                let _ = write_socks5_reply(&mut client, 0x08, None);
+                return;
+            }
+        };
+    let Some(addresses) = routes.addresses_for(&destination.target, destination.port.get()) else {
+        let _ = write_socks5_reply(&mut client, 0x02, None);
+        return;
+    };
+    let upstream = match backend.connect(&addresses, connect_timeout) {
+        Ok(upstream) => upstream,
+        Err(_) => {
+            let _ = write_socks5_reply(&mut client, 0x04, None);
+            return;
+        }
+    };
+    if write_socks5_reply(&mut client, 0, upstream.local_addr().ok()).is_err() {
+        return;
+    }
+    relay_tunnel(
+        client,
+        upstream,
+        bytes,
+        idle_timeout,
+        routes.relay_byte_limit(),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_socks5_no_auth_greeting_before_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<bool> {
+    let mut reader = DeadlineTcpReader { stream, deadline };
+    crate::network_transport::read_socks5_no_auth_greeting(&mut reader)
+}
+
+#[cfg(target_os = "linux")]
+fn read_socks5_tcp_destination_before_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<crate::network_transport::TransportDestination> {
+    let mut reader = DeadlineTcpReader { stream, deadline };
+    crate::network_transport::read_socks5_tcp_destination(&mut reader)
+}
+
+#[cfg(target_os = "linux")]
+fn write_socks5_reply(
+    stream: &mut std::net::TcpStream,
+    status: u8,
+    bound: Option<std::net::SocketAddr>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut reply = vec![5, status, 0];
+    match bound.map(|address| address.ip().to_canonical()) {
+        Some(std::net::IpAddr::V4(address)) => {
+            reply.push(1);
+            reply.extend_from_slice(&address.octets());
+        }
+        Some(std::net::IpAddr::V6(address)) => {
+            reply.push(4);
+            reply.extend_from_slice(&address.octets());
+        }
+        None => reply.extend_from_slice(&[1, 0, 0, 0, 0]),
+    }
+    reply.extend_from_slice(&bound.map_or(0, |address| address.port()).to_be_bytes());
+    stream.write_all(&reply)
+}
+
+#[cfg(target_os = "linux")]
+fn relay_tunnel(
+    client: std::net::TcpStream,
+    upstream: std::net::TcpStream,
+    bytes: &std::sync::atomic::AtomicUsize,
+    idle_timeout: std::time::Duration,
+    byte_limit: Option<usize>,
+) {
+    let _ = client.set_nodelay(true);
+    let _ = upstream.set_nodelay(true);
+    let _ = client.set_read_timeout(Some(idle_timeout));
+    let _ = client.set_write_timeout(Some(idle_timeout));
+    let _ = upstream.set_read_timeout(Some(idle_timeout));
+    let _ = upstream.set_write_timeout(Some(idle_timeout));
+    relay_bidirectional(client, upstream, bytes, byte_limit);
+}
+
+#[cfg(target_os = "linux")]
+fn relay_bidirectional(
+    client: std::net::TcpStream,
+    upstream: std::net::TcpStream,
+    bytes: &std::sync::atomic::AtomicUsize,
+    byte_limit: Option<usize>,
+) {
     let client_reader = match client.try_clone() {
         Ok(stream) => stream,
         Err(_) => return,
@@ -918,18 +1181,16 @@ fn handle_connect_routes(
         Err(_) => return,
     };
     std::thread::scope(|scope| {
-        let relay_byte_limit = routes.relay_byte_limit();
         let outbound_bytes = bytes;
-        let outbound = scope.spawn(move || {
-            relay_direction(client_reader, upstream, outbound_bytes, relay_byte_limit)
-        });
-        let inbound = relay_direction(upstream_reader, client, bytes, relay_byte_limit);
+        let outbound =
+            scope.spawn(|| relay_direction(client_reader, upstream, outbound_bytes, byte_limit));
+        let inbound = relay_direction(upstream_reader, client, bytes, byte_limit);
         let _ = outbound.join();
         let _ = inbound;
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn read_connect_request(
     stream: &mut std::net::TcpStream,
     routes: &PinnedConnectRoutes,
@@ -1036,9 +1297,10 @@ mod tests {
     use super::{
         absolute_dns_name, hand_listener_to_broker, handle_connect_routes, handle_connect_with,
         is_public_address, parse_connect_request, pin_scoped_domains_after_authorization,
-        read_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
-        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError, PinnedConnectRoutes,
-        FIXED_MAX_ACCEPTED, FIXED_MAX_RELAY_BYTES,
+        read_connect_request, read_proxy_header, read_socks5_no_auth_greeting_before_deadline,
+        read_socks5_tcp_destination_before_deadline, receive_listener, reserve_relay_bytes,
+        resolve_authorized_addresses, ConnectBackend, ManagedConnectPolicy,
+        ManagedConnectPolicyError, PinnedConnectRoutes, FIXED_MAX_ACCEPTED, FIXED_MAX_RELAY_BYTES,
     };
     use crate::runner_protocol::{
         encode_broker_ready, BrokerReady, SCOPED_BROKER_AUTHORIZATION_FRAME,
@@ -1048,7 +1310,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[derive(Clone)]
     struct TestConnector {
@@ -1085,6 +1347,58 @@ mod tests {
             assert!(response.len() <= 8 * 1024);
         }
         response
+    }
+
+    fn slow_trickle_connection(
+        payload: &'static [u8],
+        interval: Duration,
+    ) -> (TcpStream, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_byte_sent, received_first_byte) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            for (index, byte) in payload.iter().enumerate() {
+                if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                if index == 0 {
+                    first_byte_sent.send(()).unwrap();
+                }
+                std::thread::sleep(interval);
+            }
+        });
+        let (reader, _) = listener.accept().unwrap();
+        received_first_byte.recv().unwrap();
+        (reader, writer)
+    }
+
+    #[test]
+    fn slow_trickled_http_header_obeys_one_absolute_deadline() {
+        let (mut client, writer) = slow_trickle_connection(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            Duration::from_millis(40),
+        );
+        let started = Instant::now();
+        assert!(read_proxy_header(&mut client, started + Duration::from_millis(100)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn slow_trickled_socks_handshake_obeys_one_absolute_deadline() {
+        let (mut client, writer) = slow_trickle_connection(
+            &[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80],
+            Duration::from_millis(40),
+        );
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        assert!(read_socks5_no_auth_greeting_before_deadline(&mut client, deadline).unwrap());
+        assert!(read_socks5_tcp_destination_before_deadline(&mut client, deadline).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+        writer.join().unwrap();
     }
 
     #[test]
@@ -1688,5 +2002,196 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(client);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_http_forward_uses_the_same_destination_policy_and_forwards_one_request() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = upstream.local_addr().unwrap();
+        let port = target.port();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let request = read_response_head(&mut stream);
+            assert!(request.starts_with(b"GET /safe?q=1 HTTP/1.1\r\n"));
+            assert!(request
+                .windows(b"Host: 127.0.0.1:".len())
+                .any(|part| { part == b"Host: 127.0.0.1:" }));
+            assert!(request
+                .windows(b"Authorization: user-secret".len())
+                .any(|part| { part == b"Authorization: user-secret" }));
+            assert!(!request
+                .windows(b"Proxy-Authorization".len())
+                .any(|part| part.eq_ignore_ascii_case(b"Proxy-Authorization")));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let route = PinnedConnectRoutes::Scoped {
+            policy: crate::ScopedTcpPolicy::parse([
+                &format!("allow-local:127.0.0.1:{port}"),
+                "protocols:http",
+            ])
+            .unwrap(),
+            domains: vec![],
+        };
+        let connector = TestConnector {
+            answers: vec![],
+            connect_expected: vec![target],
+            upstream: target,
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn({
+            let route = route.clone();
+            let connector = connector.clone();
+            move || handle_connect_routes(server, &route, &AtomicUsize::new(0), &connector)
+        });
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{port}/safe?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: user-secret\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(response.ends_with(b"ok"));
+        handler.join().unwrap();
+        upstream_thread.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+
+        let denied_route = route;
+        let denied_connector = connector.clone();
+        let mut denied = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        denied
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn(move || {
+            handle_connect_routes(
+                server,
+                &denied_route,
+                &AtomicUsize::new(0),
+                &denied_connector,
+            )
+        });
+        denied
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    port + 1,
+                    port + 1
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(read_response_head(&mut denied).starts_with(b"HTTP/1.1 403"));
+        handler.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_socks5_connect_uses_the_same_destination_policy_and_rejects_denied_port() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let route = PinnedConnectRoutes::Scoped {
+            policy: crate::ScopedTcpPolicy::parse([
+                &format!("allow-local:127.0.0.1:{port}"),
+                "protocols:socks5",
+            ])
+            .unwrap(),
+            domains: vec![],
+        };
+        let endpoint: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let connector = TestConnector {
+            answers: vec![],
+            connect_expected: vec![endpoint],
+            upstream: endpoint,
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn({
+            let route = route.clone();
+            let connector = connector.clone();
+            move || handle_connect_routes(server, &route, &AtomicUsize::new(0), &connector)
+        });
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        client.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, (port >> 8) as u8, port as u8])
+            .unwrap();
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0..4], [5, 0, 0, 1]);
+        client.write_all(b"ping").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = [0; 4];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"pong");
+        handler.join().unwrap();
+        upstream_thread.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+
+        let denied_route = route;
+        let denied_connector = connector.clone();
+        let mut denied = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        denied
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let handler = std::thread::spawn(move || {
+            handle_connect_routes(
+                server,
+                &denied_route,
+                &AtomicUsize::new(0),
+                &denied_connector,
+            )
+        });
+        denied.write_all(&[5, 1, 0]).unwrap();
+        denied.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let denied_port = port.wrapping_add(1).max(1);
+        denied
+            .write_all(&[
+                5,
+                1,
+                0,
+                1,
+                127,
+                0,
+                0,
+                1,
+                (denied_port >> 8) as u8,
+                denied_port as u8,
+            ])
+            .unwrap();
+        denied.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[1], 2);
+        handler.join().unwrap();
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
     }
 }

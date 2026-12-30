@@ -88,6 +88,8 @@ mod linux_metadata;
 mod macos_exec;
 mod managed_connect;
 mod network_scope;
+#[doc(hidden)]
+pub mod network_transport;
 pub use network_scope::{split_tcp_authority, ScopedTcpPolicy, TcpDestination};
 mod process_output;
 #[cfg(target_os = "linux")]
@@ -177,7 +179,7 @@ pub fn run_managed_connect_broker(hostname: &str, port: u16) -> io::Result<()> {
 /// Entry point for a pinned host broker with a finite validated TCP route policy.
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
-pub fn run_scoped_connect_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
+pub fn run_scoped_tcp_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
     managed_connect::run_scoped_broker_from_stdin(policy)
 }
 

@@ -765,6 +765,15 @@ mod tests {
                 );
             }
         }
+        let protocols =
+            NetworkPolicy::parse("scoped:allow:example.com:443;protocols:http,socks5").unwrap();
+        let NetworkPolicy::Scoped(protocols) = protocols else {
+            panic!("expected a scoped network policy");
+        };
+        assert!(!protocols.allows_http_connect());
+        assert!(protocols.allows_http_forward());
+        assert!(protocols.allows_socks5());
+        assert!(NetworkPolicy::parse("scoped:allow:example.com:443;protocols:udp").is_err());
         assert!(NetworkPolicy::parse("scoped:deny:example.com:443").is_err());
         assert_eq!(
             TaskExecutionPolicy::default().network,
