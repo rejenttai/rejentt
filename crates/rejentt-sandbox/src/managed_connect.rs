@@ -64,6 +64,10 @@ pub(crate) const MAX_CONNECT_HEADER_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_CONNECT_HEADERS: usize = 32;
 #[cfg(target_os = "linux")]
 const MAX_RESOLVED_ADDRESSES: usize = 8;
+#[cfg(target_os = "linux")]
+const FIXED_MAX_ACCEPTED: usize = 64;
+#[cfg(target_os = "linux")]
+const FIXED_MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn canonical_dns_name(value: &str) -> Result<String, ManagedConnectPolicyError> {
     if value.is_empty()
@@ -553,7 +557,6 @@ fn serve_connect(
     use std::thread;
 
     const WORKERS: usize = 4;
-    const MAX_ACCEPTED: usize = 64;
     let bytes = Arc::new(AtomicUsize::new(0));
     let routes = Arc::new(routes);
     let (sender, receiver) = mpsc::sync_channel::<std::net::TcpStream>(WORKERS);
@@ -596,11 +599,10 @@ fn serve_connect(
         return Err(error);
     }
 
-    let mut accepted = 0usize;
-    for incoming in listener.incoming() {
+    let accepted_limit = routes.accepted_connection_limit();
+    for (accepted, incoming) in listener.incoming().enumerate() {
         let mut stream = incoming?;
-        accepted += 1;
-        if accepted > MAX_ACCEPTED {
+        if accepted_limit.is_some_and(|maximum| accepted >= maximum) {
             let _ = stream.write_all(
                 b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
@@ -648,6 +650,20 @@ enum PinnedConnectRoutes {
 
 #[cfg(target_os = "linux")]
 impl PinnedConnectRoutes {
+    fn accepted_connection_limit(&self) -> Option<usize> {
+        match self {
+            Self::Fixed { .. } => Some(FIXED_MAX_ACCEPTED),
+            Self::Scoped { .. } => None,
+        }
+    }
+
+    fn relay_byte_limit(&self) -> Option<usize> {
+        match self {
+            Self::Fixed { .. } => Some(FIXED_MAX_RELAY_BYTES),
+            Self::Scoped { .. } => None,
+        }
+    }
+
     fn parse_request(&self, bytes: &[u8]) -> Result<ConnectRequest, ()> {
         match self {
             Self::Fixed { .. } => parse_connect_request(bytes),
@@ -899,9 +915,12 @@ fn handle_connect_routes(
         Err(_) => return,
     };
     std::thread::scope(|scope| {
+        let relay_byte_limit = routes.relay_byte_limit();
         let outbound_bytes = bytes;
-        let outbound = scope.spawn(|| relay_direction(client_reader, upstream, outbound_bytes));
-        let inbound = relay_direction(upstream_reader, client, bytes);
+        let outbound = scope.spawn(move || {
+            relay_direction(client_reader, upstream, outbound_bytes, relay_byte_limit)
+        });
+        let inbound = relay_direction(upstream_reader, client, bytes, relay_byte_limit);
         let _ = outbound.join();
         let _ = inbound;
     });
@@ -941,10 +960,10 @@ fn relay_direction(
     mut source: std::net::TcpStream,
     mut destination: std::net::TcpStream,
     total_bytes: &std::sync::atomic::AtomicUsize,
+    byte_limit: Option<usize>,
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
     use std::net::Shutdown;
-    const MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
     let mut buffer = [0u8; 16 * 1024];
     loop {
         let count = source.read(&mut buffer)?;
@@ -952,7 +971,7 @@ fn relay_direction(
             let _ = destination.shutdown(Shutdown::Write);
             return Ok(());
         }
-        if !reserve_relay_bytes(total_bytes, count, MAX_RELAY_BYTES) {
+        if byte_limit.is_some_and(|maximum| !reserve_relay_bytes(total_bytes, count, maximum)) {
             return Err(std::io::Error::other("managed network byte limit exceeded"));
         }
         destination.write_all(&buffer[..count])?;
@@ -981,10 +1000,11 @@ fn reserve_relay_bytes(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        absolute_dns_name, hand_listener_to_broker, handle_connect_with, is_public_address,
-        parse_connect_request, pin_scoped_domains_after_authorization, receive_listener,
-        reserve_relay_bytes, resolve_authorized_addresses, ConnectBackend, ManagedConnectPolicy,
-        ManagedConnectPolicyError,
+        absolute_dns_name, hand_listener_to_broker, handle_connect_routes, handle_connect_with,
+        is_public_address, parse_connect_request, pin_scoped_domains_after_authorization,
+        receive_listener, reserve_relay_bytes, resolve_authorized_addresses, ConnectBackend,
+        ManagedConnectPolicy, ManagedConnectPolicyError, PinnedConnectRoutes, FIXED_MAX_ACCEPTED,
+        FIXED_MAX_RELAY_BYTES,
     };
     use crate::runner_protocol::{
         encode_broker_ready, BrokerReady, SCOPED_BROKER_AUTHORIZATION_FRAME,
@@ -1506,5 +1526,98 @@ mod tests {
             1,
             usize::MAX
         ));
+    }
+
+    #[test]
+    fn scoped_routes_do_not_inherit_fixed_broker_lifetime_quotas() {
+        let fixed = PinnedConnectRoutes::Fixed {
+            policy: ManagedConnectPolicy::new("api.example.com", 443).unwrap(),
+            addresses: Vec::new(),
+        };
+        let scoped = PinnedConnectRoutes::Scoped {
+            policy: crate::ScopedTcpPolicy::parse(["allow-local:127.0.0.1:1"]).unwrap(),
+            domains: Vec::new(),
+        };
+
+        assert_eq!(fixed.accepted_connection_limit(), Some(FIXED_MAX_ACCEPTED));
+        assert_eq!(fixed.relay_byte_limit(), Some(FIXED_MAX_RELAY_BYTES));
+        assert_eq!(scoped.accepted_connection_limit(), None);
+        assert_eq!(scoped.relay_byte_limit(), None);
+    }
+
+    #[test]
+    fn scoped_connect_relays_more_than_the_fixed_managed_connect_byte_limit() {
+        const PAYLOAD_BYTES: usize = FIXED_MAX_RELAY_BYTES + 1;
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut received = 0usize;
+            let mut buffer = [0u8; 16 * 1024];
+            loop {
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                received += count;
+            }
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            received
+        });
+
+        let route = format!(
+            "allow-local:{}:{}",
+            upstream_address.ip(),
+            upstream_address.port()
+        );
+        let policy = crate::ScopedTcpPolicy::parse([route.as_str()]).unwrap();
+        let routes = PinnedConnectRoutes::Scoped {
+            policy,
+            domains: Vec::new(),
+        };
+        let connector = TestConnector {
+            answers: Vec::new(),
+            connect_expected: vec![upstream_address],
+            upstream: upstream_address,
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let connector_for_handler = connector.clone();
+        let handler = std::thread::spawn({
+            let bytes = Arc::new(AtomicUsize::new(0));
+            move || handle_connect_routes(server, &routes, &bytes, &connector_for_handler)
+        });
+        let authority = format!("{}:{}", upstream_address.ip(), upstream_address.port());
+        write!(
+            client,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        )
+        .unwrap();
+        assert!(read_response_head(&mut client).starts_with(b"HTTP/1.1 200"));
+
+        let chunk = [0x5au8; 16 * 1024];
+        let mut sent = 0usize;
+        while sent < PAYLOAD_BYTES {
+            let count = (PAYLOAD_BYTES - sent).min(chunk.len());
+            client.write_all(&chunk[..count]).unwrap();
+            sent += count;
+        }
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = [0u8; 1];
+        assert_eq!(client.read(&mut response).unwrap(), 0);
+
+        handler.join().unwrap();
+        assert_eq!(upstream_thread.join().unwrap(), PAYLOAD_BYTES);
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
     }
 }

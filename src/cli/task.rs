@@ -422,21 +422,31 @@ impl TaskCancellationSignal {
         let cancellation = Arc::clone(&request.flag);
         let signal_seen = Arc::new(AtomicBool::new(false));
         let mut registrations = Vec::new();
-        if conditional_shutdown {
-            let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let shutdown_seen = conditional_shutdown.then(|| Arc::new(AtomicBool::new(false)));
+        if let Some(shutdown_seen) = &shutdown_seen {
             registrations.push(signal_hook::flag::register_conditional_shutdown(
                 signal,
                 130,
-                shutdown_seen,
+                Arc::clone(shutdown_seen),
             )?);
         }
-        match signal_hook::flag::register(signal, Arc::clone(&signal_seen)) {
-            Ok(registration) => registrations.push(registration),
-            Err(cause) => {
-                for registration in registrations {
-                    signal_hook::low_level::unregister(registration);
+
+        // The dispatcher consumes `signal_seen`, so the conditional shutdown needs a
+        // separate flag that stays armed after the first signal. Register the shutdown
+        // action first so it observes the flag before the same signal arms it.
+        let mut flags = vec![Arc::clone(&signal_seen)];
+        if let Some(shutdown_seen) = shutdown_seen {
+            flags.push(shutdown_seen);
+        }
+        for flag in flags {
+            match signal_hook::flag::register(signal, flag) {
+                Ok(registration) => registrations.push(registration),
+                Err(cause) => {
+                    for registration in registrations {
+                        signal_hook::low_level::unregister(registration);
+                    }
+                    return Err(cause);
                 }
-                return Err(cause);
             }
         }
 

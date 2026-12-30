@@ -686,3 +686,110 @@ fn repeated_task_cancellation_signal_only_sets_its_task_flag() {
         cancellation.store(false, Ordering::SeqCst);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn task_cancellation_conditional_shutdown_exits_on_second_signal() {
+    use crate::task_lifecycle::TaskCancellationBinding;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const CHILD_DIRECTORY: &str = "REJENTT_TASK_CANCEL_TEST_DIRECTORY";
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn wait_for_marker(child: &mut Child, marker: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if marker.is_file() {
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "signal child exited before writing {}: {status}",
+                    marker.display()
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("signal child did not write {}", marker.display()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+        let directory = PathBuf::from(directory);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let cancellation_for_request = Arc::clone(&cancellation);
+        let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cancellation_for_request.store(true, Ordering::SeqCst);
+        });
+        let _registration = TaskCancellationSignal::register_request_with_conditional_shutdown(
+            TaskCancellationBinding {
+                flag: Arc::clone(&cancellation),
+                signal_pending: Arc::new(AtomicBool::new(false)),
+                request,
+            },
+        )
+        .expect("register first-signal cancellation and second-signal shutdown");
+        fs::write(directory.join("ready"), b"ready").expect("publish child readiness");
+        while !cancellation.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(directory.join("cancelled"), b"cancelled")
+            .expect("publish graceful cancellation");
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    let control = crate::test_support::TempDir::with_prefix("rejentt-task-cancel-signals-");
+    let directory = control.path();
+    let executable = std::env::current_exe().expect("locate the task test executable");
+    let child = Command::new(executable)
+        .arg("task_cancellation_conditional_shutdown_exits_on_second_signal")
+        .arg("--nocapture")
+        .env(CHILD_DIRECTORY, directory)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start isolated signal child");
+    let mut child = ChildGuard(child);
+
+    wait_for_marker(&mut child.0, &directory.join("ready")).expect("wait for signal child");
+    // SAFETY: the child remains alive and owns this PID until the guarded wait below.
+    let first_signal = unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(first_signal, 0);
+    wait_for_marker(&mut child.0, &directory.join("cancelled"))
+        .expect("first SIGINT must request graceful task cancellation");
+
+    // SAFETY: the same child remains alive after graceful cancellation and parks until this signal.
+    let second_signal = unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(second_signal, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll signal child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second SIGINT did not force the documented exit"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(130));
+}
