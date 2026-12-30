@@ -1659,17 +1659,23 @@ mod tests {
     fn slow_trickled_connect_header_obeys_one_absolute_deadline() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
+        let (first_byte_sent, received_first_byte) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
             let mut stream = TcpStream::connect(address).unwrap();
-            for byte in b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n"
-            {
+            let payload =
+                b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n";
+            for (index, byte) in payload.iter().enumerate() {
                 if stream.write_all(std::slice::from_ref(byte)).is_err() {
                     break;
+                }
+                if index == 0 {
+                    first_byte_sent.send(()).unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
         });
         let (mut client, _) = listener.accept().unwrap();
+        received_first_byte.recv().unwrap();
         let routes = PinnedConnectRoutes::Fixed {
             policy: ManagedConnectPolicy::new("api.example.com", 443).unwrap(),
             addresses: Vec::new(),
