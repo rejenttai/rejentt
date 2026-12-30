@@ -106,7 +106,7 @@ admission if cleanup cannot be confirmed.
 ### Evidence classes
 
 - **Ordinary CI verifies** request-schema and filter denial, missing-grant denial, approved-profile dispatch through TaskSession and Harness, deterministic missing-containment denial, lifecycle/ownership gates, required cgroup readback with fake files, grant loss on checkpoint restore, fixed argv placement, per-test execution evidence and zero-match retyping, synthetic correction flow, and observation/CLI rendering. It does not exercise real namespaces.
-- **Ignored host fixtures** exercise the actual sandbox, supervisor, canaries, absent secrets and sockets, loopback denial, escape denial, the syscall filter in Cargo and a descendant, nonzero exit, timeout, output/resource ceilings, cancellation and cleanup. They require a preprovisioned toolchain/registry, delegated cgroup v2 and a user systemd manager, so their results are local host evidence, not required CI. The syscall fixture first checks that the host itself does not already return `EPERM` for its denied-call probes.
+- **Ignored host fixtures** exercise the actual sandbox, supervisor, canaries, absent secrets and sockets, loopback denial, escape denial, the syscall filter in Cargo and a descendant, nonzero exit, timeout, output/resource ceilings, cancellation and cleanup. Fixtures that request hard Linux CPU, memory, or process-count controls require a provisioned delegated cgroup v2 and a user systemd manager; ordinary sandboxed execution does not. Results are local host evidence, not required CI. The syscall fixture first checks that the host itself does not already return `EPERM` for its denied-call probes.
 - **Source review only:** Bubblewrap flag semantics, namespace isolation from inside the payload, `pre_exec` cgroup attachment, `close_range` descriptor hygiene, delegated-subtree checks, crash-time lease recovery and cross-process cleanup holds are read from code but not proven by ordinary tests on a generic runner.
 
 ### Relation to the versioned profile descriptor
@@ -395,6 +395,13 @@ uses the installed host policy; the model cannot raise its limits or select
 another authority. A supplied command timeout can only shorten an existing
 host timeout. The output capture ceiling is independent of the response's
 token budget. Unselected hard controls do not require extra kernel facilities.
+Ordinary general commands have no automatically chosen hard CPU, memory, or
+process-count ceiling, so these controls and their resource-specific host
+prerequisites remain inactive unless trusted policy selects them. The process
+registry's 64-session value is a soft retention target, not an execution quota:
+completed sessions are preferred for removal, then least-recently-used eligible
+sessions, with the newest eight, active interactions, and recovery-held sessions
+protected. Temporary overflow preserves active work and terminal settlement.
 
 | Execution path | Additional host-selected hard controls |
 | --- | --- |

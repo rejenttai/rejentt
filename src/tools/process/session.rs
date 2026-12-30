@@ -15,13 +15,14 @@ use rejentt_pty::{ProcessHandle, SpawnedProcess};
 use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputObserver, ProcessOutputStream};
 use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 64;
+const PROTECTED_RECENT_SESSIONS: usize = 8;
 const DEFAULT_YIELD_TIME: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 const MIN_YIELD_TIME: Duration = Duration::from_millis(250);
@@ -107,10 +108,58 @@ pub(crate) struct ProcessSessionRegistry {
     // Reservation admission and conversion into a registered session are
     // serialized by the sessions mutex; dropping a reservation releases its slot.
     reserved: AtomicUsize,
+    access_sequence: AtomicU64,
     #[cfg(test)]
     registration_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     adaptive_resource_admission_failure: Mutex<Option<&'static str>>,
+}
+
+#[derive(Clone, Copy)]
+struct SessionEvictionCandidate {
+    process_id: i32,
+    last_used_sequence: u64,
+    exit_and_streams_closed: bool,
+    active_interaction: bool,
+    recovery_held: bool,
+    eviction_requested: bool,
+}
+
+fn select_session_eviction_candidate(
+    candidates: impl IntoIterator<Item = SessionEvictionCandidate>,
+) -> Option<i32> {
+    let mut candidates = candidates.into_iter().collect::<Vec<_>>();
+    let mut recent = candidates.clone();
+    recent.sort_unstable_by(|left, right| {
+        right
+            .last_used_sequence
+            .cmp(&left.last_used_sequence)
+            .then_with(|| right.process_id.cmp(&left.process_id))
+    });
+    let protected = recent
+        .iter()
+        .take(PROTECTED_RECENT_SESSIONS)
+        .map(|candidate| candidate.process_id)
+        .collect::<Vec<_>>();
+    candidates.retain(|candidate| {
+        !candidate.active_interaction
+            && !candidate.recovery_held
+            && !candidate.eviction_requested
+            && !protected.contains(&candidate.process_id)
+    });
+    candidates.sort_unstable_by(|left, right| {
+        (
+            !left.exit_and_streams_closed,
+            left.last_used_sequence,
+            left.process_id,
+        )
+            .cmp(&(
+                !right.exit_and_streams_closed,
+                right.last_used_sequence,
+                right.process_id,
+            ))
+    });
+    candidates.first().map(|candidate| candidate.process_id)
 }
 
 /// A host-owned slot obtained immediately before the final spawn gate. It
@@ -121,6 +170,8 @@ pub(crate) struct ProcessSessionReservation<'a> {
     result_observer: Option<ProcessSessionFinalizer>,
     registry: &'a ProcessSessionRegistry,
     owner: ProcessSessionOwner,
+    eviction_candidate: Option<Arc<ManagedProcess>>,
+    eviction_committed: bool,
 }
 
 impl ProcessSessionReservation<'_> {
@@ -142,7 +193,31 @@ impl ProcessSessionReservation<'_> {
 
 impl Drop for ProcessSessionReservation<'_> {
     fn drop(&mut self) {
+        if !self.eviction_committed {
+            if let Some(process) = &self.eviction_candidate {
+                process.eviction_requested.store(false, Ordering::Release);
+            }
+        }
         self.registry.reserved.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ProcessInteractionPin {
+    process: Arc<ManagedProcess>,
+}
+
+impl ProcessInteractionPin {
+    fn new(process: Arc<ManagedProcess>) -> Self {
+        process.active_interactions.fetch_add(1, Ordering::AcqRel);
+        Self { process }
+    }
+}
+
+impl Drop for ProcessInteractionPin {
+    fn drop(&mut self) {
+        self.process
+            .active_interactions
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -156,6 +231,36 @@ impl std::fmt::Debug for ProcessSessionRegistry {
 }
 
 impl ProcessSessionRegistry {
+    fn next_access_sequence(&self) -> u64 {
+        self.access_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn pin_process(
+        &self,
+        process_id: i32,
+        owner: ProcessSessionOwner,
+    ) -> Result<Option<ProcessInteractionPin>, ()> {
+        let sessions = self.sessions.lock().map_err(|_| ())?;
+        let Some(process) = sessions.get(&process_id).cloned() else {
+            return Ok(None);
+        };
+        if process.owner != owner {
+            return Ok(None);
+        }
+        // A newly arriving interaction protects a selected victim until its
+        // replacement has actually been registered. Admission and insertion
+        // also take this mutex, so this clears only a not-yet-committed choice.
+        if process.eviction_requested.load(Ordering::Acquire)
+            && !process.eviction_committed.load(Ordering::Acquire)
+        {
+            process.eviction_requested.store(false, Ordering::Release);
+        }
+        process
+            .last_used_sequence
+            .store(self.next_access_sequence(), Ordering::Release);
+        Ok(Some(ProcessInteractionPin::new(process)))
+    }
+
     pub(crate) fn reserve_adaptive_resources(
         &self,
         workload: ExecutionWorkload,
@@ -216,21 +321,72 @@ impl ProcessSessionRegistry {
             .is_some_and(|process| process.owner == owner)
     }
 
-    /// Refuse before the native spawn gate when all slots are registered or
-    /// reserved. Never evict a live process or an uncollected terminal result.
+    /// Keep 64 retained process sessions as a soft target. Completed work is
+    /// selected before least-recently-used work, while the newest eight, active
+    /// interactions, and recovery-held sessions remain protected. Eviction is
+    /// committed only after the new session is registered. Its result stays
+    /// registered until collection, and its cleanup guard stays alive until
+    /// native cleanup is confirmed.
     pub(crate) fn try_reserve(
         &self,
         owner: ProcessSessionOwner,
     ) -> Option<ProcessSessionReservation<'_>> {
-        let sessions = self.sessions.lock().ok()?;
-        if sessions.len() + self.reserved.load(Ordering::Relaxed) >= MAX_SESSIONS {
+        let mut sessions = self.sessions.lock().ok()?;
+        if sessions.values().any(|process| {
+            process.state.lock().map_or(true, |state| {
+                state.forced_outcome == Some(ProcessOutcome::OutcomeUnknown)
+                    && !process.cleanup_confirmed.load(Ordering::Acquire)
+            })
+        }) {
             return None;
         }
+        sessions.retain(|_, process| {
+            !process.terminal_settled.load(Ordering::Acquire)
+                || process.active_interactions.load(Ordering::Acquire) != 0
+        });
+        let eviction_candidate =
+            if sessions.len() + self.reserved.load(Ordering::Relaxed) >= MAX_SESSIONS {
+                let candidates = sessions
+                    .iter()
+                    .map(|(process_id, process)| {
+                        let state = process.state.lock().ok();
+                        SessionEvictionCandidate {
+                            process_id: *process_id,
+                            last_used_sequence: process.last_used_sequence.load(Ordering::Acquire),
+                            exit_and_streams_closed: process.handle.has_exited()
+                                && state
+                                    .as_ref()
+                                    .is_some_and(|state| state.streams_closed == 2),
+                            active_interaction: process.active_interactions.load(Ordering::Acquire)
+                                != 0,
+                            recovery_held: state.as_ref().is_none_or(|state| {
+                                state.forced_outcome == Some(ProcessOutcome::OutcomeUnknown)
+                                    && !process.cleanup_confirmed.load(Ordering::Acquire)
+                            }),
+                            eviction_requested: process.eviction_requested.load(Ordering::Acquire)
+                                || process.eviction_committed.load(Ordering::Acquire),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                select_session_eviction_candidate(candidates).and_then(|process_id| {
+                    sessions.get(&process_id).and_then(|process| {
+                        process
+                            .eviction_requested
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .ok()
+                            .map(|_| Arc::clone(process))
+                    })
+                })
+            } else {
+                None
+            };
         self.reserved.fetch_add(1, Ordering::Relaxed);
         Some(ProcessSessionReservation {
             result_observer: None,
             registry: self,
             owner,
+            eviction_candidate,
+            eviction_committed: false,
         })
     }
 
@@ -258,7 +414,7 @@ impl ProcessSessionRegistry {
         spawned: SpawnedProcess,
         request: ProcessSessionInsert,
         stdin_writer_override: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-        reservation: Option<ProcessSessionReservation<'_>>,
+        mut reservation: Option<ProcessSessionReservation<'_>>,
     ) -> Result<i32, ProcessSessionInsertError> {
         let ProcessSessionInsert {
             owner,
@@ -289,9 +445,6 @@ impl ProcessSessionRegistry {
         if reservation
             .as_ref()
             .is_some_and(|slot| !std::ptr::eq(slot.registry, self) || slot.owner != owner)
-            || sessions.len() >= MAX_SESSIONS
-            || (reservation.is_none()
-                && sessions.len() + self.reserved.load(Ordering::Relaxed) >= MAX_SESSIONS)
         {
             return Err(terminate_unregistered_process(
                 Arc::clone(&handle),
@@ -311,6 +464,11 @@ impl ProcessSessionRegistry {
 
         let process = Arc::new(ManagedProcess {
             retained_background: AtomicBool::new(false),
+            last_used_sequence: AtomicU64::new(self.next_access_sequence()),
+            active_interactions: AtomicUsize::new(0),
+            eviction_requested: AtomicBool::new(false),
+            eviction_committed: AtomicBool::new(false),
+            terminal_settled: AtomicBool::new(false),
             process_id,
             owner,
             profile,
@@ -362,8 +520,32 @@ impl ProcessSessionRegistry {
             return Err(terminate_managed_process(&process));
         }
         sessions.insert(process_id, process);
-        // Convert the reservation while admission is still locked. Other
-        // launchers can neither consume the slot twice nor observe a gap.
+        // Convert the reservation while admission is still locked. Capacity is
+        // a soft target, so insertion always succeeds after a valid reservation.
+        let eviction = reservation.as_mut().and_then(|slot| {
+            let victim = slot.eviction_candidate.as_ref()?;
+            let still_registered = sessions
+                .get(&victim.process_id)
+                .is_some_and(|current| Arc::ptr_eq(current, victim));
+            if still_registered
+                && victim.active_interactions.load(Ordering::Acquire) == 0
+                && victim.eviction_requested.load(Ordering::Acquire)
+            {
+                victim.eviction_committed.store(true, Ordering::Release);
+                slot.eviction_committed = true;
+                Some(Arc::clone(victim))
+            } else {
+                victim.eviction_requested.store(false, Ordering::Release);
+                slot.eviction_candidate = None;
+                None
+            }
+        });
+        // Keep the registry lock through revocation. A poll cannot pin the
+        // committed victim in the interval before termination is requested.
+        if let Some(victim) = eviction {
+            victim.request_termination(ProcessOutcome::Cancelled);
+        }
+        drop(sessions);
         drop(reservation);
         Ok(process_id)
     }
@@ -407,16 +589,11 @@ impl ProcessSessionRegistry {
             initial_exec,
             empty_poll,
         } = request;
-        let process = self
-            .sessions
-            .lock()
+        let _interaction = self
+            .pin_process(process_id, owner)
             .map_err(|_| ProcessOutcome::OutcomeUnknown)?
-            .get(&process_id)
-            .cloned()
             .ok_or(ProcessOutcome::Denied)?;
-        if process.owner != owner {
-            return Err(ProcessOutcome::Denied);
-        }
+        let process = Arc::clone(&_interaction.process);
         let _poll = process
             .poll_lock
             .lock()
@@ -542,6 +719,7 @@ impl ProcessSessionRegistry {
                     max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
                 );
                 if completed && result.cleanup_confirmed {
+                    process.terminal_settled.store(true, Ordering::Release);
                     if let Ok(mut sessions) = self.sessions.lock() {
                         if sessions
                             .get(&process_id)
@@ -633,16 +811,15 @@ impl ProcessSessionRegistry {
         result.outcome = ProcessOutcome::OutcomeUnknown;
         result.recovery_hold = true;
         result.session_id = None;
-        let process = self
-            .sessions
-            .lock()
+        let Some(interaction) = self
+            .pin_process(process_id, owner)
             .ok()
-            .and_then(|sessions| sessions.get(&process_id).cloned())
-            .filter(|process| process.owner == owner && process.run_id == result.run_id);
-        let Some(process) = process else {
+            .flatten()
+            .filter(|interaction| interaction.process.run_id == result.run_id)
+        else {
             return result;
         };
-        let Ok(mut settled) = self.settle_selected(vec![process]) else {
+        let Ok(mut settled) = self.settle_selected(vec![interaction]) else {
             return result;
         };
         let Some((_, mut terminal)) = settled.pop() else {
@@ -688,23 +865,34 @@ impl ProcessSessionRegistry {
         task_id: Uuid,
         turn_id: Uuid,
     ) -> Result<Vec<ProcessResult>, &'static str> {
-        let processes: Vec<_> = self
-            .sessions
-            .lock()
-            .map_err(|_| "process session registry unavailable")?
-            .values()
-            .filter(|process| process.owner.task_id == task_id && process.owner.turn_id == turn_id)
-            .cloned()
-            .collect();
+        let processes: Vec<_> = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "process session registry unavailable")?;
+            sessions
+                .values()
+                .filter(|process| {
+                    process.owner.task_id == task_id && process.owner.turn_id == turn_id
+                })
+                .map(|process| {
+                    process
+                        .last_used_sequence
+                        .store(self.next_access_sequence(), Ordering::Release);
+                    ProcessInteractionPin::new(Arc::clone(process))
+                })
+                .collect()
+        };
         self.settle_selected(processes)
             .map(|results| results.into_iter().map(|(_, result)| result).collect())
     }
 
     fn settle_selected(
         &self,
-        processes: Vec<Arc<ManagedProcess>>,
+        processes: Vec<ProcessInteractionPin>,
     ) -> Result<Vec<(ProcessSessionOwner, ProcessResult)>, &'static str> {
-        for process in &processes {
+        for interaction in &processes {
+            let process = &interaction.process;
             // An exited leader can still own descendants holding the output
             // pipes. Preserve its observed exit while revoking the group until
             // cleanup is confirmed.
@@ -712,7 +900,9 @@ impl ProcessSessionRegistry {
         }
         let deadline = Instant::now() + SESSION_SETUP_CLEANUP_TIMEOUT;
         let mut results = Vec::with_capacity(processes.len());
-        for process in processes {
+        for interaction in processes {
+            let process = Arc::clone(&interaction.process);
+            let _pin = interaction;
             // Host turn dispatch is synchronous. Still serialize against any
             // retained interaction rather than draining the same bytes twice.
             let _interaction = process
@@ -747,6 +937,7 @@ impl ProcessSessionRegistry {
             let mut result = process.snapshot(&state, pending, false);
             drop(state);
             if result.cleanup_confirmed {
+                process.terminal_settled.store(true, Ordering::Release);
                 let mut sessions = self
                     .sessions
                     .lock()
@@ -917,17 +1108,25 @@ impl ProcessSessionRegistry {
         &self,
         process_id: Option<i32>,
     ) -> Result<Vec<(ProcessSessionOwner, ProcessResult)>, &'static str> {
-        let processes = self
-            .sessions
-            .lock()
-            .map_err(|_| "process registry unavailable")?
-            .values()
-            .filter(|process| {
-                process.retained_background.load(Ordering::Acquire)
-                    && process_id.is_none_or(|id| id == process.process_id)
-            })
-            .cloned()
-            .collect();
+        let processes = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "process registry unavailable")?;
+            sessions
+                .values()
+                .filter(|process| {
+                    process.retained_background.load(Ordering::Acquire)
+                        && process_id.is_none_or(|id| id == process.process_id)
+                })
+                .map(|process| {
+                    process
+                        .last_used_sequence
+                        .store(self.next_access_sequence(), Ordering::Release);
+                    ProcessInteractionPin::new(Arc::clone(process))
+                })
+                .collect()
+        };
         self.settle_selected(processes)
     }
 
@@ -984,15 +1183,10 @@ impl ProcessSessionRegistry {
     /// Settle just this handle, not other processes belonging to the same task or turn.
     #[cfg(target_os = "macos")]
     pub(crate) fn settle_failed_startup(&self, id: i32, owner: ProcessSessionOwner) -> bool {
-        let process = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|sessions| sessions.get(&id).cloned());
-        let Some(process) = process.filter(|process| process.owner == owner) else {
+        let Some(interaction) = self.pin_process(id, owner).ok().flatten() else {
             return false;
         };
-        self.settle_selected(vec![process]).is_ok_and(
+        self.settle_selected(vec![interaction]).is_ok_and(
             |results| matches!(results.as_slice(), [(_, result)] if result.cleanup_confirmed),
         )
     }
@@ -1090,6 +1284,11 @@ pub(crate) struct BackgroundProcessState {
 
 struct ManagedProcess {
     retained_background: AtomicBool,
+    last_used_sequence: AtomicU64,
+    active_interactions: AtomicUsize,
+    eviction_requested: AtomicBool,
+    eviction_committed: AtomicBool,
+    terminal_settled: AtomicBool,
     process_id: i32,
     owner: ProcessSessionOwner,
     profile: ProcessExecutionProfile,
@@ -1572,14 +1771,15 @@ impl ManagedProcess {
 mod tests {
     use super::{
         apply_output_token_budget, queue_stdin_input, retain_process_output,
-        truncate_output_middle, ManagedProcess, ProcessSessionInsert, ProcessSessionOwner,
-        ProcessSessionPoll, ProcessSessionRegistry, SessionOutput, StreamOutputBuffer,
-        MAX_SESSIONS, STDIN_BACKPRESSURE_DIAGNOSTIC, STDIN_CLOSED_DIAGNOSTIC,
+        select_session_eviction_candidate, truncate_output_middle, ManagedProcess,
+        ProcessSessionInsert, ProcessSessionOwner, ProcessSessionPoll, ProcessSessionRegistry,
+        SessionEvictionCandidate, SessionOutput, StreamOutputBuffer, MAX_SESSIONS,
+        STDIN_BACKPRESSURE_DIAGNOSTIC, STDIN_CLOSED_DIAGNOSTIC,
     };
     use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
     use rejentt_pty::spawn_from_std_child_blocking;
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
@@ -1608,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_reservations_never_oversubscribe_and_release_on_drop() {
+    fn concurrent_in_flight_reservations_can_exceed_the_soft_target() {
         let registry = ProcessSessionRegistry::default();
         let owner = ProcessSessionOwner {
             task_id: Uuid::new_v4(),
@@ -1632,18 +1832,314 @@ mod tests {
             }
             ready.wait();
             let total = held.load(Ordering::SeqCst);
-            let unavailable = registry.try_reserve(owner).is_none();
+            let extra_available = registry.try_reserve(owner).is_some();
             // Release workers before asserting, even if the invariant broke.
             release.wait();
-            assert_eq!(total, MAX_SESSIONS);
-            assert!(unavailable);
+            assert_eq!(total, MAX_SESSIONS * 8);
+            assert!(extra_available);
         });
         let slots: Vec<_> = (0..MAX_SESSIONS)
-            .map(|_| registry.try_reserve(owner).expect("all slots released"))
+            .map(|_| {
+                registry
+                    .try_reserve(owner)
+                    .expect("soft target remains available")
+            })
             .collect();
-        assert!(registry.try_reserve(owner).is_none());
+        assert!(registry.try_reserve(owner).is_some());
         drop(slots);
         assert!(registry.try_reserve(owner).is_some());
+    }
+
+    #[test]
+    fn session_capacity_is_a_soft_target_when_every_slot_is_in_flight() {
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let mut reservations = Vec::new();
+        for _ in 0..=MAX_SESSIONS {
+            reservations.push(
+                registry
+                    .try_reserve(owner)
+                    .expect("in-flight work may temporarily exceed the soft session target"),
+            );
+        }
+        assert_eq!(reservations.len(), MAX_SESSIONS + 1);
+    }
+
+    #[test]
+    fn eviction_prefers_completed_sessions_then_the_oldest_unprotected_session() {
+        let candidates = (1..=11).map(|process_id| SessionEvictionCandidate {
+            process_id,
+            last_used_sequence: process_id as u64,
+            exit_and_streams_closed: process_id == 3,
+            active_interaction: false,
+            recovery_held: false,
+            eviction_requested: false,
+        });
+        assert_eq!(select_session_eviction_candidate(candidates), Some(3));
+
+        let candidates = (1..=11).map(|process_id| SessionEvictionCandidate {
+            process_id,
+            last_used_sequence: process_id as u64,
+            exit_and_streams_closed: false,
+            active_interaction: false,
+            recovery_held: false,
+            eviction_requested: false,
+        });
+        assert_eq!(select_session_eviction_candidate(candidates), Some(1));
+    }
+
+    #[test]
+    fn eviction_preserves_active_interactions_and_recovery_held_sessions() {
+        let candidates = (1..=10).map(|process_id| SessionEvictionCandidate {
+            process_id,
+            last_used_sequence: process_id as u64,
+            exit_and_streams_closed: false,
+            active_interaction: process_id == 1,
+            recovery_held: process_id == 2,
+            eviction_requested: false,
+        });
+        assert_eq!(select_session_eviction_candidate(candidates), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interaction_cancels_pending_eviction_before_replacement_registration() {
+        use std::os::unix::process::CommandExt;
+        use std::time::Instant;
+
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn tracked sleeping process");
+        let process_id = child.id() as i32;
+        let child_group = -(child.id() as i32);
+        let spawned = spawn_from_std_child_blocking(
+            child,
+            Box::new(move || {
+                // SAFETY: this fixture signals only the process group it created.
+                unsafe { libc::kill(child_group, libc::SIGKILL) };
+            }),
+            false,
+        )
+        .expect("adapt tracked child");
+        let handle = Arc::new(spawned.session);
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let process = Arc::new(ManagedProcess {
+            retained_background: AtomicBool::new(false),
+            last_used_sequence: AtomicU64::new(1),
+            active_interactions: AtomicUsize::new(0),
+            eviction_requested: AtomicBool::new(false),
+            eviction_committed: AtomicBool::new(false),
+            terminal_settled: AtomicBool::new(false),
+            process_id,
+            owner,
+            profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+            run_id: Uuid::new_v4(),
+            output_limit: 1024,
+            started: Instant::now(),
+            deadline: None,
+            cancellation: Arc::new(AtomicBool::new(false)),
+            cleanup_probe: Arc::new(|| true),
+            cleanup_confirmed: AtomicBool::new(false),
+            finalizer: None,
+            result_observer: None,
+            sandbox_evidence: Mutex::new(None),
+            stdin_writer: Mutex::new(Some(handle.writer_sender())),
+            handle: Arc::clone(&handle),
+            state: Mutex::new(SessionOutput::new(1024)),
+            poll_lock: Mutex::new(()),
+            _guard: Mutex::new(None),
+            changed: Condvar::new(),
+        });
+        drop(spawned.stdout_rx);
+        drop(spawned.stderr_rx);
+
+        let registry = ProcessSessionRegistry::default();
+        registry
+            .sessions
+            .lock()
+            .expect("lock session registry")
+            .insert(process_id, Arc::clone(&process));
+        process.eviction_requested.store(true, Ordering::Release);
+
+        let interaction = registry
+            .pin_process(process_id, owner)
+            .expect("registry lock")
+            .expect("owned process session");
+        assert_eq!(process.active_interactions.load(Ordering::Acquire), 1);
+        assert!(!process.eviction_requested.load(Ordering::Acquire));
+        assert!(!process.eviction_committed.load(Ordering::Acquire));
+        drop(interaction);
+
+        handle.request_terminate();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.has_exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.has_exited(), "fixture child cleanup was confirmed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn soft_target_eviction_terminates_lru_and_keeps_cleanup_until_settlement() {
+        use std::os::unix::process::CommandExt;
+        use std::time::Instant;
+
+        fn spawn_sleeping_process() -> rejentt_pty::SpawnedProcess {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn fixture child");
+            let group = -(child.id() as i32);
+            spawn_from_std_child_blocking(
+                child,
+                Box::new(move || {
+                    // SAFETY: this fixture signals only the process group it created.
+                    unsafe { libc::kill(group, libc::SIGKILL) };
+                }),
+                false,
+            )
+            .expect("adapt fixture child")
+        }
+
+        let registry = ProcessSessionRegistry::default();
+        let owner = ProcessSessionOwner {
+            task_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let old_id = registry
+            .insert(
+                spawn_sleeping_process(),
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::new_v4(),
+                    output_limit: 1024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register old live session");
+        let old = registry
+            .sessions
+            .lock()
+            .expect("lock session registry")
+            .get(&old_id)
+            .cloned()
+            .expect("old process remains registered");
+        {
+            let mut sessions = registry.sessions.lock().expect("lock session registry");
+            for alias in 0..MAX_SESSIONS - 1 {
+                sessions.insert(10_000 + alias as i32, Arc::clone(&old));
+            }
+            assert_eq!(sessions.len(), MAX_SESSIONS);
+        }
+
+        let reservation = registry
+            .try_reserve(owner)
+            .expect("soft capacity admits replacement work");
+        assert!(reservation.eviction_candidate.is_some());
+        assert!(old.eviction_requested.load(Ordering::Acquire));
+        let new_id = reservation
+            .insert(
+                spawn_sleeping_process(),
+                ProcessSessionInsert {
+                    owner,
+                    profile: ProcessExecutionProfile::SandboxedExecCommandV1,
+                    run_id: Uuid::new_v4(),
+                    output_limit: 1024,
+                    timeout: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cleanup_probe: Arc::new(|| true),
+                    finalizer: None,
+                    sandbox_evidence: None,
+                    guard: None,
+                },
+            )
+            .expect("register replacement before evicting old process");
+        assert!(old.eviction_committed.load(Ordering::Acquire));
+        assert!(
+            registry.contains(old_id, owner),
+            "old result stays owned until settled"
+        );
+        let old_deadline = Instant::now() + Duration::from_secs(2);
+        while !old.handle.has_exited() && Instant::now() < old_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(old.handle.has_exited(), "evicted process was terminated");
+
+        let old_result = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id: old_id,
+                    owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(1)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("collect evicted process settlement");
+        assert_eq!(
+            old_result.outcome,
+            ProcessOutcome::Cancelled,
+            "{old_result:?}"
+        );
+        assert!(old_result.cleanup_confirmed, "{old_result:?}");
+        assert!(!registry.contains(old_id, owner));
+
+        registry
+            .sessions
+            .lock()
+            .expect("lock session registry")
+            .get(&new_id)
+            .expect("replacement stays registered")
+            .request_termination(ProcessOutcome::Cancelled);
+        let new_result = registry
+            .poll(
+                ProcessSessionPoll {
+                    process_id: new_id,
+                    owner,
+                    input: None,
+                    close_stdin: false,
+                    yield_time: Some(Duration::from_secs(1)),
+                    max_output_tokens: None,
+                    initial_exec: false,
+                    empty_poll: false,
+                },
+                &mut crate::tools::process::discard_process_output,
+            )
+            .expect("settle replacement process");
+        assert_eq!(
+            new_result.outcome,
+            ProcessOutcome::Cancelled,
+            "{new_result:?}"
+        );
+        assert!(new_result.cleanup_confirmed, "{new_result:?}");
     }
 
     #[test]
@@ -2807,126 +3303,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn full_registry_terminates_a_new_child_instead_of_leaking_it() {
-        fn spawn_sleeping_process() -> rejentt_pty::SpawnedProcess {
-            use std::os::unix::process::CommandExt;
-
-            let mut command = std::process::Command::new("/bin/sleep");
-            command
-                .arg("30")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0);
-            let child = command.spawn().expect("spawn test child");
-            let process_group = -(child.id() as i32);
-            spawn_from_std_child_blocking(
-                child,
-                // SAFETY: this test signals only the process group created for its child.
-                Box::new(move || unsafe {
-                    libc::kill(process_group, libc::SIGKILL);
-                }),
-                false,
-            )
-            .expect("adapt test child")
-        }
-
-        let registry = ProcessSessionRegistry::default();
-        let owner = ProcessSessionOwner {
-            task_id: Uuid::from_u128(101),
-            turn_id: Uuid::from_u128(102),
-            generation: 103,
-        };
-        let resident = spawn_sleeping_process();
-        let resident_handle = Arc::new(resident.session);
-        let resident_process = Arc::new(ManagedProcess {
-            retained_background: AtomicBool::new(false),
-            process_id: 1,
-            owner,
-            profile: ProcessExecutionProfile::SandboxedExecCommandV1,
-            run_id: Uuid::from_u128(104),
-            output_limit: 1_024,
-            started: std::time::Instant::now(),
-            deadline: None,
-            cancellation: Arc::new(AtomicBool::new(false)),
-            cleanup_probe: Arc::new(|| true),
-            cleanup_confirmed: AtomicBool::new(false),
-            finalizer: None,
-            result_observer: None,
-            sandbox_evidence: Mutex::new(None),
-            handle: Arc::clone(&resident_handle),
-            stdin_writer: Mutex::new(Some(resident_handle.writer_sender())),
-            state: Mutex::new(super::SessionOutput::new(1_024)),
-            poll_lock: Mutex::new(()),
-            _guard: Mutex::new(None),
-            changed: Condvar::new(),
-        });
-        {
-            let mut sessions = registry.sessions.lock().expect("lock session registry");
-            for process_id in 1..=MAX_SESSIONS as i32 {
-                sessions.insert(process_id, Arc::clone(&resident_process));
-            }
-        }
-
-        assert!(
-            registry.try_reserve(owner).is_none(),
-            "registered sessions also occupy every slot"
-        );
-        let rejected = spawn_sleeping_process();
-        let cleanup_checked = Arc::new(AtomicBool::new(false));
-        let cleanup_probe = {
-            let cleanup_checked = Arc::clone(&cleanup_checked);
-            Arc::new(move || {
-                cleanup_checked.store(true, Ordering::SeqCst);
-                true
-            })
-        };
-        let result = registry.insert(
-            rejected,
-            ProcessSessionInsert {
-                owner,
-                profile: ProcessExecutionProfile::SandboxedExecCommandV1,
-                run_id: Uuid::from_u128(105),
-                output_limit: 1_024,
-                timeout: None,
-                cancelled: Arc::new(AtomicBool::new(false)),
-                cleanup_probe,
-                finalizer: None,
-                sandbox_evidence: None,
-                guard: None,
-            },
-        );
-
-        resident_handle.request_terminate();
-        registry
-            .cancel_task_preserving_results(owner.task_id)
-            .unwrap();
-        let resident_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !resident_handle.has_exited() && std::time::Instant::now() < resident_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        assert!(
-            matches!(
-                result,
-                Err(error)
-                    if error.outcome == ProcessOutcome::OutcomeUnknown
-                        && error.cleanup_confirmed
-            ),
-            "{result:?}"
-        );
-        assert!(
-            cleanup_checked.load(Ordering::SeqCst),
-            "a session-cap rejection must confirm the new child exited before dropping its workspace lease"
-        );
-        assert!(
-            resident_handle.has_exited(),
-            "resident test child was terminated"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn session_observer_cannot_block_timeout_or_lose_terminal_output() {
         use std::ops::ControlFlow;
         use std::os::unix::process::CommandExt;
@@ -3155,10 +3531,10 @@ mod tests {
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Arc::strong_count(&process) != 4 && Instant::now() < deadline {
+        while Arc::strong_count(&process) != 6 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let both_queued = Arc::strong_count(&process) == 4;
+        let both_queued = Arc::strong_count(&process) == 6;
         drop(interaction);
         let results: Vec<_> = workers
             .into_iter()
@@ -3236,6 +3612,11 @@ mod tests {
         // The controlled cleanup probe is not native sandbox proof.
         let process = Arc::new(super::ManagedProcess {
             retained_background: AtomicBool::new(true),
+            last_used_sequence: AtomicU64::new(1),
+            active_interactions: AtomicUsize::new(0),
+            eviction_requested: AtomicBool::new(false),
+            eviction_committed: AtomicBool::new(false),
+            terminal_settled: AtomicBool::new(false),
             process_id: 1000,
             owner,
             profile: ProcessExecutionProfile::SandboxedExecCommandV1,
@@ -3401,7 +3782,18 @@ mod tests {
             assert_eq!(sessions.len(), MAX_SESSIONS);
         }
 
-        let rejected = registry.insert(
+        let interaction = registry
+            .pin_process(process_id, owner)
+            .expect("registry lock")
+            .expect("completed owner session");
+        let reservation = registry
+            .try_reserve(owner)
+            .expect("an unread terminal result permits soft overflow");
+        assert!(
+            reservation.eviction_candidate.is_none(),
+            "an active interaction must be protected even above the soft target"
+        );
+        let overflow = reservation.insert(
             spawn_process("exit 0"),
             ProcessSessionInsert {
                 owner,
@@ -3416,9 +3808,14 @@ mod tests {
                 guard: None,
             },
         );
+        drop(interaction);
         assert!(
-            matches!(rejected, Err(error) if error.outcome == ProcessOutcome::OutcomeUnknown && error.cleanup_confirmed),
-            "an unread completed result still consumes its session slot: {rejected:?}"
+            overflow.is_ok(),
+            "soft capacity admits another process: {overflow:?}"
+        );
+        assert!(
+            registry.contains(process_id, owner),
+            "unread terminal output remains available after temporary overflow"
         );
 
         let result = registry

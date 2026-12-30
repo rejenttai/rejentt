@@ -160,6 +160,133 @@ fn assert_native_cleanup(result: &ProcessResult, controls: &[SandboxControl]) {
     }
 }
 
+fn assert_no_automatic_hard_resource_controls(result: &ProcessResult) {
+    assert!(
+        result.cleanup_confirmed && !result.recovery_hold,
+        "ordinary execution cleanup not confirmed: {result:?}"
+    );
+    assert!(
+        result.session_id.is_none(),
+        "session did not settle: {result:?}"
+    );
+    let evidence = result
+        .sandbox_evidence
+        .as_ref()
+        .expect("ordinary execution must retain sandbox evidence");
+    for control in [
+        SandboxControl::CpuLimit,
+        SandboxControl::MemoryLimit,
+        SandboxControl::ProcessLimit,
+        SandboxControl::CgroupCleanup,
+    ] {
+        assert!(
+            !evidence
+                .controls()
+                .iter()
+                .any(|record| record.control == control),
+            "ordinary execution unexpectedly selected {control:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "strict native ordinary-resource behavior on a provisioned Linux host"]
+fn real_linux_generic_exec_uses_host_resources_without_automatic_quotas() {
+    require_native_host();
+    let allocation_fixture = Fixture::new(ProcessResourceLimits::default());
+    // Touch every page in more than the former 1-GiB default ceiling. This is
+    // deliberately a real payload allocation, not an admission-plan check.
+    let allocation = allocation_fixture.python(
+        "import resource\nsize = 1056 * 1024 * 1024\ndata = bytearray(size)\nfor offset in range(0, size, 4096): data[offset] = 1\nprint('allocation-completed=' + str(len(data)), flush=True)\nprint('peak-rss-kib=' + str(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss), flush=True)",
+    );
+    assert_eq!(
+        allocation.outcome,
+        ProcessOutcome::Exited(0),
+        "{allocation:?}"
+    );
+    assert!(
+        allocation
+            .stdout
+            .contains("allocation-completed=1107296256"),
+        "actual payload did not complete its above-ceiling allocation: {allocation:?}"
+    );
+    let peak_rss_kib = allocation
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("peak-rss-kib="))
+        .expect("payload peak RSS measurement")
+        .parse::<u64>()
+        .expect("numeric payload peak RSS");
+    assert!(
+        peak_rss_kib > 1024 * 1024,
+        "payload peak RSS did not exceed the former 1-GiB ceiling: {peak_rss_kib} KiB"
+    );
+    eprintln!(
+        "ordinary large-workload measurement: peak_rss_kib={peak_rss_kib}, elapsed_ms={}",
+        allocation.elapsed_ms
+    );
+    assert_no_automatic_hard_resource_controls(&allocation);
+
+    // Measure end-to-end invocation overhead against a direct host spawn. The
+    // result is evidence only; machine speed is not an arbitrary pass threshold.
+    let mut direct_samples = Vec::new();
+    for _ in 0..3 {
+        let started = Instant::now();
+        let status = std::process::Command::new("/bin/true")
+            .status()
+            .expect("run direct latency baseline");
+        assert!(status.success());
+        direct_samples.push(started.elapsed());
+    }
+    let mut sandboxed_samples = Vec::new();
+    for _ in 0..3 {
+        let fixture = Fixture::new(ProcessResourceLimits::default());
+        let started = Instant::now();
+        let result = fixture.start("/bin/true", &[], 250);
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert_no_automatic_hard_resource_controls(&result);
+        sandboxed_samples.push(started.elapsed());
+    }
+    direct_samples.sort_unstable();
+    sandboxed_samples.sort_unstable();
+    eprintln!(
+        "ordinary exec invocation latency median: direct={}us sandboxed={}us",
+        direct_samples[1].as_micros(),
+        sandboxed_samples[1].as_micros()
+    );
+
+    // Five real sessions exceed the old four-execution ceiling. Separate
+    // TaskSessions share the process-level resource pool and remain live together.
+    let fixtures = (0..5)
+        .map(|_| Fixture::new(ProcessResourceLimits::default()))
+        .collect::<Vec<_>>();
+    let sessions = fixtures
+        .iter()
+        .map(|fixture| fixture.start("/bin/sleep", &["4"], 250))
+        .collect::<Vec<_>>();
+    assert_eq!(sessions.len(), 5);
+    assert!(
+        sessions.iter().all(|result| {
+            result.outcome == ProcessOutcome::Running && result.session_id.is_some()
+        }),
+        "not all five processes remained concurrently live: {sessions:?}"
+    );
+    let ids = sessions
+        .iter()
+        .map(|result| result.session_id.expect("live session ID"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 5, "concurrent process IDs must be distinct");
+    for (fixture, result) in fixtures.iter().zip(sessions) {
+        let completed = fixture.finish(result);
+        assert_eq!(
+            completed.outcome,
+            ProcessOutcome::Exited(0),
+            "{completed:?}"
+        );
+        assert_no_automatic_hard_resource_controls(&completed);
+    }
+}
+
 #[test]
 #[ignore = "strict native generic composed soft limits on a provisioned Linux host"]
 fn real_linux_generic_exec_enforces_composed_soft_limits() {

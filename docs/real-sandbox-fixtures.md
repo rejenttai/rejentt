@@ -12,14 +12,10 @@ therefore proves the request/authorization/dispatch contracts and typed failures
 child process was actually namespace-isolated. Mixing both kinds of evidence in one suite is what
 lets a green check be misread as confinement.
 
-The installed Linux package smoke first checks whether the host has the delegated cgroup v2
-resource backend required by adaptive sandboxed execution. If that native preflight is unavailable,
-the smoke submits one workspace-write request and requires a typed fail-closed result, confirmed
-cleanup, and no payload-created file. It reports no allowed/denied sandbox effect as proven on that
-host. The exact native resource qualification remains responsible for proving actual resource
-enforcement on a provisioned systemd 254+ host. A run that explicitly requests native comparison or
-performance measurements fails if that backend is unavailable, rather than passing without those
-results.
+Ordinary sandboxed execution has no resource-specific cgroup or systemd prerequisite. The exact
+native resource qualification remains responsible for proving explicit hard-resource enforcement
+on a provisioned systemd 254+ host. A run that explicitly requests native comparison or performance
+measurements fails if that backend is unavailable, rather than passing without those results.
 
 PR 11 puts the real-sandbox evidence in `src/tools/process/host_fixtures/`, one fixture per
 boundary, behind a second gate on top of `#[ignore]`.
@@ -121,6 +117,7 @@ invocations would contend for the same host resource.
 | `real_sandbox_syscall_filter_covers_cargo_payload_and_descendant` | After checking the host does not already return `EPERM` for the probes, Cargo and an exec'd test descendant can call `getpid` and use `AF_UNIX`; `io_uring_enter` and `AF_VSOCK` socket calls return `EPERM`; x86_64 also checks tagged x32 and reserved syscall handling. Cargo succeeds and the supervisor confirms cleanup. |
 | `real_sandbox_landlock_limits_writes_and_reaches_descendants` | Requires a supported Landlock ABI. Confirms the writable Bubblewrap `/tmp` tmpfs is Landlock-restricted, profile scratch directories remain writable, an unlisted `/tmp` path is denied, descendants inherit the denial, subprocesses can redirect output to the private `/dev/null`, and result evidence reports `applied`. |
 | `real_sandbox_limits_and_cancellation_stay_bounded` | Zero matches, nonzero exit, wall timeout, output ceiling, CPU/memory/process ceilings and cancellation all return their typed outcome with confirmed cleanup. |
+| `real_linux_generic_exec_uses_host_resources_without_automatic_quotas` | Measures peak RSS while touching 1056 MiB in an ordinary sandboxed command, compares median direct/sandboxed invocation latency, then keeps five independently owned process sessions live together; workloads complete without applied hard resource controls. |
 | `real_offline_read_only_exec_preserves_nested_cwd_and_confinement` | Exercises the exact permission prompt, one-shot grant and Harness dispatch. Direct Cargo requests launch with cwd `crates/member` and `.` (workspace root), covering both the nested-cwd FD 207 mount and the root route; the payload verifies workspace visibility, workspace-relative parents, FD hygiene, no-new-privileges, empty effective capabilities, PID namespace state, hidden host paths, offline network, read-only workspace, and seccomp denial in an exec descendant. |
 | `real_offline_read_only_exec_limits_cancellation_and_cleanup` | Runs a permitted direct Cargo argv that exceeds the output ceiling, then authorizes one exact request and cancels its held policy during execution; checks the typed outcomes, confirmed cleanup and no recovery hold. |
 | `real_bounded_workspace_writes_are_disposable_and_setup_fails_closed` | Exercises the distinct exact one-shot approval and Harness dispatch. A Cargo test reads the copied source, proves the lower source mount is unreadable, writes and reads a private copy file, and confirms an out-of-scope `/tmp` write is denied. The host workspace stays unchanged, applied evidence includes the snapshot and Landlock controls, and an over-quota snapshot fails before payload execution with confirmed cleanup and no recovery hold. |
@@ -147,6 +144,15 @@ REJENTT_REAL_SANDBOX=1 bash scripts/verify-native-test.sh \
 The second fixture's expected *process* result is nonzero, while the fixture's
 assertions must pass. Neither the ordinary Git positive control nor the
 host-independent fail-closed regression substitutes for these native runs.
+
+Run the ordinary resource-unrestricted qualification separately on a provisioned Linux host:
+
+```bash
+REJENTT_REAL_SANDBOX=1 bash scripts/verify-native-test.sh \
+  cargo test --locked --offline --lib \
+  tools::process::host::linux_resource_tests::real_linux_generic_exec_uses_host_resources_without_automatic_quotas \
+  -- --ignored --exact --nocapture --test-threads=1
+```
 
 Run the macOS fixture alone on native macOS:
 

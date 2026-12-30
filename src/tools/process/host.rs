@@ -52,7 +52,7 @@ use std::time::Instant;
 
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
 const SESSION_CAPACITY_DIAGNOSTIC: &str =
-    "process session capacity unavailable before spawn; collect or stop existing sessions";
+    "process session admission unavailable while registry or cleanup state is unresolved";
 
 /// Product-owned authorization and workspace revision state transferred to a
 /// yielded process session at its final spawn boundary.
@@ -3645,7 +3645,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn full_session_capacity_refuses_before_spawn_and_releases_failed_launch_slot() {
+    fn soft_session_capacity_allows_execution_and_releases_failed_launch_slots() {
         use crate::tools::permission_policy::ProcessResourcePolicy;
         use crate::tools::process::{ProcessSessionOwner, ProcessSessionRegistry};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3654,10 +3654,13 @@ mod tests {
         use uuid::Uuid;
 
         let workspace = tempfile::tempdir().unwrap();
-        let marker = workspace.path().join("must-not-exist");
+        let marker = workspace.path().join("ordinary-execution-ran");
         let request = super::HostProcessRequest::new(
             "/bin/sh".into(),
-            vec!["-c".into(), "printf unexpected > must-not-exist".into()],
+            vec![
+                "-c".into(),
+                "printf executed > ordinary-execution-ran".into(),
+            ],
             workspace.path().to_string_lossy().into_owned(),
         )
         .unwrap();
@@ -3681,7 +3684,6 @@ mod tests {
         let mut slots: Vec<_> = (0..64)
             .map(|_| registry.try_reserve(owner).expect("fixture capacity"))
             .collect();
-        assert!(registry.try_reserve(owner).is_none());
         let gate_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&gate_calls);
         let gate = Box::new(move |command, spawn: rejentt_sandbox::SpawnAction| {
@@ -3696,17 +3698,13 @@ mod tests {
             &mut crate::tools::process::discard_process_output,
             Some(launch()),
         );
-        assert_eq!(
-            result.outcome,
-            ProcessOutcome::HostExecutionUnavailable,
-            "{result:?}"
-        );
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
         assert!(result.cleanup_confirmed);
-        assert_eq!(gate_calls.load(Ordering::SeqCst), 0);
-        assert!(!marker.exists());
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
+        assert!(marker.exists());
 
-        // Give the real launch path exactly one slot, deny its final gate,
-        // then prove the slot is immediately available to a new authorization.
+        // A denied launch releases its reservation without affecting the
+        // outstanding sessions that caused temporary capacity overflow.
         drop(slots.pop());
         let calls = Arc::clone(&gate_calls);
         let gate = Box::new(move |_, _| {
@@ -3723,8 +3721,8 @@ mod tests {
         );
         assert_eq!(denied.outcome, ProcessOutcome::Denied, "{denied:?}");
         assert!(denied.cleanup_confirmed);
-        assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
-        assert!(!marker.exists());
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 2);
+        assert!(marker.exists());
         assert!(registry.try_reserve(owner).is_some());
         let cancellation = Arc::new(AtomicBool::new(false));
         let gate_cancel = Arc::clone(&cancellation);
@@ -3748,7 +3746,7 @@ mod tests {
             "{cancelled:?}"
         );
         assert!(cancelled.cleanup_confirmed);
-        assert_eq!(gate_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 3);
         assert!(registry.try_reserve(owner).is_some());
         let calls = Arc::clone(&gate_calls);
         let gate = Box::new(move |_, _| {
@@ -3767,9 +3765,9 @@ mod tests {
         );
         assert_eq!(failed.outcome, ProcessOutcome::SpawnFailed, "{failed:?}");
         assert!(failed.cleanup_confirmed);
-        assert_eq!(gate_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(gate_calls.load(Ordering::SeqCst), 4);
         assert!(registry.try_reserve(owner).is_some());
-        assert!(!marker.exists());
+        assert!(marker.exists());
         assert_eq!(registry.len(), 0);
     }
 
