@@ -320,9 +320,8 @@ fn task_turn_output_failure_stops_before_checkpoint_and_report() {
 #[test]
 fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
     use crate::streaming::{JsonlEventReader, StreamEvent, TaskInvocationOutcome};
-    use crate::task_lifecycle::TaskActivityKind;
+    use crate::task_lifecycle::{TaskActivityKind, TaskCancellationBinding};
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     const FILE: &str = "private-fixture-path.txt";
@@ -398,7 +397,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
 
     let run = |goal: &str, expected: TaskInvocationOutcome| {
         let cancelled = expected == TaskInvocationOutcome::Cancelled;
-        let binding = Cell::new(None::<Arc<AtomicBool>>);
+        let binding = Cell::new(None::<TaskCancellationBinding>);
         let args: Vec<OsString> = [
             "--no-config",
             "--permission-mode",
@@ -419,10 +418,12 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
         .into_iter()
         .map(OsString::from)
         .collect();
-        let bind = |flag: Arc<AtomicBool>| {
+        let bind = |request: TaskCancellationBinding| {
             assert!(binding.take().is_none(), "one bind per invocation");
-            flag.store(cancelled, Ordering::SeqCst);
-            binding.set(Some(flag));
+            if cancelled {
+                request.request();
+            }
+            binding.set(Some(request));
             Ok(())
         };
         let mut output = Vec::new();
@@ -567,7 +568,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
     assert!(!fixture.path().join(DENIED_FILE).exists());
     assert_ne!(cancelled_ids.0, fresh_ids.0);
     assert_ne!(cancelled_ids.1, fresh_ids.1);
-    assert!(!Arc::ptr_eq(&cancelled_flag, &fresh_flag));
+    assert!(!Arc::ptr_eq(&cancelled_flag.flag, &fresh_flag.flag));
 
     let requests = server.join().expect("finish fixture requests");
     assert_eq!(requests.len(), 3);
@@ -651,21 +652,37 @@ fn task_without_verified_mode_keeps_the_existing_caller_directed_flow() {
 #[cfg(unix)]
 #[test]
 fn repeated_task_cancellation_signal_only_sets_its_task_flag() {
+    use crate::task_lifecycle::TaskCancellationBinding;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     let cancellation = Arc::new(AtomicBool::new(false));
-    let _registration = TaskCancellationSignal::register_for(
+    let cancellation_for_request = Arc::clone(&cancellation);
+    let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        cancellation_for_request.store(true, Ordering::SeqCst);
+    });
+    let _registration = TaskCancellationSignal::register_request_for(
         signal_hook::consts::SIGUSR1,
-        Arc::clone(&cancellation),
+        TaskCancellationBinding {
+            flag: Arc::clone(&cancellation),
+            signal_pending: Arc::new(AtomicBool::new(false)),
+            request,
+        },
+        false,
     )
     .expect("register task signal");
 
     for _ in 0..2 {
-        // SAFETY: the live registration makes SIGUSR1 set only the task flag.
+        // SAFETY: the live registration sends SIGUSR1 to the task cancellation dispatcher.
         unsafe {
             libc::raise(signal_hook::consts::SIGUSR1);
         }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !cancellation.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(cancellation.load(Ordering::SeqCst));
+        cancellation.store(false, Ordering::SeqCst);
     }
 }

@@ -575,6 +575,7 @@ fn real_linux_stale_scoped_authority_before_dns_denies_payload_and_cleans_broker
     };
     let launch = super::super::ProcessSessionLaunch {
         network_acknowledgement: Some(Box::new(|_| Err(rejentt_sandbox::SpawnGateError::Denied))),
+        network_dns_authorization: Some(Box::new(|_| Err(rejentt_sandbox::SpawnGateError::Denied))),
         owner_wait: None,
         registry: &registry,
         owner,

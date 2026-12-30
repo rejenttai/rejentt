@@ -1,6 +1,6 @@
 use super::super::{workspace_action_name, GoalTurnError, WorkspaceAction};
 use super::TurnExtensions;
-use crate::task_lifecycle::TaskSession;
+use crate::task_lifecycle::{TaskCancellationBinding, TaskSession};
 use crate::tools::permission_policy::{
     classify_registered_operation, decide_exec_command_with_execution_policy,
     decide_with_execution_policy, EffectClass, ExecCommandRisk, PermissionDecision,
@@ -10,7 +10,6 @@ use crate::tools::permission_policy::{
 use crate::tools::permission_policy::{decide, PermissionMode};
 use std::any::Any;
 use std::io;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -25,7 +24,7 @@ pub(crate) type PermissionPrompt<'a> =
 /// Installs a host-owned interrupt handler for an authorized process action and returns an
 /// opaque RAII guard that remains alive only until that action dispatch finishes.
 pub(crate) type ProcessInterruptRegistrar<'a> =
-    dyn FnMut(Arc<AtomicBool>) -> io::Result<Box<dyn Any>> + 'a;
+    dyn FnMut(TaskCancellationBinding) -> io::Result<Box<dyn Any>> + 'a;
 
 /// Host-owned per-turn action gate. The process capability flag describes whether the embedding
 /// has provisioned the inputs used by the offline profiles; TaskSession remains the final grant
@@ -266,7 +265,12 @@ impl<'a> ActionPermissionGate<'a> {
             let Some(cancellation) = session.task_cancellation_flag(task_id) else {
                 return Err(GoalTurnError::PermissionUnavailable { action: operation });
             };
-            let registration = registrar(Arc::clone(&cancellation))
+            let Some(cancellation_binding) =
+                session.cancellation_binding_for_flag(task_id, Arc::clone(&cancellation))
+            else {
+                return Err(GoalTurnError::PermissionUnavailable { action: operation });
+            };
+            let registration = registrar(cancellation_binding)
                 .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
             if !session
                 .task_cancellation_flag(task_id)
@@ -455,10 +459,16 @@ impl<'a> ActionPermissionGate<'a> {
             let _ = session.revoke_offline_cargo_tests(task_id);
             return Err(GoalTurnError::PermissionUnavailable { action });
         };
-        match registrar(Arc::clone(&cancellation)) {
+        let Some(cancellation_binding) =
+            session.cancellation_binding_for_flag(task_id, Arc::clone(&cancellation))
+        else {
+            let _ = session.revoke_offline_cargo_tests(task_id);
+            return Err(GoalTurnError::PermissionUnavailable { action });
+        };
+        match registrar(cancellation_binding.clone()) {
             Ok(registration) => Ok(Some(registration)),
             Err(_) => {
-                cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancellation_binding.request();
                 let _ = session.revoke_offline_cargo_tests(task_id);
                 Err(GoalTurnError::PermissionUnavailable { action })
             }
@@ -478,7 +488,13 @@ impl<'a> ActionPermissionGate<'a> {
             session.revoke_exec_command_grant(task_id);
             return Err(GoalTurnError::PermissionUnavailable { action });
         };
-        match registrar(Arc::clone(&cancellation)) {
+        let Some(cancellation_binding) =
+            session.cancellation_binding_for_flag(task_id, Arc::clone(&cancellation))
+        else {
+            session.revoke_exec_command_grant(task_id);
+            return Err(GoalTurnError::PermissionUnavailable { action });
+        };
+        match registrar(cancellation_binding) {
             Ok(registration) => Ok(Some(registration)),
             Err(_) => {
                 session.revoke_exec_command_grant(task_id);

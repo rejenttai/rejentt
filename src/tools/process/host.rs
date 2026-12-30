@@ -67,6 +67,8 @@ type NetworkAcknowledgement =
 pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
     #[cfg(target_os = "linux")]
     pub network_acknowledgement: Option<NetworkAcknowledgement>,
+    #[cfg(target_os = "linux")]
+    pub network_dns_authorization: Option<NetworkAcknowledgement>,
     /// Optional host callback is borrowed only until this initial poll completes.
     pub owner_wait: Option<&'hook mut (dyn FnMut() -> std::ops::ControlFlow<()> + 'hook)>,
     pub registry: &'a super::ProcessSessionRegistry,
@@ -1051,9 +1053,10 @@ fn run_linux_sandboxed_exec_command(
     let route_required = policy.network.requires_native_scope();
     let scoped = matches!(policy.network, NetworkPolicy::Scoped(_));
     if route_required
-        && session
-            .as_ref()
-            .is_none_or(|launch| launch.network_acknowledgement.is_none())
+        && session.as_ref().is_none_or(|launch| {
+            launch.network_acknowledgement.is_none()
+                || (scoped && launch.network_dns_authorization.is_none())
+        })
     {
         return setup_failed("native scoped networking requires the original task owner".into());
     }
@@ -2966,7 +2969,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
             let mut authority_denied = false;
             let mut ack_sent = false;
             let setup = if launch.route.is_scoped() {
-                match session.network_acknowledgement.as_mut() {
+                let authorization = match session.network_dns_authorization.as_mut() {
                     Some(gate) => gate(&mut || {
                         if cancelled.load(Ordering::SeqCst) {
                             return Err(io::Error::new(
@@ -2981,9 +2984,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                             ));
                         }
                         launch.route.authorize_scoped_broker()?;
-                        launch
-                            .route
-                            .wait_for_scoped_broker_dns(&cancelled, timeout())
+                        Ok(())
                     })
                     .map_err(|error| match error {
                         SpawnGateError::Denied => {
@@ -3002,7 +3003,12 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                             "missing scoped broker DNS authority",
                         ))
                     }
-                }
+                };
+                authorization.and_then(|()| {
+                    launch
+                        .route
+                        .wait_for_scoped_broker_dns(&cancelled, timeout())
+                })
             } else {
                 Ok(())
             };
@@ -3933,6 +3939,8 @@ mod tests {
                 session: Some(super::ProcessSessionLaunch {
                     #[cfg(target_os = "linux")]
                     network_acknowledgement: None,
+                    #[cfg(target_os = "linux")]
+                    network_dns_authorization: None,
                     owner_wait: None,
                     registry: &test_registry,
                     owner,
@@ -4006,6 +4014,8 @@ mod tests {
         let launch = || super::ProcessSessionLaunch {
             #[cfg(target_os = "linux")]
             network_acknowledgement: None,
+            #[cfg(target_os = "linux")]
+            network_dns_authorization: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -4133,6 +4143,8 @@ mod tests {
         let launch = super::ProcessSessionLaunch {
             #[cfg(target_os = "linux")]
             network_acknowledgement: None,
+            #[cfg(target_os = "linux")]
+            network_dns_authorization: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -4217,6 +4229,8 @@ mod tests {
                 Some(super::ProcessSessionLaunch {
                     #[cfg(target_os = "linux")]
                     network_acknowledgement: None,
+                    #[cfg(target_os = "linux")]
+                    network_dns_authorization: None,
                     owner_wait: None,
                     registry: &registry,
                     owner: ProcessSessionOwner {
@@ -4274,6 +4288,8 @@ mod tests {
         let launch = super::ProcessSessionLaunch {
             #[cfg(target_os = "linux")]
             network_acknowledgement: None,
+            #[cfg(target_os = "linux")]
+            network_dns_authorization: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -4973,6 +4989,8 @@ mod tests {
         let launch = || super::ProcessSessionLaunch {
             #[cfg(target_os = "linux")]
             network_acknowledgement: None,
+            #[cfg(target_os = "linux")]
+            network_dns_authorization: None,
             owner_wait: None,
             registry: &registry,
             owner,
@@ -5841,6 +5859,8 @@ mod tests {
             let launch = super::ProcessSessionLaunch {
                 #[cfg(target_os = "linux")]
                 network_acknowledgement: None,
+                #[cfg(target_os = "linux")]
+                network_dns_authorization: None,
                 owner_wait: None,
                 registry: &registry,
                 owner,
@@ -5946,6 +5966,7 @@ mod tests {
                         finalizer: None,
                         sandbox_evidence: None,
                         network_acknowledgement: None,
+                        network_dns_authorization: None,
                         guard: None,
                     }),
                 );

@@ -30,7 +30,6 @@ use crate::tools::permission_policy::SandboxMode;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 pub(super) fn run_task_impl<F>(
     arguments: &[OsString],
@@ -387,23 +386,26 @@ User request:
     }
     session.set_task_execution_policy_for_host(task_id, execution_policy.clone())?;
     let task_cancellation = session.task_cancellation_flag(task_id);
-    if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
-        bind(Arc::clone(flag))?;
+    let task_cancellation_binding = session.task_cancellation_binding(task_id);
+    if let (Some(bind), Some(request)) =
+        (host.bind_cancellation, task_cancellation_binding.as_ref())
+    {
+        bind(request.clone())?;
     }
     let _task_cancellation_signal = if (full_access_selected && host.bind_cancellation.is_none())
         || offline_process_configuration.is_some()
         || bounded_fallback_enabled
         || local_interrupt_enabled
     {
-        let Some(cancellation) = task_cancellation.as_ref().cloned() else {
+        let Some(cancellation_binding) = task_cancellation_binding.as_ref().cloned() else {
             return Err(io::Error::other("task cancellation state was unavailable"));
         };
         // Only the existing bounded fallback path owns the forced-exit mode.
         // Local interruption must leave any supervised host cleanup in charge.
         let registration = if bounded_fallback_enabled {
-            TaskCancellationSignal::register_with_conditional_shutdown(cancellation)
+            TaskCancellationSignal::register_request_with_conditional_shutdown(cancellation_binding)
         } else {
-            TaskCancellationSignal::register(cancellation)
+            TaskCancellationSignal::register_request(cancellation_binding)
         };
         match registration {
             Ok(registration) => Some(registration),
@@ -527,8 +529,8 @@ User request:
                 .map_err(|_| ())
         }
     };
-    let mut offline_interrupt_registrar: &mut ProcessInterruptRegistrar<'_> = &mut |cancellation| {
-        TaskCancellationSignal::register(cancellation)
+    let mut offline_interrupt_registrar: &mut ProcessInterruptRegistrar<'_> = &mut |binding| {
+        TaskCancellationSignal::register_request(binding)
             .map(|registration| Box::new(registration) as Box<dyn std::any::Any>)
     };
     let mut permission_gate = match offline_process_configuration.as_ref() {

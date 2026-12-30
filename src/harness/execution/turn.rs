@@ -698,7 +698,7 @@ mod process_result_summary_tests {
 mod offline_read_only_exec_approval_tests {
     use super::{run_goal_turn_with_budget_and_permission_gate, ActionPermissionGate};
     use crate::contracts::goal_turn::{GoalTurnError, WorkspaceAction, WorkspaceObservation};
-    use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+    use crate::task_lifecycle::{TaskCancellationBinding, TaskSession, TaskState, TurnState};
     use crate::tools::permission_policy::PermissionMode;
     use crate::tools::process::{OfflineReadOnlyExecRequest, SandboxExecutable};
     use crate::{OfflineCargoPolicy, ProcessExecutionProfile, ProcessOutcome, ProcessResult};
@@ -708,11 +708,11 @@ mod offline_read_only_exec_approval_tests {
     use std::sync::Arc;
     use uuid::Uuid;
 
-    struct TestInterruptRegistration(signal_hook::SigId);
+    struct TestInterruptRegistration(Arc<AtomicBool>);
 
     impl Drop for TestInterruptRegistration {
         fn drop(&mut self) {
-            signal_hook::low_level::unregister(self.0);
+            self.0.store(true, Ordering::SeqCst);
         }
     }
 
@@ -759,12 +759,12 @@ mod offline_read_only_exec_approval_tests {
         let action = WorkspaceAction::OfflineReadOnlyExec { request: request() };
         let mut prompt = |_, _, _: &WorkspaceAction| Ok(true);
         let registered_cancellation = std::cell::RefCell::new(None);
-        let mut registrar = |cancellation: Arc<AtomicBool>| {
-            signal_hook::flag::register(signal_hook::consts::SIGUSR2, Arc::clone(&cancellation))
-                .map(|registration| {
-                    registered_cancellation.replace(Some(Arc::clone(&cancellation)));
-                    Box::new(TestInterruptRegistration(registration)) as Box<dyn std::any::Any>
-                })
+        let registration_released = Arc::new(AtomicBool::new(false));
+        let mut registrar = |cancellation: TaskCancellationBinding| {
+            registered_cancellation.replace(Some(cancellation));
+            Ok(Box::new(TestInterruptRegistration(Arc::clone(
+                &registration_released,
+            ))) as Box<dyn std::any::Any>)
         };
         let mut gate = ActionPermissionGate::with_offline_policy(
             PermissionMode::Ask,
@@ -784,24 +784,19 @@ mod offline_read_only_exec_approval_tests {
             .borrow()
             .as_ref()
             .cloned()
-            .expect("registered cancellation flag");
-        assert!(Arc::ptr_eq(&grant_cancellation, &registered_cancellation));
+            .expect("registered cancellation request");
+        assert!(Arc::ptr_eq(
+            &grant_cancellation,
+            &registered_cancellation.flag
+        ));
         assert!(!Arc::ptr_eq(&grant_cancellation, &task_cancellation));
 
-        // SAFETY: this test registered SIGUSR2 above; the handler only sets the grant flag.
-        unsafe {
-            libc::raise(signal_hook::consts::SIGUSR2);
-        }
+        registered_cancellation.request();
         assert!(grant_cancellation.load(Ordering::SeqCst));
         assert!(!task_cancellation.load(Ordering::SeqCst));
 
         drop(registration);
-        grant_cancellation.store(false, Ordering::SeqCst);
-        // SAFETY: the scoped registration was dropped, so SIGUSR2 has no grant handler now.
-        unsafe {
-            libc::raise(signal_hook::consts::SIGUSR2);
-        }
-        assert!(!grant_cancellation.load(Ordering::SeqCst));
+        assert!(registration_released.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -817,7 +812,7 @@ mod offline_read_only_exec_approval_tests {
         let action = WorkspaceAction::OfflineReadOnlyExec { request: request() };
         let mut decisions = |_: &str, _: &[WorkspaceObservation]| action.clone();
         let mut prompt = |_, _, _: &WorkspaceAction| Ok(true);
-        let mut registrar = |_cancellation: Arc<AtomicBool>| {
+        let mut registrar = |_cancellation: TaskCancellationBinding| {
             Err(std::io::Error::other("signal registration unavailable"))
         };
         let mut gate = ActionPermissionGate::with_offline_policy(

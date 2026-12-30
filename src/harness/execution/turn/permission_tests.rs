@@ -7,7 +7,7 @@ use crate::harness::execution::{
     run_goal_turn_with_impact_checked_completion_correction_and_permission_gate,
     CompletionCorrectionError, GoalTurnError, RegisteredExtensionWithArguments,
 };
-use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+use crate::task_lifecycle::{TaskCancellationBinding, TaskSession, TaskState, TurnState};
 use crate::tools::capability_policy::{CapabilityContext, CapabilityGrant};
 use crate::tools::extension_contract::{
     ExtensionAuthority, ExtensionDescriptor, ExtensionEffect, EXTENSION_CONTRACT_VERSION,
@@ -145,13 +145,11 @@ fn git_status_interrupt_uses_task_cancellation_and_is_scoped() {
     session
         .set_task_execution_policy(task_id, policy.clone())
         .unwrap();
-    let task_cancel = session.task_cancellation_flag(task_id).unwrap();
     let released = Arc::new(AtomicBool::new(false));
     let registered = Cell::new(0);
-    let mut registrar = |cancellation: Arc<AtomicBool>| {
-        assert!(Arc::ptr_eq(&task_cancel, &cancellation));
+    let mut registrar = |cancellation: TaskCancellationBinding| {
         registered.set(registered.get() + 1);
-        cancellation.store(true, Ordering::SeqCst);
+        cancellation.request();
         Ok(Box::new(Registration(Arc::clone(&released))) as Box<dyn Any>)
     };
     let mut gate = ActionPermissionGate::with_execution_policy(policy, false, None)
@@ -185,7 +183,7 @@ fn failed_git_status_interrupt_registration_prevents_dispatch() {
         .set_task_execution_policy(task_id, policy.clone())
         .unwrap();
     let registered = Cell::new(0);
-    let mut registrar = |_: Arc<AtomicBool>| {
+    let mut registrar = |_: TaskCancellationBinding| {
         registered.set(registered.get() + 1);
         Err(io::Error::other("fixture registration failed"))
     };

@@ -1,5 +1,6 @@
 //! Compatibility facade for the relocated Core lifecycle implementation.
 
+pub(crate) use crate::core::lifecycle::TaskCancellationBinding;
 pub(crate) use crate::core::task::CorrelatedTurnActivity;
 
 pub use crate::core::lifecycle::{
