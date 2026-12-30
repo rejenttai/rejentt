@@ -394,10 +394,11 @@ a service, approve credentials or enforce HTTP method, URL or TLS identity.
 
 Broker admission and framing remain bounded to 8 KiB and 32 CONNECT headers,
 four ready workers and a queue of four, with a 3-second connect timeout,
-5-second absolute request-header deadline, and 30-second tunnel I/O idle
-timeout. Fixed first-party Managed CONNECT also has lifetime limits of 64
-accepted connections and a combined 32 MiB relay budget across both
-directions and connections. Those two lifetime limits do not apply to scoped routes. The
+5-second absolute request-header and SOCKS handshake deadline, and 30-second
+tunnel I/O idle timeout. Fixed first-party Managed CONNECT also has lifetime
+limits of 64 accepted connections and a combined 32 MiB relay budget across
+both directions and connections. Those two lifetime limits do not apply to
+scoped routes. The
 broker and helper count against explicitly selected aggregate hard resource
 limits. These limits are not throughput guarantees. The scoped route needs
 the existing non-root Linux user manager/delegated cgroup v2 cleanup lease,
@@ -411,12 +412,17 @@ readiness, changed scope, cancellation or absent broker cannot release the
 payload. Termination and recovery retain the exact cleanup owner; no direct
 spawn fallback. Generic scope does not assert payload Landlock.
 
-Unsupported: transparent arbitrary TCP, UDP/DNS/SOCKS/QUIC, forward HTTP,
-proxy chaining, host ingress, credentials and TLS inspection, macOS/Windows
-scoped routes. Existing fixed Managed CONNECT remains independently supported.
-App Server task execution is still unsupported. Actual qualification requires
-strict native Linux effects and cleanup proof; compile/filter/fixture results
-are not native evidence. No Host Security Policy changes.
+Scoped TCP defaults to HTTP CONNECT. Trusted host policy may additionally
+select one-request HTTP forward (GET or HEAD without a body) and/or SOCKS5
+no-auth TCP CONNECT. These protocols still require the same exact destination
+and endpoint authorization; they do not authorize application credentials or
+validate service identity. Unsupported: transparent arbitrary TCP, UDP,
+arbitrary DNS, SOCKS authentication/BIND/UDP, QUIC, proxy chaining, host
+ingress, proxy credentials and TLS inspection, and macOS/Windows scoped routes.
+Existing fixed Managed CONNECT remains independently supported. App Server
+task execution is still unsupported. Actual qualification requires strict
+native Linux effects and cleanup proof; compile/filter/fixture results are not
+native evidence. No Host Security Policy changes.
 
 ## Danger Full Access command execution
 

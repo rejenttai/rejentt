@@ -630,6 +630,7 @@ fn serve_connect(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct PinnedDomain {
     hostname: String,
     port: u16,
@@ -637,6 +638,7 @@ struct PinnedDomain {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 enum PinnedConnectRoutes {
     Fixed {
         policy: ManagedConnectPolicy,
@@ -912,11 +914,12 @@ fn handle_connect_routes(
             backend,
             CONNECT_TIMEOUT,
             IDLE_TIMEOUT,
+            header_deadline,
         );
         return;
     }
 
-    let request_bytes = match read_proxy_header(&mut client) {
+    let request_bytes = match read_proxy_header(&mut client, header_deadline) {
         Ok(bytes) => bytes,
         Err(()) => {
             let _ = client.write_all(
@@ -1024,16 +1027,20 @@ fn write_http_proxy_denied(client: &mut std::net::TcpStream) -> std::io::Result<
 }
 
 #[cfg(target_os = "linux")]
-fn read_proxy_header(stream: &mut std::net::TcpStream) -> Result<Vec<u8>, ()> {
+fn read_proxy_header(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, ()> {
     use std::io::Read;
     const MAX_HEADER_BYTES: usize = 8 * 1024;
     let mut bytes = Vec::with_capacity(1024);
     let mut byte = [0; 1];
+    let mut reader = DeadlineTcpReader { stream, deadline };
     loop {
         if bytes.len() >= MAX_HEADER_BYTES {
             return Err(());
         }
-        stream.read_exact(&mut byte).map_err(|_| ())?;
+        reader.read_exact(&mut byte).map_err(|_| ())?;
         bytes.push(byte[0]);
         if bytes.ends_with(b"\r\n\r\n") {
             return Ok(bytes);
@@ -1052,6 +1059,7 @@ fn handle_socks5_request(
     backend: &impl ConnectBackend,
     connect_timeout: std::time::Duration,
     idle_timeout: std::time::Duration,
+    header_deadline: std::time::Instant,
 ) {
     use std::io::Write;
     if !routes.allows_socks5() {
@@ -1059,7 +1067,7 @@ fn handle_socks5_request(
         return;
     }
     if !matches!(
-        crate::network_transport::read_socks5_no_auth_greeting(&mut client),
+        read_socks5_no_auth_greeting_before_deadline(&mut client, header_deadline),
         Ok(true)
     ) {
         let _ = client.write_all(&[5, 0xff]);
@@ -1068,13 +1076,14 @@ fn handle_socks5_request(
     if client.write_all(&[5, 0]).is_err() {
         return;
     }
-    let destination = match crate::network_transport::read_socks5_tcp_destination(&mut client) {
-        Ok(destination) => destination,
-        Err(_) => {
-            let _ = write_socks5_reply(&mut client, 0x08, None);
-            return;
-        }
-    };
+    let destination =
+        match read_socks5_tcp_destination_before_deadline(&mut client, header_deadline) {
+            Ok(destination) => destination,
+            Err(_) => {
+                let _ = write_socks5_reply(&mut client, 0x08, None);
+                return;
+            }
+        };
     let Some(addresses) = routes.addresses_for(&destination.target, destination.port.get()) else {
         let _ = write_socks5_reply(&mut client, 0x02, None);
         return;
@@ -1096,6 +1105,24 @@ fn handle_socks5_request(
         idle_timeout,
         routes.relay_byte_limit(),
     );
+}
+
+#[cfg(target_os = "linux")]
+fn read_socks5_no_auth_greeting_before_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<bool> {
+    let mut reader = DeadlineTcpReader { stream, deadline };
+    crate::network_transport::read_socks5_no_auth_greeting(&mut reader)
+}
+
+#[cfg(target_os = "linux")]
+fn read_socks5_tcp_destination_before_deadline(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<crate::network_transport::TransportDestination> {
+    let mut reader = DeadlineTcpReader { stream, deadline };
+    crate::network_transport::read_socks5_tcp_destination(&mut reader)
 }
 
 #[cfg(target_os = "linux")]
@@ -1270,9 +1297,10 @@ mod tests {
     use super::{
         absolute_dns_name, hand_listener_to_broker, handle_connect_routes, handle_connect_with,
         is_public_address, parse_connect_request, pin_scoped_domains_after_authorization,
-        read_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
-        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError, PinnedConnectRoutes,
-        FIXED_MAX_ACCEPTED, FIXED_MAX_RELAY_BYTES,
+        read_connect_request, read_proxy_header, read_socks5_no_auth_greeting_before_deadline,
+        read_socks5_tcp_destination_before_deadline, receive_listener, reserve_relay_bytes,
+        resolve_authorized_addresses, ConnectBackend, ManagedConnectPolicy,
+        ManagedConnectPolicyError, PinnedConnectRoutes, FIXED_MAX_ACCEPTED, FIXED_MAX_RELAY_BYTES,
     };
     use crate::runner_protocol::{
         encode_broker_ready, BrokerReady, SCOPED_BROKER_AUTHORIZATION_FRAME,
@@ -1282,7 +1310,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[derive(Clone)]
     struct TestConnector {
@@ -1319,6 +1347,58 @@ mod tests {
             assert!(response.len() <= 8 * 1024);
         }
         response
+    }
+
+    fn slow_trickle_connection(
+        payload: &'static [u8],
+        interval: Duration,
+    ) -> (TcpStream, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_byte_sent, received_first_byte) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            for (index, byte) in payload.iter().enumerate() {
+                if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                if index == 0 {
+                    first_byte_sent.send(()).unwrap();
+                }
+                std::thread::sleep(interval);
+            }
+        });
+        let (reader, _) = listener.accept().unwrap();
+        received_first_byte.recv().unwrap();
+        (reader, writer)
+    }
+
+    #[test]
+    fn slow_trickled_http_header_obeys_one_absolute_deadline() {
+        let (mut client, writer) = slow_trickle_connection(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            Duration::from_millis(40),
+        );
+        let started = Instant::now();
+        assert!(read_proxy_header(&mut client, started + Duration::from_millis(100)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn slow_trickled_socks_handshake_obeys_one_absolute_deadline() {
+        let (mut client, writer) = slow_trickle_connection(
+            &[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80],
+            Duration::from_millis(40),
+        );
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        assert!(read_socks5_no_auth_greeting_before_deadline(&mut client, deadline).unwrap());
+        assert!(read_socks5_tcp_destination_before_deadline(&mut client, deadline).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+        writer.join().unwrap();
     }
 
     #[test]

@@ -239,7 +239,7 @@ pub fn read_socks5_no_auth_greeting(input: &mut impl Read) -> io::Result<bool> {
 }
 
 /// Read exactly one SOCKS5 TCP CONNECT request; reject BIND and UDP ASSOCIATE.
-/// The input must be bounded by the existing broker's header I/O deadline.
+/// The input must be bounded by the existing broker's absolute header deadline.
 /// No socket is opened, no DNS lookup performed, and following tunnel data is not consumed.
 pub fn read_socks5_tcp_destination(input: &mut impl Read) -> io::Result<TransportDestination> {
     let mut header = [0; 4];
