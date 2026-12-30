@@ -19,24 +19,26 @@ Sandboxed general `exec_command` uses Bubblewrap on Linux, Seatbelt on macOS,
 and the native Windows sandbox when its required setup is available. See the
 [process-execution safety record](docs/process-execution-safety.md) and
 [profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
-On Linux, the existing TaskSession process path derives bounded CPU, memory,
-and process-count ceilings from the host's available capacity, the trusted
-process profile, and user-selected ceilings. Its shared in-process reservation
-pool holds each budget through the existing process-session cleanup guard and
-backpressures later starts when capacity is exhausted. Model-supplied argv does
-not select a workload class or raise a limit. The current adaptive slice covers
-Linux sandboxed generic process execution only; it does not derive disk or I/O
-budgets, and macOS and Windows do not yet have equivalent adaptive limits.
-Native setup requires the existing delegated cgroup enforcement path and fails
-closed if that path cannot apply the selected controls. The current Linux
-backend requires delegated cgroup v2 and a user systemd manager with
-`DelegateSubgroup=` support (systemd 254 or later). Native qualification
-still requires the exact-host resource suite. Memory admission requires a
-readable cgroup-v2 capacity snapshot; unknown capacity is unavailable rather
-than replaced with a guessed memory budget. Capacity is sampled when a process
-is admitted. Running processes keep their applied hard cgroup ceilings; later
-external pressure does not trigger live budget changes or cancellation, while
-new admissions sample capacity again and may be backpressured.
+Ordinary general process execution inherits operating-system resource behavior;
+it receives no automatic hard CPU, memory, or child-process quota and does not
+need resource-specific cgroup delegation or systemd. Filesystem and network
+isolation, authorization, process containment, bounded I/O, cancellation, and
+cleanup continue through the existing TaskSession and sandbox paths. Trusted
+host or task policy can opt into hard CPU, memory, and process-count controls.
+The existing shared reservation pool adapts selected memory ceilings to
+observable capacity, keeps reservations through process cleanup, and fails
+closed if a required native control is unsupported. Model-supplied argv cannot
+select a workload class or raise a limit. The bounded Git status profile keeps
+its own specialized controls. Disk and I/O budgets and equivalent adaptive
+hard-resource planning across macOS and Windows remain unsupported.
+
+The process registry has a soft target of 64 retained sessions. It first
+releases completed sessions, then selects the least recently used eligible
+session, protecting the eight most recently used sessions, active interactions,
+and recovery-held sessions. A pending eviction is cancelled if an interaction
+arrives before replacement registration. Capacity may temporarily overflow to
+preserve interaction or terminal settlement; the old owner retains its result
+until collection and its cleanup guard until native cleanup is confirmed.
 
 ## Platform support
 

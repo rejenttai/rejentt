@@ -10,8 +10,6 @@ use super::permission_policy::{
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
-const MAX_PARALLEL_EXECUTIONS: usize = 4;
-const HOST_MEMORY_RESERVE_PERCENT: u64 = 50;
 const FALLBACK_CPU_SLOTS: usize = 1;
 const MIB: u64 = 1024 * 1024;
 
@@ -24,27 +22,17 @@ pub(crate) enum ExecutionWorkload {
 
 impl ExecutionWorkload {
     fn limits(self, cpu_slots: usize) -> ProcessResourceLimits {
-        let cpu_slots = cpu_slots.clamp(1, MAX_PARALLEL_EXECUTIONS) as u64;
+        let cpu_slots = cpu_slots.max(1) as u64;
         match self {
-            Self::GeneralCommand => ProcessResourceLimits {
-                cpu_ms: Some(60_000u64.saturating_mul(cpu_slots)),
-                memory_bytes: Some(1024 * MIB),
-                process_count: Some((cpu_slots * 16).min(64)),
-                ..ProcessResourceLimits::default()
-            },
+            // General commands inherit ordinary host resource behavior. Explicit limits come
+            // from trusted task policy and are composed separately below.
+            Self::GeneralCommand => ProcessResourceLimits::default(),
             Self::BoundedGitStatus => ProcessResourceLimits {
                 cpu_ms: Some(20_000u64.saturating_mul(cpu_slots)),
                 memory_bytes: Some(256 * MIB),
                 process_count: Some((cpu_slots * 4).min(16)),
                 ..ProcessResourceLimits::default()
             },
-        }
-    }
-
-    fn minimum_memory_bytes(self) -> u64 {
-        match self {
-            Self::GeneralCommand => 64 * MIB,
-            Self::BoundedGitStatus => 32 * MIB,
         }
     }
 }
@@ -65,7 +53,8 @@ impl HostResourceCapacity {
             cpu_slots: cpu_slots
                 .filter(|slots| *slots > 0)
                 .unwrap_or(FALLBACK_CPU_SLOTS),
-            // Unknown capacity is distinct from a known zero. Admission fails closed for both.
+            // Unknown capacity leaves an explicit policy unchanged; known zero cannot satisfy
+            // any positive memory ceiling.
             memory_available_bytes,
         }
     }
@@ -84,7 +73,6 @@ impl HostResourceCapacity {
 
 #[derive(Default)]
 struct ReservationState {
-    active: usize,
     memory_bytes: u64,
 }
 
@@ -106,7 +94,7 @@ pub(crate) fn runtime_pool() -> &'static Arc<AdaptiveResourcePool> {
 pub(crate) struct AdaptiveResourceReservation {
     pool: Arc<AdaptiveResourcePool>,
     limits: ProcessResourceLimits,
-    memory_bytes: u64,
+    memory_reservation: Option<u64>,
 }
 
 impl AdaptiveResourceReservation {
@@ -122,8 +110,9 @@ impl Drop for AdaptiveResourceReservation {
             // counters that may no longer correspond to live process owners.
             return;
         };
-        state.active = state.active.saturating_sub(1);
-        state.memory_bytes = state.memory_bytes.saturating_sub(self.memory_bytes);
+        if let Some(memory_bytes) = self.memory_reservation {
+            state.memory_bytes = state.memory_bytes.saturating_sub(memory_bytes);
+        }
     }
 }
 
@@ -135,59 +124,52 @@ impl AdaptiveResourcePool {
         capacity: HostResourceCapacity,
         support: ProcessResourceSupport,
     ) -> Result<AdaptiveResourceReservation, &'static str> {
-        let memory_available_bytes = capacity
-            .memory_available_bytes
-            .ok_or("adaptive resource admission requires known host memory capacity")?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "adaptive resource reservation state is unavailable")?;
-        let maximum_active = capacity.cpu_slots.clamp(1, MAX_PARALLEL_EXECUTIONS);
-        if state.active >= maximum_active {
-            return Err("adaptive resource admission is backpressured by active executions");
-        }
-
         let user_ceiling = match user_policy {
             ProcessResourcePolicy::ReferenceDefaults => ProcessResourceLimits::default(),
             ProcessResourcePolicy::HostSelected(limits) => limits,
         };
         user_ceiling.validate()?;
         let workload_limits = workload.limits(capacity.cpu_slots);
-        if (workload_limits.cpu_ms.is_some() && !support.cpu)
-            || (workload_limits.memory_bytes.is_some() && !support.memory)
-            || (workload_limits.process_count.is_some() && !support.processes)
+        let limits = if workload == ExecutionWorkload::GeneralCommand {
+            user_ceiling
+        } else {
+            workload_limits.intersect(user_ceiling)
+        };
+        if (limits.cpu_ms.is_some() && !support.cpu)
+            || (limits.memory_bytes.is_some() && !support.memory)
+            || (limits.process_count.is_some() && !support.processes)
         {
-            return Err("selected execution backend cannot enforce the adaptive resource plan");
+            return Err("selected execution backend cannot enforce the required resource limits");
         }
-
-        let aggregate_budget =
-            memory_available_bytes.saturating_mul(HOST_MEMORY_RESERVE_PERCENT) / 100;
-        let available_budget = aggregate_budget.saturating_sub(state.memory_bytes);
-        let remaining_slots = (maximum_active - state.active) as u64;
-        let per_execution_budget = available_budget / remaining_slots;
-        let memory_bytes = workload_limits
-            .memory_bytes
-            .unwrap_or_default()
-            .min(per_execution_budget);
-        if memory_bytes < workload.minimum_memory_bytes() {
+        let Some(requested_memory) = limits.memory_bytes else {
+            return Ok(AdaptiveResourceReservation {
+                pool: Arc::clone(self),
+                limits,
+                memory_reservation: None,
+            });
+        };
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "adaptive resource reservation state is unavailable")?;
+        let memory_bytes = capacity
+            .memory_available_bytes
+            .map(|available| available.saturating_sub(state.memory_bytes))
+            .map_or(requested_memory, |available| {
+                requested_memory.min(available)
+            });
+        if memory_bytes == 0 {
             return Err("adaptive resource admission is backpressured by available memory");
         }
-
-        let workload_limits = ProcessResourceLimits {
+        let limits = ProcessResourceLimits {
             memory_bytes: Some(memory_bytes),
-            ..workload_limits
+            ..limits
         };
-        let limits = workload_limits.intersect(user_ceiling);
-        limits.validate()?;
-
-        state.active += 1;
-        state.memory_bytes = state
-            .memory_bytes
-            .saturating_add(limits.memory_bytes.unwrap_or(0));
+        state.memory_bytes = state.memory_bytes.saturating_add(memory_bytes);
         Ok(AdaptiveResourceReservation {
             pool: Arc::clone(self),
             limits,
-            memory_bytes: limits.memory_bytes.unwrap_or(0),
+            memory_reservation: Some(memory_bytes),
         })
     }
 }
@@ -461,6 +443,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reference_defaults_do_not_require_host_capacity_or_create_hard_limits() {
+        let pool = Arc::new(AdaptiveResourcePool::default());
+        let reservation = pool
+            .reserve(
+                ExecutionWorkload::GeneralCommand,
+                ProcessResourcePolicy::ReferenceDefaults,
+                HostResourceCapacity::from_observed(None, None),
+                support(),
+            )
+            .expect("ordinary execution has no resource-specific admission prerequisite");
+
+        assert_eq!(reservation.limits(), ProcessResourceLimits::default());
+    }
+
+    #[test]
+    fn ordinary_admission_does_not_impose_a_concurrent_execution_ceiling() {
+        let pool = Arc::new(AdaptiveResourcePool::default());
+        let reservations = (0..8)
+            .map(|_| {
+                pool.reserve(
+                    ExecutionWorkload::GeneralCommand,
+                    ProcessResourcePolicy::ReferenceDefaults,
+                    HostResourceCapacity::from_observed(None, None),
+                    support(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .expect("ordinary sessions are not backpressured by a resource quota");
+
+        assert!(reservations
+            .iter()
+            .all(|reservation| reservation.limits().is_empty()));
+    }
+
+    #[test]
+    fn explicit_resource_ceilings_are_not_replaced_by_workload_defaults() {
+        let pool = Arc::new(AdaptiveResourcePool::default());
+        let ceiling = ProcessResourceLimits {
+            cpu_ms: Some(300_000),
+            memory_bytes: Some(3 * 1024 * MIB),
+            process_count: Some(96),
+            timeout_ms: Some(90_000),
+            output_bytes: Some(512 * 1024),
+        };
+        let reservation = pool
+            .reserve(
+                ExecutionWorkload::GeneralCommand,
+                ProcessResourcePolicy::HostSelected(ceiling),
+                capacity(16, 8 * 1024),
+                support(),
+            )
+            .expect("trusted explicit ceilings are enforceable on this host");
+
+        assert_eq!(reservation.limits(), ceiling);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cgroup_membership_maps_under_a_delegated_mount_root() {
@@ -646,96 +685,51 @@ mod tests {
     }
 
     #[test]
-    fn workload_contract_and_host_capacity_change_the_derived_budget() {
+    fn specialized_git_profile_keeps_its_bounded_host_aware_controls() {
         let pool = Arc::new(AdaptiveResourcePool::default());
-        let small = pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                capacity(1, 1024),
-                support(),
-            )
-            .unwrap();
-        assert_eq!(small.limits().memory_bytes, Some(512 * MIB));
-        assert_eq!(small.limits().cpu_ms, Some(60_000));
-        assert_eq!(small.limits().process_count, Some(16));
-        drop(small);
-
-        let large_host = capacity(8, 8192);
-        let general = pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                large_host,
-                support(),
-            )
-            .unwrap();
-        assert_eq!(general.limits().memory_bytes, Some(1024 * MIB));
-        assert_eq!(general.limits().cpu_ms, Some(240_000));
-        drop(general);
-
         let git = pool
             .reserve(
                 ExecutionWorkload::BoundedGitStatus,
                 ProcessResourcePolicy::ReferenceDefaults,
-                large_host,
+                capacity(8, 8192),
                 support(),
             )
             .unwrap();
         assert_eq!(git.limits().memory_bytes, Some(256 * MIB));
-        assert_eq!(git.limits().cpu_ms, Some(80_000));
+        assert_eq!(git.limits().cpu_ms, Some(160_000));
         assert_eq!(git.limits().process_count, Some(16));
     }
 
     #[test]
-    fn user_limits_only_tighten_the_workload_and_host_plan() {
+    fn explicit_memory_reservations_backpressure_to_available_host_capacity() {
         let pool = Arc::new(AdaptiveResourcePool::default());
         let ceiling = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
-            cpu_ms: Some(10_000),
-            memory_bytes: Some(16 * MIB),
-            process_count: Some(3),
+            memory_bytes: Some(3 * 1024 * MIB),
             ..ProcessResourceLimits::default()
         });
-        let plan = pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ceiling,
-                capacity(4, 8192),
-                support(),
-            )
-            .unwrap();
-        assert_eq!(plan.limits().cpu_ms, Some(10_000));
-        assert_eq!(plan.limits().memory_bytes, Some(16 * MIB));
-        assert_eq!(plan.limits().process_count, Some(3));
-    }
-
-    #[test]
-    fn concurrent_reservations_partition_host_memory_and_backpressure_then_release() {
-        let pool = Arc::new(AdaptiveResourcePool::default());
-        let host = capacity(2, 2048);
         let first = pool
             .reserve(
                 ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                host,
+                ceiling,
+                capacity(8, 4096),
                 support(),
             )
             .unwrap();
+        assert_eq!(first.limits().memory_bytes, Some(3 * 1024 * MIB));
         let second = pool
             .reserve(
                 ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                host,
+                ceiling,
+                capacity(8, 4096),
                 support(),
             )
             .unwrap();
-        assert_eq!(first.limits().memory_bytes, Some(512 * MIB));
-        assert_eq!(second.limits().memory_bytes, Some(512 * MIB));
+        assert_eq!(second.limits().memory_bytes, Some(1024 * MIB));
         assert!(pool
             .reserve(
                 ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                host,
+                ceiling,
+                capacity(8, 4096),
                 support(),
             )
             .is_err());
@@ -743,88 +737,51 @@ mod tests {
         let after_release = pool
             .reserve(
                 ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                host,
+                ceiling,
+                capacity(8, 4096),
                 support(),
             )
             .unwrap();
-        assert_eq!(after_release.limits().memory_bytes, Some(512 * MIB));
-        drop((second, after_release));
+        assert_eq!(after_release.limits().memory_bytes, Some(3 * 1024 * MIB));
     }
 
     #[test]
-    fn changed_host_capacity_backpressures_new_work_without_expanding_old_reservations() {
+    fn explicit_cpu_and_process_limits_allow_more_than_four_concurrent_sessions() {
         let pool = Arc::new(AdaptiveResourcePool::default());
-        let existing = pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                capacity(4, 8192),
-                support(),
-            )
-            .unwrap();
-        let previous = existing.limits();
-        assert!(pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                capacity(2, 1024),
-                support(),
-            )
-            .is_err());
-        assert_eq!(existing.limits(), previous);
-        drop(existing);
-        let after_pressure = pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                capacity(2, 1024),
-                support(),
-            )
-            .unwrap();
-        assert_eq!(after_pressure.limits().memory_bytes, Some(256 * MIB));
+        let policy = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            cpu_ms: Some(60_000),
+            process_count: Some(32),
+            ..ProcessResourceLimits::default()
+        });
+        let reservations = (0..8)
+            .map(|_| {
+                pool.reserve(
+                    ExecutionWorkload::GeneralCommand,
+                    policy,
+                    HostResourceCapacity::from_observed(None, None),
+                    support(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .expect("explicit controls do not create a four-run admission cap");
+        assert_eq!(reservations.len(), 8);
     }
 
     #[test]
-    fn unknown_host_memory_fails_admission_closed() {
-        assert_eq!(
-            HostResourceCapacity::from_observed(None, None),
-            HostResourceCapacity {
-                cpu_slots: 1,
-                memory_available_bytes: None,
-            }
-        );
+    fn unsupported_explicit_hard_controls_fail_closed() {
         let pool = Arc::new(AdaptiveResourcePool::default());
-        assert!(matches!(
-            pool.reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                HostResourceCapacity::from_observed(Some(1), None),
-                support(),
-            ),
-            Err("adaptive resource admission requires known host memory capacity")
-        ));
+        let policy = ProcessResourcePolicy::HostSelected(ProcessResourceLimits {
+            memory_bytes: Some(2 * 1024 * MIB),
+            ..ProcessResourceLimits::default()
+        });
         assert!(pool
             .reserve(
                 ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
-                HostResourceCapacity::from_observed(Some(1), Some(0)),
-                support(),
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn unsupported_mandatory_control_refuses_the_plan() {
-        let pool = Arc::new(AdaptiveResourcePool::default());
-        assert!(pool
-            .reserve(
-                ExecutionWorkload::GeneralCommand,
-                ProcessResourcePolicy::ReferenceDefaults,
+                policy,
                 capacity(4, 8192),
                 ProcessResourceSupport {
-                    cpu: false,
-                    memory: true,
+                    cpu: true,
+                    memory: false,
                     processes: true,
                 },
             )

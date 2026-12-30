@@ -360,6 +360,14 @@ impl ProcessResourcePolicy {
         matches!(self, Self::HostSelected(limits) if !limits.is_empty())
     }
 
+    pub(crate) fn has_hard_limits(self) -> bool {
+        matches!(self, Self::HostSelected(limits) if
+            limits.cpu_ms.is_some()
+                || limits.memory_bytes.is_some()
+                || limits.process_count.is_some()
+        )
+    }
+
     /// Resolve one authorized resource envelope for the selected backend. A
     /// missing host value keeps the reference behavior; a model timeout can
     /// tighten but never enlarge the host ceiling. Output is always bounded

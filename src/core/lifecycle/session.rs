@@ -1659,7 +1659,9 @@ impl TaskSession {
         let adaptive_reservation = if matches!(
             policy.sandbox,
             SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
-        ) {
+        ) && (is_bounded_git_status
+            || policy.resources.has_hard_limits())
+        {
             let workload = if is_bounded_git_status {
                 crate::tools::adaptive_resources::ExecutionWorkload::BoundedGitStatus
             } else {
