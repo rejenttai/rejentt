@@ -93,14 +93,22 @@ fn assert_settled(
         );
     } else {
         assert!(
-            result
+            !result
                 .sandbox_evidence
                 .as_ref()
                 .unwrap()
                 .controls()
                 .iter()
-                .any(|record| record.control == SandboxControl::CgroupCleanup),
-            "isolated loopback must retain the adaptive resource cgroup cleanup"
+                .any(|record| {
+                    matches!(
+                        record.control,
+                        SandboxControl::CpuLimit
+                            | SandboxControl::MemoryLimit
+                            | SandboxControl::ProcessLimit
+                            | SandboxControl::CgroupCleanup
+                    )
+                }),
+            "ordinary isolated loopback must not select hard resource controls or a resource cgroup: {result:?}"
         );
     }
 }
