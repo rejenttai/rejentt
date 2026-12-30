@@ -5,7 +5,10 @@ use std::{
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::Path,
     process::{Command, Stdio},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -61,12 +64,35 @@ impl LinuxNetworkRoute {
         self.scope.is_some()
     }
 
-    /// Authorize the pinned broker to resolve the current finite DNS rules.
+    /// Begin DNS authorization under the current-generation TaskSession gate.
     ///
-    /// The caller invokes this only inside the existing current-generation TaskSession gate.
+    /// Keep this operation short so the shared permission lock is not held while the resolver
+    /// runs. The caller waits for the broker's pinned-DNS result after leaving that gate.
     #[doc(hidden)]
-    pub fn authorize_scoped_broker(&mut self, timeout: Duration) -> io::Result<()> {
-        use std::io::{Read, Write};
+    pub fn authorize_scoped_broker(&mut self) -> io::Result<()> {
+        use std::io::Write;
+
+        if !self.is_scoped() {
+            return Ok(());
+        }
+        let authorization = self
+            .broker_authorization
+            .as_mut()
+            .ok_or_else(|| io::Error::other("scoped broker authorization unavailable"))?;
+        authorization.write_all(crate::runner_protocol::SCOPED_BROKER_AUTHORIZATION_FRAME)?;
+        authorization.flush()?;
+
+        Ok(())
+    }
+
+    /// Wait outside the permission lock for pinned DNS, while preserving prompt cancellation.
+    #[doc(hidden)]
+    pub fn wait_for_scoped_broker_dns(
+        &mut self,
+        cancelled: &AtomicBool,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        use std::io::Read;
 
         if !self.is_scoped() {
             return Ok(());
@@ -75,12 +101,50 @@ impl LinuxNetworkRoute {
             .broker_authorization
             .take()
             .ok_or_else(|| io::Error::other("scoped broker authorization unavailable"))?;
-        authorization.set_read_timeout(Some(timeout))?;
-        authorization.set_write_timeout(Some(timeout))?;
-        authorization.write_all(crate::runner_protocol::SCOPED_BROKER_AUTHORIZATION_FRAME)?;
-        authorization.flush()?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "scoped broker DNS timeout is outside the clock range",
+                )
+            })?;
         let mut frame = [0u8; 8];
-        authorization.read_exact(&mut frame)?;
+        let mut received = 0;
+        while received < frame.len() {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "scoped broker DNS wait was cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "scoped broker DNS authorization timed out",
+                ));
+            }
+            authorization.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
+            match authorization.read(&mut frame[received..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "scoped broker closed before confirming DNS pinning",
+                    ));
+                }
+                Ok(count) => received += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if &frame != crate::runner_protocol::SCOPED_BROKER_DNS_READY_FRAME {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -203,9 +267,53 @@ mod tests {
             broker_authorization: Some(authorization),
             ready: false,
         };
+        route.authorize_scoped_broker().unwrap();
         route
-            .authorize_scoped_broker(Duration::from_secs(1))
+            .wait_for_scoped_broker_dns(&AtomicBool::new(false), Duration::from_secs(1))
             .unwrap();
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_broker_dns_wait_is_cancellable_after_short_authorization_gate() {
+        let (authorization, mut broker) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut frame = [0u8; 8];
+            broker.read_exact(&mut frame).unwrap();
+            assert_eq!(&frame, SCOPED_BROKER_AUTHORIZATION_FRAME);
+            let mut trailing = [0u8; 1];
+            assert_eq!(broker.read(&mut trailing).unwrap(), 0);
+        });
+        let mut route = LinuxNetworkRoute {
+            runner: crate::SandboxRunnerPin::from_open_file(
+                File::open(std::env::current_exe().unwrap()).unwrap(),
+            )
+            .unwrap(),
+            handshake: crate::runner_handshake::RunnerHandshakePipes::new().unwrap(),
+            parent_namespace: "1:2".into(),
+            scope: Some(Arc::new(
+                crate::ScopedTcpPolicy::parse(["allow:example.com:443"]).unwrap(),
+            )),
+            runner_stream: None,
+            broker_stream: None,
+            broker_authorization: Some(authorization),
+            ready: false,
+        };
+        route.authorize_scoped_broker().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_after = Arc::clone(&cancelled);
+        let cancellation = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            cancel_after.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let error = route
+            .wait_for_scoped_broker_dns(&cancelled, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        cancellation.join().unwrap();
+        drop(route);
         responder.join().unwrap();
     }
 

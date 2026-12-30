@@ -2957,10 +2957,12 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         };
         #[cfg(target_os = "linux")]
         if let Some(launch) = &mut network_launch {
-            let timeout = wall_limit
-                .map(|limit| limit.saturating_sub(started.elapsed()))
-                .unwrap_or(Duration::from_secs(15))
-                .min(Duration::from_secs(15));
+            let timeout = || {
+                wall_limit
+                    .map(|limit| limit.saturating_sub(started.elapsed()))
+                    .unwrap_or(Duration::from_secs(15))
+                    .min(Duration::from_secs(15))
+            };
             let mut authority_denied = false;
             let mut ack_sent = false;
             let setup = if launch.route.is_scoped() {
@@ -2978,7 +2980,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                                 "native route startup deadline",
                             ));
                         }
-                        launch.route.authorize_scoped_broker(timeout)
+                        launch.route.authorize_scoped_broker()
                     })
                     .map_err(|error| match error {
                         SpawnGateError::Denied => {
@@ -3002,7 +3004,17 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 Ok(())
             };
             let setup = setup
-                .and_then(|()| launch.route.confirm(&cancelled, timeout))
+                .and_then(|()| {
+                    // The gate above grants the DNS lookup under the current policy and releases
+                    // the shared permission lock before waiting on the resolver. Cancellation
+                    // remains observable while the broker pins its finite DNS set.
+                    if launch.route.is_scoped() {
+                        launch
+                            .route
+                            .wait_for_scoped_broker_dns(&cancelled, timeout())?;
+                    }
+                    launch.route.confirm(&cancelled, timeout())
+                })
                 .and_then(|()| {
                     // The original host wait callback can observe cancellation or revoke policy
                     // once genuine readiness arrives, before releasing the untrusted payload.
