@@ -1190,7 +1190,7 @@ fn relay_bidirectional(
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn read_connect_request(
     stream: &mut std::net::TcpStream,
     routes: &PinnedConnectRoutes,
@@ -2002,6 +2002,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(client);
         writer.join().unwrap();
+    }
+
+    #[test]
     fn scoped_http_forward_uses_the_same_destination_policy_and_forwards_one_request() {
         let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let target = upstream.local_addr().unwrap();
