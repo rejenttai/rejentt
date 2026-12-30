@@ -17,6 +17,7 @@ pub(crate) enum CliError {
     Message(String),
     WorkspaceMetadataMutationDenied,
     WorkspaceMutationCommittedButUnverified,
+    #[cfg(target_os = "linux")]
     WorkspaceMutationOutcomeUnknown,
     PlatformUnavailable,
 }
@@ -130,6 +131,7 @@ impl CliError {
             Self::WorkspaceMutationCommittedButUnverified => {
                 "workspace mutation committed but could not be verified; inspect it before retrying"
             }
+            #[cfg(target_os = "linux")]
             Self::WorkspaceMutationOutcomeUnknown => {
                 "workspace mutation may have committed; inspect it before retrying"
             }

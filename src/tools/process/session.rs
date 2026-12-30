@@ -6,9 +6,11 @@
 //! frontend-owned process or sandbox.
 
 use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+#[cfg(target_os = "linux")]
 use crate::tools::adaptive_resources::{
     AdaptiveResourceReservation, ExecutionWorkload, HostResourceCapacity,
 };
+#[cfg(target_os = "linux")]
 use crate::tools::permission_policy::{ProcessResourcePolicy, ProcessResourceSupport};
 use crate::tools::process::ProcessSessionInsertError;
 use rejentt_pty::{ProcessHandle, SpawnedProcess};
@@ -111,7 +113,7 @@ pub(crate) struct ProcessSessionRegistry {
     access_sequence: AtomicU64,
     #[cfg(test)]
     registration_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     adaptive_resource_admission_failure: Mutex<Option<&'static str>>,
 }
 
@@ -270,6 +272,7 @@ impl ProcessSessionRegistry {
         Ok(Some(ProcessInteractionPin::new(process)))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn reserve_adaptive_resources(
         &self,
         workload: ExecutionWorkload,
@@ -295,7 +298,7 @@ impl ProcessSessionRegistry {
         *self.registration_failure.lock().unwrap() = Some(Box::new(before_failure));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn fail_next_adaptive_resource_admission(&self, message: &'static str) {
         *self.adaptive_resource_admission_failure.lock().unwrap() = Some(message);
     }

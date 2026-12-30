@@ -1822,7 +1822,7 @@ impl TaskSession {
         };
         let resolved_request = request.resolve_working_directory(root.path());
         let ConsumedExecAuthorization {
-            effective_policy: mut policy,
+            effective_policy: policy,
             policy: authorized_policy,
             generation,
             authorization_gate,
@@ -1839,6 +1839,8 @@ impl TaskSession {
             Ok(grant) => grant,
             Err(_) => return Ok(denied()),
         };
+        #[cfg(target_os = "linux")]
+        let mut policy = policy;
         let spawn_gate_context = ExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&self.permission_modes),
             authorization_gate,
@@ -1916,9 +1918,7 @@ impl TaskSession {
             None
         };
         #[cfg(not(target_os = "linux"))]
-        let adaptive_reservation: Option<
-            crate::tools::adaptive_resources::AdaptiveResourceReservation,
-        > = None;
+        let adaptive_reservation: Option<()> = None;
 
         let process_guard = revision_lease.process_lease();
         let mut result = if is_bounded_git_status {
@@ -2033,6 +2033,7 @@ impl TaskSession {
     /// Retire the consumed one-shot grant when planning fails before a native process session is
     /// created. The ordinary process completion path performs this cleanup after launch; an
     /// admission refusal must release the same task slot so a later approved attempt can retry.
+    #[cfg(target_os = "linux")]
     fn failed_exec_command_admission(
         &self,
         task_id: Uuid,

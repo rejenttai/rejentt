@@ -376,6 +376,7 @@ impl ProcessResourcePolicy {
         matches!(self, Self::HostSelected(limits) if !limits.is_empty())
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn has_hard_limits(self) -> bool {
         matches!(self, Self::HostSelected(limits) if
             limits.cpu_ms.is_some()
