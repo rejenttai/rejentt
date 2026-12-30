@@ -2834,7 +2834,10 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         #[cfg(target_os = "linux")]
         let route_guard = network_launch
             .as_ref()
+            .filter(|launch| launch.route.is_scoped())
             .and_then(|launch| launch.resource_guard.clone());
+        #[cfg(target_os = "linux")]
+        let scoped_cleanup_guard = route_guard.clone();
         let terminator = Box::new(move || {
             #[cfg(target_os = "linux")]
             if let Some(guard) = &route_guard {
@@ -2855,8 +2858,18 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 let nested_cleaned = nested_for_probe
                     .as_ref()
                     .is_none_or(NestedProcessGroup::cleaned);
-                // Barriers may release native resources. Never run them before both groups
-                // have been proved gone, including in session-registration failure recovery.
+                // Revocation may kill Bubblewrap in the middle of its status
+                // record. In a scoped route, the exact cgroup is an independent
+                // cleanup proof: both the supervisor and broker enter it
+                // before exec and their descendants inherit it.
+                #[cfg(target_os = "linux")]
+                let nested_cleaned = nested_cleaned
+                    || (host_group_cleaned
+                        && scoped_cleanup_guard
+                            .as_ref()
+                            .is_some_and(|guard| guard.finish()));
+                // Still require every remaining proof, including broker reap
+                // and status-pipe closure, before releasing the process owner.
                 if host_group_cleaned
                     && nested_cleaned
                     && cleanup_barrier.as_ref().is_none_or(|barrier| barrier())
