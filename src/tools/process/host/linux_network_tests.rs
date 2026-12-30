@@ -92,14 +92,14 @@ fn assert_settled(
         );
     } else {
         assert!(
-            !result
+            result
                 .sandbox_evidence
                 .as_ref()
                 .unwrap()
                 .controls()
                 .iter()
                 .any(|record| record.control == SandboxControl::CgroupCleanup),
-            "isolated loopback must not require cgroup"
+            "isolated loopback must retain the adaptive resource cgroup cleanup"
         );
     }
 }

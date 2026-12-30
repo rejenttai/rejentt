@@ -5900,6 +5900,7 @@ mod tests {
                         cleanup_barrier: None,
                         finalizer: None,
                         sandbox_evidence: None,
+                        network_acknowledgement: None,
                         guard: None,
                     }),
                 );

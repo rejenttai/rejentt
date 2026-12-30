@@ -1529,7 +1529,8 @@ mod tests {
         chat.tighten_background_lifetime(Duration::from_secs(5))
             .unwrap();
         let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
-        chat.prepare_background_policy(policy, true).unwrap();
+        chat.prepare_background_policy(policy.clone(), true)
+            .unwrap();
         let (task, turn) = chat.begin_submission("Retained lifetime fixture").unwrap();
         let session = chat.session_mut();
         session.set_task_execution_policy(task, policy).unwrap();
