@@ -725,7 +725,7 @@ jobs:
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
       needs.plan-platforms.outputs.platforms_required == 'true' &&
       contains(needs.plan-platforms.outputs.platforms, 'ubuntu-22.04')
-    runs-on: ubuntu-26.04-arm
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -739,21 +739,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = aarch64
+          test "$(uname -m)" = x86_64
           source /etc/os-release
           test "$VERSION_ID" = 26.04
-          systemd_version="$(systemd --version | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')"
-          [[ "$systemd_version" =~ ^[0-9]+$ ]]
-          if (( systemd_version < 254 )); then
-            echo "::error::Scoped TCP native qualification requires systemd 254+ (found $systemd_version)."
-            exit 1
-          fi
           uid="$(id -u)"
           export XDG_RUNTIME_DIR="/run/user/$uid"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          [[ -S "$XDG_RUNTIME_DIR/bus" && -S "$XDG_RUNTIME_DIR/systemd/private" ]]
+          if ! manager_version="$(systemctl --user show --property=Version --value)"; then
+            echo "::error::Scoped network containment requires a reachable systemd user manager."
+            exit 1
+          fi
+          systemd_version="${manager_version%%[^0-9]*}"
+          if [[ ! "$systemd_version" =~ ^[0-9]+$ ]] || (( systemd_version < 254 )); then
+            echo "::error::Scoped network containment requires systemd 254+ (found ${manager_version:-unknown})."
+            exit 1
+          fi
+          systemd-run --user --scope --collect /bin/true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+          if ! /usr/bin/bwrap --unshare-user --unshare-net --ro-bind / / /bin/true; then
+            echo "::error::Runner cannot create an unprivileged Bubblewrap network namespace."
+            exit 1
+          fi
           cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
           bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
           export REJENTT_BWRAP_SHA256="$bwrap_digest"

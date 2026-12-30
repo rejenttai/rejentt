@@ -315,10 +315,13 @@ class AggregateGateTests(unittest.TestCase):
         native_job = source.split("  verify-scoped-network-native:\n", 1)[1].split(
             "\n  verify-windows-native-mxc:\n", 1
         )[0]
-        self.assertIn("runs-on: ubuntu-26.04-arm", native_job)
-        self.assertIn('test "$(uname -m)" = aarch64', native_job)
+        self.assertIn("runs-on: ubuntu-26.04", native_job)
+        self.assertIn('test "$(uname -m)" = x86_64', native_job)
         self.assertIn('test "$VERSION_ID" = 26.04', native_job)
         self.assertIn("systemd_version < 254", native_job)
+        self.assertIn("systemctl --user show --property=Version --value", native_job)
+        self.assertIn("systemd-run --user --scope --collect /bin/true", native_job)
+        self.assertIn("/usr/bin/bwrap --unshare-user --unshare-net", native_job)
         digest_pin = native_job.index(
             'bwrap_digest=$(sha256sum target/debug/rejentt-bwrap'
         )
