@@ -1941,6 +1941,7 @@ impl TaskSession {
                         context.run_authorized_start(ack)
                     }) as _
                 }),
+                #[cfg(target_os = "linux")]
                 network_dns_authorization: matches!(
                     policy.network,
                     crate::tools::permission_policy::NetworkPolicy::Scoped(_)
