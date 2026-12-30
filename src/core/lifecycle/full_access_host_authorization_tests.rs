@@ -158,6 +158,7 @@ fn start_gate_rejects_overlap_even_after_cancellation_until_runner_cleanup_retur
             ..TaskExecutionPolicy::default()
         },
         generation: 1,
+        authorization_gate: Arc::new(Mutex::new(())),
         task_cancellation: Arc::new(AtomicBool::new(false)),
         exec_command_grant: None,
         active_host_cancellation: None,
@@ -468,6 +469,7 @@ fn spawn_gate_rechecks_the_task_mode_generation_before_spawn() {
                 ..TaskExecutionPolicy::default()
             },
             generation: 4,
+            authorization_gate: Arc::new(Mutex::new(())),
             task_cancellation: Arc::clone(&cancellation),
             exec_command_grant: None,
             active_host_cancellation: Some(Arc::clone(&cancellation)),
@@ -516,6 +518,7 @@ fn spawn_gate_rejects_a_different_task_id() {
                 ..TaskExecutionPolicy::default()
             },
             generation: 1,
+            authorization_gate: Arc::new(Mutex::new(())),
             task_cancellation: Arc::clone(&cancellation),
             exec_command_grant: None,
             active_host_cancellation: Some(Arc::clone(&cancellation)),

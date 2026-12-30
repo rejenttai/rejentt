@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -1443,6 +1443,7 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
             TaskPermissionSnapshot {
                 policy: active_host_ceiling,
                 generation: 1,
+                authorization_gate: Arc::new(Mutex::new(())),
                 task_cancellation: Arc::new(AtomicBool::new(false)),
                 exec_command_grant: None,
                 active_host_cancellation: None,
@@ -1527,8 +1528,18 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
         )
         .unwrap();
     let cancellation_for_mismatch = Arc::clone(&cancellation);
+    let authorization_gate = Arc::clone(
+        &session
+            .permission_modes
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .unwrap()
+            .authorization_gate,
+    );
     let gate = exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
         permission_modes: Arc::clone(&session.permission_modes),
+        authorization_gate: Arc::clone(&authorization_gate),
         task_id,
         turn_id,
         generation,
@@ -1558,6 +1569,7 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
     let mismatched_gate =
         exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&session.permission_modes),
+            authorization_gate,
             task_id,
             turn_id,
             generation,

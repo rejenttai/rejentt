@@ -98,6 +98,8 @@ impl TaskPolicyInstallError {
 pub(super) struct TaskPermissionSnapshot {
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
+    /// Serializes slow effect authorization for one task without blocking unrelated tasks.
+    authorization_gate: Arc<Mutex<()>>,
     task_cancellation: Arc<AtomicBool>,
     exec_command_grant: Option<ExecCommandGrant>,
     active_host_cancellation: Option<Arc<AtomicBool>>,
@@ -131,6 +133,7 @@ struct ConsumedExecAuthorization {
     effective_policy: crate::tools::permission_policy::TaskExecutionPolicy,
     policy: crate::tools::permission_policy::TaskExecutionPolicy,
     generation: u64,
+    authorization_gate: Arc<Mutex<()>>,
     cancellation: Arc<AtomicBool>,
 }
 
@@ -368,51 +371,92 @@ impl TaskSession {
                     .into(),
             );
         }
-        let mut snapshots = self
-            .permission_modes
-            .lock()
-            .map_err(|_| "task permission state is unavailable")?;
-        // A retained host may replace an existing task policy to revoke it,
-        // but cannot install a new task while the preceding lifetime is
-        // unsettled. Match the existing retained chat admission contract.
-        if self.close_processes_on_turn_end
-            && !snapshots.contains_key(&task_id)
-            && (self.recovered_process_cleanup_pending
-                || self.process_sessions.has_unsettled_nonbackground()
-                || snapshots
-                    .values()
-                    .any(TaskPermissionSnapshot::host_cleanup_pending))
-        {
-            return Err("previous retained process cleanup is pending".into());
-        }
-        let changed = snapshots
-            .get(&task_id)
-            .is_none_or(|snapshot| snapshot.policy != policy);
-        if changed {
-            if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                snapshot.task_cancellation.store(true, Ordering::SeqCst);
-                if let Some(cancellation) = snapshot.active_host_cancellation.as_ref() {
-                    cancellation.store(true, Ordering::SeqCst);
+        let changed = loop {
+            let existing = {
+                let snapshots = self
+                    .permission_modes
+                    .lock()
+                    .map_err(|_| "task permission state is unavailable")?;
+                snapshots.get(&task_id).map(|snapshot| {
+                    (
+                        Arc::clone(&snapshot.authorization_gate),
+                        snapshot.policy != policy,
+                        Arc::clone(&snapshot.task_cancellation),
+                        snapshot.active_host_cancellation.as_ref().map(Arc::clone),
+                    )
+                })
+            };
+
+            if let Some((authorization_gate, policy_changed, task_cancel, host_cancel)) = existing {
+                if policy_changed {
+                    // Signal an in-flight cancellable wait before joining the per-task gate. The
+                    // effect is still serialized with the actual policy update below.
+                    task_cancel.store(true, Ordering::SeqCst);
+                    if let Some(host_cancel) = host_cancel {
+                        host_cancel.store(true, Ordering::SeqCst);
+                    }
                 }
-                snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
-                snapshot.policy = policy;
-                snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
-                snapshot.exec_command_grant = None;
-            } else {
-                snapshots.insert(
-                    task_id,
-                    TaskPermissionSnapshot {
-                        policy,
-                        generation: 1,
-                        task_cancellation: Arc::new(AtomicBool::new(false)),
-                        exec_command_grant: None,
-                        active_host_cancellation: None,
-                        host_process_recovery_hold: false,
-                    },
-                );
+                // Slow scoped DNS authorization holds only this task's gate. Other tasks can
+                // still update their policy while this task's broker resolves its finite scope.
+                let _task_gate = authorization_gate
+                    .lock()
+                    .map_err(|_| "task permission state is unavailable")?;
+                let mut snapshots = self
+                    .permission_modes
+                    .lock()
+                    .map_err(|_| "task permission state is unavailable")?;
+                let Some(snapshot) = snapshots.get_mut(&task_id) else {
+                    continue;
+                };
+                if !Arc::ptr_eq(&snapshot.authorization_gate, &authorization_gate) {
+                    continue;
+                }
+                let changed = snapshot.policy != policy;
+                if changed {
+                    snapshot.task_cancellation.store(true, Ordering::SeqCst);
+                    if let Some(cancellation) = snapshot.active_host_cancellation.as_ref() {
+                        cancellation.store(true, Ordering::SeqCst);
+                    }
+                    snapshot.generation = snapshot.generation.wrapping_add(1).max(1);
+                    snapshot.policy = policy.clone();
+                    snapshot.task_cancellation = Arc::new(AtomicBool::new(false));
+                    snapshot.exec_command_grant = None;
+                }
+                break changed;
             }
-        }
-        drop(snapshots);
+
+            let mut snapshots = self
+                .permission_modes
+                .lock()
+                .map_err(|_| "task permission state is unavailable")?;
+            if snapshots.contains_key(&task_id) {
+                continue;
+            }
+            // A retained host may not install a new task while the preceding lifetime is
+            // unsettled. Match the existing retained chat admission contract.
+            if self.close_processes_on_turn_end
+                && (self.recovered_process_cleanup_pending
+                    || self.process_sessions.has_unsettled_nonbackground()
+                    || snapshots
+                        .values()
+                        .any(TaskPermissionSnapshot::host_cleanup_pending))
+            {
+                return Err("previous retained process cleanup is pending".into());
+            }
+            snapshots.insert(
+                task_id,
+                TaskPermissionSnapshot {
+                    policy: policy.clone(),
+                    generation: 1,
+                    authorization_gate: Arc::new(Mutex::new(())),
+                    task_cancellation: Arc::new(AtomicBool::new(false)),
+                    exec_command_grant: None,
+                    active_host_cancellation: None,
+                    host_process_recovery_hold: false,
+                },
+            );
+            break true;
+        };
         if changed {
             // Revocation is not evidence of termination. All backends retain
             // the original process owner, output and cleanup lease until the
@@ -680,6 +724,7 @@ impl TaskSession {
             effective_policy,
             policy: snapshot.policy.clone(),
             generation,
+            authorization_gate: Arc::clone(&snapshot.authorization_gate),
             cancellation,
         })
     }
@@ -702,10 +747,29 @@ impl TaskSession {
 
     /// Revoke an unconsumed sandboxed shell grant after interrupt registration fails.
     pub(crate) fn revoke_exec_command_grant(&self, task_id: Uuid) {
-        if let Ok(mut snapshots) = self.permission_modes.lock() {
-            if let Some(snapshot) = snapshots.get_mut(&task_id) {
-                snapshot.exec_command_grant = None;
+        loop {
+            let authorization_gate = self.permission_modes.lock().ok().and_then(|snapshots| {
+                snapshots
+                    .get(&task_id)
+                    .map(|snapshot| Arc::clone(&snapshot.authorization_gate))
+            });
+            let Some(authorization_gate) = authorization_gate else {
+                return;
+            };
+            let Ok(_task_gate) = authorization_gate.lock() else {
+                return;
+            };
+            let Ok(mut snapshots) = self.permission_modes.lock() else {
+                return;
+            };
+            let Some(snapshot) = snapshots.get_mut(&task_id) else {
+                return;
+            };
+            if !Arc::ptr_eq(&snapshot.authorization_gate, &authorization_gate) {
+                continue;
             }
+            snapshot.exec_command_grant = None;
+            return;
         }
     }
 
@@ -1633,6 +1697,7 @@ impl TaskSession {
             effective_policy: mut policy,
             policy: authorized_policy,
             generation,
+            authorization_gate,
             cancellation,
         } = match self.consume_exec_command_authorization(
             task_id,
@@ -1646,6 +1711,7 @@ impl TaskSession {
         };
         let spawn_gate_context = ExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&self.permission_modes),
+            authorization_gate,
             task_id,
             turn_id,
             generation,
@@ -2311,6 +2377,7 @@ fn full_access_host_spawn_gate(
 #[derive(Clone)]
 struct ExecCommandSpawnGateContext {
     permission_modes: Arc<Mutex<std::collections::HashMap<Uuid, TaskPermissionSnapshot>>>,
+    authorization_gate: Arc<Mutex<()>>,
     task_id: Uuid,
     turn_id: Uuid,
     generation: u64,
@@ -2324,16 +2391,23 @@ struct ExecCommandSpawnGateContext {
 
 impl ExecCommandSpawnGateContext {
     /// Both initial native spawn and final scoped payload acknowledgement use this same
-    /// original consumed request and generation while the authoritative snapshot is locked.
+    /// original consumed request and generation. A task-local gate serializes slow effects with
+    /// changes to that task's policy while the shared snapshot lock remains short-lived.
     fn run_authorized<T>(
         &self,
         action: impl FnOnce() -> std::io::Result<T>,
     ) -> Result<T, SpawnGateError> {
+        // Serialize expensive effects only with changes to this task's policy. The shared map
+        // lock is used for a bounded snapshot check and is released before DNS or other I/O.
+        let Ok(_task_gate) = self.authorization_gate.lock() else {
+            return Err(SpawnGateError::Denied);
+        };
         let Ok(snapshots) = self.permission_modes.lock() else {
             return Err(SpawnGateError::Denied);
         };
         let authorized = snapshots.get(&self.task_id).is_some_and(|snapshot| {
             snapshot.generation == self.generation
+                && Arc::ptr_eq(&snapshot.authorization_gate, &self.authorization_gate)
                 && snapshot.policy == self.expected_policy
                 && snapshot.policy.sandbox
                     != crate::tools::permission_policy::SandboxMode::DangerFullAccess
@@ -2357,6 +2431,7 @@ impl ExecCommandSpawnGateContext {
         if !authorized {
             return Err(SpawnGateError::Denied);
         }
+        drop(snapshots);
         action().map_err(SpawnGateError::Spawn)
     }
 }
@@ -2382,6 +2457,106 @@ fn process_may_have_changed_workspace(outcome: &crate::ProcessOutcome) -> bool {
             | crate::ProcessOutcome::SandboxSetupFailed
             | crate::ProcessOutcome::HostExecutionUnavailable
     )
+}
+
+#[cfg(test)]
+mod exec_authorization_gate_tests {
+    use super::{ExecCommandGrant, ExecCommandSpawnGateContext, TaskPermissionSnapshot};
+    use crate::tools::permission_policy::TaskExecutionPolicy;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    #[test]
+    fn slow_task_authorization_does_not_hold_the_shared_permission_map() {
+        let task_id = Uuid::new_v4();
+        let other_task_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
+        let workspace_identity = root.identity().unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_direct_argv(
+            "/bin/true".into(),
+            Vec::new(),
+            Some(workspace.path().display().to_string()),
+        )
+        .unwrap();
+        let policy = TaskExecutionPolicy::default();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let authorization_gate = Arc::new(Mutex::new(()));
+        let permission_modes = Arc::new(Mutex::new(std::collections::HashMap::from([
+            (
+                task_id,
+                TaskPermissionSnapshot {
+                    policy: policy.clone(),
+                    generation: 1,
+                    authorization_gate: Arc::clone(&authorization_gate),
+                    task_cancellation: Arc::clone(&cancellation),
+                    exec_command_grant: Some(ExecCommandGrant {
+                        turn_id,
+                        request: request.clone(),
+                        workspace_identity,
+                        workspace_revision: 7,
+                        generation: 1,
+                        expires_at: std::time::Instant::now() + Duration::from_secs(60),
+                        consumed: true,
+                    }),
+                    active_host_cancellation: Some(Arc::clone(&cancellation)),
+                    host_process_recovery_hold: false,
+                },
+            ),
+            (
+                other_task_id,
+                TaskPermissionSnapshot {
+                    policy: policy.clone(),
+                    generation: 1,
+                    authorization_gate: Arc::new(Mutex::new(())),
+                    task_cancellation: Arc::new(AtomicBool::new(false)),
+                    exec_command_grant: None,
+                    active_host_cancellation: None,
+                    host_process_recovery_hold: false,
+                },
+            ),
+        ])));
+        let context = ExecCommandSpawnGateContext {
+            permission_modes: Arc::clone(&permission_modes),
+            authorization_gate: Arc::clone(&authorization_gate),
+            task_id,
+            turn_id,
+            generation: 1,
+            expected_policy: policy,
+            request,
+            workspace_identity,
+            workspace_revision: 7,
+            cancellation: Arc::clone(&cancellation),
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let slow_effect = std::thread::spawn(move || {
+            context.run_authorized(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().map_err(std::io::Error::other)?;
+                Ok(())
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("authorized effect started");
+        assert!(authorization_gate.try_lock().is_err());
+
+        let mut snapshots = permission_modes
+            .try_lock()
+            .expect("slow effect does not hold the shared permission map");
+        snapshots
+            .get_mut(&other_task_id)
+            .unwrap()
+            .host_process_recovery_hold = true;
+        cancellation.store(true, Ordering::SeqCst);
+        drop(snapshots);
+        release_tx.send(()).unwrap();
+        assert!(slow_effect.join().unwrap().is_ok());
+    }
 }
 
 fn effective_exec_request_policy(
