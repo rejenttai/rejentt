@@ -1338,6 +1338,7 @@ fn run_linux_sandboxed_exec_command(
             broker_command,
             broker_slot: Arc::clone(&broker_slot),
             ready: Arc::clone(&route_ready),
+            resource_guard: resource_guard.clone(),
         })
     } else {
         None
@@ -2830,11 +2831,19 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
         #[cfg(target_os = "linux")]
         let mut session = session;
         let nested_for_termination = nested_process_group.clone();
+        #[cfg(target_os = "linux")]
+        let route_guard = network_launch
+            .as_ref()
+            .and_then(|launch| launch.resource_guard.clone());
         let terminator = Box::new(move || {
-            let _ = signal_process_group(process_group, libc::SIGKILL);
+            #[cfg(target_os = "linux")]
+            if let Some(guard) = &route_guard {
+                guard.terminate_managed_route();
+            }
             if let Some(nested_process_group) = &nested_for_termination {
                 nested_process_group.terminate();
             }
+            let _ = signal_process_group(process_group, libc::SIGKILL);
         });
         let nested_for_probe = nested_process_group.clone();
         let cleanup_barrier = session.cleanup_barrier.clone();

@@ -11,6 +11,7 @@ pub(super) struct LinuxRouteLaunch {
     pub(super) broker_command: Option<Command>,
     pub(super) broker_slot: Arc<Mutex<Option<Child>>>,
     pub(super) ready: Arc<AtomicBool>,
+    pub(super) resource_guard: Option<Arc<rejentt_sandbox::LinuxExecResourceGuard>>,
 }
 
 pub(super) fn reap_scoped_broker(slot: &Mutex<Option<Child>>) -> bool {
