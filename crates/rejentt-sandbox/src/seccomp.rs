@@ -531,6 +531,7 @@ fn compile_general_exec_program(
         // A writable bind otherwise lets a pre-existing hard link mutate the same inode through
         // an alias outside the workspace. The launcher mounts such aliases read-only and blocks
         // creating new aliases that could bypass those mounts.
+        #[cfg(target_arch = "x86_64")]
         deny(&mut rules, libc::SYS_link);
         deny(&mut rules, libc::SYS_linkat);
     }
@@ -1083,13 +1084,24 @@ mod tests {
             }
         }
         let workspace_write = decode_general_filter(false, true);
-        for syscall in [libc::SYS_link, libc::SYS_linkat] {
-            assert_eq!(action(&workspace_write, syscall as u32, [0; 6]), denied());
-            assert_eq!(
-                action(&enabled, syscall as u32, [0; 6]),
-                libc::SECCOMP_RET_ALLOW
-            );
-        }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            action(&workspace_write, libc::SYS_link as u32, [0; 6]),
+            denied()
+        );
+        assert_eq!(
+            action(&workspace_write, libc::SYS_linkat as u32, [0; 6]),
+            denied()
+        );
+        assert_eq!(
+            action(&enabled, libc::SYS_linkat as u32, [0; 6]),
+            libc::SECCOMP_RET_ALLOW
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            action(&enabled, libc::SYS_link as u32, [0; 6]),
+            libc::SECCOMP_RET_ALLOW
+        );
 
         for syscall in [
             libc::SYS_connect,
