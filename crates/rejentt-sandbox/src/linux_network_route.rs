@@ -18,6 +18,7 @@ pub struct LinuxNetworkBootstrap {
     pub(crate) parent_namespace: String,
     pub(crate) scoped: bool,
     pub(crate) listeners: bool,
+    pub(crate) protocols: String,
     pub(crate) runner: File,
     pub(crate) status: File,
     pub(crate) ack: File,
@@ -162,6 +163,10 @@ impl LinuxNetworkRoute {
                 .scope
                 .as_ref()
                 .is_none_or(|scope| scope.isolated_loopback_listeners()),
+            protocols: self
+                .scope
+                .as_ref()
+                .map_or_else(String::new, |scope| scope.encoded_protocols()),
             runner: self.runner.executable().try_clone()?,
             status: self.handshake.status_writer()?.try_clone()?,
             ack: self.handshake.acknowledgement_reader()?.try_clone()?,
@@ -185,7 +190,7 @@ impl LinuxNetworkRoute {
             .ok_or_else(|| io::Error::other("broker already consumed"))?;
         let (authorization, broker_authorization) = UnixStream::pair()?;
         self.broker_authorization = Some(authorization);
-        let args = std::iter::once("--rejentt-scoped-connect-broker-v1".to_owned())
+        let args = std::iter::once("--rejentt-scoped-tcp-broker-v1".to_owned())
             .chain(scope.encoded_rules());
         let mut command = crate::managed_connect::build_broker_command(
             &self.runner,
@@ -207,7 +212,7 @@ impl LinuxNetworkRoute {
         }
         match self.handshake.receive_status(cancelled, timeout)? {
             RunnerStatus::GeneralLoopbackApplied if !self.is_scoped() => {}
-            RunnerStatus::GeneralScopedConnectApplied {
+            RunnerStatus::GeneralScopedTcpApplied {
                 isolated_loopback_listeners,
                 ..
             } if self.scope.as_ref().is_some_and(|scope| {
@@ -343,7 +348,7 @@ mod tests {
         for proof in [
             RunnerStatus::GeneralLoopbackApplied,
             RunnerStatus::Applied { abi: 4 },
-            RunnerStatus::GeneralScopedConnectApplied {
+            RunnerStatus::GeneralScopedTcpApplied {
                 broker,
                 isolated_loopback_listeners: true,
             },
@@ -385,7 +390,7 @@ mod tests {
             .try_clone()
             .unwrap();
         writer
-            .write_all(&encode_status(RunnerStatus::GeneralScopedConnectApplied {
+            .write_all(&encode_status(RunnerStatus::GeneralScopedTcpApplied {
                 broker,
                 isolated_loopback_listeners: false,
             }))

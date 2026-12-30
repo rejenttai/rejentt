@@ -444,6 +444,7 @@ delegated user scope when required:
 
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners`: private v4/v6 TCP allowed, host-local/raw/UDP/pathname socket denied, no broker.
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials`: exact domain/IP/CIDR/port ACL, explicit local byte relay, deny precedence, clearing proxy does not re-enable direct egress, no direct DNS/UDP; actual receipts cleaned.
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_http_and_socks_use_only_the_authorized_native_route`: explicitly selected HTTP-forward and SOCKS5 use the same native finite route, an unselected CONNECT request and out-of-scope SOCKS port are denied, direct host-loopback access fails, and native cleanup is confirmed.
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels`: actual live broker and payload share the mandatory lifecycle cgroup, compose private listener, resume active tunnel, cancel, and verify peer EOF/reset plus cgroup/receipt deletion without selecting a pids limit.
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker`: when the delegated pids controller is available, an insufficient actual native process limit produces a kernel PID event, no payload marker/ACK, and confirmed cleanup. Otherwise report `NOT_RUN`; do not count it as a pass.
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper`: actual native readiness reached then trusted host changes the same task policy before ACK; no payload marker, confirmed cleanup and no route applied claim.
@@ -456,8 +457,10 @@ host policy/cleanup. The code alone is not a native qualification result.
 
 Historical qualification: [scoped TCP PR](https://github.com/rejenttai/rejentt/pull/1035)
 head `f5f6ca8e024aa4e9a8f50923413ad88b49353e9d` passed all six selected
-fixtures on an unprivileged system-Bubblewrap host and the
-[Ubuntu 26.04 native job](https://github.com/rejenttai/rejentt/actions/runs/52748177122/job/163258521501).
+fixtures in the [Ubuntu 26.04 native job](https://github.com/rejenttai/rejentt/actions/runs/52748177122/job/163258521501).
+[HTTP/SOCKS PR #1042](https://github.com/rejenttai/rejentt/pull/1042) head
+`a996c006e3d315c078a1030620bb018428a0d9db` passed all seven selected fixtures in its
+[Linux native job](https://github.com/rejenttai/rejentt/actions/runs/52789236669/job/163401325659).
 The runner OS image is a qualification environment, not a Product minimum OS
 version. Re-run applicable fixtures on the actual candidate; earlier results
 are not substitutes for exact-head evidence.

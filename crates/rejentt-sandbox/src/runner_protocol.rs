@@ -36,7 +36,7 @@ pub enum RunnerStatus {
         proxy_port: u16,
     },
     GeneralLoopbackApplied,
-    GeneralScopedConnectApplied {
+    GeneralScopedTcpApplied {
         broker: BrokerReady,
         isolated_loopback_listeners: bool,
     },
@@ -119,7 +119,7 @@ pub fn encode_status(status: RunnerStatus) -> [u8; STATUS_FRAME_LEN] {
                 | (u8::from(broker_seccomp_applied) * BROKER_SECCOMP_APPLIED),
         ),
         RunnerStatus::GeneralLoopbackApplied => (6, 0, 0, 0, 0),
-        RunnerStatus::GeneralScopedConnectApplied {
+        RunnerStatus::GeneralScopedTcpApplied {
             broker,
             isolated_loopback_listeners,
         } => (
@@ -196,7 +196,7 @@ pub fn decode_status(frame: &[u8]) -> io::Result<RunnerStatus> {
             && broker_flags == (BROKER_FILESYSTEM_CONFINED | BROKER_SECCOMP_APPLIED)
             && (1..=u16::MAX as i32).contains(&data) =>
         {
-            Ok(RunnerStatus::GeneralScopedConnectApplied {
+            Ok(RunnerStatus::GeneralScopedTcpApplied {
                 broker: BrokerReady {
                     landlock_abi: broker_abi_raw as i32,
                     filesystem_confined: true,
@@ -241,7 +241,7 @@ mod tests {
             RunnerStatus::GeneralLoopbackApplied
         );
         for isolated_loopback_listeners in [false, true] {
-            let state = RunnerStatus::GeneralScopedConnectApplied {
+            let state = RunnerStatus::GeneralScopedTcpApplied {
                 broker: ready,
                 isolated_loopback_listeners,
             };

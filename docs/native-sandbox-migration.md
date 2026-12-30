@@ -91,11 +91,11 @@ migration scope; their historical checkbox states are not a live work tracker.
 
 ## Subsequent delivered capabilities (2026-12-30)
 
-At [main `6f1d3ec`](https://github.com/rejenttai/rejentt/commit/6f1d3ecdb088e61c51382999e0383443ecc35373),
+At [main `b68736f`](https://github.com/rejenttai/rejentt/commit/b68736f627323209d4d95e7c82622676e7bf8302),
 the original migration is merged. Subsequent changes added optional Linux
 aggregate resource enforcement, managed Windows MXC and direct restricted-token
 memory/process ceilings, flexible ordinary resource defaults, and the Linux
-scoped TCP CONNECT route. See the [current execution contract](process-execution-safety.md)
+scoped TCP route (CONNECT, optional bounded HTTP forward and SOCKS5 TCP). See the [current execution contract](process-execution-safety.md)
 and [fixture inventory](real-sandbox-fixtures.md) for actual prerequisites,
 unsupported controls and verification. The scoped broker has distinct lifecycle
 and Landlock prerequisites; those are not universal sandbox prerequisites.
@@ -103,7 +103,11 @@ and Landlock prerequisites; those are not universal sandbox prerequisites.
 The [scoped TCP delivery](https://github.com/rejenttai/rejentt/pull/1035) records
 six native fixtures passed at its reviewed head, including the
 [Ubuntu 26.04 qualification](https://github.com/rejenttai/rejentt/actions/runs/52748177122/job/163258521501).
-These results do not establish HTTP forward/SOCKS, arbitrary networking,
+The later [HTTP/SOCKS delivery](https://github.com/rejenttai/rejentt/pull/1042)
+recorded seven passing native Linux fixtures at head
+`a996c006e3d315c078a1030620bb018428a0d9db` in its
+[exact-head native job](https://github.com/rejenttai/rejentt/actions/runs/52789236669/job/163401325659).
+These are bounded TCP protocols; neither delivery establishes arbitrary networking,
 macOS/Windows scoped routes, or complete transactional workspace support.
 
 ## Original migration completion criteria (historical)
