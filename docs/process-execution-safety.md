@@ -394,10 +394,10 @@ a service, approve credentials or enforce HTTP method, URL or TLS identity.
 
 Broker admission and framing remain bounded to 8 KiB and 32 CONNECT headers,
 four ready workers and a queue of four, with a 3-second connect timeout,
-5-second header I/O timeout and 30-second tunnel I/O idle timeout. Fixed
-first-party Managed CONNECT also has lifetime limits of 64 accepted
-connections and a combined 32 MiB relay budget across both directions and
-connections. Those two lifetime limits do not apply to scoped routes. The
+5-second absolute request-header deadline, and 30-second tunnel I/O idle
+timeout. Fixed first-party Managed CONNECT also has lifetime limits of 64
+accepted connections and a combined 32 MiB relay budget across both
+directions and connections. Those two lifetime limits do not apply to scoped routes. The
 broker and helper count against explicitly selected aggregate hard resource
 limits. These limits are not throughput guarantees. The scoped route needs
 the existing non-root Linux user manager/delegated cgroup v2 cleanup lease,

@@ -869,9 +869,12 @@ fn handle_connect_routes(
     const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-    let _ = client.set_read_timeout(Some(HEADER_TIMEOUT));
+    let header_deadline = std::time::Instant::now() + HEADER_TIMEOUT;
+    if set_read_timeout_before_deadline(&client, header_deadline).is_err() {
+        return;
+    }
     let _ = client.set_write_timeout(Some(HEADER_TIMEOUT));
-    let request = match read_connect_request(&mut client, routes) {
+    let request = match read_connect_request(&mut client, routes, header_deadline) {
         Ok(request) => request,
         Err(()) => {
             let _ = client.write_all(
@@ -930,10 +933,12 @@ fn handle_connect_routes(
 fn read_connect_request(
     stream: &mut std::net::TcpStream,
     routes: &PinnedConnectRoutes,
+    deadline: std::time::Instant,
 ) -> Result<ConnectRequest, ()> {
     use std::io::Read;
     let mut bytes = Vec::with_capacity(MAX_CONNECT_HEADER_BYTES.min(1024));
     let mut chunk = [0u8; 1024];
+    let mut reader = DeadlineTcpReader { stream, deadline };
     loop {
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
             let end = end + 4;
@@ -947,12 +952,41 @@ fn read_connect_request(
         }
         let remaining = MAX_CONNECT_HEADER_BYTES - bytes.len();
         let read_capacity = remaining.min(chunk.len());
-        let count = stream.read(&mut chunk[..read_capacity]).map_err(|_| ())?;
+        let count = reader.read(&mut chunk[..read_capacity]).map_err(|_| ())?;
         if count == 0 {
             return Err(());
         }
         bytes.extend_from_slice(&chunk[..count]);
     }
+}
+
+#[cfg(target_os = "linux")]
+struct DeadlineTcpReader<'a> {
+    stream: &'a mut std::net::TcpStream,
+    deadline: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Read for DeadlineTcpReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        set_read_timeout_before_deadline(self.stream, self.deadline)?;
+        std::io::Read::read(self.stream, buffer)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_read_timeout_before_deadline(
+    stream: &std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "proxy request header deadline expired",
+        ));
+    }
+    stream.set_read_timeout(Some(remaining))
 }
 
 #[cfg(target_os = "linux")]
@@ -1002,9 +1036,9 @@ mod tests {
     use super::{
         absolute_dns_name, hand_listener_to_broker, handle_connect_routes, handle_connect_with,
         is_public_address, parse_connect_request, pin_scoped_domains_after_authorization,
-        receive_listener, reserve_relay_bytes, resolve_authorized_addresses, ConnectBackend,
-        ManagedConnectPolicy, ManagedConnectPolicyError, PinnedConnectRoutes, FIXED_MAX_ACCEPTED,
-        FIXED_MAX_RELAY_BYTES,
+        read_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
+        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError, PinnedConnectRoutes,
+        FIXED_MAX_ACCEPTED, FIXED_MAX_RELAY_BYTES,
     };
     use crate::runner_protocol::{
         encode_broker_ready, BrokerReady, SCOPED_BROKER_AUTHORIZATION_FRAME,
@@ -1619,5 +1653,34 @@ mod tests {
         handler.join().unwrap();
         assert_eq!(upstream_thread.join().unwrap(), PAYLOAD_BYTES);
         assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn slow_trickled_connect_header_obeys_one_absolute_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            for byte in b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n"
+            {
+                if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let (mut client, _) = listener.accept().unwrap();
+        let routes = PinnedConnectRoutes::Fixed {
+            policy: ManagedConnectPolicy::new("api.example.com", 443).unwrap(),
+            addresses: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        assert!(
+            read_connect_request(&mut client, &routes, started + Duration::from_millis(100))
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+        writer.join().unwrap();
     }
 }
