@@ -78,6 +78,7 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     // Controlled kernel contract fixture: no Bubblewrap, namespace or native
     // access claim. The real kernel parent-death signal is the only difference.
@@ -105,11 +106,25 @@ mod tests {
     fn native_spawn_parent_survives_short_lived_turn_creator_until_real_cleanup() {
         // Negative control: direct spawn in a thread that returns reproduces
         // the kernel kill that ended genuine App Server background commands.
-        let old_child = thread::spawn(|| parent_death_command().spawn().unwrap())
+        let mut old_child = thread::spawn(|| parent_death_command().spawn().unwrap())
             .join()
             .unwrap();
-        let old = old_child.wait_with_output().unwrap();
-        assert_eq!(old.status.signal(), Some(libc::SIGKILL));
+        // Keep stdin open while waiting. `wait_with_output` closes stdin before
+        // waiting, so the shell can observe EOF and exit normally before the
+        // asynchronous parent-death signal is delivered.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let old_status = loop {
+            if let Some(status) = old_child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = old_child.kill();
+                let _ = old_child.wait();
+                panic!("direct spawn child survived its creating thread");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(old_status.signal(), Some(libc::SIGKILL));
 
         let (mut child, parent) = thread::spawn(|| {
             LinuxSpawnParent::spawn(parent_death_command()).expect("spawn controlled child")
