@@ -427,7 +427,9 @@ Use the exact candidate revision, Rust 1.94.1 and build the sibling runner:
 Bubblewrap, IPv4/IPv6 loopback and native namespace requirements apply.
 Scoped CONNECT additionally needs a delegated cgroup v2 user systemd manager
 with systemd 254+ `DelegateSubgroup` support for mandatory broker/descendant
-containment and confirmed cleanup; this lifecycle cgroup does not require the
+containment and confirmed cleanup, plus an enabled Landlock ABI supported by
+the runner (currently ABI 3 through 12) for the broker's no-filesystem-access
+policy; this lifecycle cgroup does not require the
 optional CPU, memory, or pids controllers for network-only fixtures. The
 separate insufficient-process-budget fixture requires the delegated pids
 controller and is `NOT_RUN`, not passed, when that controller is unavailable.
