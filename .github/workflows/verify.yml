@@ -725,7 +725,7 @@ jobs:
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
       needs.plan-platforms.outputs.platforms_required == 'true' &&
       contains(needs.plan-platforms.outputs.platforms, 'ubuntu-22.04')
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -740,6 +740,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
+          source /etc/os-release
+          test "$VERSION_ID" = 26.04
           systemd_version="$(systemd --version | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')"
           [[ "$systemd_version" =~ ^[0-9]+$ ]]
           if (( systemd_version < 254 )); then
@@ -779,7 +781,7 @@ jobs:
           PYTHON
           )
           install -m 0755 target/debug/rejentt-bwrap "$(dirname "$test_binary")/rejentt-bwrap"
-          printf 'architecture=%s\nsystemd=%s\nhead=%s\n' "$(uname -m)" "$systemd_version" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'os=%s\narchitecture=%s\nsystemd=%s\nhead=%s\n' "$VERSION_ID" "$(uname -m)" "$systemd_version" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
           printf 'REJENTT_NATIVE_TEST_BINARY=%s\n' "$test_binary" >> "$GITHUB_ENV"
       - name: Verify native generic scoped TCP effects and cleanup
         timeout-minutes: 20
