@@ -3,6 +3,7 @@ use super::*;
 use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn policy(network: &str, limits: ProcessResourceLimits) -> TaskExecutionPolicy {
     TaskExecutionPolicy {
@@ -550,4 +551,66 @@ fn real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper(
             |record| record.control == SandboxControl::ManagedConnectProxy
                 && record.status == SandboxEvidenceStatus::Applied
         ));
+}
+
+#[test]
+#[ignore = "strict actual stale authority denial before scoped broker DNS resolution"]
+fn real_linux_stale_scoped_authority_before_dns_denies_payload_and_cleans_broker() {
+    require_native_host();
+    let fixture = Fixture::with_policy(policy("scoped:allow:example.com:443", Default::default()));
+    let workspace = crate::tools::capture_workspace_root_at(fixture.workspace.path()).unwrap();
+    let request = HostProcessRequest::new_direct_argv(
+        "/usr/bin/printf".into(),
+        vec!["stale-scope-payload-ran".into()],
+        Some(fixture.workspace.path().display().to_string()),
+    )
+    .unwrap()
+    .with_timeout_ms(Some(WALL_MS))
+    .with_yield_time_ms(250);
+    let registry = crate::tools::process::ProcessSessionRegistry::default();
+    let owner = crate::tools::process::ProcessSessionOwner {
+        task_id: Uuid::new_v4(),
+        turn_id: Uuid::new_v4(),
+        generation: 1,
+    };
+    let launch = super::super::ProcessSessionLaunch {
+        network_acknowledgement: Some(Box::new(|_| Err(rejentt_sandbox::SpawnGateError::Denied))),
+        owner_wait: None,
+        registry: &registry,
+        owner,
+        yield_time: Duration::from_millis(250),
+        max_output_tokens: None,
+        cleanup_barrier: None,
+        finalizer: None,
+        sandbox_evidence: None,
+        guard: None,
+    };
+    let spawn_gate: rejentt_sandbox::SpawnAuthorizationGate =
+        Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn));
+    let result = super::super::run_sandboxed_exec_command_with_session(
+        &request,
+        &workspace,
+        policy("scoped:allow:example.com:443", Default::default()),
+        Arc::new(AtomicBool::new(false)),
+        spawn_gate,
+        &mut crate::tools::process::discard_process_output,
+        Some(launch),
+    );
+    assert_eq!(result.outcome, ProcessOutcome::Denied, "{result:?}");
+    assert!(!result.stdout.contains("stale-scope-payload-ran"));
+    assert!(
+        result.cleanup_confirmed && !result.recovery_hold && result.session_id.is_none(),
+        "{result:?}"
+    );
+    assert!(!receipt(result.run_id).exists());
+    assert!(!result
+        .sandbox_evidence
+        .as_ref()
+        .unwrap()
+        .controls()
+        .iter()
+        .any(|record| {
+            record.control == SandboxControl::ManagedConnectProxy
+                && record.status == SandboxEvidenceStatus::Applied
+        }));
 }

@@ -62,7 +62,7 @@ const SESSION_CAPACITY_DIAGNOSTIC: &str =
 /// yielded process session at its final spawn boundary.
 #[cfg(target_os = "linux")]
 type NetworkAcknowledgement =
-    Box<dyn FnOnce(&mut dyn FnMut() -> io::Result<()>) -> Result<(), SpawnGateError>>;
+    Box<dyn FnMut(&mut dyn FnMut() -> io::Result<()>) -> Result<(), SpawnGateError>>;
 
 pub(crate) struct ProcessSessionLaunch<'a, 'hook> {
     #[cfg(target_os = "linux")]
@@ -2963,52 +2963,57 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                 .min(Duration::from_secs(15));
             let mut authority_denied = false;
             let mut ack_sent = false;
-            let setup = launch.route.confirm(&cancelled, timeout).and_then(|()| {
-                // The original host wait callback can observe cancellation or revoke policy
-                // once genuine readiness arrives, before releasing the untrusted payload.
-                if session
-                    .owner_wait
-                    .as_deref_mut()
-                    .is_some_and(|wait| wait().is_break())
-                {
-                    cancelled.store(true, Ordering::SeqCst);
-                }
-
-                if cancelled.load(Ordering::SeqCst) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "native route cancelled",
-                    ));
-                }
-                if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "native route startup deadline",
-                    ));
-                }
-                if launch.route.is_scoped() {
-                    let mut slot = launch
-                        .broker_slot
-                        .lock()
-                        .map_err(|_| io::Error::other("broker owner unavailable"))?;
-                    if slot
-                        .as_mut()
-                        .ok_or_else(|| io::Error::other("broker unavailable"))?
-                        .try_wait()?
-                        .is_some()
-                    {
-                        return Err(io::Error::other(
-                            "broker exited before payload acknowledgement",
-                        ));
+            let setup = if launch.route.is_scoped() {
+                match session.network_acknowledgement.as_mut() {
+                    Some(gate) => gate(&mut || {
+                        if cancelled.load(Ordering::SeqCst) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "native route cancelled before DNS authorization",
+                            ));
+                        }
+                        if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "native route startup deadline",
+                            ));
+                        }
+                        launch.route.authorize_scoped_broker(timeout)
+                    })
+                    .map_err(|error| match error {
+                        SpawnGateError::Denied => {
+                            authority_denied = true;
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "scoped broker DNS authority changed before resolution",
+                            )
+                        }
+                        SpawnGateError::Spawn(error) => error,
+                    }),
+                    None => {
+                        authority_denied = true;
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "missing scoped broker DNS authority",
+                        ))
                     }
                 }
-                let gate = session.network_acknowledgement.take().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "missing native route authority",
-                    )
-                })?;
-                gate(&mut || {
+            } else {
+                Ok(())
+            };
+            let setup = setup
+                .and_then(|()| launch.route.confirm(&cancelled, timeout))
+                .and_then(|()| {
+                    // The original host wait callback can observe cancellation or revoke policy
+                    // once genuine readiness arrives, before releasing the untrusted payload.
+                    if session
+                        .owner_wait
+                        .as_deref_mut()
+                        .is_some_and(|wait| wait().is_break())
+                    {
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+
                     if cancelled.load(Ordering::SeqCst) {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
@@ -3021,26 +3026,61 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_, '_>) -> ProcessResult 
                             "native route startup deadline",
                         ));
                     }
-                    launch.route.acknowledge()?;
-                    ack_sent = true;
-                    if !session.registry.confirm_startup(process_id, session.owner) {
-                        return Err(io::Error::other(
-                            "verified native startup owner unavailable",
-                        ));
+                    if launch.route.is_scoped() {
+                        let mut slot = launch
+                            .broker_slot
+                            .lock()
+                            .map_err(|_| io::Error::other("broker owner unavailable"))?;
+                        if slot
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("broker unavailable"))?
+                            .try_wait()?
+                            .is_some()
+                        {
+                            return Err(io::Error::other(
+                                "broker exited before payload acknowledgement",
+                            ));
+                        }
                     }
-                    Ok(())
-                })
-                .map_err(|error| match error {
-                    SpawnGateError::Denied => {
-                        authority_denied = true;
+                    let gate = session.network_acknowledgement.as_mut().ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::PermissionDenied,
-                            "native route authority changed before ACK",
+                            "missing native route authority",
                         )
-                    }
-                    SpawnGateError::Spawn(error) => error,
-                })
-            });
+                    })?;
+                    gate(&mut || {
+                        if cancelled.load(Ordering::SeqCst) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "native route cancelled",
+                            ));
+                        }
+                        if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "native route startup deadline",
+                            ));
+                        }
+                        launch.route.acknowledge()?;
+                        ack_sent = true;
+                        if !session.registry.confirm_startup(process_id, session.owner) {
+                            return Err(io::Error::other(
+                                "verified native startup owner unavailable",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| match error {
+                        SpawnGateError::Denied => {
+                            authority_denied = true;
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "native route authority changed before ACK",
+                            )
+                        }
+                        SpawnGateError::Spawn(error) => error,
+                    })
+                });
             if let Err(error) = setup {
                 let outcome = if ack_sent {
                     ProcessOutcome::OutcomeUnknown

@@ -261,7 +261,19 @@ pub fn run_broker_from_stdin(hostname: &str, port: u16) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 pub(crate) fn run_scoped_broker_from_stdin(policy: crate::ScopedTcpPolicy) -> std::io::Result<()> {
     close_broker_executable_descriptor()?;
-    let domains = pin_scoped_domains(&policy, &SystemConnector)?;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+
+    const AUTHORIZATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    // SAFETY: the pinned broker launcher maps this dedicated, connected socket to the fixed
+    // authorization descriptor before exec. Ownership transfers to this stream until the gate
+    // frame has been consumed, after which the descriptor is closed before broker confinement.
+    let mut authorization =
+        unsafe { UnixStream::from_raw_fd(crate::runner_contract::MANAGED_CONNECT_BROKER_AUTH_FD) };
+    authorization.set_read_timeout(Some(AUTHORIZATION_TIMEOUT))?;
+    let domains =
+        pin_scoped_domains_after_authorization(&mut authorization, &policy, &SystemConnector)?;
+    drop(authorization);
     run_pinned_broker(PinnedConnectRoutes::Scoped { policy, domains })
 }
 
@@ -318,8 +330,11 @@ pub(crate) fn build_broker_command(
     runner: &crate::SandboxRunnerPin,
     arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     group: &std::path::Path,
+    authorization: Option<std::os::fd::OwnedFd>,
 ) -> std::io::Result<std::process::Command> {
-    use crate::runner_contract::MANAGED_CONNECT_BROKER_EXEC_FD;
+    use crate::runner_contract::{
+        FIRST_PINNED_FD, MANAGED_CONNECT_BROKER_AUTH_FD, MANAGED_CONNECT_BROKER_EXEC_FD,
+    };
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::{
@@ -328,7 +343,16 @@ pub(crate) fn build_broker_command(
     };
 
     let executable = runner.executable().try_clone()?;
-    let executable_source_fd = executable.as_raw_fd();
+    let executable_source = duplicate_fd_above(executable.as_raw_fd(), FIRST_PINNED_FD + 1)?;
+    let authorization_source = authorization
+        .as_ref()
+        .map(|fd| duplicate_fd_above(fd.as_raw_fd(), FIRST_PINNED_FD + 1))
+        .transpose()?;
+    let executable_source_fd = executable_source.as_raw_fd();
+    let authorization_source_fd = authorization_source.as_ref().map(AsRawFd::as_raw_fd);
+    let close_range_start = authorization_source_fd.map_or(MANAGED_CONNECT_BROKER_AUTH_FD, |_| {
+        MANAGED_CONNECT_BROKER_AUTH_FD + 1
+    });
     let cgroup_attach = std::fs::OpenOptions::new()
         .write(true)
         .open(group.join("cgroup.procs"))?;
@@ -352,10 +376,10 @@ pub(crate) fn build_broker_command(
         command.pre_exec(move || {
             // Keep the pinned executable descriptor owned until this closure runs. The
             // `/proc/self/fd` exec path is only valid while this source FD remains open.
-            if executable.as_raw_fd() != executable_source_fd {
+            if executable_source.as_raw_fd() != executable_source_fd {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "managed broker executable descriptor changed before spawn",
+                    "managed broker source descriptors changed before spawn",
                 ));
             }
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
@@ -395,7 +419,19 @@ pub(crate) fn build_broker_command(
             if libc::fcntl(MANAGED_CONNECT_BROKER_EXEC_FD, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Retain only stdin/stdout/stderr and the pinned executable across exec.
+            if let Some(authorization_source_fd) = authorization_source_fd {
+                if authorization_source
+                    .as_ref()
+                    .is_none_or(|source| source.as_raw_fd() != authorization_source_fd)
+                    || libc::dup2(authorization_source_fd, MANAGED_CONNECT_BROKER_AUTH_FD) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(MANAGED_CONNECT_BROKER_AUTH_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            // Retain stdin/stdout/stderr and the two fixed broker descriptors across exec.
             if libc::syscall(
                 libc::SYS_close_range,
                 3u32,
@@ -404,7 +440,7 @@ pub(crate) fn build_broker_command(
             ) != 0
                 || libc::syscall(
                     libc::SYS_close_range,
-                    (MANAGED_CONNECT_BROKER_EXEC_FD + 1) as u32,
+                    close_range_start as u32,
                     u32::MAX,
                     0u32,
                 ) != 0
@@ -418,6 +454,23 @@ pub(crate) fn build_broker_command(
         });
     }
     Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn duplicate_fd_above(
+    fd: std::os::fd::RawFd,
+    minimum: i32,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: F_DUPFD_CLOEXEC returns a newly owned descriptor on success.
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };
+    if duplicated < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: `duplicated` is the new descriptor returned above.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicated) })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -675,6 +728,26 @@ fn pin_scoped_domains(
 }
 
 #[cfg(target_os = "linux")]
+fn pin_scoped_domains_after_authorization(
+    reader: &mut (impl std::io::Read + std::io::Write),
+    policy: &crate::ScopedTcpPolicy,
+    backend: &impl ConnectBackend,
+) -> std::io::Result<Vec<PinnedDomain>> {
+    let mut frame = [0u8; 8];
+    reader.read_exact(&mut frame)?;
+    if &frame != crate::runner_protocol::SCOPED_BROKER_AUTHORIZATION_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "scoped broker authorization frame is invalid",
+        ));
+    }
+    let domains = pin_scoped_domains(policy, backend)?;
+    reader.write_all(crate::runner_protocol::SCOPED_BROKER_DNS_READY_FRAME)?;
+    reader.flush()?;
+    Ok(domains)
+}
+
+#[cfg(target_os = "linux")]
 trait ConnectBackend {
     fn resolve(&self, hostname: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>>;
 
@@ -909,10 +982,14 @@ fn reserve_relay_bytes(
 mod tests {
     use super::{
         absolute_dns_name, hand_listener_to_broker, handle_connect_with, is_public_address,
-        parse_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
-        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError,
+        parse_connect_request, pin_scoped_domains_after_authorization, receive_listener,
+        reserve_relay_bytes, resolve_authorized_addresses, ConnectBackend, ManagedConnectPolicy,
+        ManagedConnectPolicyError,
     };
-    use crate::runner_protocol::{encode_broker_ready, BrokerReady};
+    use crate::runner_protocol::{
+        encode_broker_ready, BrokerReady, SCOPED_BROKER_AUTHORIZATION_FRAME,
+        SCOPED_BROKER_DNS_READY_FRAME,
+    };
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -954,6 +1031,55 @@ mod tests {
             assert!(response.len() <= 8 * 1024);
         }
         response
+    }
+
+    #[test]
+    fn scoped_dns_waits_for_owner_authorization_before_resolving() {
+        use std::os::unix::net::UnixStream;
+
+        let policy = crate::ScopedTcpPolicy::parse(["allow:example.com:443"]).unwrap();
+        let backend = TestConnector {
+            answers: vec!["8.8.8.8:443".parse().unwrap()],
+            connect_expected: vec![],
+            upstream: "127.0.0.1:1".parse().unwrap(),
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (mut owner, mut broker) = UnixStream::pair().unwrap();
+        let resolver = backend.clone();
+        let pending = std::thread::spawn(move || {
+            pin_scoped_domains_after_authorization(&mut broker, &policy, &resolver)
+        });
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 0);
+        owner.write_all(SCOPED_BROKER_AUTHORIZATION_FRAME).unwrap();
+        let mut ready = [0u8; 8];
+        owner.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, SCOPED_BROKER_DNS_READY_FRAME);
+        let domains = pending.join().unwrap().unwrap();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_dns_is_not_resolved_when_authorization_channel_closes() {
+        use std::os::unix::net::UnixStream;
+
+        let policy = crate::ScopedTcpPolicy::parse(["allow:example.com:443"]).unwrap();
+        let backend = TestConnector {
+            answers: vec!["8.8.8.8:443".parse().unwrap()],
+            connect_expected: vec![],
+            upstream: "127.0.0.1:1".parse().unwrap(),
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (owner, mut broker) = UnixStream::pair().unwrap();
+        let resolver = backend.clone();
+        let pending = std::thread::spawn(move || {
+            pin_scoped_domains_after_authorization(&mut broker, &policy, &resolver)
+        });
+        drop(owner);
+        assert!(pending.join().unwrap().is_err());
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
