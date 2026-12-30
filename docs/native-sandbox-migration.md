@@ -86,10 +86,27 @@ its synthetic fixtures are not production task-execution qualification.
 GitHub checks are tied to the exact PR head that ran them. Consult the
 [delivery record](https://github.com/rejenttai/rejentt/pull/1023) and its
 [current checks](https://github.com/rejenttai/rejentt/pull/1023/checks) before
-using historical results for acceptance. The completion criteria below remain
-the requirements for the final revision, regardless of review status.
+using historical results for acceptance. The criteria below preserve the original
+migration scope; their historical checkbox states are not a live work tracker.
 
-## Completion criteria
+## Subsequent delivered capabilities (2026-12-30)
+
+At [main `6f1d3ec`](https://github.com/rejenttai/rejentt/commit/6f1d3ecdb088e61c51382999e0383443ecc35373),
+the original migration is merged. Subsequent changes added optional Linux
+aggregate resource enforcement, managed Windows MXC and direct restricted-token
+memory/process ceilings, flexible ordinary resource defaults, and the Linux
+scoped TCP CONNECT route. See the [current execution contract](process-execution-safety.md)
+and [fixture inventory](real-sandbox-fixtures.md) for actual prerequisites,
+unsupported controls and verification. The scoped broker has distinct lifecycle
+and Landlock prerequisites; those are not universal sandbox prerequisites.
+
+The [scoped TCP delivery](https://github.com/rejenttai/rejentt/pull/1035) records
+six native fixtures passed at its reviewed head, including the
+[Ubuntu 26.04 qualification](https://github.com/rejenttai/rejentt/actions/runs/52748177122/job/163258521501).
+These results do not establish HTTP forward/SOCKS, arbitrary networking,
+macOS/Windows scoped routes, or complete transactional workspace support.
+
+## Original migration completion criteria (historical)
 
 - [ ] Keep only native sandbox implementation and necessary Runtime invocation,
   supervision, resource, cancellation, and cleanup integration.
