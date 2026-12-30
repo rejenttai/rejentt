@@ -32,6 +32,28 @@ pub(crate) struct ProcessSummary {
     pub(crate) truncated: bool,
 }
 
+pub(crate) fn settlement_activity_kinds(
+    profile: ProcessExecutionProfile,
+) -> &'static [TaskActivityKind] {
+    use TaskActivityKind::{
+        OfflineCargoTestFinished, OfflineReadOnlyExecFinished, ProcessFinished,
+    };
+
+    match profile {
+        // Cargo summaries retain the generic process category and append a
+        // specialized test category for the same observation.
+        ProcessExecutionProfile::OfflineCargoTest => &[ProcessFinished, OfflineCargoTestFinished],
+        ProcessExecutionProfile::OfflineReadOnlyExecV1
+        | ProcessExecutionProfile::GitStatusV1
+        | ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
+        | ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 => &[OfflineReadOnlyExecFinished],
+        ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
+        | ProcessExecutionProfile::DangerFullAccessExecCommandV1
+        | ProcessExecutionProfile::ExternalSandboxExecCommandV1
+        | ProcessExecutionProfile::SandboxedExecCommandV1 => &[ProcessFinished],
+    }
+}
+
 impl ToolCall {
     pub(crate) fn activity(
         app: &App,
@@ -331,6 +353,25 @@ mod tests {
         let frame = app.render();
         assert!(frame.text().contains("? Process"), "{}", frame.text());
         assert!(!frame.text().contains("✓ Process"));
+    }
+
+    #[test]
+    fn settlement_activity_categories_match_the_authoritative_process_profile() {
+        assert_eq!(
+            settlement_activity_kinds(ProcessExecutionProfile::OfflineCargoTest),
+            &[
+                TaskActivityKind::ProcessFinished,
+                TaskActivityKind::OfflineCargoTestFinished
+            ]
+        );
+        assert_eq!(
+            settlement_activity_kinds(ProcessExecutionProfile::OfflineReadOnlyExecV1),
+            &[TaskActivityKind::OfflineReadOnlyExecFinished]
+        );
+        assert_eq!(
+            settlement_activity_kinds(ProcessExecutionProfile::DangerFullAccessExecCommandV1),
+            &[TaskActivityKind::ProcessFinished]
+        );
     }
 
     #[test]

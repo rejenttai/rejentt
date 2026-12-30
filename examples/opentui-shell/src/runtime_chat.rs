@@ -249,15 +249,24 @@ impl Projection {
         Vec<crate::tool_call::ProcessSummary>,
     ) {
         // Settled process summaries are appended after the action observations
-        // in TaskSession history. Without run IDs on activity events, suppress
-        // only that many trailing ProcessFinished categories.
-        let mut suppress = self.process_settlements.len();
+        // in TaskSession history. Activity events omit run IDs, so match the
+        // trailing category for each authoritative process profile in order.
+        let process_kinds: Vec<_> = self
+            .process_settlements
+            .iter()
+            .flat_map(|summary| {
+                crate::tool_call::settlement_activity_kinds(summary.profile)
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let mut suppress = process_kinds.len();
         let mut include = vec![true; self.activity_events.len()];
         for (index, kind) in self.activity_events.iter().enumerate().rev() {
             if suppress == 0 {
                 break;
             }
-            if *kind == rejentt::task_lifecycle::TaskActivityKind::ProcessFinished {
+            if *kind == process_kinds[suppress - 1] {
                 include[index] = false;
                 suppress -= 1;
             }
@@ -1771,6 +1780,45 @@ mod tests {
         assert_eq!(projection.process_settlements.len(), 1);
     }
 
+    #[test]
+    fn settlement_pairing_suppresses_only_its_profile_specific_activity_categories() {
+        use rejentt::task_lifecycle::TaskActivityKind;
+
+        let mut projection = Projection::default();
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        assert!(projection.accept(&StreamEvent::TaskProcessSettled {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+            profile: rejentt::ProcessExecutionProfile::OfflineCargoTest,
+            outcome: rejentt::ProcessOutcome::Exited(0),
+            cleanup_confirmed: true,
+            recovery_hold: false,
+            retained_output_bytes: 0,
+            truncated: false,
+        }));
+        for (activity_position, kind) in [
+            (1, TaskActivityKind::ProcessFinished),
+            (2, TaskActivityKind::ProcessFinished),
+            (3, TaskActivityKind::OfflineCargoTestFinished),
+        ] {
+            assert!(projection.accept(&StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position,
+                kind,
+                tool_call_id: None,
+            }));
+        }
+
+        let (activities, processes) = projection.take_presentations();
+        assert_eq!(activities, vec![TaskActivityKind::ProcessFinished]);
+        assert_eq!(processes.len(), 1);
+    }
+
     // These fixtures construct the real workspace host, which is Linux/macOS-only.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use opentui::testing::TestApp;
@@ -2640,7 +2688,7 @@ mod tests {
                 task_id: "task".into(),
                 turn_id: "turn".into(),
                 activity_position: 1,
-                kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
                 tool_call_id: None,
             },
         );
@@ -2660,7 +2708,7 @@ mod tests {
                 task_id: "task".into(),
                 turn_id: "turn".into(),
                 activity_position: 3,
-                kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
                 tool_call_id: None,
             },
         );
@@ -2676,7 +2724,7 @@ mod tests {
         assert_eq!(chat.shell.transcript.children().len(), baseline + 3);
         let frame = app.render();
         assert_eq!(
-            frame.text().matches("? Process").count(),
+            frame.text().matches("? Read-only command").count(),
             1,
             "{}",
             frame.text()
@@ -2742,7 +2790,7 @@ mod tests {
                 task_id: "task".into(),
                 turn_id: "first-turn".into(),
                 activity_position: 1,
-                kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
                 tool_call_id: None,
             },
         );
@@ -2836,7 +2884,7 @@ mod tests {
                     task_id: "task".into(),
                     turn_id: "turn".into(),
                     activity_position,
-                    kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                    kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
                     tool_call_id: None,
                 },
             );
@@ -2926,7 +2974,7 @@ mod tests {
                     task_id: "task".into(),
                     turn_id: "turn".into(),
                     activity_position: sequence,
-                    kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                    kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
                     tool_call_id: None,
                 },
             );
