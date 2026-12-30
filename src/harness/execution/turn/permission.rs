@@ -1,6 +1,6 @@
 use super::super::{workspace_action_name, GoalTurnError, WorkspaceAction};
 use super::TurnExtensions;
-use crate::task_lifecycle::TaskSession;
+use crate::task_lifecycle::{TaskCancellationBinding, TaskSession};
 use crate::tools::permission_policy::{
     classify_registered_operation, decide_exec_command_with_execution_policy,
     decide_with_execution_policy, EffectClass, ExecCommandRisk, PermissionDecision,
@@ -10,7 +10,6 @@ use crate::tools::permission_policy::{
 use crate::tools::permission_policy::{decide, PermissionMode};
 use std::any::Any;
 use std::io;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -25,7 +24,7 @@ pub(crate) type PermissionPrompt<'a> =
 /// Installs a host-owned interrupt handler for an authorized process action and returns an
 /// opaque RAII guard that remains alive only until that action dispatch finishes.
 pub(crate) type ProcessInterruptRegistrar<'a> =
-    dyn FnMut(Arc<AtomicBool>) -> io::Result<Box<dyn Any>> + 'a;
+    dyn FnMut(TaskCancellationBinding) -> io::Result<Box<dyn Any>> + 'a;
 
 /// Host-owned per-turn action gate. The process capability flag describes whether the embedding
 /// has provisioned the inputs used by the offline profiles; TaskSession remains the final grant
@@ -266,7 +265,12 @@ impl<'a> ActionPermissionGate<'a> {
             let Some(cancellation) = session.task_cancellation_flag(task_id) else {
                 return Err(GoalTurnError::PermissionUnavailable { action: operation });
             };
-            let registration = registrar(Arc::clone(&cancellation))
+            let Some(cancellation_binding) =
+                session.cancellation_binding_for_flag(task_id, Arc::clone(&cancellation))
+            else {
+                return Err(GoalTurnError::PermissionUnavailable { action: operation });
+            };
+            let registration = registrar(cancellation_binding)
                 .map_err(|_| GoalTurnError::PermissionUnavailable { action: operation })?;
             if !session
                 .task_cancellation_flag(task_id)
@@ -320,7 +324,7 @@ impl<'a> ActionPermissionGate<'a> {
             // Empty input only collects already-authorized process output.
             if !chars.is_empty() {
                 match decide_exec_command_with_execution_policy(
-                    self.policy,
+                    self.policy.clone(),
                     ExecCommandRisk::Ordinary,
                 ) {
                     PermissionDecision::Allow => {}
@@ -455,10 +459,16 @@ impl<'a> ActionPermissionGate<'a> {
             let _ = session.revoke_offline_cargo_tests(task_id);
             return Err(GoalTurnError::PermissionUnavailable { action });
         };
-        match registrar(Arc::clone(&cancellation)) {
+        let Some(cancellation_binding) =
+            session.cancellation_binding_for_flag(task_id, Arc::clone(&cancellation))
+        else {
+            let _ = session.revoke_offline_cargo_tests(task_id);
+            return Err(GoalTurnError::PermissionUnavailable { action });
+        };
+        match registrar(cancellation_binding.clone()) {
             Ok(registration) => Ok(Some(registration)),
             Err(_) => {
-                cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancellation_binding.request();
                 let _ = session.revoke_offline_cargo_tests(task_id);
                 Err(GoalTurnError::PermissionUnavailable { action })
             }
@@ -478,7 +488,13 @@ impl<'a> ActionPermissionGate<'a> {
             session.revoke_exec_command_grant(task_id);
             return Err(GoalTurnError::PermissionUnavailable { action });
         };
-        match registrar(Arc::clone(&cancellation)) {
+        let Some(cancellation_binding) =
+            session.cancellation_binding_for_flag(task_id, Arc::clone(&cancellation))
+        else {
+            session.revoke_exec_command_grant(task_id);
+            return Err(GoalTurnError::PermissionUnavailable { action });
+        };
+        match registrar(cancellation_binding) {
             Ok(registration) => Ok(Some(registration)),
             Err(_) => {
                 session.revoke_exec_command_grant(task_id);
@@ -634,11 +650,13 @@ impl<'a> ActionPermissionGate<'a> {
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript
                 | EffectClass::PermissionRequest
-                | EffectClass::McpElicitation => decide_with_execution_policy(self.policy, effect),
+                | EffectClass::McpElicitation => {
+                    decide_with_execution_policy(self.policy.clone(), effect)
+                }
                 _ => decide(mode, effect),
             };
         }
-        decide_with_execution_policy(self.policy, effect)
+        decide_with_execution_policy(self.policy.clone(), effect)
     }
 
     fn decide_action(&self, action: &WorkspaceAction, effect: EffectClass) -> PermissionDecision {
@@ -652,7 +670,7 @@ impl<'a> ActionPermissionGate<'a> {
         }
         if matches!(action, WorkspaceAction::WriteStdin { .. }) {
             return decide_exec_command_with_execution_policy(
-                self.policy,
+                self.policy.clone(),
                 ExecCommandRisk::Unclassified,
             );
         }
@@ -663,7 +681,10 @@ impl<'a> ActionPermissionGate<'a> {
         &self,
         request: &crate::tools::process::HostProcessRequest,
     ) -> PermissionDecision {
-        decide_exec_command_with_execution_policy(self.policy, request.command_approval_risk())
+        decide_exec_command_with_execution_policy(
+            self.policy.clone(),
+            request.command_approval_risk(),
+        )
     }
 }
 
@@ -784,7 +805,9 @@ mod work_mode_tests {
         let policy = TaskExecutionPolicy::danger_full_access(
             crate::tools::permission_policy::ApprovalPolicy::Never,
         );
-        session.set_task_execution_policy(task_id, policy).unwrap();
+        session
+            .set_task_execution_policy(task_id, policy.clone())
+            .unwrap();
         let request = crate::tools::process::HostProcessRequest::new_direct_argv(
             "/bin/sleep".into(),
             vec!["30".into()],
@@ -892,7 +915,7 @@ mod work_mode_tests {
         let mut policy = TaskExecutionPolicy::for_approval(ApprovalPolicy::Never);
         policy.network = NetworkPolicy::Enabled;
         session
-            .set_task_execution_policy(task_id, policy)
+            .set_task_execution_policy(task_id, policy.clone())
             .expect("install task policy");
         let request = crate::tools::process::HostProcessRequest::new(
             "/bin/sh".into(),
@@ -983,7 +1006,7 @@ mod work_mode_tests {
             resources: ProcessResourcePolicy::ReferenceDefaults,
         };
         session
-            .set_task_execution_policy(task_id, policy)
+            .set_task_execution_policy(task_id, policy.clone())
             .expect("install read-only policy");
         let action = WorkspaceAction::ExecCommand {
             request: crate::tools::process::HostProcessRequest::new_shell(
@@ -1061,7 +1084,7 @@ mod work_mode_tests {
                 resources: ProcessResourcePolicy::ReferenceDefaults,
             };
             session
-                .set_task_execution_policy(task_id, policy)
+                .set_task_execution_policy(task_id, policy.clone())
                 .expect("install approval policy");
             let action = WorkspaceAction::ExecCommand {
                 request: crate::tools::process::HostProcessRequest::new_shell(
@@ -1125,7 +1148,9 @@ mod work_mode_tests {
                 turn_id
             };
             let policy = TaskExecutionPolicy::danger_full_access(approval);
-            session.set_task_execution_policy(task_id, policy).unwrap();
+            session
+                .set_task_execution_policy(task_id, policy.clone())
+                .unwrap();
             let request = crate::tools::process::HostProcessRequest::new(
                 "rm".into(),
                 vec!["-f".into(), "fixture".into()],
@@ -1140,8 +1165,11 @@ mod work_mode_tests {
                 calls.set(calls.get() + 1);
                 Ok(accept)
             };
-            let mut gate =
-                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+            let mut gate = ActionPermissionGate::with_execution_policy(
+                policy.clone(),
+                false,
+                Some(&mut prompt),
+            );
             let authorization =
                 gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
             assert_eq!(authorization.is_ok(), effect, "{approval:?}");

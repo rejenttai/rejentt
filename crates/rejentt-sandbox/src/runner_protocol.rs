@@ -7,6 +7,8 @@ pub const ACK_FD: i32 = 205;
 pub const NETWORK_HANDOFF_FD: i32 = 208;
 pub const WORKSPACE_HANDOFF_FD: i32 = 209;
 pub const ACK_FRAME: &[u8; 8] = b"KRYACK1\n";
+pub const SCOPED_BROKER_AUTHORIZATION_FRAME: &[u8; 8] = b"KRYDNS1\n";
+pub const SCOPED_BROKER_DNS_READY_FRAME: &[u8; 8] = b"KRYDNS2\n";
 pub const STATUS_FRAME_LEN: usize = 28;
 pub const BROKER_READY_FRAME_LEN: usize = 20;
 pub const MIN_LANDLOCK_ABI: i32 = 3;
@@ -32,6 +34,11 @@ pub enum RunnerStatus {
         broker_filesystem_confined: bool,
         broker_seccomp_applied: bool,
         proxy_port: u16,
+    },
+    GeneralLoopbackApplied,
+    GeneralScopedConnectApplied {
+        broker: BrokerReady,
+        isolated_loopback_listeners: bool,
     },
     Unavailable {
         abi: Option<i32>,
@@ -111,6 +118,18 @@ pub fn encode_status(status: RunnerStatus) -> [u8; STATUS_FRAME_LEN] {
             (u8::from(broker_filesystem_confined) * BROKER_FILESYSTEM_CONFINED)
                 | (u8::from(broker_seccomp_applied) * BROKER_SECCOMP_APPLIED),
         ),
+        RunnerStatus::GeneralLoopbackApplied => (6, 0, 0, 0, 0),
+        RunnerStatus::GeneralScopedConnectApplied {
+            broker,
+            isolated_loopback_listeners,
+        } => (
+            7,
+            u32::from(isolated_loopback_listeners),
+            i32::from(broker.proxy_port),
+            broker.landlock_abi as u32,
+            (u8::from(broker.filesystem_confined) * BROKER_FILESYSTEM_CONFINED)
+                | (u8::from(broker.seccomp_applied) * BROKER_SECCOMP_APPLIED),
+        ),
         RunnerStatus::Unavailable { abi } => (2, abi.unwrap_or(0) as u32, 0, 0, 0),
         RunnerStatus::Failed { errno } => (3, 0, errno, 0, 0),
     };
@@ -169,6 +188,24 @@ pub fn decode_status(frame: &[u8]) -> io::Result<RunnerStatus> {
                 proxy_port: data as u16,
             })
         }
+        6 if abi_raw == 0 && data == 0 && broker_abi_raw == 0 && broker_flags == 0 => {
+            Ok(RunnerStatus::GeneralLoopbackApplied)
+        }
+        7 if abi_raw <= 1
+            && (MIN_LANDLOCK_ABI as u32..=MAX_LANDLOCK_ABI as u32).contains(&broker_abi_raw)
+            && broker_flags == (BROKER_FILESYSTEM_CONFINED | BROKER_SECCOMP_APPLIED)
+            && (1..=u16::MAX as i32).contains(&data) =>
+        {
+            Ok(RunnerStatus::GeneralScopedConnectApplied {
+                broker: BrokerReady {
+                    landlock_abi: broker_abi_raw as i32,
+                    filesystem_confined: true,
+                    seccomp_applied: true,
+                    proxy_port: data as u16,
+                },
+                isolated_loopback_listeners: abi_raw == 1,
+            })
+        }
         2 if data == 0 && broker_abi_raw == 0 && broker_flags == 0 => {
             Ok(RunnerStatus::Unavailable {
                 abi: i32::try_from(abi_raw).ok().filter(|abi| *abi > 0),
@@ -190,6 +227,33 @@ mod tests {
         decode_broker_ready, decode_status, encode_broker_ready, encode_status, BrokerReady,
         RunnerStatus,
     };
+
+    #[test]
+    fn general_network_status_has_distinct_proof_and_no_payload_landlock_claim() {
+        let ready = BrokerReady {
+            landlock_abi: 4,
+            filesystem_confined: true,
+            seccomp_applied: true,
+            proxy_port: 12345,
+        };
+        assert_eq!(
+            decode_status(&encode_status(RunnerStatus::GeneralLoopbackApplied)).unwrap(),
+            RunnerStatus::GeneralLoopbackApplied
+        );
+        for isolated_loopback_listeners in [false, true] {
+            let state = RunnerStatus::GeneralScopedConnectApplied {
+                broker: ready,
+                isolated_loopback_listeners,
+            };
+            let frame = encode_status(state);
+            assert_eq!(decode_status(&frame).unwrap(), state);
+            for (offset, value) in [(15, 2), (24, 0), (23, 2)] {
+                let mut invalid = frame;
+                invalid[offset] = value;
+                assert!(decode_status(&invalid).is_err());
+            }
+        }
+    }
 
     #[test]
     fn broker_ready_codec_requires_versioned_confinement_evidence() {

@@ -6,7 +6,7 @@
 
 use std::io;
 use std::process::{Child, Command};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub(super) struct LinuxSpawnParent {
@@ -15,13 +15,32 @@ pub(super) struct LinuxSpawnParent {
 }
 
 impl LinuxSpawnParent {
-    pub(super) fn spawn(mut command: Command) -> io::Result<(Child, Self)> {
+    #[cfg(test)]
+    pub(super) fn spawn(command: Command) -> io::Result<(Child, Self)> {
+        Self::spawn_with_broker(command, None)
+    }
+
+    pub(super) fn spawn_with_broker(
+        mut command: Command,
+        broker: Option<(Command, Arc<Mutex<Option<Child>>>)>,
+    ) -> io::Result<(Child, Self)> {
         let (result, receive_result) = mpsc::sync_channel(0);
         let (stop, hold_parent) = mpsc::channel::<()>();
         let worker = thread::Builder::new()
             .name("rejentt-native-spawn-parent".into())
             .spawn(move || {
-                let spawned = command.spawn();
+                let spawned = (|| {
+                    if let Some((mut broker, slot)) = broker {
+                        let mut slot = slot
+                            .lock()
+                            .map_err(|_| io::Error::other("native broker owner unavailable"))?;
+                        if slot.is_some() {
+                            return Err(io::Error::other("native broker already started"));
+                        }
+                        *slot = Some(broker.spawn()?);
+                    }
+                    command.spawn()
+                })();
                 // The command owns pre-exec descriptors, including the native
                 // status writer. Release them after exec, before keeping this
                 // thread alive for parent-death protection. Otherwise EOF on
@@ -85,7 +104,15 @@ mod tests {
     fn parent_death_command() -> Command {
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "IFS= read -r line; printf 'accepted:%s' \"$line\""])
+            // `Child::wait` closes the parent-side stdin handle. If EOF made
+            // this fixture exit normally, that could race the parent-death
+            // signal and make this test pass or fail depending on scheduling.
+            // Keep the child alive on EOF so the observed exit proves the
+            // kernel delivered the configured signal.
+            .args([
+                "-c",
+                "IFS= read -r line || exec /bin/sleep 3; printf 'accepted:%s' \"$line\"",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -100,6 +127,42 @@ mod tests {
             });
         }
         command
+    }
+
+    #[test]
+    fn same_creating_thread_owns_broker_and_payload_and_partial_spawn() {
+        let slot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let (mut payload, parent) = thread::spawn(move || {
+            LinuxSpawnParent::spawn_with_broker(
+                parent_death_command(),
+                Some((parent_death_command(), worker_slot)),
+            )
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(payload.try_wait().unwrap().is_none());
+        assert!(slot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        drop(parent);
+        assert_eq!(payload.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let mut broker = slot.lock().unwrap().take().unwrap();
+        assert_eq!(broker.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let slot = Arc::new(Mutex::new(None));
+        assert!(LinuxSpawnParent::spawn_with_broker(
+            Command::new("/rejentt-fixture-missing-scoped-branch-payload"),
+            Some((parent_death_command(), Arc::clone(&slot)))
+        )
+        .is_err());
+        let mut broker = slot.lock().unwrap().take().unwrap();
+        assert_eq!(broker.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

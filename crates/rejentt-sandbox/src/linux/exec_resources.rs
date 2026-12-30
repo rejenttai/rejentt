@@ -70,6 +70,7 @@ pub struct LinuxExecResourceGuard {
     inner: Mutex<Inner>,
     attached: AtomicBool,
     acknowledgement: Mutex<File>,
+    route_kill: Option<Mutex<File>>,
     stopped: Arc<AtomicBool>,
     cpu_state: Arc<AtomicU8>,
 }
@@ -87,7 +88,27 @@ impl LinuxExecResourceGuard {
         workspace: &File,
         command: &mut Command,
     ) -> Result<Self, LinuxExecResourceError> {
-        if limits == LinuxExecResourceLimits::default()
+        Self::prepare_inner(id, limits, workspace, command, false)
+    }
+
+    /// A scoped host broker needs the same cleanup lease even without hard resource axes.
+    pub fn prepare_managed_route(
+        id: Uuid,
+        limits: LinuxExecResourceLimits,
+        workspace: &File,
+        command: &mut Command,
+    ) -> Result<Self, LinuxExecResourceError> {
+        Self::prepare_inner(id, limits, workspace, command, true)
+    }
+
+    fn prepare_inner(
+        id: Uuid,
+        limits: LinuxExecResourceLimits,
+        workspace: &File,
+        command: &mut Command,
+        managed_route: bool,
+    ) -> Result<Self, LinuxExecResourceError> {
+        if (!managed_route && limits == LinuxExecResourceLimits::default())
             || limits.memory_bytes == Some(0)
             || limits.process_count == Some(0)
             || limits.cpu_ms == Some(0)
@@ -114,6 +135,7 @@ impl LinuxExecResourceGuard {
                 memory_bytes: limits.memory_bytes,
                 processes: limits.process_count,
                 cpu_budget_usec: budget,
+                managed_route,
             },
         )
         .map_err(|error| LinuxExecResourceError {
@@ -123,6 +145,14 @@ impl LinuxExecResourceGuard {
         let setup = (|| -> io::Result<_> {
             lease.record_group(supervisor.service_group())?;
             let group = supervisor.group().to_owned();
+            let route_kill = managed_route
+                .then(|| {
+                    OpenOptions::new()
+                        .write(true)
+                        .open(group.join("cgroup.kill"))
+                })
+                .transpose()?
+                .map(Mutex::new);
             let attach = OpenOptions::new()
                 .write(true)
                 .open(group.join("cgroup.procs"))?;
@@ -204,10 +234,10 @@ impl LinuxExecResourceGuard {
             } else {
                 None
             };
-            Ok((reader, stopped, state, monitor))
+            Ok((reader, stopped, state, monitor, route_kill))
         })();
         match setup {
-            Ok((reader, stopped, cpu_state, monitor)) => Ok(Self {
+            Ok((reader, stopped, cpu_state, monitor, route_kill)) => Ok(Self {
                 limits,
                 inner: Mutex::new(Inner {
                     supervisor,
@@ -217,6 +247,7 @@ impl LinuxExecResourceGuard {
                 }),
                 attached: AtomicBool::new(false),
                 acknowledgement: Mutex::new(reader),
+                route_kill,
                 stopped,
                 cpu_state,
             }),
@@ -227,6 +258,31 @@ impl LinuxExecResourceGuard {
                     recovery_hold: !clean,
                 })
             }
+        }
+    }
+
+    /// Build the pinned broker launch against this owner's exact live aggregate cgroup.
+    pub fn prepare_route_broker(
+        &self,
+        route: &mut crate::LinuxNetworkRoute,
+    ) -> io::Result<Command> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("native resource owner unavailable"))?;
+        if inner.finish.is_some() {
+            return Err(io::Error::other("native resource owner settled"));
+        }
+        route.take_broker_command(inner.supervisor.group())
+    }
+
+    /// Revoke the scoped broker and payload together. Keep settlement separate:
+    /// sending this signal does not prove that the processes exited or were reaped.
+    pub fn terminate_managed_route(&self) {
+        if let Some(mut kill) = self.route_kill.as_ref().and_then(|file| file.lock().ok()) {
+            let _ = kill
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| kill.write_all(b"1"));
         }
     }
 

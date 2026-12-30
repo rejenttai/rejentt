@@ -158,7 +158,10 @@ fn start_gate_rejects_overlap_even_after_cancellation_until_runner_cleanup_retur
             ..TaskExecutionPolicy::default()
         },
         generation: 1,
+        authorization_gate: Arc::new(Mutex::new(())),
+        start_gate: Arc::new(Mutex::new(())),
         task_cancellation: Arc::new(AtomicBool::new(false)),
+        signal_pending: Arc::new(AtomicBool::new(false)),
         exec_command_grant: None,
         active_host_cancellation: None,
         host_process_recovery_hold: false,
@@ -313,7 +316,7 @@ fn retained_policy_replacement_preserves_live_owner_output_and_cleanup_lease() {
     );
     let next_policy = TaskExecutionPolicy::default();
     session
-        .set_task_execution_policy(task_id, next_policy)
+        .set_task_execution_policy(task_id, next_policy.clone())
         .unwrap();
     assert!(cancellation.load(Ordering::SeqCst));
     assert!(
@@ -354,7 +357,7 @@ fn retained_policy_replacement_preserves_live_owner_output_and_cleanup_lease() {
     let next_task = session.create_task("fresh retained admission").id();
     assert!(
         session
-            .set_task_execution_policy(next_task, next_policy)
+            .set_task_execution_policy(next_task, next_policy.clone())
             .is_err(),
         "previous lifetime must settle first"
     );
@@ -446,7 +449,7 @@ fn danger_full_access_is_a_host_selected_sandbox_policy() {
     };
 
     session
-        .set_task_execution_policy(task_id, policy)
+        .set_task_execution_policy(task_id, policy.clone())
         .expect("the trusted host installs the explicitly selected policy");
     assert_eq!(session.task_execution_policy(task_id), Some(policy));
     assert_eq!(
@@ -468,7 +471,10 @@ fn spawn_gate_rechecks_the_task_mode_generation_before_spawn() {
                 ..TaskExecutionPolicy::default()
             },
             generation: 4,
+            authorization_gate: Arc::new(Mutex::new(())),
+            start_gate: Arc::new(Mutex::new(())),
             task_cancellation: Arc::clone(&cancellation),
+            signal_pending: Arc::new(AtomicBool::new(false)),
             exec_command_grant: None,
             active_host_cancellation: Some(Arc::clone(&cancellation)),
             host_process_recovery_hold: false,
@@ -516,7 +522,10 @@ fn spawn_gate_rejects_a_different_task_id() {
                 ..TaskExecutionPolicy::default()
             },
             generation: 1,
+            authorization_gate: Arc::new(Mutex::new(())),
+            start_gate: Arc::new(Mutex::new(())),
             task_cancellation: Arc::clone(&cancellation),
+            signal_pending: Arc::new(AtomicBool::new(false)),
             exec_command_grant: None,
             active_host_cancellation: Some(Arc::clone(&cancellation)),
             host_process_recovery_hold: false,

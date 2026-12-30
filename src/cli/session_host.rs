@@ -6,12 +6,13 @@ pub use FinalMessage as TuiFinalMessage;
 pub use MessageTurn as TuiMessageTurn;
 pub use SessionTurn as TuiSessionTurn;
 
-use crate::task_lifecycle::TaskSession;
+use crate::task_lifecycle::{TaskCancellationBinding, TaskSession};
 use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
 use crate::{prepare_text_input, InputError, InputPart};
 use std::io::{self, Write};
 use std::path::{Component, Path};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -89,18 +90,21 @@ pub struct LocalReadCancellation(Arc<Mutex<CancellationRequest>>);
 #[derive(Default)]
 struct CancellationRequest {
     requested: bool,
-    task_flag: Option<Arc<AtomicBool>>,
+    task_binding: Option<TaskCancellationBinding>,
 }
 
 impl LocalReadCancellation {
     pub fn request(&self) {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.requested = true;
-        if let Some(flag) = &state.task_flag {
-            flag.store(true, Ordering::SeqCst);
+        let task_request = {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.requested = true;
+            state.task_binding.clone()
+        };
+        if let Some(task_binding) = task_request {
+            task_binding.request();
         }
     }
 
@@ -117,25 +121,28 @@ impl LocalReadCancellation {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .task_flag
+            .task_binding
             .is_some()
     }
 
-    fn bind(&self, flag: Arc<AtomicBool>) -> io::Result<()> {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.task_flag.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "local read control has already been bound",
-            ));
+    fn bind(&self, task_binding: TaskCancellationBinding) -> io::Result<()> {
+        let request_now = {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.task_binding.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "local read control has already been bound",
+                ));
+            }
+            state.task_binding = Some(task_binding.clone());
+            state.requested
+        };
+        if request_now {
+            task_binding.request();
         }
-        if state.requested {
-            flag.store(true, Ordering::SeqCst);
-        }
-        state.task_flag = Some(flag);
         Ok(())
     }
 }
@@ -2107,6 +2114,7 @@ mod tests {
     fn retained_chat_access_rejects_missing_approval_and_unconfirmed_full_access() {
         use crate::frontend::session_model::SessionModelRoute;
 
+        let _environment = crate::test_support::lock_environment();
         let dir = crate::test_support::TempDir::with_prefix("rejentt-app-server-access-");
         let mut chat = super::super::ChatSession::new(dir.path()).unwrap();
         let route = SessionModelRoute {
@@ -2771,7 +2779,7 @@ mod tests {
                     .and_then(|cause| cause.downcast_ref::<super::InputError>()),
                 Some(&expected)
             );
-            assert!(cancellation.0.lock().unwrap().task_flag.is_none());
+            assert!(cancellation.0.lock().unwrap().task_binding.is_none());
         };
         check(
             &route,
@@ -2900,7 +2908,7 @@ mod tests {
             Some(&InputError::IncompatibleTextToolModel),
         );
         assert!(output.is_empty());
-        assert!(control.0.lock().unwrap().task_flag.is_none());
+        assert!(control.0.lock().unwrap().task_binding.is_none());
     }
 
     #[test]
@@ -3044,7 +3052,7 @@ mod tests {
                     .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(output.is_empty());
-            assert!(control.0.lock().unwrap().task_flag.is_none());
+            assert!(control.0.lock().unwrap().task_binding.is_none());
         }
     }
 
@@ -3054,7 +3062,17 @@ mod tests {
         let request_handle = control.clone();
         let active = Arc::new(AtomicBool::new(false));
         assert!(!control.task_was_bound());
-        control.bind(Arc::clone(&active)).unwrap();
+        let active_for_request = Arc::clone(&active);
+        let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            active_for_request.store(true, Ordering::SeqCst);
+        });
+        control
+            .bind(TaskCancellationBinding {
+                flag: Arc::clone(&active),
+                signal_pending: Arc::new(AtomicBool::new(false)),
+                request,
+            })
+            .unwrap();
         assert!(!control.requested());
         assert!(control.task_was_bound());
         assert!(!active.load(Ordering::SeqCst));
@@ -3066,7 +3084,17 @@ mod tests {
 
         let subsequent = LocalReadCancellation::default();
         let subsequent_flag = Arc::new(AtomicBool::new(false));
-        subsequent.bind(Arc::clone(&subsequent_flag)).unwrap();
+        let subsequent_for_request = Arc::clone(&subsequent_flag);
+        let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            subsequent_for_request.store(true, Ordering::SeqCst);
+        });
+        subsequent
+            .bind(TaskCancellationBinding {
+                flag: Arc::clone(&subsequent_flag),
+                signal_pending: Arc::new(AtomicBool::new(false)),
+                request,
+            })
+            .unwrap();
         assert!(!subsequent.requested());
         assert!(!subsequent_flag.load(Ordering::SeqCst));
     }

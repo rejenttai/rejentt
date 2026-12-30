@@ -21,12 +21,14 @@ use super::model_selection::configured_model_defaults;
 #[path = "verified_task.rs"]
 mod verified_task;
 use crate::brain::{ModelDecisionSource, OLLAMA_ADDRESS};
-use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+use crate::task_lifecycle::{TaskCancellationBinding, TaskSession, TaskState, TurnState};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 // Leave room for the action command and path beside a maximum-size file body.
 const MAX_TASK_ACTION_LINE_BYTES: usize = super::MAX_FILE_SIZE + 4096;
@@ -118,7 +120,7 @@ where
     )
 }
 
-type BindCancellation<'a> = dyn Fn(Arc<AtomicBool>) -> io::Result<()> + 'a;
+type BindCancellation<'a> = dyn Fn(TaskCancellationBinding) -> io::Result<()> + 'a;
 type DeliverAnswer<'a> = dyn Fn(uuid::Uuid, uuid::Uuid, uuid::Uuid, &str) + 'a;
 
 // Preserve the actual task result when only frontend presentation failed.
@@ -395,45 +397,103 @@ fn stream_text_preflight_error(
 }
 
 struct TaskCancellationSignal {
-    registration: signal_hook::SigId,
-    conditional_shutdown: Option<signal_hook::SigId>,
+    registrations: Vec<signal_hook::SigId>,
+    stop_listener: Option<Arc<AtomicBool>>,
+    listener: Option<JoinHandle<()>>,
 }
 
 impl TaskCancellationSignal {
-    fn register(cancellation: Arc<AtomicBool>) -> io::Result<Self> {
-        Self::register_for(signal_hook::consts::SIGINT, cancellation)
+    fn register_request(request: TaskCancellationBinding) -> io::Result<Self> {
+        Self::register_request_for(signal_hook::consts::SIGINT, request, false)
     }
 
-    fn register_with_conditional_shutdown(cancellation: Arc<AtomicBool>) -> io::Result<Self> {
-        let conditional_shutdown = signal_hook::flag::register_conditional_shutdown(
-            signal_hook::consts::SIGINT,
-            130,
-            Arc::clone(&cancellation),
-        )?;
-        match signal_hook::flag::register(signal_hook::consts::SIGINT, cancellation) {
-            Ok(registration) => Ok(Self {
-                registration,
-                conditional_shutdown: Some(conditional_shutdown),
-            }),
-            Err(cause) => {
-                signal_hook::low_level::unregister(conditional_shutdown);
-                Err(cause)
+    fn register_request_with_conditional_shutdown(
+        request: TaskCancellationBinding,
+    ) -> io::Result<Self> {
+        Self::register_request_for(signal_hook::consts::SIGINT, request, true)
+    }
+
+    fn register_request_for(
+        signal: i32,
+        request: TaskCancellationBinding,
+        conditional_shutdown: bool,
+    ) -> io::Result<Self> {
+        let pending = Arc::clone(&request.signal_pending);
+        let cancellation = Arc::clone(&request.flag);
+        let signal_seen = Arc::new(AtomicBool::new(false));
+        let mut registrations = Vec::new();
+        let shutdown_seen = conditional_shutdown.then(|| Arc::new(AtomicBool::new(false)));
+        if let Some(shutdown_seen) = &shutdown_seen {
+            registrations.push(signal_hook::flag::register_conditional_shutdown(
+                signal,
+                130,
+                Arc::clone(shutdown_seen),
+            )?);
+        }
+
+        // The dispatcher consumes `signal_seen`, so the conditional shutdown needs a
+        // separate flag that stays armed after the first signal. Register the shutdown
+        // action first so it observes the flag before the same signal arms it.
+        let mut flags = vec![Arc::clone(&signal_seen)];
+        if let Some(shutdown_seen) = shutdown_seen {
+            flags.push(shutdown_seen);
+        }
+        for flag in flags {
+            match signal_hook::flag::register(signal, flag) {
+                Ok(registration) => registrations.push(registration),
+                Err(cause) => {
+                    for registration in registrations {
+                        signal_hook::low_level::unregister(registration);
+                    }
+                    return Err(cause);
+                }
             }
         }
-    }
 
-    fn register_for(signal: i32, cancellation: Arc<AtomicBool>) -> io::Result<Self> {
-        signal_hook::flag::register(signal, cancellation).map(|registration| Self {
-            registration,
-            conditional_shutdown: None,
+        let stop_listener = Arc::new(AtomicBool::new(false));
+        let listener_signal_seen = Arc::clone(&signal_seen);
+        let listener_pending = Arc::clone(&pending);
+        let listener_cancellation = Arc::clone(&cancellation);
+        let listener_stop = Arc::clone(&stop_listener);
+        let listener = match thread::Builder::new()
+            .name("task-cancellation-dispatch".into())
+            .spawn(move || {
+                while !listener_stop.load(Ordering::SeqCst) {
+                    if listener_signal_seen.swap(false, Ordering::SeqCst) {
+                        listener_pending.store(true, Ordering::SeqCst);
+                        if !listener_cancellation.load(Ordering::SeqCst) {
+                            request.request();
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }) {
+            Ok(listener) => listener,
+            Err(cause) => {
+                for registration in registrations {
+                    signal_hook::low_level::unregister(registration);
+                }
+                return Err(cause);
+            }
+        };
+        Ok(Self {
+            registrations,
+            stop_listener: Some(stop_listener),
+            listener: Some(listener),
         })
     }
 }
 
 impl Drop for TaskCancellationSignal {
     fn drop(&mut self) {
-        signal_hook::low_level::unregister(self.registration);
-        if let Some(registration) = self.conditional_shutdown.take() {
+        if let Some(stop_listener) = self.stop_listener.take() {
+            stop_listener.store(true, Ordering::SeqCst);
+        }
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        for registration in self.registrations.drain(..) {
             signal_hook::low_level::unregister(registration);
         }
     }

@@ -1253,7 +1253,9 @@ mod text_stream_tests {
             task.transition_turn(turn_id, TurnState::Running).unwrap();
             use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
             let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
-            session.set_task_execution_policy(task_id, policy).unwrap();
+            session
+                .set_task_execution_policy(task_id, policy.clone())
+                .unwrap();
             let request = crate::tools::process::HostProcessRequest::new_shell(
                 "printf first; sleep 0.6; printf 'private-fixture-tail'".into(),
                 None,

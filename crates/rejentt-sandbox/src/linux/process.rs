@@ -30,6 +30,21 @@ pub(super) fn reap(child: &mut std::process::Child) -> bool {
     }
     false
 }
+
+/// Terminate one owned child if it is still running, then confirm that the kernel reaped it.
+/// Cleanup callers must not rely on `ManagedChild::drop` to kill after a failed passive wait,
+/// because the result may already have been reported as uncertain by then.
+pub(super) fn terminate_and_reap(child: &mut ManagedChild) -> bool {
+    let Ok(child) = child.child_mut() else {
+        return false;
+    };
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return true;
+    }
+    let _ = child.kill();
+    reap(child)
+}
+
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {

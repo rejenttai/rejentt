@@ -46,6 +46,7 @@ class AggregateGateTests(unittest.TestCase):
         platforms_required="true",
         native_windows="success",
         native_required="true",
+        scoped_network_native=None,
         run_tui=None,
         run_release=None,
         release_qualification="false",
@@ -91,6 +92,12 @@ class AggregateGateTests(unittest.TestCase):
                 else [{"os": "ubuntu-22.04", "run_catalog": False}]
             )
             platform_matrix = json.dumps({"include": entries})
+        if scoped_network_native is None:
+            scoped_network_native = (
+                "success"
+                if isinstance(selected, list) and "ubuntu-22.04" in selected
+                else "skipped"
+            )
         with tempfile.TemporaryDirectory() as temporary:
             summary = Path(temporary) / "summary"
             env = {
@@ -105,6 +112,7 @@ class AggregateGateTests(unittest.TestCase):
                 "PLATFORM_RESULT": platform,
                 "NATIVE_MXC_REQUIRED": native_required,
                 "NATIVE_WINDOWS_RESULT": native_windows,
+                "SCOPED_NETWORK_NATIVE_RESULT": scoped_network_native,
                 "RUN_TUI": run_tui,
                 "RUN_RELEASE": run_release,
                 "RELEASE_QUALIFICATION": release_qualification,
@@ -301,6 +309,58 @@ class AggregateGateTests(unittest.TestCase):
         self.assertIn("name: Verify native MXC cleanup and unchanged host state", native_job)
         self.assertNotIn("-Action VerifyPreEffect", native_job)
         self.assertNotIn("verify-windows11-native-sandbox", source)
+
+    def test_scoped_network_native_job_runs_on_a_systemd_capable_linux_runner(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        native_job = source.split("  verify-scoped-network-native:\n", 1)[1].split(
+            "\n  verify-windows-native-mxc:\n", 1
+        )[0]
+        self.assertIn("runs-on: ubuntu-26.04", native_job)
+        self.assertIn('test "$(uname -m)" = x86_64', native_job)
+        self.assertIn('test "$VERSION_ID" = 26.04', native_job)
+        self.assertIn("systemd_version < 254", native_job)
+        self.assertIn("systemctl --user show --property=Version --value", native_job)
+        self.assertIn("systemd-run --user --scope --collect /bin/true", native_job)
+        self.assertIn("/usr/bin/bwrap --unshare-user --unshare-net", native_job)
+        digest_pin = native_job.index(
+            'bwrap_digest=$(sha256sum target/debug/rejentt-bwrap'
+        )
+        compile_fixture = native_job.index("cargo test --locked --lib --no-run")
+        self.assertLess(digest_pin, compile_fixture)
+        self.assertIn('export REJENTT_BWRAP_SHA256="$bwrap_digest"', native_job)
+        self.assertIn(
+            "cargo build --locked -p rejentt --bin rejentt-sandbox-runner",
+            native_job,
+        )
+        self.assertIn(
+            "real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper",
+            native_job,
+        )
+        self.assertIn("SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}", source)
+
+    def test_scoped_network_native_linux_job_is_required_when_linux_is_selected(self):
+        self.assertEqual(self.gate(scoped_network_native="success")[0], 0)
+        for result in ("skipped", "failure", "cancelled", "pending"):
+            with self.subTest(result=result):
+                self.assertNotEqual(
+                    self.gate(scoped_network_native=result)[0], 0
+                )
+
+    def test_scoped_network_native_linux_job_is_skipped_when_linux_is_not_selected(self):
+        code, _ = self.gate(
+            scope="windows-only",
+            selected_platforms='["windows-latest"]',
+            scoped_network_native="skipped",
+        )
+        self.assertEqual(code, 0)
+        self.assertNotEqual(
+            self.gate(
+                scope="windows-only",
+                selected_platforms='["windows-latest"]',
+                scoped_network_native="success",
+            )[0],
+            0,
+        )
 
     def test_required_verify_name_and_manual_release_name_remain_stable(self):
         source = WORKFLOW.read_text(encoding="utf-8")

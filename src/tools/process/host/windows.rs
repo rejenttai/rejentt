@@ -214,11 +214,21 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
         }
     };
     let workspace_roots = vec![workspace_root.clone()];
-    let network = match policy.network {
+    let network = match &policy.network {
         crate::tools::permission_policy::NetworkPolicy::Restricted => {
             NetworkSandboxPolicy::Restricted
         }
         crate::tools::permission_policy::NetworkPolicy::Enabled => NetworkSandboxPolicy::Enabled,
+        crate::tools::permission_policy::NetworkPolicy::IsolatedLoopback
+        | crate::tools::permission_policy::NetworkPolicy::Scoped(_) => {
+            return windows_sandbox_empty_result(
+                ProcessOutcome::SandboxSetupFailed,
+                output_limit,
+                started,
+                Some("native scoped networking unavailable on Windows".into()),
+                true,
+            );
+        }
     };
     let command = match request.command() {
         Ok(command) => command,
@@ -349,7 +359,7 @@ pub(crate) fn run_sandboxed_exec_command_with_session(
     };
     let backend = match select_windows_sandbox_backend(
         selection,
-        policy.network,
+        policy.network.clone(),
         mxc_available,
         elevated_policy_supported && job_limits == JobLimits::default(),
         restricted_token_policy_supported,
@@ -849,6 +859,9 @@ fn select_windows_sandbox_backend(
     elevated_policy_supported: bool,
     restricted_token_policy_supported: bool,
 ) -> Result<SelectedWindowsSandboxBackend, &'static str> {
+    if network.requires_native_scope() {
+        return Err("native scoped networking unavailable on Windows");
+    }
     match selection {
         WindowsSandboxMode::Mxc if mxc_available => Ok(SelectedWindowsSandboxBackend::Mxc),
         WindowsSandboxMode::Mxc => Err(
@@ -2268,6 +2281,60 @@ mod tests {
         }
         assert_eq!(
             select_windows_sandbox_backend(
+                WindowsSandboxMode::Unelevated,
+                NetworkPolicy::Enabled,
+                false,
+                false,
+                true,
+            ),
+            Ok(SelectedWindowsSandboxBackend::Unelevated)
+        );
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Unelevated,
+            NetworkPolicy::Restricted,
+            true,
+            false,
+            true,
+        )
+        .is_err());
+        for network in [NetworkPolicy::Enabled, NetworkPolicy::Restricted] {
+            assert_eq!(
+                select_windows_sandbox_backend(
+                    WindowsSandboxMode::Mxc,
+                    network.clone(),
+                    true,
+                    false,
+                    true,
+                ),
+                Ok(SelectedWindowsSandboxBackend::Mxc)
+            );
+            assert!(select_windows_sandbox_backend(
+                WindowsSandboxMode::Mxc,
+                network,
+                false,
+                false,
+                true,
+            )
+            .is_err());
+        }
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Automatic,
+            NetworkPolicy::Enabled,
+            false,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(select_windows_sandbox_backend(
+            WindowsSandboxMode::Automatic,
+            NetworkPolicy::Restricted,
+            false,
+            false,
+            true,
+        )
+        .is_err());
+        assert_eq!(
+            select_windows_sandbox_backend(
                 WindowsSandboxMode::Automatic,
                 NetworkPolicy::Enabled,
                 true,
@@ -2943,7 +3010,7 @@ foreach ($label in @('TEMP','TMP')) {
             Ok(run_sandboxed_exec_command_observed(
                 &request,
                 workspace,
-                policy,
+                policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut observer,
@@ -3257,7 +3324,7 @@ foreach ($label in @('TEMP','TMP')) {
             let result = run_sandboxed_exec_command_observed(
                 &request,
                 workspace,
-                policy,
+                policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut crate::tools::process::discard_process_output,
@@ -3327,7 +3394,7 @@ foreach ($label in @('TEMP','TMP')) {
             let written = run_sandboxed_exec_command_observed(
                 &write,
                 &workspace,
-                workspace_policy,
+                workspace_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut observer,
@@ -3347,7 +3414,7 @@ foreach ($label in @('TEMP','TMP')) {
 
             verify_existing_native_metadata_deny(
                 &workspace,
-                workspace_policy,
+                workspace_policy.clone(),
                 rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
             )?;
 
@@ -3369,7 +3436,7 @@ foreach ($label in @('TEMP','TMP')) {
             let denied_result = run_sandboxed_exec_command_observed(
                 &denied,
                 &workspace,
-                workspace_policy,
+                workspace_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_sandbox_spawn(),
                 &mut observer,
@@ -3384,7 +3451,7 @@ foreach ($label in @('TEMP','TMP')) {
                 &workspace,
                 temporary.path(),
                 &config_home,
-                workspace_policy,
+                workspace_policy.clone(),
                 rejentt_sandbox::SandboxBackend::WindowsRestrictedToken,
                 None,
             )?;
@@ -3428,7 +3495,7 @@ foreach ($label in @('TEMP','TMP')) {
             let yielded = super::run_sandboxed_exec_command_with_session(
                 &request,
                 &workspace,
-                session_policy,
+                session_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_session_spawn(),
                 &mut observer,
@@ -3822,7 +3889,7 @@ foreach ($label in @('TEMP','TMP')) {
             );
             result.sandbox_evidence = Some(super::windows_sandbox_evidence(
                 super::SelectedWindowsSandboxBackend::Mxc,
-                policy,
+                policy.clone(),
             ));
             super::apply_mxc_receipt(&mut result, receipt);
             for control in [SandboxControl::MemoryLimit, SandboxControl::ProcessLimit] {
@@ -4732,7 +4799,7 @@ foreach ($label in @('TEMP','TMP')) {
             let yielded_session = super::run_sandboxed_exec_command_with_session(
                 &session_request,
                 &workspace,
-                session_policy,
+                session_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_session_spawn(),
                 &mut observer,
@@ -5199,7 +5266,7 @@ foreach ($label in @('TEMP','TMP')) {
                 workspace,
                 TaskExecutionPolicy {
                     windows_sandbox: mode,
-                    network,
+                    network: network.clone(),
                     sandbox: if payload.starts_with("windows_job_tree_") {
                         SandboxMode::WorkspaceWrite
                     } else {

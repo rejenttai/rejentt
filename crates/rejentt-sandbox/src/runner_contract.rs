@@ -37,6 +37,8 @@ pub const MAX_TEST_FILTER_BYTES: usize = 256;
 pub const RUNNER_MOUNT_FD: i32 = 206;
 /// Descriptor retained only across the fixed host-side managed-network helper exec.
 pub const MANAGED_CONNECT_BROKER_EXEC_FD: i32 = 210;
+/// Private control descriptor used to authorize scoped DNS resolution before confinement.
+pub(crate) const MANAGED_CONNECT_BROKER_AUTH_FD: i32 = 211;
 /// Keep pinned source handles above the fixed child dup2 destinations.
 #[cfg(target_os = "linux")]
 pub(crate) const FIRST_PINNED_FD: i32 = MANAGED_CONNECT_BROKER_EXEC_FD + 1;

@@ -5,7 +5,6 @@
 //! broker; callers must use the existing Tools authorization boundary before selecting it.
 
 use std::net::IpAddr;
-#[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 
@@ -65,6 +64,10 @@ pub(crate) const MAX_CONNECT_HEADER_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_CONNECT_HEADERS: usize = 32;
 #[cfg(target_os = "linux")]
 const MAX_RESOLVED_ADDRESSES: usize = 8;
+#[cfg(target_os = "linux")]
+const FIXED_MAX_ACCEPTED: usize = 64;
+#[cfg(target_os = "linux")]
+const FIXED_MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn canonical_dns_name(value: &str) -> Result<String, ManagedConnectPolicyError> {
     if value.is_empty()
@@ -118,6 +121,14 @@ fn absolute_dns_name(hostname: &str) -> String {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn parse_connect_request(bytes: &[u8]) -> Result<ConnectRequest, ()> {
+    parse_connect_request_with(bytes, parse_authority)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_connect_request_with(
+    bytes: &[u8],
+    parse_target: impl Fn(&str) -> Result<(String, u16), ()>,
+) -> Result<ConnectRequest, ()> {
     if bytes.is_empty() || bytes.len() > MAX_CONNECT_HEADER_BYTES || !bytes.ends_with(b"\r\n\r\n") {
         return Err(());
     }
@@ -131,7 +142,7 @@ pub(crate) fn parse_connect_request(bytes: &[u8]) -> Result<ConnectRequest, ()> 
         return Err(());
     }
     let target = request.path.ok_or(())?;
-    let (hostname, port) = parse_authority(target)?;
+    let (hostname, port) = parse_target(target)?;
     let mut host_header = None;
     for header in request.headers.iter() {
         if header.name.eq_ignore_ascii_case("host") {
@@ -156,7 +167,7 @@ pub(crate) fn parse_connect_request(bytes: &[u8]) -> Result<ConnectRequest, ()> 
         }
     }
     let host_header = std::str::from_utf8(host_header.ok_or(())?).map_err(|_| ())?;
-    let (header_host, header_port) = parse_authority(host_header)?;
+    let (header_host, header_port) = parse_target(host_header)?;
     if header_host != hostname || header_port != port {
         return Err(());
     }
@@ -185,7 +196,6 @@ fn parse_authority(value: &str) -> Result<(String, u16), ()> {
 ///
 /// This is intentionally conservative. Explicit private/local exceptions require a distinct
 /// host-owned policy and are not implied by a hostname allow rule.
-#[cfg(target_os = "linux")]
 pub(crate) fn is_public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_ipv4(address),
@@ -193,7 +203,6 @@ pub(crate) fn is_public_address(address: IpAddr) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn is_public_ipv4(address: Ipv4Addr) -> bool {
     let octets = address.octets();
     let (a, b, c, d) = (octets[0], octets[1], octets[2], octets[3]);
@@ -215,7 +224,6 @@ fn is_public_ipv4(address: Ipv4Addr) -> bool {
         || (a == 255 && b == 255 && c == 255 && d == 255))
 }
 
-#[cfg(target_os = "linux")]
 fn is_public_ipv6(address: Ipv6Addr) -> bool {
     let segments = address.segments();
     let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
@@ -243,12 +251,6 @@ fn is_public_ipv6(address: Ipv6Addr) -> bool {
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
 pub fn run_broker_from_stdin(hostname: &str, port: u16) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::fd::FromRawFd;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
     close_broker_executable_descriptor()?;
     let policy = ManagedConnectPolicy::new(hostname, port).map_err(|_| {
         std::io::Error::new(
@@ -256,10 +258,37 @@ pub fn run_broker_from_stdin(hostname: &str, port: u16) -> std::io::Result<()> {
             "invalid managed CONNECT target",
         )
     })?;
-    // Resolve the host-approved name once before filesystem confinement. The resulting socket
-    // addresses are pinned for every request, so CONNECT clients cannot trigger later DNS reads
-    // or rebind the destination after setup.
     let addresses = resolve_authorized_addresses(&SystemConnector, &policy)?;
+    run_pinned_broker(PinnedConnectRoutes::Fixed { policy, addresses })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_scoped_broker_from_stdin(policy: crate::ScopedTcpPolicy) -> std::io::Result<()> {
+    close_broker_executable_descriptor()?;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+
+    const AUTHORIZATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    // SAFETY: the pinned broker launcher maps this dedicated, connected socket to the fixed
+    // authorization descriptor before exec. Ownership transfers to this stream until the gate
+    // frame has been consumed, after which the descriptor is closed before broker confinement.
+    let mut authorization =
+        unsafe { UnixStream::from_raw_fd(crate::runner_contract::MANAGED_CONNECT_BROKER_AUTH_FD) };
+    authorization.set_read_timeout(Some(AUTHORIZATION_TIMEOUT))?;
+    let domains =
+        pin_scoped_domains_after_authorization(&mut authorization, &policy, &SystemConnector)?;
+    drop(authorization);
+    run_pinned_broker(PinnedConnectRoutes::Scoped { policy, domains })
+}
+
+#[cfg(target_os = "linux")]
+fn run_pinned_broker(routes: PinnedConnectRoutes) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
     close_nonstandard_descriptors()?;
     crate::seccomp::install_managed_connect_broker_filter()?;
     let seccomp_applied = true;
@@ -293,9 +322,159 @@ pub fn run_broker_from_stdin(hostname: &str, port: u16) -> std::io::Result<()> {
         seccomp_applied,
         proxy_port: local.port(),
     };
-    handoff.write_all(&crate::runner_protocol::encode_broker_ready(ready))?;
-    drop(handoff);
-    serve_connect(listener, policy, addresses)
+    serve_connect(listener, routes, move || {
+        handoff.write_all(&crate::runner_protocol::encode_broker_ready(ready))?;
+        drop(handoff);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn build_broker_command(
+    runner: &crate::SandboxRunnerPin,
+    arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    group: &std::path::Path,
+    authorization: Option<std::os::fd::OwnedFd>,
+) -> std::io::Result<std::process::Command> {
+    use crate::runner_contract::{
+        FIRST_PINNED_FD, MANAGED_CONNECT_BROKER_AUTH_FD, MANAGED_CONNECT_BROKER_EXEC_FD,
+    };
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::{
+        io,
+        process::{Command, Stdio},
+    };
+
+    let executable = runner.executable().try_clone()?;
+    let executable_source = duplicate_fd_above(executable.as_raw_fd(), FIRST_PINNED_FD + 1)?;
+    let authorization_source = authorization
+        .as_ref()
+        .map(|fd| duplicate_fd_above(fd.as_raw_fd(), FIRST_PINNED_FD + 1))
+        .transpose()?;
+    let executable_source_fd = executable_source.as_raw_fd();
+    let authorization_source_fd = authorization_source.as_ref().map(AsRawFd::as_raw_fd);
+    let close_range_start = authorization_source_fd.map_or(MANAGED_CONNECT_BROKER_AUTH_FD, |_| {
+        MANAGED_CONNECT_BROKER_AUTH_FD + 1
+    });
+    let cgroup_attach = std::fs::OpenOptions::new()
+        .write(true)
+        .open(group.join("cgroup.procs"))?;
+    // SAFETY: getpid has no pointer arguments or preconditions.
+    let expected_parent_pid = unsafe { libc::getpid() };
+    let executable_path = format!("/proc/self/fd/{MANAGED_CONNECT_BROKER_EXEC_FD}");
+    let mut command = Command::new(executable_path);
+    command
+        .args(arguments)
+        .env_clear()
+        .env("LANG", "C")
+        // Bound common libc DNS retries. The supervisor's wall limit remains authoritative.
+        .env("RES_OPTIONS", "attempts:1 timeout:2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // SAFETY: only async-signal-safe libc calls operate on stack data and descriptors pinned
+    // before spawn. No allocation, locking, formatting, or Rust synchronization occurs here.
+    unsafe {
+        command.pre_exec(move || {
+            // Keep the pinned executable descriptor owned until this closure runs. The
+            // `/proc/self/fd` exec path is only valid while this source FD remains open.
+            if executable_source.as_raw_fd() != executable_source_fd {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "managed broker source descriptors changed before spawn",
+                ));
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != expected_parent_pid {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "managed network broker parent exited during spawn",
+                ));
+            }
+
+            let pid = libc::getpid();
+            let mut digits = [0u8; 20];
+            let mut value = pid as u32;
+            let mut start = digits.len();
+            loop {
+                start -= 1;
+                digits[start] = b'0' + (value % 10) as u8;
+                value /= 10;
+                if value == 0 {
+                    break;
+                }
+            }
+            let length = digits.len() - start;
+            if libc::write(
+                cgroup_attach.as_raw_fd(),
+                digits[start..].as_ptr().cast(),
+                length,
+            ) != length as isize
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::dup2(executable_source_fd, MANAGED_CONNECT_BROKER_EXEC_FD) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(MANAGED_CONNECT_BROKER_EXEC_FD, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(authorization_source_fd) = authorization_source_fd {
+                if authorization_source
+                    .as_ref()
+                    .is_none_or(|source| source.as_raw_fd() != authorization_source_fd)
+                    || libc::dup2(authorization_source_fd, MANAGED_CONNECT_BROKER_AUTH_FD) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(MANAGED_CONNECT_BROKER_AUTH_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            // Retain stdin/stdout/stderr and the two fixed broker descriptors across exec.
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                (MANAGED_CONNECT_BROKER_EXEC_FD - 1) as u32,
+                0u32,
+            ) != 0
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    close_range_start as u32,
+                    u32::MAX,
+                    0u32,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn duplicate_fd_above(
+    fd: std::os::fd::RawFd,
+    minimum: i32,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: F_DUPFD_CLOEXEC returns a newly owned descriptor on success.
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };
+    if duplicated < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        // SAFETY: `duplicated` is the new descriptor returned above.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicated) })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -369,8 +548,8 @@ fn receive_listener(
 #[cfg(target_os = "linux")]
 fn serve_connect(
     listener: std::net::TcpListener,
-    policy: ManagedConnectPolicy,
-    addresses: Vec<std::net::SocketAddr>,
+    routes: PinnedConnectRoutes,
+    signal_ready: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
@@ -378,35 +557,52 @@ fn serve_connect(
     use std::thread;
 
     const WORKERS: usize = 4;
-    const MAX_ACCEPTED: usize = 64;
     let bytes = Arc::new(AtomicUsize::new(0));
-    let addresses = Arc::new(addresses);
+    let routes = Arc::new(routes);
     let (sender, receiver) = mpsc::sync_channel::<std::net::TcpStream>(WORKERS);
     let receiver = Arc::new(Mutex::new(receiver));
     let mut workers = Vec::with_capacity(WORKERS);
     for _ in 0..WORKERS {
         let receiver = Arc::clone(&receiver);
-        let policy = policy.clone();
-        let addresses = Arc::clone(&addresses);
+        let routes = Arc::clone(&routes);
         let bytes = Arc::clone(&bytes);
-        workers.push(thread::spawn(move || loop {
-            let received = {
-                let receiver = receiver.lock().expect("broker queue lock");
-                receiver.recv()
-            };
-            let stream = match received {
-                Ok(stream) => stream,
-                Err(_) => break,
-            };
-            handle_connect(stream, &policy, &addresses, &bytes);
-        }));
+        let worker = thread::Builder::new()
+            .name("rejentt-managed-connect".into())
+            .spawn(move || loop {
+                let received = {
+                    let receiver = receiver.lock().expect("broker queue lock");
+                    receiver.recv()
+                };
+                let stream = match received {
+                    Ok(stream) => stream,
+                    Err(_) => break,
+                };
+                handle_connect_routes(stream, &routes, &bytes, &SystemConnector);
+            });
+        match worker {
+            Ok(worker) => workers.push(worker),
+            Err(error) => {
+                drop(sender);
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                return Err(error);
+            }
+        }
+    }
+    // An actual bounded worker pool must exist before the runner can acknowledge readiness.
+    if let Err(error) = signal_ready() {
+        drop(sender);
+        for worker in workers {
+            let _ = worker.join();
+        }
+        return Err(error);
     }
 
-    let mut accepted = 0usize;
-    for incoming in listener.incoming() {
+    let accepted_limit = routes.accepted_connection_limit();
+    for (accepted, incoming) in listener.incoming().enumerate() {
         let mut stream = incoming?;
-        accepted += 1;
-        if accepted > MAX_ACCEPTED {
+        if accepted_limit.is_some_and(|maximum| accepted >= maximum) {
             let _ = stream.write_all(
                 b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
@@ -434,13 +630,137 @@ fn serve_connect(
 }
 
 #[cfg(target_os = "linux")]
-fn handle_connect(
-    client: std::net::TcpStream,
-    policy: &ManagedConnectPolicy,
-    addresses: &[std::net::SocketAddr],
-    bytes: &std::sync::atomic::AtomicUsize,
-) {
-    handle_connect_with(client, policy, addresses, bytes, &SystemConnector);
+struct PinnedDomain {
+    hostname: String,
+    port: u16,
+    addresses: Vec<std::net::SocketAddr>,
+}
+
+#[cfg(target_os = "linux")]
+enum PinnedConnectRoutes {
+    Fixed {
+        policy: ManagedConnectPolicy,
+        addresses: Vec<std::net::SocketAddr>,
+    },
+    Scoped {
+        policy: crate::ScopedTcpPolicy,
+        domains: Vec<PinnedDomain>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl PinnedConnectRoutes {
+    fn accepted_connection_limit(&self) -> Option<usize> {
+        match self {
+            Self::Fixed { .. } => Some(FIXED_MAX_ACCEPTED),
+            Self::Scoped { .. } => None,
+        }
+    }
+
+    fn relay_byte_limit(&self) -> Option<usize> {
+        match self {
+            Self::Fixed { .. } => Some(FIXED_MAX_RELAY_BYTES),
+            Self::Scoped { .. } => None,
+        }
+    }
+
+    fn parse_request(&self, bytes: &[u8]) -> Result<ConnectRequest, ()> {
+        match self {
+            Self::Fixed { .. } => parse_connect_request(bytes),
+            Self::Scoped { .. } => parse_connect_request_with(bytes, |value| {
+                let (target, port) = crate::split_tcp_authority(value).map_err(|_| ())?;
+                let host = match crate::TcpDestination::parse(target).map_err(|_| ())? {
+                    crate::TcpDestination::Dns(name) => name,
+                    crate::TcpDestination::Address(address) => address.to_string(),
+                };
+                Ok((host, port.get()))
+            }),
+        }
+    }
+
+    fn addresses(
+        &self,
+        request: &ConnectRequest,
+    ) -> Option<std::borrow::Cow<'_, [std::net::SocketAddr]>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Fixed { policy, addresses } => policy
+                .permits(&request.hostname, request.port)
+                .then_some(Cow::Borrowed(addresses)),
+            Self::Scoped { policy, domains } => {
+                let target = crate::TcpDestination::parse(&request.hostname).ok()?;
+                if !policy.permits_request(&target, request.port) {
+                    return None;
+                }
+                let addresses = match &target {
+                    crate::TcpDestination::Dns(name) => Cow::Borrowed(
+                        domains
+                            .iter()
+                            .find(|domain| domain.hostname == *name && domain.port == request.port)?
+                            .addresses
+                            .as_slice(),
+                    ),
+                    crate::TcpDestination::Address(ip) => {
+                        Cow::Owned(vec![std::net::SocketAddr::new(*ip, request.port)])
+                    }
+                };
+                (!addresses.is_empty()
+                    && addresses
+                        .iter()
+                        .all(|endpoint| policy.permits_endpoint(&target, *endpoint, request.port)))
+                .then_some(addresses)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_scoped_domains(
+    policy: &crate::ScopedTcpPolicy,
+    backend: &impl ConnectBackend,
+) -> std::io::Result<Vec<PinnedDomain>> {
+    let mut domains = Vec::new();
+    for (name, port) in policy.dns_targets() {
+        let addresses = backend.resolve(name, port)?;
+        let target = crate::TcpDestination::Dns(name.to_owned());
+        if addresses.is_empty()
+            || addresses.len() > MAX_RESOLVED_ADDRESSES
+            || !addresses
+                .iter()
+                .all(|endpoint| policy.permits_endpoint(&target, *endpoint, port))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "scoped DNS answer is empty, excessive or outside the policy",
+            ));
+        }
+        domains.push(PinnedDomain {
+            hostname: name.to_owned(),
+            port,
+            addresses,
+        });
+    }
+    Ok(domains)
+}
+
+#[cfg(target_os = "linux")]
+fn pin_scoped_domains_after_authorization(
+    reader: &mut (impl std::io::Read + std::io::Write),
+    policy: &crate::ScopedTcpPolicy,
+    backend: &impl ConnectBackend,
+) -> std::io::Result<Vec<PinnedDomain>> {
+    let mut frame = [0u8; 8];
+    reader.read_exact(&mut frame)?;
+    if &frame != crate::runner_protocol::SCOPED_BROKER_AUTHORIZATION_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "scoped broker authorization frame is invalid",
+        ));
+    }
+    let domains = pin_scoped_domains(policy, backend)?;
+    reader.write_all(crate::runner_protocol::SCOPED_BROKER_DNS_READY_FRAME)?;
+    reader.flush()?;
+    Ok(domains)
 }
 
 #[cfg(target_os = "linux")]
@@ -520,11 +840,25 @@ fn resolve_authorized_addresses(
     Ok(addresses)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn handle_connect_with(
-    mut client: std::net::TcpStream,
+    client: std::net::TcpStream,
     policy: &ManagedConnectPolicy,
     addresses: &[std::net::SocketAddr],
+    bytes: &std::sync::atomic::AtomicUsize,
+    backend: &impl ConnectBackend,
+) {
+    let routes = PinnedConnectRoutes::Fixed {
+        policy: policy.clone(),
+        addresses: addresses.to_vec(),
+    };
+    handle_connect_routes(client, &routes, bytes, backend);
+}
+
+#[cfg(target_os = "linux")]
+fn handle_connect_routes(
+    mut client: std::net::TcpStream,
+    routes: &PinnedConnectRoutes,
     bytes: &std::sync::atomic::AtomicUsize,
     backend: &impl ConnectBackend,
 ) {
@@ -535,9 +869,12 @@ fn handle_connect_with(
     const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-    let _ = client.set_read_timeout(Some(HEADER_TIMEOUT));
+    let header_deadline = std::time::Instant::now() + HEADER_TIMEOUT;
+    if set_read_timeout_before_deadline(&client, header_deadline).is_err() {
+        return;
+    }
     let _ = client.set_write_timeout(Some(HEADER_TIMEOUT));
-    let request = match read_connect_request(&mut client) {
+    let request = match read_connect_request(&mut client, routes, header_deadline) {
         Ok(request) => request,
         Err(()) => {
             let _ = client.write_all(
@@ -546,12 +883,12 @@ fn handle_connect_with(
             return;
         }
     };
-    if !policy.permits(&request.hostname, request.port) {
+    let Some(addresses) = routes.addresses(&request) else {
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
-    }
-    let upstream = match backend.connect(addresses, CONNECT_TIMEOUT) {
+    };
+    let upstream = match backend.connect(&addresses, CONNECT_TIMEOUT) {
         Ok(upstream) => upstream,
         Err(_) => {
             let _ = client.write_all(
@@ -581,33 +918,41 @@ fn handle_connect_with(
         Err(_) => return,
     };
     std::thread::scope(|scope| {
+        let relay_byte_limit = routes.relay_byte_limit();
         let outbound_bytes = bytes;
-        let outbound = scope.spawn(|| relay_direction(client_reader, upstream, outbound_bytes));
-        let inbound = relay_direction(upstream_reader, client, bytes);
+        let outbound = scope.spawn(move || {
+            relay_direction(client_reader, upstream, outbound_bytes, relay_byte_limit)
+        });
+        let inbound = relay_direction(upstream_reader, client, bytes, relay_byte_limit);
         let _ = outbound.join();
         let _ = inbound;
     });
 }
 
 #[cfg(target_os = "linux")]
-fn read_connect_request(stream: &mut std::net::TcpStream) -> Result<ConnectRequest, ()> {
+fn read_connect_request(
+    stream: &mut std::net::TcpStream,
+    routes: &PinnedConnectRoutes,
+    deadline: std::time::Instant,
+) -> Result<ConnectRequest, ()> {
     use std::io::Read;
     let mut bytes = Vec::with_capacity(MAX_CONNECT_HEADER_BYTES.min(1024));
     let mut chunk = [0u8; 1024];
+    let mut reader = DeadlineTcpReader { stream, deadline };
     loop {
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
             let end = end + 4;
             if end != bytes.len() {
                 return Err(());
             }
-            return parse_connect_request(&bytes);
+            return routes.parse_request(&bytes);
         }
         if bytes.len() >= MAX_CONNECT_HEADER_BYTES {
             return Err(());
         }
         let remaining = MAX_CONNECT_HEADER_BYTES - bytes.len();
         let read_capacity = remaining.min(chunk.len());
-        let count = stream.read(&mut chunk[..read_capacity]).map_err(|_| ())?;
+        let count = reader.read(&mut chunk[..read_capacity]).map_err(|_| ())?;
         if count == 0 {
             return Err(());
         }
@@ -616,14 +961,43 @@ fn read_connect_request(stream: &mut std::net::TcpStream) -> Result<ConnectReque
 }
 
 #[cfg(target_os = "linux")]
+struct DeadlineTcpReader<'a> {
+    stream: &'a mut std::net::TcpStream,
+    deadline: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl std::io::Read for DeadlineTcpReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        set_read_timeout_before_deadline(self.stream, self.deadline)?;
+        std::io::Read::read(self.stream, buffer)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_read_timeout_before_deadline(
+    stream: &std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "proxy request header deadline expired",
+        ));
+    }
+    stream.set_read_timeout(Some(remaining))
+}
+
+#[cfg(target_os = "linux")]
 fn relay_direction(
     mut source: std::net::TcpStream,
     mut destination: std::net::TcpStream,
     total_bytes: &std::sync::atomic::AtomicUsize,
+    byte_limit: Option<usize>,
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
     use std::net::Shutdown;
-    const MAX_RELAY_BYTES: usize = 32 * 1024 * 1024;
     let mut buffer = [0u8; 16 * 1024];
     loop {
         let count = source.read(&mut buffer)?;
@@ -631,7 +1005,7 @@ fn relay_direction(
             let _ = destination.shutdown(Shutdown::Write);
             return Ok(());
         }
-        if !reserve_relay_bytes(total_bytes, count, MAX_RELAY_BYTES) {
+        if byte_limit.is_some_and(|maximum| !reserve_relay_bytes(total_bytes, count, maximum)) {
             return Err(std::io::Error::other("managed network byte limit exceeded"));
         }
         destination.write_all(&buffer[..count])?;
@@ -660,11 +1034,16 @@ fn reserve_relay_bytes(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        absolute_dns_name, hand_listener_to_broker, handle_connect_with, is_public_address,
-        parse_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
-        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError,
+        absolute_dns_name, hand_listener_to_broker, handle_connect_routes, handle_connect_with,
+        is_public_address, parse_connect_request, pin_scoped_domains_after_authorization,
+        read_connect_request, receive_listener, reserve_relay_bytes, resolve_authorized_addresses,
+        ConnectBackend, ManagedConnectPolicy, ManagedConnectPolicyError, PinnedConnectRoutes,
+        FIXED_MAX_ACCEPTED, FIXED_MAX_RELAY_BYTES,
     };
-    use crate::runner_protocol::{encode_broker_ready, BrokerReady};
+    use crate::runner_protocol::{
+        encode_broker_ready, BrokerReady, SCOPED_BROKER_AUTHORIZATION_FRAME,
+        SCOPED_BROKER_DNS_READY_FRAME,
+    };
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -706,6 +1085,106 @@ mod tests {
             assert!(response.len() <= 8 * 1024);
         }
         response
+    }
+
+    #[test]
+    fn scoped_dns_waits_for_owner_authorization_before_resolving() {
+        use std::os::unix::net::UnixStream;
+
+        let policy = crate::ScopedTcpPolicy::parse(["allow:example.com:443"]).unwrap();
+        let backend = TestConnector {
+            answers: vec!["8.8.8.8:443".parse().unwrap()],
+            connect_expected: vec![],
+            upstream: "127.0.0.1:1".parse().unwrap(),
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (mut owner, mut broker) = UnixStream::pair().unwrap();
+        let resolver = backend.clone();
+        let pending = std::thread::spawn(move || {
+            pin_scoped_domains_after_authorization(&mut broker, &policy, &resolver)
+        });
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 0);
+        owner.write_all(SCOPED_BROKER_AUTHORIZATION_FRAME).unwrap();
+        let mut ready = [0u8; 8];
+        owner.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, SCOPED_BROKER_DNS_READY_FRAME);
+        let domains = pending.join().unwrap().unwrap();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_dns_is_not_resolved_when_authorization_channel_closes() {
+        use std::os::unix::net::UnixStream;
+
+        let policy = crate::ScopedTcpPolicy::parse(["allow:example.com:443"]).unwrap();
+        let backend = TestConnector {
+            answers: vec!["8.8.8.8:443".parse().unwrap()],
+            connect_expected: vec![],
+            upstream: "127.0.0.1:1".parse().unwrap(),
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (owner, mut broker) = UnixStream::pair().unwrap();
+        let resolver = backend.clone();
+        let pending = std::thread::spawn(move || {
+            pin_scoped_domains_after_authorization(&mut broker, &policy, &resolver)
+        });
+        drop(owner);
+        assert!(pending.join().unwrap().is_err());
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn finite_scope_pins_only_approved_dns_and_checks_each_dial() {
+        use super::{pin_scoped_domains, PinnedConnectRoutes};
+        let policy = crate::ScopedTcpPolicy::parse([
+            "allow:example.com:443",
+            "allow:8.8.0.0/16:443",
+            "deny:8.8.4.0/24:443",
+            "allow-local:127.0.0.1:8080",
+        ])
+        .unwrap();
+        let mut backend = TestConnector {
+            answers: vec!["8.8.8.8:443".parse().unwrap()],
+            connect_expected: vec![],
+            upstream: "127.0.0.1:1".parse().unwrap(),
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let domains = pin_scoped_domains(&policy, &backend).unwrap();
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 1);
+        let routes = PinnedConnectRoutes::Scoped {
+            policy: policy.clone(),
+            domains,
+        };
+        for (authority, permit) in [
+            ("example.com:443", true),
+            ("8.8.8.9:443", true),
+            ("8.8.4.4:443", false),
+            ("127.0.0.1:8080", true),
+            ("127.0.0.1:443", false),
+            ("example.com:444", false),
+            ("unknown.example.com:443", false),
+        ] {
+            let request = routes
+                .parse_request(
+                    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+                )
+                .unwrap();
+            assert_eq!(routes.addresses(&request).is_some(), permit, "{authority}");
+        }
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.connect_calls.load(Ordering::SeqCst), 0);
+        assert!(routes
+            .parse_request(b"CONNECT example.com:443 HTTP/1.1\r\nHost: 8.8.8.8:443\r\n\r\n")
+            .is_err());
+        for bad in ["127.0.0.1:443", "8.8.4.4:443", "8.8.8.8:444"] {
+            backend.answers.push(bad.parse().unwrap());
+            assert!(pin_scoped_domains(&policy, &backend).is_err(), "{bad}");
+            backend.answers.pop();
+        }
     }
 
     #[test]
@@ -1081,5 +1560,133 @@ mod tests {
             1,
             usize::MAX
         ));
+    }
+
+    #[test]
+    fn scoped_routes_do_not_inherit_fixed_broker_lifetime_quotas() {
+        let fixed = PinnedConnectRoutes::Fixed {
+            policy: ManagedConnectPolicy::new("api.example.com", 443).unwrap(),
+            addresses: Vec::new(),
+        };
+        let scoped = PinnedConnectRoutes::Scoped {
+            policy: crate::ScopedTcpPolicy::parse(["allow-local:127.0.0.1:1"]).unwrap(),
+            domains: Vec::new(),
+        };
+
+        assert_eq!(fixed.accepted_connection_limit(), Some(FIXED_MAX_ACCEPTED));
+        assert_eq!(fixed.relay_byte_limit(), Some(FIXED_MAX_RELAY_BYTES));
+        assert_eq!(scoped.accepted_connection_limit(), None);
+        assert_eq!(scoped.relay_byte_limit(), None);
+    }
+
+    #[test]
+    fn scoped_connect_relays_more_than_the_fixed_managed_connect_byte_limit() {
+        const PAYLOAD_BYTES: usize = FIXED_MAX_RELAY_BYTES + 1;
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut received = 0usize;
+            let mut buffer = [0u8; 16 * 1024];
+            loop {
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                received += count;
+            }
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            received
+        });
+
+        let route = format!(
+            "allow-local:{}:{}",
+            upstream_address.ip(),
+            upstream_address.port()
+        );
+        let policy = crate::ScopedTcpPolicy::parse([route.as_str()]).unwrap();
+        let routes = PinnedConnectRoutes::Scoped {
+            policy,
+            domains: Vec::new(),
+        };
+        let connector = TestConnector {
+            answers: Vec::new(),
+            connect_expected: vec![upstream_address],
+            upstream: upstream_address,
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (server, _) = proxy.accept().unwrap();
+        let connector_for_handler = connector.clone();
+        let handler = std::thread::spawn({
+            let bytes = Arc::new(AtomicUsize::new(0));
+            move || handle_connect_routes(server, &routes, &bytes, &connector_for_handler)
+        });
+        let authority = format!("{}:{}", upstream_address.ip(), upstream_address.port());
+        write!(
+            client,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        )
+        .unwrap();
+        assert!(read_response_head(&mut client).starts_with(b"HTTP/1.1 200"));
+
+        let chunk = [0x5au8; 16 * 1024];
+        let mut sent = 0usize;
+        while sent < PAYLOAD_BYTES {
+            let count = (PAYLOAD_BYTES - sent).min(chunk.len());
+            client.write_all(&chunk[..count]).unwrap();
+            sent += count;
+        }
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = [0u8; 1];
+        assert_eq!(client.read(&mut response).unwrap(), 0);
+
+        handler.join().unwrap();
+        assert_eq!(upstream_thread.join().unwrap(), PAYLOAD_BYTES);
+        assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn slow_trickled_connect_header_obeys_one_absolute_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_byte_sent, received_first_byte) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let payload =
+                b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n";
+            for (index, byte) in payload.iter().enumerate() {
+                if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                if index == 0 {
+                    first_byte_sent.send(()).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let (mut client, _) = listener.accept().unwrap();
+        received_first_byte.recv().unwrap();
+        let routes = PinnedConnectRoutes::Fixed {
+            policy: ManagedConnectPolicy::new("api.example.com", 443).unwrap(),
+            addresses: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        assert!(
+            read_connect_request(&mut client, &routes, started + Duration::from_millis(100))
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+        writer.join().unwrap();
     }
 }

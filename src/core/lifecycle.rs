@@ -21,6 +21,7 @@ pub use errors::{
     WorkspaceGuidanceReadError, WorkspaceListError, WorkspaceReadError, WorkspaceReplaceError,
     WorkspaceSearchError, WorkspaceSearchLocation, WorkspaceWriteError,
 };
+pub(crate) use session::TaskCancellationBinding;
 pub use session::{TaskSession, TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
 
 pub use super::task::{

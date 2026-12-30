@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -140,7 +140,9 @@ fn dispatch_policy_is_derived_from_the_consumed_host_grant() {
         }),
         ..Default::default()
     };
-    session.set_task_execution_policy(task_id, policy).unwrap();
+    session
+        .set_task_execution_policy(task_id, policy.clone())
+        .unwrap();
     let request = HostProcessRequest::bounded_git_status();
     session
         .authorize_exec_command_once(task_id, turn_id, request.clone(), Duration::from_secs(60))
@@ -1441,7 +1443,10 @@ fn product_spawn_gate_rechecks_workspace_fence_and_consumes_one_shot_at_spawn() 
             TaskPermissionSnapshot {
                 policy: active_host_ceiling,
                 generation: 1,
+                authorization_gate: Arc::new(Mutex::new(())),
+                start_gate: Arc::new(Mutex::new(())),
                 task_cancellation: Arc::new(AtomicBool::new(false)),
+                signal_pending: Arc::new(AtomicBool::new(false)),
                 exec_command_grant: None,
                 active_host_cancellation: None,
                 host_process_recovery_hold: false,
@@ -1525,8 +1530,38 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
         )
         .unwrap();
     let cancellation_for_mismatch = Arc::clone(&cancellation);
+    let authorization_gate = Arc::clone(
+        &session
+            .permission_modes
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .unwrap()
+            .authorization_gate,
+    );
+    let start_gate = Arc::clone(
+        &session
+            .permission_modes
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .unwrap()
+            .start_gate,
+    );
+    let signal_pending = Arc::clone(
+        &session
+            .permission_modes
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .unwrap()
+            .signal_pending,
+    );
     let gate = exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
         permission_modes: Arc::clone(&session.permission_modes),
+        authorization_gate: Arc::clone(&authorization_gate),
+        start_gate: Arc::clone(&start_gate),
+        signal_pending: Arc::clone(&signal_pending),
         task_id,
         turn_id,
         generation,
@@ -1556,6 +1591,9 @@ fn exec_command_gate_can_authorize_a_native_process_session_handle() {
     let mismatched_gate =
         exec_command_spawn_gate::<NativeSessionHandle>(ExecCommandSpawnGateContext {
             permission_modes: Arc::clone(&session.permission_modes),
+            authorization_gate,
+            start_gate,
+            signal_pending,
             task_id,
             turn_id,
             generation,

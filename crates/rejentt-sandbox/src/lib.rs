@@ -80,9 +80,15 @@ mod landlock;
 #[cfg(target_os = "linux")]
 mod linux_exec;
 #[cfg(target_os = "linux")]
+mod linux_network_route;
+#[cfg(target_os = "linux")]
+pub use linux_network_route::{LinuxNetworkBootstrap, LinuxNetworkRoute};
+#[cfg(target_os = "linux")]
 mod linux_metadata;
 mod macos_exec;
 mod managed_connect;
+mod network_scope;
+pub use network_scope::{split_tcp_authority, ScopedTcpPolicy, TcpDestination};
 mod process_output;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -92,8 +98,8 @@ pub use linux::exec_resources::{
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use linux_exec::{
-    build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
-    LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
+    build_linux_exec_command, build_linux_exec_command_with_route, capture_workspace_protections,
+    LinuxExecCommandSpec, LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
 };
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -166,6 +172,20 @@ pub fn apply_bounded_workspace_landlock_policy() -> io::Result<LandlockSetupStat
 #[cfg(target_os = "linux")]
 pub fn run_managed_connect_broker(hostname: &str, port: u16) -> io::Result<()> {
     managed_connect::run_broker_from_stdin(hostname, port)
+}
+
+/// Entry point for a pinned host broker with a finite validated TCP route policy.
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn run_scoped_connect_broker(policy: ScopedTcpPolicy) -> io::Result<()> {
+    managed_connect::run_scoped_broker_from_stdin(policy)
+}
+
+/// Install final TCP-only process syscall policy inside the trusted private namespace runner.
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn install_general_tcp_scope_filter(allow_listeners: bool) -> io::Result<()> {
+    seccomp::install_general_tcp_scope_filter(allow_listeners)
 }
 
 /// Transfer the fixed runner's namespace-local loopback listener to its host-side broker.
@@ -1752,6 +1772,35 @@ impl SandboxIsolationEvidence {
             evidence.request(SandboxControl::RestrictedNetworkSyscalls);
         }
         evidence
+    }
+
+    /// Record the exact optional network controls, independently of payload Landlock.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn request_general_network_scope(&mut self, scoped: bool) {
+        self.request(SandboxControl::IsolatedLoopbackNetwork);
+        if scoped {
+            self.request(SandboxControl::ManagedConnectProxy);
+            self.request(SandboxControl::ManagedBrokerSeccompFilter);
+            self.request(SandboxControl::ManagedBrokerNoFilesystemAccess);
+            self.request(SandboxControl::CgroupCleanup);
+        }
+    }
+
+    /// Only the trusted native readiness/ACK path calls this.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn general_network_scope_ready(&mut self, scoped: bool) {
+        for control in [
+            SandboxControl::NetworkNamespace,
+            SandboxControl::RestrictedNetworkSyscalls,
+            SandboxControl::IsolatedLoopbackNetwork,
+        ] {
+            self.set_status(control, SandboxEvidenceStatus::Applied);
+        }
+        if scoped {
+            self.managed_connect_applied();
+        }
     }
 
     /// Mark every requested control unavailable when Bubblewrap reports a required setup error
