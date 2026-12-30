@@ -258,7 +258,7 @@ The proposed default sandbox has no network access. A future profile requiring n
 
 ## Sandbox readiness and fail-closed behavior
 
-Before starting any child, the host must establish all required isolation and resource controls for the selected platform: private filesystem view, workspace-only write access, non-privileged identity, process-tree containment, network policy, and hard resource ceilings. Verify setup results, not just the presence/version of a sandbox executable. If a required namespace, mount, policy, limit, or containment primitive is unavailable or cannot be verified, return `sandbox_unavailable`/`sandbox_setup_failed` and start no child. Never fall back to direct `Command::spawn`, a shell, a weaker profile, or “best effort” confinement.
+Before starting any child, the host must establish all required isolation and resource controls for the selected platform: private filesystem view, workspace-only write access, non-privileged identity, process-tree containment, network policy, and any hard resource ceilings required by the selected policy or specialized profile. Verify setup results, not just the presence/version of a sandbox executable. If a required namespace, mount, policy, limit, or containment primitive is unavailable or cannot be verified, return `sandbox_unavailable`/`sandbox_setup_failed` and start no child. Never fall back to direct `Command::spawn`, a shell, a weaker profile, or “best effort” confinement.
 
 For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. Linux architectures outside this fixed profile fail closed. General sandboxed execution uses a separate policy within the same process boundary.
 
@@ -351,8 +351,10 @@ A backend with no matching required hard resource control rejects the request
 before spawn; native setup and accounting still need actual enforcement evidence.
 Linux generic native execution supports optional aggregate CPU, memory, and
 process count when required delegated controls are available. Windows ordinary
-host execution supports aggregate Job memory and active process count, not total
-CPU; native Windows sandbox and macOS do not currently accept those hard axes.
+host execution and the managed MXC and direct restricted-token backends support
+aggregate Job committed-memory and active-process limits, not total CPU.
+Native macOS and elevated Windows sandbox paths do not accept these hard axes.
+See the per-backend table below for the precise ownership and cleanup contracts.
 A caller-owned external sandbox does not itself prove Rejentt-enforced resource limits; on Windows the existing host-side Job can still apply memory/count limits, while other external paths reject hard axes.
 Wall and output limits use the existing process supervisor. Output is retained
 within the effective byte ceiling; truncation is explicit and is not a network or
@@ -400,9 +402,13 @@ accepted connections and a combined 32 MiB relay budget across both
 directions and connections. Those two lifetime limits do not apply to scoped routes. The
 broker and helper count against explicitly selected aggregate hard resource
 limits. These limits are not throughput guarantees. The scoped route needs
-the existing non-root Linux user manager/delegated cgroup v2 cleanup lease,
-compatible Bubblewrap, pinned runner and broker Landlock ABI >=3 even if
-hard resource axes are absent. The same actual creating thread owns broker
+the existing non-root Linux user systemd manager with `DelegateSubgroup=`
+(v254+) and delegated cgroup v2 cleanup lease, compatible Bubblewrap, pinned
+runner and a supported broker Landlock ABI (currently 3 through 12), even if
+hard resource axes are absent. This lifecycle lease is distinct from optional
+CPU, memory and pids controllers; network-only fixtures do not need those
+controllers. Ordinary restricted/enabled execution and isolated loopback alone
+do not inherit these broker-specific prerequisites. The same actual creating thread owns broker
 and payload. A reserved registry entry holds the bootstrap before readiness
 but exposes no session ID/stdin. The exact original consumed task grant,
 generation, request, workspace identity/revision and cancellation are
