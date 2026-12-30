@@ -2108,6 +2108,7 @@ mod tests {
             generation: 1,
         };
         let process = Arc::new(ManagedProcess {
+            startup_pending: AtomicBool::new(false),
             retained_background: AtomicBool::new(false),
             last_used_sequence: AtomicU64::new(1),
             active_interactions: AtomicUsize::new(0),
@@ -3472,6 +3473,8 @@ mod tests {
         assert!(result.cleanup_confirmed, "{result:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
     fn session_observer_cannot_block_timeout_or_lose_terminal_output() {
         use std::ops::ControlFlow;
         use std::os::unix::process::CommandExt;
