@@ -416,7 +416,12 @@ partial sink failure may cause an already delivered prefix to repeat on retry.
 Activity events include task and turn IDs and a bounded action category, with
 the validated opaque provider tool-call ID when one was recorded on that
 activity. Event payloads exclude goals, results, paths, prompts, provider text
-and full responses, arguments, credentials, and secrets.
+and full responses, arguments, credentials, and secrets. `TaskProcessSettled`
+includes the actual process profile, outcome, cleanup and recovery state,
+bounded output byte count, and truncation status.
+
+The native OpenTUI consumes these versioned events for presentation and input.
+It does not own task state, infer missing metadata, or authorize effects.
 
 The in-process reconnect adapter, `streaming::prepare_live_task_history_page`,
 owns one bounded projection so the task owner can release its TaskSession borrow
@@ -446,10 +451,10 @@ saved.
 - After each code move, add focused regression coverage and run the relevant
   local suite.
 
-Defer event subscriptions, TUI or Web UI, remote transport, and durable event
-storage until a concrete consumer and approved scope require them. This guide
-does not introduce runtime behavior, dependencies, or a new state or event
-system.
+Defer a general event subscription service, Web UI, remote transport, and
+durable event storage until a concrete consumer and approved scope require
+them. The optional native OpenTUI preview consumes existing event contracts as
+a presentation surface; it does not add a competing state or event system.
 
 ## Structured streaming foundation
 

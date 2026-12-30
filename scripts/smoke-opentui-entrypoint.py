@@ -299,6 +299,8 @@ def smoke_model_composer(binary, workspace, env):
                     provider.step(2)
                 provider.step(2 if case == "read" else 3)
                 read_until(fd, data, complete[1]["result"].encode())
+                if case == "read":
+                    assert b"File read" in data, "completed task activity was not rendered"
                 assert config.read_text(encoding="utf-8") == settings
                 assert document.read_bytes() == b"disposable read fixture"
                 assert set(workspace.iterdir()) == original_files

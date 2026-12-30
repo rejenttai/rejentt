@@ -20,6 +20,7 @@ use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
@@ -31,6 +32,7 @@ const CHANNEL_CAPACITY: usize = 16;
 const EVENTS_PER_TICK: usize = 8;
 const TICK: Duration = crate::motion::scheduler::FRAME_INTERVAL;
 const MAX_INVOCATIONS: usize = 32;
+const MAX_RETAINED_TOOL_DETAILS: usize = 32;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
@@ -93,6 +95,10 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     token_label: Option<String>,
+    last_activity_position: u64,
+    activity_events: Vec<rejentt::task_lifecycle::TaskActivityKind>,
+    process_settlements: Vec<crate::tool_call::ProcessSummary>,
+    process_run_ids: HashSet<String>,
 }
 
 impl Projection {
@@ -114,6 +120,10 @@ impl Projection {
                 self.progress = None;
                 self.usage = None;
                 self.token_label = None;
+                self.last_activity_position = 0;
+                self.activity_events.clear();
+                self.process_settlements.clear();
+                self.process_run_ids.clear();
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -147,9 +157,46 @@ impl Projection {
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
             }
-            StreamEvent::TaskActivityRecorded { task_id, .. }
-                if self.task.as_ref() == Some(task_id) =>
+            StreamEvent::TaskActivityRecorded {
+                task_id,
+                turn_id,
+                activity_position,
+                kind,
+                ..
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
+                if *activity_position == 0 || *activity_position <= self.last_activity_position {
+                    return false;
+                }
+                self.last_activity_position = *activity_position;
+                self.activity_events.push(*kind);
+                true
+            }
+            StreamEvent::TaskProcessSettled {
+                task_id,
+                turn_id,
+                run_id,
+                profile,
+                outcome,
+                cleanup_confirmed,
+                recovery_hold,
+                retained_output_bytes,
+                truncated,
+            } if self.task.as_ref() == Some(task_id)
+                && self.turn.as_ref() == Some(turn_id)
+                && event.is_valid_process_settlement() =>
             {
+                if !self.process_run_ids.insert(run_id.clone()) {
+                    return false;
+                }
+                self.process_settlements
+                    .push(crate::tool_call::ProcessSummary {
+                        profile: *profile,
+                        outcome: *outcome,
+                        cleanup_confirmed: *cleanup_confirmed,
+                        recovery_hold: *recovery_hold,
+                        retained_output_bytes: *retained_output_bytes,
+                        truncated: *truncated,
+                    });
                 true
             }
             StreamEvent::TaskOutcome {
@@ -191,6 +238,73 @@ impl Projection {
                     )
                 });
                 true
+            }
+        }
+    }
+
+    fn take_presentations(
+        &mut self,
+    ) -> (
+        Vec<rejentt::task_lifecycle::TaskActivityKind>,
+        Vec<crate::tool_call::ProcessSummary>,
+    ) {
+        // Settled process summaries are appended after the action observations
+        // in TaskSession history. Without run IDs on activity events, suppress
+        // only that many trailing ProcessFinished categories.
+        let mut suppress = self.process_settlements.len();
+        let mut include = vec![true; self.activity_events.len()];
+        for (index, kind) in self.activity_events.iter().enumerate().rev() {
+            if suppress == 0 {
+                break;
+            }
+            if *kind == rejentt::task_lifecycle::TaskActivityKind::ProcessFinished {
+                include[index] = false;
+                suppress -= 1;
+            }
+        }
+        let activities = std::mem::take(&mut self.activity_events)
+            .into_iter()
+            .zip(include)
+            .filter_map(|(kind, include)| include.then_some(kind))
+            .collect();
+        let processes = std::mem::take(&mut self.process_settlements);
+        (activities, processes)
+    }
+}
+
+fn mount_presentations(
+    app: &App,
+    transcript: &ScrollBox,
+    projection: &mut Projection,
+) -> Vec<crate::tool_call::ToolCall> {
+    let (activities, processes) = projection.take_presentations();
+    let mut calls = Vec::new();
+    for kind in activities {
+        if let Some(call) = crate::tool_call::ToolCall::activity(app, transcript, kind) {
+            if call.has_details() {
+                calls.push(call);
+            }
+        }
+    }
+    for process in processes {
+        calls.push(crate::tool_call::ToolCall::process(
+            app, transcript, process,
+        ));
+    }
+    calls
+}
+
+fn retain_tool_details(
+    retained: &mut VecDeque<crate::tool_call::ToolCall>,
+    calls: impl IntoIterator<Item = crate::tool_call::ToolCall>,
+) {
+    for call in calls {
+        if call.has_details() {
+            retained.push_back(call);
+            while retained.len() > MAX_RETAINED_TOOL_DETAILS {
+                if let Some(mut oldest) = retained.pop_front() {
+                    oldest.prune_details();
+                }
             }
         }
     }
@@ -312,6 +426,40 @@ pub(crate) struct Chat {
     title: TitleStatus,
     invocations: usize,
     last_unstarted_prompt: Option<View>,
+    tool_calls: VecDeque<crate::tool_call::ToolCall>,
+}
+
+fn set_idle_footer(
+    shell: &Shell,
+    host: &Host,
+    shown_reasoning: Option<TuiReasoning>,
+    has_tool_details: bool,
+) {
+    let mut model = Vec::new();
+    let hint = if let Some(route) = &host.route {
+        model.push(Span::raw(safe_text(&route.model)));
+        if let Some(reasoning) = shown_reasoning {
+            model.push(Span::raw(" · "));
+            model.push(Span::styled(
+                reasoning.label(),
+                Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
+            ));
+        }
+        ""
+    } else {
+        "Manual model required · "
+    };
+    shell.set_footer_model(model);
+    let detail_hint = if has_tool_details {
+        " · Ctrl+Shift+D details"
+    } else {
+        ""
+    };
+    let mut footer = crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands");
+    if !detail_hint.is_empty() {
+        footer.push(Span::raw(detail_hint));
+    }
+    shell.footer.set_text(footer);
 }
 
 impl Chat {
@@ -338,6 +486,7 @@ impl Chat {
             title: TitleStatus::new(app),
             invocations: 0,
             last_unstarted_prompt: None,
+            tool_calls: VecDeque::new(),
         }));
         {
             let mut chat = state.borrow_mut();
@@ -511,6 +660,21 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().recover_follow_up(cx.app());
+            } else if key.matches("ctrl+shift+d")
+                && keys
+                    .borrow()
+                    .tool_calls
+                    .iter()
+                    .any(crate::tool_call::ToolCall::has_details)
+            {
+                cx.prevent_default();
+                cx.stop_propagation();
+                let mut chat = keys.borrow_mut();
+                for call in &mut chat.tool_calls {
+                    call.toggle_details();
+                }
+                chat.idle_footer();
+                chat.shell.resize(cx.app().size().0, cx.app().size().1);
             } else if key.matches("ctrl+c") {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -661,24 +825,14 @@ impl Chat {
     }
 
     fn idle_footer(&self) {
-        let mut model = Vec::new();
-        let hint = if let Some(route) = &self.host.route {
-            model.push(Span::raw(safe_text(&route.model)));
-            if let Some(reasoning) = self.shown_reasoning {
-                model.push(Span::raw(" · "));
-                model.push(Span::styled(
-                    reasoning.label(),
-                    Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
-                ));
-            }
-            ""
-        } else {
-            "Manual model required · "
-        };
-        self.shell.set_footer_model(model);
-        self.shell
-            .footer
-            .set_text(crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands"));
+        set_idle_footer(
+            &self.shell,
+            &self.host,
+            self.shown_reasoning,
+            self.tool_calls
+                .iter()
+                .any(crate::tool_call::ToolCall::has_details),
+        );
     }
 
     fn notice(&self, app: &App, text: impl Into<String>) {
@@ -1079,6 +1233,37 @@ impl Chat {
             }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope, received_at)) => {
+                    if let StreamEvent::TurnStarted { task_id, turn_id } = &envelope.event {
+                        let continues_task = running.projection.terminal.is_none()
+                            && running.projection.task.as_ref() == Some(task_id)
+                            && running
+                                .projection
+                                .turn
+                                .as_ref()
+                                .is_some_and(|previous| previous != turn_id);
+                        if continues_task {
+                            if let Some(mut prior) = running.assistant.take() {
+                                let _ = prior.interrupt();
+                            }
+                            let calls = mount_presentations(
+                                app,
+                                &self.shell.transcript,
+                                &mut running.projection,
+                            );
+                            if !calls.is_empty() {
+                                retain_tool_details(&mut self.tool_calls, calls);
+                                set_idle_footer(
+                                    &self.shell,
+                                    &self.host,
+                                    self.shown_reasoning,
+                                    self.tool_calls
+                                        .iter()
+                                        .any(crate::tool_call::ToolCall::has_details),
+                                );
+                                self.shell.resize(app.size().0, app.size().1);
+                            }
+                        }
+                    }
                     if !running.projection.accept(&envelope.event) {
                         continue;
                     }
@@ -1167,12 +1352,19 @@ impl Chat {
                             // The sync_channel provides bounded host backpressure.
                             running.assistant_blocked = message.append(&text).is_err();
                         }
-                        // The history event remains authoritative, but only
-                        // phase/outcome signals drive live presentation.
                         StreamEvent::TaskActivityRecorded { .. } => {}
+                        StreamEvent::TaskProcessSettled { .. } => {}
                         StreamEvent::TaskOutcome {
                             turn_id, outcome, ..
                         } => {
+                            retain_tool_details(
+                                &mut self.tool_calls,
+                                mount_presentations(
+                                    app,
+                                    &self.shell.transcript,
+                                    &mut running.projection,
+                                ),
+                            );
                             if outcome == TaskInvocationOutcome::Succeeded
                                 && running.projection.turn.as_ref() == Some(&turn_id)
                             {
@@ -1180,6 +1372,7 @@ impl Chat {
                                     .started
                                     .and_then(|start| received_at.checked_duration_since(start));
                             }
+                            self.idle_footer();
                             self.shell.status.stop(app);
                             self.shell.resize(app.size().0, app.size().1);
                         }
@@ -1530,6 +1723,53 @@ fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_rejects_stale_mismatched_and_duplicate_activity_events() {
+        use rejentt::task_lifecycle::TaskActivityKind;
+
+        let mut projection = Projection::default();
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        let activity = |turn_id: &str, activity_position: u64| StreamEvent::TaskActivityRecorded {
+            task_id: "task".into(),
+            turn_id: turn_id.into(),
+            activity_position,
+            kind: TaskActivityKind::FileRead,
+            tool_call_id: None,
+        };
+        assert!(!projection.accept(&activity("old-turn", 1)));
+        assert!(projection.accept(&activity("turn", 1)));
+        assert!(!projection.accept(&activity("turn", 1)));
+        assert!(!projection.accept(&StreamEvent::TaskProcessSettled {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            run_id: "not-a-run-id".into(),
+            profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+            outcome: rejentt::ProcessOutcome::Exited(0),
+            cleanup_confirmed: true,
+            recovery_hold: false,
+            retained_output_bytes: 0,
+            truncated: false,
+        }));
+
+        let process = StreamEvent::TaskProcessSettled {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+            profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+            outcome: rejentt::ProcessOutcome::Exited(0),
+            cleanup_confirmed: true,
+            recovery_hold: false,
+            retained_output_bytes: 0,
+            truncated: false,
+        };
+        assert!(projection.accept(&process));
+        assert!(!projection.accept(&process));
+        assert_eq!(projection.process_settlements.len(), 1);
+    }
 
     // These fixtures construct the real workspace host, which is Linux/macOS-only.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2278,8 +2518,9 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
+    fn activity_categories_render_in_transcript_without_replacing_work_status() {
         let (app, chat) = test_chat(24);
+        let chat_state = chat.clone();
         let (tx, rx) = mpsc::sync_channel(8);
         let mut chat = chat.borrow_mut();
         idle_worker(&app, &mut chat);
@@ -2318,7 +2559,7 @@ mod tests {
                 task_id: "task".into(),
                 turn_id: "turn".into(),
                 activity_position: 1,
-                kind: rejentt::task_lifecycle::TaskActivityKind::Completed,
+                kind: rejentt::task_lifecycle::TaskActivityKind::FileRead,
                 tool_call_id: None,
             },
         );
@@ -2326,7 +2567,10 @@ mod tests {
         assert_eq!(chat.shell.transcript.children().len(), baseline);
         let frame = app.render().text();
         assert!(frame.contains("Observation context compacted"), "{frame}");
-        assert!(!frame.contains("activities") && !frame.contains("Activity recorded"));
+        assert!(!frame.contains("File read"), "{frame}");
+        assert!(!chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+        let mut chat = chat_state.borrow_mut();
         chat.cancel(&app);
         assert!(app.render().text().contains("Cancelling"));
         send(
@@ -2339,12 +2583,384 @@ mod tests {
         );
         chat.drain(&app);
         assert!(!app.render().text().contains("Cancelling"));
+        assert!(app.render().text().contains("File read"));
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         assert!(chat.running.as_ref().unwrap().elapsed_success.is_none());
         assert!(!app.render().text().contains("Worked for"));
         drop(tx);
         chat.drain(&app);
         assert!(chat.running.is_none());
-        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settled_process_is_rendered_once_with_authoritative_safe_details() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        send(
+            2,
+            StreamEvent::TaskProcessSettled {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                run_id: "00000000-0000-4000-8000-000000000001".into(),
+                profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: rejentt::ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        send(
+            3,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 1,
+                kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                tool_call_id: None,
+            },
+        );
+        send(
+            4,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 2,
+                kind: rejentt::task_lifecycle::TaskActivityKind::ActionFailed,
+                tool_call_id: None,
+            },
+        );
+        send(
+            5,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 3,
+                kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                tool_call_id: None,
+            },
+        );
+        send(
+            6,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Failed,
+            },
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 3);
+        let frame = app.render();
+        assert_eq!(
+            frame.text().matches("? Process").count(),
+            1,
+            "{}",
+            frame.text()
+        );
+        assert!(
+            frame.text().contains("Workspace action"),
+            "{}",
+            frame.text()
+        );
+        assert!(!frame.text().contains("Cleanup: confirmed"));
+        drop(chat);
+        app.press("ctrl+shift+d");
+        let frame = app.render();
+        assert!(frame.text().contains("Offline/read-only command"));
+        assert!(frame.text().contains("Retained output: 12 bytes"));
+        assert!(frame.text().contains("Cleanup: confirmed"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn continued_turn_keeps_prior_activity_and_settled_process_rows() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "first-turn".into(),
+            },
+        );
+        send(
+            2,
+            StreamEvent::TaskProcessSettled {
+                task_id: "task".into(),
+                turn_id: "first-turn".into(),
+                run_id: "00000000-0000-4000-8000-000000000001".into(),
+                profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: rejentt::ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        send(
+            3,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "first-turn".into(),
+                activity_position: 1,
+                kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                tool_call_id: None,
+            },
+        );
+        send(
+            4,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "second-turn".into(),
+            },
+        );
+        send(
+            5,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "second-turn".into(),
+                activity_position: 2,
+                kind: rejentt::task_lifecycle::TaskActivityKind::FileRead,
+                tool_call_id: None,
+            },
+        );
+        send(
+            6,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "second-turn".into(),
+                outcome: TaskInvocationOutcome::Failed,
+            },
+        );
+        chat.drain(&app);
+        let frame = app.render();
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 2);
+        assert!(frame.text().contains("File read"), "{}", frame.text());
+        assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+        app.press("ctrl+shift+d");
+        let frame = app.render();
+        assert!(frame.text().contains("Retained output: 12 bytes"));
+        assert!(frame.text().contains("Cleanup: confirmed"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn all_settled_process_details_can_be_opened_and_collapsed() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        for (sequence, run_id, retained_output_bytes, cleanup_confirmed, recovery_hold) in [
+            (2, "00000000-0000-4000-8000-000000000001", 12, true, false),
+            (3, "00000000-0000-4000-8000-000000000002", 34, false, true),
+        ] {
+            send(
+                sequence,
+                StreamEvent::TaskProcessSettled {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    run_id: run_id.into(),
+                    profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                    outcome: rejentt::ProcessOutcome::Exited(0),
+                    cleanup_confirmed,
+                    recovery_hold,
+                    retained_output_bytes,
+                    truncated: recovery_hold,
+                },
+            );
+        }
+        for (sequence, activity_position) in [(4, 1), (5, 2)] {
+            send(
+                sequence,
+                StreamEvent::TaskActivityRecorded {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    activity_position,
+                    kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                    tool_call_id: None,
+                },
+            );
+        }
+        send(
+            6,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 2);
+        assert_eq!(chat.tool_calls.len(), 2);
+        assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+        app.press("ctrl+shift+d");
+        let expanded = app.render().text();
+        assert!(expanded.contains("Retained output: 12 bytes"), "{expanded}");
+        assert!(expanded.contains("Retained output: 34 bytes"), "{expanded}");
+        assert!(expanded.contains("Cleanup: confirmed"), "{expanded}");
+        assert!(expanded.contains("Recovery hold: active"), "{expanded}");
+        app.press("ctrl+shift+d");
+        let collapsed = app.render().text();
+        assert!(
+            !collapsed.contains("Retained output: 12 bytes"),
+            "{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("Retained output: 34 bytes"),
+            "{collapsed}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retained_process_details_are_bounded_and_recent_entries_still_toggle() {
+        let (app, chat_rc) = test_chat(24);
+        let settlement_count = MAX_RETAINED_TOOL_DETAILS + 2;
+        let (tx, rx) = mpsc::sync_channel(settlement_count * 2 + 4);
+        let mut chat = chat_rc.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let mut sequence = 1;
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            sequence,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        sequence += 1;
+        for retained_output_bytes in 1..=settlement_count {
+            send(
+                sequence,
+                StreamEvent::TaskProcessSettled {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    run_id: format!("00000000-0000-4000-8000-{retained_output_bytes:012}"),
+                    profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                    outcome: rejentt::ProcessOutcome::Exited(0),
+                    cleanup_confirmed: true,
+                    recovery_hold: false,
+                    retained_output_bytes,
+                    truncated: false,
+                },
+            );
+            sequence += 1;
+        }
+        for _ in 0..settlement_count {
+            send(
+                sequence,
+                StreamEvent::TaskActivityRecorded {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    activity_position: sequence,
+                    kind: rejentt::task_lifecycle::TaskActivityKind::ProcessFinished,
+                    tool_call_id: None,
+                },
+            );
+            sequence += 1;
+        }
+        send(
+            sequence,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        );
+        for _ in 0..=settlement_count {
+            chat.drain(&app);
+        }
+        assert_eq!(
+            chat.shell.transcript.children().len(),
+            baseline + settlement_count
+        );
+        assert_eq!(chat.tool_calls.len(), MAX_RETAINED_TOOL_DETAILS);
+        assert!(chat.tool_calls.iter().all(|call| call.has_details()));
+        assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+
+        app.press("ctrl+shift+d");
+        let expanded = app.render().text();
+        assert!(expanded.contains("Retained output: 34 bytes"), "{expanded}");
+        app.press("ctrl+shift+d");
+        let collapsed = app.render().text();
+        assert!(
+            !collapsed.contains("Retained output: 34 bytes"),
+            "{collapsed}"
+        );
     }
 
     #[test]

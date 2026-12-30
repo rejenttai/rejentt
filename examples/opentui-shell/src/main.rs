@@ -26,6 +26,8 @@ mod motion;
 mod provider_menu;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
+#[cfg(feature = "runtime-host")]
+mod tool_call;
 #[cfg(all(feature = "runtime-host", windows))]
 mod windows_console;
 #[cfg(all(feature = "runtime-host", windows))]
