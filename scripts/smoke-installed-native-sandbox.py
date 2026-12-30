@@ -553,6 +553,7 @@ def verify_resource_defaults_without_backend(cli, bundled_bwrap):
                 "adaptive resource",
                 "native cgroup controller",
                 "required cgroup controller",
+                "selected execution backend cannot enforce the required resource limits",
             ))
             for line in stdout.splitlines()
         )
