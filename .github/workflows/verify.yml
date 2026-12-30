@@ -784,7 +784,6 @@ jobs:
         timeout-minutes: 20
         env:
           REJENTT_REAL_SANDBOX: '1'
-          REJENTT_FORCE_BUNDLED_BWRAP: '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -794,13 +793,36 @@ jobs:
           for fixture in \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_isolated_loopback_distinguishes_host_and_private_listeners \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_enforces_domains_ports_local_and_raw_denials \
-            tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker \
             tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels \
             tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper; do
             systemd-run --user --scope --collect \
               bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY" \
               "$fixture" --ignored --exact --show-output --test-threads=1
           done
+          manager_unit="user@$uid.service"
+          manager_delegate="$(systemctl show "$manager_unit" --property=Delegate --value)"
+          manager_group="$(systemctl show "$manager_unit" --property=ControlGroup --value)"
+          if [[ "$manager_delegate" != yes || "$manager_group" != /user.slice/* \
+            || ! -d "/sys/fs/cgroup$manager_group" ]]; then
+            echo "::error::Scoped network process-containment delegation is unavailable."
+            exit 1
+          fi
+          manager_controllers="$(cat "/sys/fs/cgroup$manager_group/cgroup.controllers")"
+          printf 'process_containment_unit=%s\nprocess_containment_group=%s\ndelegate=%s\ncontrollers=%s\n' \
+            "$manager_unit" "$manager_group" "$manager_delegate" "$manager_controllers" \
+            >> "$GITHUB_STEP_SUMMARY"
+          if [[ " $manager_controllers " == *" pids "* ]]; then
+            printf '### Optional scoped broker pids fixture: RUN (pids is in %s/cgroup.controllers for %s)\n' \
+              "/sys/fs/cgroup$manager_group" "$manager_unit" >> "$GITHUB_STEP_SUMMARY"
+            systemd-run --user --scope --collect \
+              bash scripts/verify-native-test.sh "$REJENTT_NATIVE_TEST_BINARY" \
+              tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker \
+              --ignored --exact --show-output --test-threads=1
+          else
+            printf '### Optional scoped broker pids fixture: NOT_RUN (pids is absent from %s/cgroup.controllers for %s)\n' \
+              "/sys/fs/cgroup$manager_group" "$manager_unit" \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
   verify-windows-native-mxc:
     # Windows Server 2025 x64 does not expose the PSEC API used by the pinned
     # MXC ProcessContainer backend. Keep actual native qualification on the

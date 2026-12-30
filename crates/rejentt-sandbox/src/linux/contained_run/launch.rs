@@ -579,12 +579,83 @@ fn stop_after_runner_handshake_failure(
     supervisor: &mut Supervisor,
     result: &mut SandboxRunResult,
 ) -> io::Result<()> {
-    let cgroup_clean = supervisor.clean();
-    let child_reaped = process::reap(child.child_mut()?);
+    result.cleanup_confirmed =
+        settle_handshake_failure_cleanup(child, broker, || supervisor.clean());
+    Ok(())
+}
+
+fn settle_handshake_failure_cleanup(
+    child: &mut ManagedChild,
+    broker: Option<&mut ManagedChild>,
+    mut clean_cgroup: impl FnMut() -> bool,
+) -> bool {
+    // Terminate the owned process tree first, then explicitly settle both direct handles. A
+    // passive reap timeout followed by `ManagedChild::drop` would kill only after this function
+    // had already recorded an uncertain result.
+    let _ = clean_cgroup();
+    let child_reaped = process::terminate_and_reap(child);
     let broker_reaped = match broker {
-        Some(broker) => process::reap(broker.child_mut()?),
+        Some(broker) => process::terminate_and_reap(broker),
         None => true,
     };
-    result.cleanup_confirmed = cgroup_clean && child_reaped && broker_reaped;
-    Ok(())
+    let cgroup_clean = clean_cgroup();
+    cgroup_clean && child_reaped && broker_reaped
+}
+
+#[cfg(test)]
+mod handshake_failure_cleanup_tests {
+    use super::{settle_handshake_failure_cleanup, ManagedChild};
+    use std::process::Command;
+
+    fn long_lived_child() -> ManagedChild {
+        ManagedChild::new(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("start child that remains alive until terminated"),
+        )
+    }
+
+    #[test]
+    fn handshake_failure_kills_and_reaps_payload_and_broker_before_confirming_cleanup() {
+        let mut payload = long_lived_child();
+        let mut broker = long_lived_child();
+        let mut cleanup_attempts = 0;
+
+        let confirmed = settle_handshake_failure_cleanup(&mut payload, Some(&mut broker), || {
+            cleanup_attempts += 1;
+            cleanup_attempts == 2
+        });
+
+        assert!(confirmed);
+        assert_eq!(cleanup_attempts, 2);
+        for child in [&mut payload, &mut broker] {
+            assert!(child
+                .child_mut()
+                .expect("owned child remains available")
+                .try_wait()
+                .expect("confirm child was reaped")
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn handshake_failure_keeps_uncertain_status_when_cgroup_cleanup_is_unconfirmed() {
+        let mut payload = long_lived_child();
+        let mut cleanup_attempts = 0;
+
+        let confirmed = settle_handshake_failure_cleanup(&mut payload, None, || {
+            cleanup_attempts += 1;
+            false
+        });
+
+        assert!(!confirmed);
+        assert_eq!(cleanup_attempts, 2);
+        assert!(payload
+            .child_mut()
+            .expect("owned child remains available")
+            .try_wait()
+            .expect("confirm payload was reaped")
+            .is_some());
+    }
 }

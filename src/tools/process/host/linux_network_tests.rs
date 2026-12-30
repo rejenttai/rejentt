@@ -341,10 +341,7 @@ fn real_linux_generic_scoped_connect_retains_tunnel_until_owner_cancels() {
     });
     let fixture = Fixture::with_policy(policy(
         &format!("scoped:allow-local:127.0.0.1:{port};isolated-loopback"),
-        ProcessResourceLimits {
-            process_count: Some(32),
-            ..Default::default()
-        },
+        ProcessResourceLimits::default(),
     ));
     let source = r#"
 import os,socket,sys
@@ -389,12 +386,6 @@ with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as tunnel:
         lines.next().is_none() && group.starts_with("/sys/fs/cgroup") && group.ends_with(&unit)
     );
     let payload = group.join("payload");
-    assert_eq!(
-        std::fs::read_to_string(payload.join("pids.max"))
-            .unwrap()
-            .trim(),
-        "32"
-    );
     let ids = std::fs::read_to_string(payload.join("cgroup.procs")).unwrap();
     let (mut broker, mut python) = (false, false);
     for id in ids.split_whitespace() {
@@ -412,6 +403,16 @@ with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as tunnel:
     assert!(
         broker && python,
         "actual broker and payload must share aggregate cgroup"
+    );
+    assert!(
+        !result
+            .sandbox_evidence
+            .as_ref()
+            .unwrap()
+            .controls()
+            .iter()
+            .any(|record| record.control == SandboxControl::ProcessLimit),
+        "network cancellation fixture must not require the optional pids controller: {result:?}"
     );
     let id = result.session_id.unwrap();
     let mut resumed = fixture.poll(id, "resume\n", 500);
@@ -440,7 +441,7 @@ with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as tunnel:
         )
         .unwrap();
     let settled = fixture.finish(settled);
-    assert_settled(&settled, ProcessOutcome::Cancelled, true, true);
+    assert_settled(&settled, ProcessOutcome::Cancelled, true, false);
     assert!(!group.exists());
     service.join().unwrap();
 }
