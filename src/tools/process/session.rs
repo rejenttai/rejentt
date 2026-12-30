@@ -2823,10 +2823,6 @@ mod tests {
                 },
             )
             .expect("register live stdin fixture");
-        assert!(registry
-            .retain_turn(owner, profile, Some(Duration::from_secs(30)))
-            .expect("retain live stdin fixture"));
-
         let process = registry
             .sessions
             .lock()
@@ -2834,10 +2830,10 @@ mod tests {
             .get(&process_id)
             .expect("registered process")
             .clone();
-        // Suppress only the asynchronous expiry action. The live handle and
-        // expired deadline remain in the real registry so the poll gate is
-        // exercised deterministically before any forced outcome is recorded.
-        process.retained_background.store(false, Ordering::Release);
+        // Set the deadline without arming the background watchdog. Clearing
+        // its flag after arming it would race a watchdog tick that has already
+        // read the flag but has not yet acquired the state lock.
+        assert!(!process.retained_background.load(Ordering::Acquire));
         {
             let mut state = process.state.lock().expect("lock process state");
             assert!(state.forced_outcome.is_none());
