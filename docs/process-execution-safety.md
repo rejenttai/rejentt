@@ -392,13 +392,15 @@ IPv6 metadata endpoints) or broad private CIDRs. A permitted service may
 itself expose sensitive application data; this transport does not authenticate
 a service, approve credentials or enforce HTTP method, URL or TLS identity.
 
-Broker capacity is bounded to 8 KiB and 32 CONNECT headers, four ready
-workers and queue of four, up to 64 accepted connections, 3-second connect
-timeout, 5-second header I/O timeout, 30-second tunnel I/O idle timeout and a
-combined 32 MiB relay budget across both directions/connections. The broker
-and helper count against explicitly selected aggregate hard resource limits.
-These limits are not throughput guarantees. The scoped route needs the
-existing non-root Linux user manager/delegated cgroup v2 cleanup lease,
+Broker admission and framing remain bounded to 8 KiB and 32 CONNECT headers,
+four ready workers and a queue of four, with a 3-second connect timeout,
+5-second header I/O timeout and 30-second tunnel I/O idle timeout. Fixed
+first-party Managed CONNECT also has lifetime limits of 64 accepted
+connections and a combined 32 MiB relay budget across both directions and
+connections. Those two lifetime limits do not apply to scoped routes. The
+broker and helper count against explicitly selected aggregate hard resource
+limits. These limits are not throughput guarantees. The scoped route needs
+the existing non-root Linux user manager/delegated cgroup v2 cleanup lease,
 compatible Bubblewrap, pinned runner and broker Landlock ABI >=3 even if
 hard resource axes are absent. The same actual creating thread owns broker
 and payload. A reserved registry entry holds the bootstrap before readiness
