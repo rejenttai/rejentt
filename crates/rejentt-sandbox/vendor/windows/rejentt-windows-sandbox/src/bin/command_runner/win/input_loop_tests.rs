@@ -93,6 +93,34 @@ async fn disconnected_control_pipe_terminates_elevated_helper_and_descendants() 
     Ok(())
 }
 
+const DRAIN_FIXTURE: &str = "win::input_loop_tests::drain_fixture_process";
+const DRAIN_FIXTURE_PID_FILE: &str = "REJENTT_TEST_DRAIN_PID_FILE";
+const DRAIN_FIXTURE_HOLD: &str = "REJENTT_TEST_DRAIN_HOLD";
+
+#[test]
+#[ignore = "launched by the native elevated output drain test"]
+fn drain_fixture_process() -> anyhow::Result<()> {
+    if std::env::var_os(DRAIN_FIXTURE_HOLD).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return Ok(());
+    }
+
+    let pid_path = std::env::var_os(DRAIN_FIXTURE_PID_FILE).context("fixture PID file")?;
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", DRAIN_FIXTURE])
+        .env_remove(DRAIN_FIXTURE_PID_FILE)
+        .env(DRAIN_FIXTURE_HOLD, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn output-holding descendant")?;
+    // The test owns the descendant through the inherited Windows job.
+    // The leader exits while the descendant still owns its stdout pipe.
+    std::fs::write(pid_path, child.id().to_string()).context("report descendant PID")?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::Result<()> {
     use std::io::Seek as _;
@@ -101,10 +129,16 @@ async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 
     for cancel in [false, true] {
-        let mut command = Command::new("python");
-        command.args(["-u", "-c",
-            "import subprocess,sys; c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],stdout=sys.stdout); print(c.pid,flush=True)"])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let fixture = tempfile::tempdir()?;
+        let pid_path = fixture.path().join("descendant.pid");
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--ignored", "--exact", DRAIN_FIXTURE])
+            .env(DRAIN_FIXTURE_PID_FILE, &pid_path)
+            .env_remove(DRAIN_FIXTURE_HOLD)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let job = Arc::new(JobObject::create_without_breakaway()?);
         let mut root = job.spawn_contained(&mut command)?;
         // The real runner keeps this handle alive while its input loop is active.
@@ -112,13 +146,29 @@ async fn elevated_drain_revokes_live_descendants_after_leader_exit() -> anyhow::
             unsafe { BorrowedHandle::borrow_raw(root.raw_handle().context("root handle")?) }
                 .try_clone_to_owned()?;
         let mut stdout = BufReader::new(root.stdout.take().context("inherited output")?);
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line)).await??;
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, line.trim().parse()?) };
+        let status = tokio::time::timeout(Duration::from_secs(5), root.wait())
+            .await
+            .context("fixture leader did not exit after spawning descendant")??;
+        if !status.success() {
+            let mut output = Vec::new();
+            // The descendant only inherits stdout. The leader's stderr is
+            // closed independently, so it remains available for diagnostics.
+            root.stderr
+                .take()
+                .context("fixture stderr")?
+                .read_to_end(&mut output)
+                .await?;
+            anyhow::bail!(
+                "fixture leader exited with {status}: {}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+        let pid = std::fs::read_to_string(pid_path)
+            .context("read fixture descendant PID")?
+            .parse()?;
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         anyhow::ensure!(!handle.is_null(), "failed to capture native child handle");
         let child = unsafe { OwnedHandle::from_raw_handle(handle as _) };
-        let status = tokio::time::timeout(Duration::from_secs(5), root.wait()).await??;
-        anyhow::ensure!(status.success(), "root did not exit normally before drain");
         assert_eq!(
             unsafe { WaitForSingleObject(child.as_raw_handle() as _, 0) },
             WAIT_TIMEOUT
