@@ -3495,7 +3495,7 @@ foreach ($label in @('TEMP','TMP')) {
             let yielded = super::run_sandboxed_exec_command_with_session(
                 &request,
                 &workspace,
-                session_policy,
+                session_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_session_spawn(),
                 &mut observer,
@@ -4799,7 +4799,7 @@ foreach ($label in @('TEMP','TMP')) {
             let yielded_session = super::run_sandboxed_exec_command_with_session(
                 &session_request,
                 &workspace,
-                session_policy,
+                session_policy.clone(),
                 Arc::new(AtomicBool::new(false)),
                 allow_session_spawn(),
                 &mut observer,
