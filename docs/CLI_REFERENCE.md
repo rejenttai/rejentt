@@ -131,10 +131,12 @@ Quote the semicolon-separated rules as one argument. Supported rules are
 `allow:TARGET:PORT`, `deny:TARGET:PORT`, and `allow-local:IP:PORT`. Targets
 are exact DNS names, canonical IP addresses, or CIDRs; bracket IPv6. The
 independent `isolated-loopback` token permits private sandbox-local TCP
-listeners. The protocol set defaults to `connect`, preserving the existing
-scoped HTTP CONNECT route. A host may add `protocols:http` for one bounded
-HTTP/1.1 GET or HEAD forward request, `protocols:socks5` for SOCKS5 no-auth TCP
-CONNECT, or a comma-separated combination. HTTP forwarding rejects bodies,
+listeners. If `protocols:` is absent, the allowed protocol set defaults to
+`connect`, preserving the existing scoped HTTP CONNECT route. An explicit
+`protocols:` list is the complete allowed set: `protocols:http` permits one
+bounded HTTP/1.1 GET or HEAD forward request, `protocols:socks5` permits SOCKS5
+no-auth TCP CONNECT, and `protocols:connect,http` preserves CONNECT while
+adding HTTP forwarding. HTTP forwarding rejects bodies,
 pipelining, proxy credentials and unsupported framing; SOCKS rejects BIND and
 UDP. All protocols use the same pinned DNS answers, destination/port policy and
 native TCP-only route. This does not provide transparent raw TCP, arbitrary DNS,
