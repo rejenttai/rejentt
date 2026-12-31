@@ -6,6 +6,7 @@
 
 use opentui::prelude::*;
 use rejentt::streaming::TaskActivityKind;
+use rejentt::task_lifecycle::{TurnActivityAction, TurnActivitySummary};
 use rejentt::{ProcessExecutionProfile, ProcessOutcome};
 
 #[derive(Clone, Copy)]
@@ -83,6 +84,132 @@ impl ToolCall {
             | TaskActivityKind::Cancelled => return None,
         };
         Some(Self::mount(app, transcript, name, outcome, String::new()))
+    }
+
+    /// Render Core's validated retained summary without reconstructing an
+    /// argument, path, command line, duration, or raw result that was not saved.
+    pub(crate) fn retained_activity(
+        app: &App,
+        transcript: &ScrollBox,
+        summary: TurnActivitySummary,
+    ) -> Option<Self> {
+        let (name, outcome, detail) = match summary {
+            TurnActivitySummary::ProcessFinished {
+                succeeded,
+                output_bytes,
+            } => (
+                if succeeded {
+                    "Process · succeeded"
+                } else {
+                    "Process · failed"
+                },
+                if succeeded {
+                    Outcome::Complete
+                } else {
+                    Outcome::Failed
+                },
+                format!("Retained output: {output_bytes} bytes"),
+            ),
+            TurnActivitySummary::OfflineCargoTestFinished {
+                filter_hash,
+                passed,
+                retry_any_filter,
+            } => (
+                if passed {
+                    "Cargo test · passed"
+                } else {
+                    "Cargo test · failed"
+                },
+                if passed {
+                    Outcome::Complete
+                } else {
+                    Outcome::Failed
+                },
+                format!(
+                    "Filter: {}\nRetry any filter: {}",
+                    if filter_hash.is_some() {
+                        "selected"
+                    } else {
+                        "full suite"
+                    },
+                    if retry_any_filter { "yes" } else { "no" }
+                ),
+            ),
+            TurnActivitySummary::OfflineReadOnlyExecFinished {
+                succeeded,
+                output_bytes,
+            } => (
+                if succeeded {
+                    "Read-only command · succeeded"
+                } else {
+                    "Read-only command · failed"
+                },
+                if succeeded {
+                    Outcome::Complete
+                } else {
+                    Outcome::Failed
+                },
+                format!("Retained output: {output_bytes} bytes"),
+            ),
+            TurnActivitySummary::FileRead { bytes_read } => (
+                "File read",
+                Outcome::Complete,
+                format!("Read {bytes_read} bytes"),
+            ),
+            TurnActivitySummary::FileRangeRead {
+                start_line,
+                end_line,
+                bytes_returned,
+            } => (
+                "File range read",
+                Outcome::Complete,
+                format!("Lines {start_line}–{end_line} · {bytes_returned} bytes"),
+            ),
+            TurnActivitySummary::DirectoryCreated => {
+                ("Directory created", Outcome::Complete, String::new())
+            }
+            TurnActivitySummary::FileCreated { bytes_written } => (
+                "File created",
+                Outcome::Complete,
+                format!("Wrote {bytes_written} bytes"),
+            ),
+            TurnActivitySummary::TextReplaced { bytes_written } => (
+                "Text replaced",
+                Outcome::Complete,
+                format!("Resulting file: {bytes_written} bytes"),
+            ),
+            TurnActivitySummary::DirectoryListed { entry_count } => (
+                "Directory listed",
+                Outcome::Complete,
+                format!("{entry_count} entries"),
+            ),
+            TurnActivitySummary::TextSearched { location_count } => (
+                "Text search",
+                Outcome::Complete,
+                format!("{location_count} matching locations"),
+            ),
+            TurnActivitySummary::TreeTextSearched { location_count } => (
+                "Workspace search",
+                Outcome::Complete,
+                format!("{location_count} matching locations"),
+            ),
+            TurnActivitySummary::BudgetExhausted { actions } => (
+                "Action budget",
+                Outcome::Notice,
+                format!("Stopped after {actions} actions"),
+            ),
+            TurnActivitySummary::Cancelled => ("Cancelled", Outcome::Notice, String::new()),
+            TurnActivitySummary::ActionFailed { action } => (
+                "Workspace action · failed",
+                Outcome::Failed,
+                failed_action_label(action).into(),
+            ),
+            TurnActivitySummary::Completed
+            | TurnActivitySummary::ExtensionCompleted
+            | TurnActivitySummary::Continued => return None,
+            _ => return None,
+        };
+        Some(Self::mount(app, transcript, name, outcome, detail))
     }
 
     pub(crate) fn process(app: &App, transcript: &ScrollBox, summary: ProcessSummary) -> Self {
@@ -184,6 +311,26 @@ impl ToolCall {
     }
 }
 
+fn failed_action_label(action: TurnActivityAction) -> &'static str {
+    match action {
+        TurnActivityAction::GitStatus => "Git status",
+        TurnActivityAction::OfflineCargoTest => "Offline Cargo test",
+        TurnActivityAction::OfflineReadOnlyExec => "Offline read-only command",
+        TurnActivityAction::OfflineBoundedWorkspaceExec => "Offline workspace command",
+        TurnActivityAction::ExecCommand => "Workspace command",
+        TurnActivityAction::ReadFile => "File read",
+        TurnActivityAction::ReadRange => "File range read",
+        TurnActivityAction::ListDirectory => "Directory listing",
+        TurnActivityAction::CreateDirectory => "Directory creation",
+        TurnActivityAction::CreateFile => "File creation",
+        TurnActivityAction::ReplaceText => "Text replacement",
+        TurnActivityAction::SearchText => "Text search",
+        TurnActivityAction::SearchTreeText => "Workspace search",
+        TurnActivityAction::Unsupported => "Unsupported action",
+        _ => "Workspace action",
+    }
+}
+
 fn process_outcome(outcome: ProcessOutcome) -> (String, Outcome) {
     match outcome {
         ProcessOutcome::Exited(0) => ("exited with code 0".into(), Outcome::Complete),
@@ -241,6 +388,26 @@ mod tests {
         assert!(collapsed.contains("File read"));
         assert!(!collapsed.contains("secret.txt"));
         assert!(!call.has_details());
+    }
+
+    #[test]
+    fn restored_process_summary_keeps_authoritative_failure_and_output_count() {
+        let app = TestApp::new(60, 16);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::retained_activity(
+            &app,
+            &shell.transcript,
+            TurnActivitySummary::ProcessFinished {
+                succeeded: false,
+                output_bytes: 37,
+            },
+        )
+        .unwrap();
+        let collapsed = app.render().text();
+        assert!(collapsed.contains("Process · failed"), "{collapsed}");
+        assert!(call.toggle_details());
+        let expanded = app.render().text();
+        assert!(expanded.contains("Retained output: 37 bytes"), "{expanded}");
     }
 
     #[test]

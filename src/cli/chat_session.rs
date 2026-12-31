@@ -90,6 +90,12 @@ impl ChatSession {
         Self::list_at(workspace, &session_directory()?)
     }
 
+    /// List only the newest validated chats for a workspace. The returned
+    /// summary memory stays bounded by `limit` while the directory is scanned.
+    pub fn list_recent(workspace: &Path, limit: usize) -> io::Result<ChatSessionList> {
+        Self::list_recent_at(workspace, &session_directory()?, limit)
+    }
+
     /// The public chat identifier is the existing Core session ID, not a task ID.
     /// Internal execution tasks keep their own lifecycle identities.
     pub fn thread_id(&self) -> Uuid {
@@ -664,6 +670,22 @@ impl ChatSession {
     }
 
     fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
+        Self::list_at_limited(workspace, directory, None)
+    }
+
+    fn list_recent_at(
+        workspace: &Path,
+        directory: &Path,
+        limit: usize,
+    ) -> io::Result<ChatSessionList> {
+        Self::list_at_limited(workspace, directory, Some(limit))
+    }
+
+    fn list_at_limited(
+        workspace: &Path,
+        directory: &Path,
+        limit: Option<usize>,
+    ) -> io::Result<ChatSessionList> {
         let mut result = ChatSessionList {
             sessions: Vec::new(),
             skipped: 0,
@@ -688,25 +710,35 @@ impl ChatSession {
                 continue;
             };
             match read_saved_session(&path, id, workspace) {
-                Ok((session, updated_at)) => result.sessions.push(ChatSessionSummary {
-                    thread_id: id,
-                    title: saved_title(&path)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| session_title(&session)),
-                    updated_at,
-                }),
+                Ok((session, updated_at)) => {
+                    result.sessions.push(ChatSessionSummary {
+                        thread_id: id,
+                        title: saved_title(&path)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| session_title(&session)),
+                        updated_at,
+                    });
+                    if let Some(limit) = limit {
+                        sort_chat_summaries(&mut result.sessions);
+                        result.sessions.truncate(limit);
+                    }
+                }
                 Err(_) => result.skipped += 1,
             }
         }
-        result.sessions.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| left.thread_id.cmp(&right.thread_id))
-        });
+        sort_chat_summaries(&mut result.sessions);
         Ok(result)
     }
+}
+
+fn sort_chat_summaries(sessions: &mut [ChatSessionSummary]) {
+    sessions.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.thread_id.cmp(&right.thread_id))
+    });
 }
 
 // Standalone CLI tasks (including the pinned non-chat frontend route) use
@@ -1490,6 +1522,10 @@ mod tests {
             .sessions
             .iter()
             .any(|entry| { entry.thread_id == id && entry.title == "Fix parser" }));
+        let recent = ChatSession::list_recent_at(workspace.path(), &directory, 1).unwrap();
+        assert_eq!(recent.sessions.len(), 1);
+        assert_eq!(recent.sessions[0].thread_id, listed.sessions[0].thread_id);
+        assert_eq!(recent.skipped, 0);
     }
 
     #[test]

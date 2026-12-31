@@ -63,6 +63,26 @@ impl LocalReadWorkspace {
         super::ChatSession::from_captured_workspace(Arc::clone(&self.0))
     }
 
+    /// List validated, saved chats for the workspace captured by this host.
+    /// A listing is metadata only and never resumes a session or its grants.
+    #[cfg(feature = "interactive-host")]
+    pub fn list_chats(&self) -> io::Result<super::ChatSessionList> {
+        super::ChatSession::list(self.0.path())
+    }
+
+    /// List only the newest validated chats for the captured workspace.
+    #[cfg(feature = "interactive-host")]
+    pub fn list_recent_chats(&self, limit: usize) -> io::Result<super::ChatSessionList> {
+        super::ChatSession::list_recent(self.0.path(), limit)
+    }
+
+    /// Resume one saved chat after the existing Core validates it against the
+    /// captured workspace. No saved process, approval, or permission is restored.
+    #[cfg(feature = "interactive-host")]
+    pub fn resume_chat(&self, id: uuid::Uuid) -> io::Result<super::ChatSession> {
+        super::ChatSession::resume(id, self.0.path())
+    }
+
     pub fn validate_path(path: &str) -> io::Result<()> {
         if path.is_empty()
             || path.len() > 4096

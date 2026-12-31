@@ -237,9 +237,15 @@ def smoke_companion(binary, workspace, env):
     with native_terminal(companion, ["--take-terminal", "--chat", workspace], workspace, env) as fd:
         data = bytearray()
         read_until(fd, data, b"Ctrl+P")
+        read_until(fd, data, b"Recent sessions")
+        read_until(fd, data, b"No saved sessions in this workspace")
+        os.write(fd, b"/sessions\r")
+        read_until(fd, data, b"No saved sessions are available in this workspace.")
+        os.write(fd, b"\x1b")
+        time.sleep(0.15)  # Let the palette dismissal render before the next key.
         os.write(fd, b"\x03")
         read_until(fd, data, b"\x1b[?1049l")
-    print("PASS: standalone OpenTUI preview, model picker, and explicit workspace chat")
+    print("PASS: standalone OpenTUI preview, model picker, workspace home and empty session picker")
 
 
 def smoke_model_composer(binary, workspace, env):

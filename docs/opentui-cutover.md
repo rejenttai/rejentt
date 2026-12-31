@@ -30,7 +30,11 @@ archive rather than modifying an existing installation.
   interactive terminal. It launches the installed sibling only, never a
   different executable from PATH. Use `rejentt-tui --take-terminal` for the
   offline preview, or `--take-terminal --pick-model` to inspect available
-  model choices without connecting to a provider.
+  model choices without connecting to a provider. Interactive chat opens on a
+  workspace home screen with the captured workspace, selected model, and
+  recent validated chats. Use `Ctrl+P` → **Recent sessions** or `/sessions`
+  to resume a saved chat; `/new` returns to the home screen. Resume revalidates
+  the workspace and does not restore process handles or permission grants.
 - **Windows:** Run installed `rejentt-tui.exe --take-terminal` for the offline
   preview. Native workspace chat, model picker and event viewers are not
   available. Input uses the existing verified Win32 keyboard decoder; the

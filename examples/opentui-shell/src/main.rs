@@ -1,10 +1,10 @@
 //! Native Rejentt terminal renderer.
 
-// Qualified in isolation until the authoritative chat adapter is connected.
-// Do not mount fixture messages or imply a connected runtime.
+// Shared native Markdown presentation. The runtime adapter mounts it only for
+// authoritative assistant output and reconciles it with the Core final reply.
 #[allow(dead_code)]
 mod streaming_presentation;
-// Mounted but inactive until the authoritative runtime adapter starts a turn.
+// Standalone native previews remain available as separate CLI entry points.
 #[cfg(all(
     feature = "runtime-host",
     any(target_os = "linux", target_os = "macos")
@@ -38,6 +38,8 @@ mod windows_terminal_queries;
 mod working_status;
 
 mod appearance;
+#[cfg(feature = "runtime-host")]
+mod home_screen;
 #[cfg(feature = "runtime-host")]
 mod message_clock;
 mod transcript_layout;

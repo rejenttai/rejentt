@@ -1,9 +1,10 @@
-//! Opt-in local chat pilot. All task effects stay in the existing authorized
-//! host; the UI receives its typed metadata and correlated canonical answer.
-//! This is not multi-turn model memory, raw provider preview or a second loop.
+//! Native presentation for retained local chats. All task effects stay in the
+//! existing authorized host; this layer projects validated session history and
+//! typed metadata without owning execution or reconstructing provider output.
 
 use crate::motion::title::{TitleMode, TitleStatus};
 use crate::{
+    home_screen::{HomeScreen, RecentSession},
     provider_menu::{
         Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu, SlashMenu,
     },
@@ -12,19 +13,22 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
-    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
+    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
+    tui_reasoning_options, ChatProcessCleanupPending, ChatSession, LocalReadCancellation,
+    LocalReadWorkspace, TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState,
+    TuiWorkModeState, TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
+use rejentt::task_lifecycle::{Task, TaskSession, TaskState, TurnOutcome, TurnState};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,6 +37,10 @@ const EVENTS_PER_TICK: usize = 8;
 const TICK: Duration = crate::motion::scheduler::FRAME_INTERVAL;
 const MAX_INVOCATIONS: usize = 32;
 const MAX_RETAINED_TOOL_DETAILS: usize = 32;
+const MAX_RESTORED_ACTIVITY_ROWS: usize = 32;
+const MAX_RECENT_SESSIONS: usize = 20;
+const MAX_HISTORY_TASKS: usize = 24;
+const MAX_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
@@ -40,6 +48,10 @@ pub(crate) struct Host {
     workspace: LocalReadWorkspace,
     route: Option<SessionModelRoute>,
     follow_ups: SessionFollowUpQueue,
+    active_chat: Option<Arc<Mutex<ChatSession>>>,
+    recent_sessions: Vec<RecentSession>,
+    session_list_available: bool,
+    skipped_sessions: usize,
 }
 
 impl Host {
@@ -48,11 +60,37 @@ impl Host {
             SessionModelDefault::Manual(route) => Some(route),
             SessionModelDefault::Unconfigured | SessionModelDefault::Automatic => None,
         };
-        Ok(Self {
+        let mut host = Self {
             workspace: LocalReadWorkspace::capture(workspace)?,
             route,
             follow_ups: SessionFollowUpQueue::default(),
-        })
+            active_chat: None,
+            recent_sessions: Vec::new(),
+            session_list_available: true,
+            skipped_sessions: 0,
+        };
+        host.refresh_sessions();
+        Ok(host)
+    }
+
+    fn refresh_sessions(&mut self) {
+        match self.workspace.list_recent_chats(MAX_RECENT_SESSIONS) {
+            Ok(listing) => {
+                self.recent_sessions = listing
+                    .sessions
+                    .into_iter()
+                    .take(MAX_RECENT_SESSIONS)
+                    .map(RecentSession::from)
+                    .collect();
+                self.skipped_sessions = listing.skipped;
+                self.session_list_available = true;
+            }
+            Err(_) => {
+                self.recent_sessions.clear();
+                self.skipped_sessions = 0;
+                self.session_list_available = false;
+            }
+        }
     }
 }
 
@@ -436,6 +474,7 @@ pub(crate) struct Chat {
     invocations: usize,
     last_unstarted_prompt: Option<View>,
     tool_calls: VecDeque<crate::tool_call::ToolCall>,
+    home: Option<HomeScreen>,
 }
 
 fn set_idle_footer(
@@ -475,6 +514,16 @@ impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
         let mut menu = ProviderMenu::mount(app, &shell);
         menu.set_active_model(host.route.clone());
+        menu.set_recent_sessions(host.recent_sessions.clone());
+        menu.set_session_list_available(host.session_list_available);
+        let home = Some(HomeScreen::mount(
+            app,
+            &shell,
+            host.route.as_ref(),
+            &host.recent_sessions,
+            host.session_list_available,
+            host.skipped_sessions,
+        ));
         let slash = SlashMenu::mount(app, &shell);
         let draft = shell.draft.clone();
         let state = Rc::new(RefCell::new(Self {
@@ -496,6 +545,7 @@ impl Chat {
             invocations: 0,
             last_unstarted_prompt: None,
             tool_calls: VecDeque::new(),
+            home,
         }));
         {
             let mut chat = state.borrow_mut();
@@ -609,6 +659,7 @@ impl Chat {
                 cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
                 chat.slash.close(cx.app());
+                chat.refresh_sessions(cx.app());
                 let behavior = chat.follow_up;
                 let busy = chat.running.is_some();
                 chat.menu
@@ -704,6 +755,7 @@ impl Chat {
 
     pub(crate) fn resize_menu(&self, app: &App, cols: u16, rows: u16) {
         self.menu.resize_with_app(app, cols, rows);
+        self.menu.keep_selection_visible();
     }
 
     fn activate_menu(&mut self, app: &App) {
@@ -790,6 +842,8 @@ impl Chat {
                 self.follow_up = behavior;
                 self.close_menu(app);
             }
+            MenuAction::ResumeSession(id) => self.resume_session(app, &id),
+            MenuAction::NewChat => self.begin_new_chat(app),
         }
     }
 
@@ -805,6 +859,181 @@ impl Chat {
         if let Some((_, response)) = self.approval.take() {
             let _ = response.try_send(false);
         }
+    }
+
+    fn refresh_sessions(&mut self, app: &App) {
+        self.host.refresh_sessions();
+        self.menu
+            .set_recent_sessions(self.host.recent_sessions.clone());
+        self.menu
+            .set_session_list_available(self.host.session_list_available);
+        if self.home.is_some() {
+            if let Some(home) = self.home.take() {
+                home.dismiss();
+            }
+            self.mount_home(app);
+        }
+    }
+
+    fn mount_home(&mut self, app: &App) {
+        if self.home.is_none() {
+            self.home = Some(HomeScreen::mount(
+                app,
+                &self.shell,
+                self.host.route.as_ref(),
+                &self.host.recent_sessions,
+                self.host.session_list_available,
+                self.host.skipped_sessions,
+            ));
+        }
+    }
+
+    fn prepare_session_transition(&mut self, app: &App) -> bool {
+        if self.running.is_some() || self.reasoning_pending.is_some() {
+            self.notice(app, "Finish the current operation before switching chats");
+            return false;
+        }
+        if self.host.follow_ups.preview().is_some() {
+            if self.host.follow_ups.can_recover() && self.shell.draft.text().is_empty() {
+                self.recover_follow_up(app);
+            } else {
+                self.notice(app, "Resolve the queued request before switching chats");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn close_active_chat(&mut self) -> io::Result<(usize, bool)> {
+        let Some(active) = self.host.active_chat.as_ref() else {
+            return Ok((0, false));
+        };
+        let mut active = active
+            .lock()
+            .map_err(|_| io::Error::other("chat session lock unavailable"))?;
+        if active.background_cleanup_pending() {
+            // The Core lifetime marker keeps future admission blocked. Saved
+            // history remains readable even when cleanup cannot be confirmed.
+            return Ok((0, true));
+        }
+        let settled = active.close_background_processes(None)?;
+        active.save()?;
+        Ok((settled.len(), false))
+    }
+
+    fn clear_transcript(&mut self) {
+        if let Some(home) = self.home.take() {
+            home.dismiss();
+        }
+        if let Some(prompt) = self.last_unstarted_prompt.take() {
+            prompt.detach();
+        }
+        self.shell.transcript.clear();
+        self.tool_calls.clear();
+    }
+
+    fn reset_session_authority(&mut self) {
+        self.full_access_session.revoke();
+        if self.mode.build_permission() == TuiWorkspacePermission::FullAccess {
+            let _ = self
+                .mode
+                .select_build_permission(TuiWorkspacePermission::Ask, true);
+            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+        }
+        self.shell.set_tokens(None);
+        self.refresh_full_access_availability();
+    }
+
+    fn begin_new_chat(&mut self, app: &App) {
+        if !self.prepare_session_transition(app) {
+            return;
+        }
+        match self.close_active_chat() {
+            Ok((settled, cleanup_pending)) => {
+                self.host.active_chat = None;
+                self.clear_transcript();
+                self.reset_session_authority();
+                self.refresh_sessions(app);
+                self.mount_home(app);
+                self.close_menu(app);
+                self.notice(
+                    app,
+                    if settled == 0 {
+                        if cleanup_pending {
+                            "New chat · previous process cleanup is unresolved"
+                        } else {
+                            "New chat · send a message to begin"
+                        }
+                    } else {
+                        "New chat · background activity settled before switching"
+                    },
+                );
+            }
+            Err(_) => self.notice(app, "Could not safely close the current chat"),
+        }
+    }
+
+    fn resume_session(&mut self, app: &App, id: &str) {
+        if !self.prepare_session_transition(app) {
+            return;
+        }
+        if self.host.active_chat.as_ref().is_some_and(|active| {
+            active
+                .lock()
+                .is_ok_and(|active| active.thread_id().to_string() == id)
+        }) {
+            self.close_menu(app);
+            return;
+        }
+        let resumed = id
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid saved chat identity"))
+            .and_then(|id| self.host.workspace.resume_chat(id));
+        let mut resumed = match resumed {
+            Ok(session) => session,
+            Err(_) => {
+                self.refresh_sessions(app);
+                self.notice(app, "Saved chat could not be opened or validated");
+                return;
+            }
+        };
+        if !resumed.background_cleanup_pending()
+            && has_interrupted_work(resumed.session())
+            && resumed.recover_after_host_failure().is_err()
+        {
+            self.notice(app, "Saved chat recovery could not be completed safely");
+            return;
+        }
+        let (settled, cleanup_pending) = match self.close_active_chat() {
+            Ok(settled) => settled,
+            Err(_) => {
+                self.notice(app, "Could not safely close the current chat");
+                return;
+            }
+        };
+        self.clear_transcript();
+        self.reset_session_authority();
+        render_restored_history(
+            app,
+            &self.shell.transcript,
+            &mut self.tool_calls,
+            resumed.session(),
+        );
+        self.host.active_chat = Some(Arc::new(Mutex::new(resumed)));
+        self.refresh_sessions(app);
+        self.close_menu(app);
+        self.notice(
+            app,
+            if cleanup_pending {
+                String::from("Resumed saved chat · previous process cleanup remains unresolved")
+            } else if settled == 0 {
+                String::from("Resumed saved chat")
+            } else {
+                String::from("Resumed chat · background activity settled before switching")
+            },
+        );
+        self.idle_footer();
+        self.shell.resize(app.size().0, app.size().1);
     }
 
     fn full_access_available(&self) -> bool {
@@ -1029,12 +1258,25 @@ impl Chat {
     }
 
     fn open_command(&mut self, app: &App, command: Command) {
+        if command == Command::NewChat {
+            if self.running.is_some() {
+                self.notice(app, "Finish the current task before starting a new chat");
+                return;
+            }
+            self.slash.close(app);
+            self.shell.draft.set_text("");
+            self.begin_new_chat(app);
+            return;
+        }
         if command == Command::Reasoning {
             if self.request_reasoning(app, None) {
                 self.slash.close(app);
                 self.shell.draft.set_text("");
             }
             return;
+        }
+        if command == Command::Sessions {
+            self.refresh_sessions(app);
         }
         if self.menu.open_command(
             app,
@@ -1103,10 +1345,22 @@ impl Chat {
         } else {
             None
         };
+        let worker_chat = match chat.host.active_chat.clone() {
+            Some(active) => active,
+            None => match chat.host.workspace.new_chat() {
+                Ok(session) => Arc::new(Mutex::new(session)),
+                Err(_) => {
+                    chat.notice(app, "Could not create a saved chat in this workspace");
+                    return false;
+                }
+            },
+        };
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
+        let worker_workspace = workspace.clone();
+        let worker_thread_chat = worker_chat.clone();
         let worker_goal = goal.clone();
         let worker_route = route.clone();
         let worker = thread::Builder::new()
@@ -1145,30 +1399,41 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_access_streaming_message_events(
-                    &workspace,
-                    &worker_route,
-                    &worker_goal,
-                    access,
-                    reasoning,
-                    &worker_control,
-                    Some(approve),
-                    confirmation,
-                    &mut |event| {
-                        tx.send(Update::Event(event, Instant::now()))
-                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-                    },
-                );
+                let result = worker_thread_chat
+                    .lock()
+                    .map_err(|_| io::Error::other("chat session lock unavailable"))
+                    .and_then(|mut session| {
+                        run_retained_tui_streaming_message_events(
+                            &worker_workspace,
+                            &mut session,
+                            &worker_route,
+                            &worker_goal,
+                            access,
+                            reasoning,
+                            &worker_control,
+                            Some(approve),
+                            confirmation,
+                            &mut |event| {
+                                tx.send(Update::Event(event, Instant::now()))
+                                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                            },
+                        )
+                        .map(|turn| turn.turn)
+                    });
                 let _ = tx.send(Update::Finished(result));
             });
         let Ok(worker) = worker else {
             chat.notice(app, "Could not start task worker");
             return false;
         };
+        chat.host.active_chat = Some(worker_chat);
         chat.invocations += 1;
         let time = chat.shell.message_clock.capture(app);
         let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
+        if let Some(home) = chat.home.take() {
+            home.dismiss();
+        }
         chat.shell.transcript.add(&prompt);
         if clear_draft {
             chat.shell.draft.set_text("");
@@ -1489,6 +1754,7 @@ impl Chat {
         let submitted = running.submitted;
         drop(running.rx);
         let joined = running.worker.join().is_ok();
+        self.refresh_sessions(app);
         let reported_turn = result.as_ref().and_then(|result| result.as_ref().ok());
         let delivery_incomplete =
             reported_turn.is_some_and(|turn| turn.event_delivery_error.is_some());
@@ -1512,6 +1778,14 @@ impl Chat {
                     .is_some_and(|error| {
                         error.is::<rejentt::frontend::session_model::SessionConnectionChanged>()
                     })
+            });
+        let cleanup_pending = joined
+            && result.as_ref().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|error| error.is::<ChatProcessCleanupPending>())
             });
         if let (true, Some(Ok(result))) = (joined, result) {
             let outcome = terminal_outcome(&projection, &result);
@@ -1594,6 +1868,8 @@ impl Chat {
                     running.prompt.detach();
                     label = if connection_changed {
                         "Connection changed · reselect in /model"
+                    } else if cleanup_pending {
+                        "Queued request not started · process cleanup unresolved"
                     } else {
                         "Queued request not started · check model connection"
                     };
@@ -1602,6 +1878,8 @@ impl Chat {
                     self.shell.draft.set_text(&goal);
                     label = if connection_changed {
                         "Connection changed · reselect in /model · draft restored"
+                    } else if cleanup_pending {
+                        "Task not started · process cleanup unresolved · draft restored"
                     } else {
                         "Task not started · check model connection · draft restored"
                     };
@@ -1613,6 +1891,8 @@ impl Chat {
                     }
                     label = if connection_changed {
                         "Connection changed · reselect in /model · submitted text in history"
+                    } else if cleanup_pending {
+                        "Task not started · process cleanup unresolved · submitted text in history"
                     } else {
                         "Task not started · check model connection · submitted text in history"
                     };
@@ -1643,34 +1923,202 @@ impl Chat {
     pub(crate) fn shutdown(&mut self) {
         self.timer.take();
         self.reasoning_pending.take();
-        if let Some(running) = self.running.take() {
+        let worker_settled = if let Some(running) = self.running.take() {
             running.cancellation.request();
-            // This executable owns a read-only host worker, not an external
-            // process or a persistent agent. Release blocked sends, then
-            // bound the wait on exit. A stalled network request may remain
-            // in flight until process exit; the task flag prevents dispatch
-            // of a late model action. Never claim that it already stopped.
+            // Release blocked sends, then bound the wait on exit. A stalled
+            // network request may remain in flight until process exit; the
+            // task flag prevents dispatch of a late model action. Never claim
+            // that it already stopped.
             drop(running.rx);
-            finish_worker_on_exit(running.worker);
+            finish_worker_on_exit(running.worker)
+        } else {
+            true
+        };
+        if worker_settled {
+            if let Some(active) = self.host.active_chat.as_ref() {
+                if let Ok(mut active) = active.try_lock() {
+                    let _ = active.recover_after_host_failure();
+                }
+            }
         }
     }
 }
 
-fn finish_worker_on_exit(worker: JoinHandle<()>) {
+fn finish_worker_on_exit(worker: JoinHandle<()>) -> bool {
     let deadline = Instant::now() + SHUTDOWN_GRACE;
     while !worker.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
     if worker.is_finished() {
         let _ = worker.join();
+        true
+    } else {
+        // Dropping the handle detaches the stalled worker only while the
+        // executable exits. No further invocation can be started here.
+        false
     }
-    // Dropping the handle detaches the stalled worker only while the
-    // executable exits. No further invocation can be started here.
 }
 
 fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
     let note = Text::new(app, format!("Worked for {:.1}s", elapsed.as_secs_f64()))
         .fg(crate::RejenttDark::SECONDARY)
+        .height(1)
+        .truncate(true)
+        .shrink(0.0)
+        .margin_edge(Edge::Top, 1);
+    crate::transcript_layout::align_message(app, &note);
+    transcript.add(&note);
+}
+
+fn render_restored_history(
+    app: &App,
+    transcript: &ScrollBox,
+    tool_calls: &mut VecDeque<crate::tool_call::ToolCall>,
+    session: &TaskSession,
+) {
+    let tasks = session.list_tasks();
+    let mut selected = Vec::new();
+    let mut planned_bytes = 0_usize;
+    for task in tasks.iter().rev().take(MAX_HISTORY_TASKS) {
+        let task_bytes = history_task_text_bytes(task);
+        if !selected.is_empty() && planned_bytes.saturating_add(task_bytes) > MAX_HISTORY_BYTES {
+            break;
+        }
+        planned_bytes = planned_bytes.saturating_add(task_bytes);
+        selected.push(task);
+    }
+    selected.reverse();
+    let omitted_tasks = tasks.len().saturating_sub(selected.len());
+    let mut rendered_bytes = 0_usize;
+    let mut rendered_activities = 0_usize;
+    let mut omitted_activity = false;
+    if omitted_tasks > 0 {
+        add_history_note(app, transcript, "Earlier saved task history omitted");
+    }
+    for task in selected {
+        let prompt = task.description();
+        if renderable_history_text(prompt, 4096)
+            && rendered_bytes.saturating_add(prompt.len()) <= MAX_HISTORY_BYTES
+        {
+            let message = crate::RejenttDark::submitted_prompt(app, prompt, None);
+            transcript.add(&message);
+            rendered_bytes += prompt.len();
+        } else {
+            add_history_note(
+                app,
+                transcript,
+                "Saved prompt omitted · display limit or terminal text",
+            );
+        }
+
+        for turn in task.turns() {
+            for summary in turn.activity_history() {
+                if rendered_activities >= MAX_RESTORED_ACTIVITY_ROWS {
+                    omitted_activity = true;
+                    continue;
+                }
+                if let Some(call) =
+                    crate::tool_call::ToolCall::retained_activity(app, transcript, *summary)
+                {
+                    tool_calls.push_back(call);
+                    rendered_activities += 1;
+                }
+            }
+            match turn.outcome() {
+                Some(TurnOutcome::Success { result }) => {
+                    if !renderable_history_text(result, MAX_REPLY_BYTES)
+                        || rendered_bytes.saturating_add(result.len()) > MAX_HISTORY_BYTES
+                    {
+                        add_history_note(
+                            app,
+                            transcript,
+                            "Saved reply omitted · display limit or terminal text",
+                        );
+                        continue;
+                    }
+                    let mut message = AssistantMessage::mount(app, transcript, MAX_REPLY_BYTES);
+                    if message.complete(result).is_ok() {
+                        rendered_bytes += result.len();
+                    } else {
+                        add_history_note(app, transcript, "Saved reply could not be displayed");
+                    }
+                }
+                Some(TurnOutcome::Failure { .. }) => {
+                    add_history_note(app, transcript, "Turn failed");
+                }
+                None => match turn.state() {
+                    TurnState::Pending => {
+                        add_history_note(app, transcript, "Saved turn not started")
+                    }
+                    TurnState::Running => {
+                        add_history_note(app, transcript, "Saved turn was interrupted")
+                    }
+                    TurnState::Cancelled => add_history_note(app, transcript, "Turn cancelled"),
+                    TurnState::Failed => add_history_note(app, transcript, "Turn failed"),
+                    TurnState::Succeeded => {
+                        add_history_note(app, transcript, "Turn completed without a saved reply")
+                    }
+                },
+            }
+        }
+        if task.turns().is_empty() {
+            add_history_note(
+                app,
+                transcript,
+                match task.state() {
+                    TaskState::Pending => "Saved task not started",
+                    TaskState::Running => "Saved task was interrupted",
+                    TaskState::Succeeded => "Task completed without a saved turn",
+                    TaskState::Failed => "Task failed",
+                    TaskState::Cancelled => "Task cancelled",
+                },
+            );
+        }
+    }
+    if omitted_activity {
+        add_history_note(app, transcript, "Additional saved activity omitted");
+    }
+    if tasks.is_empty() {
+        add_history_note(app, transcript, "This saved chat has no task history yet");
+    }
+}
+
+fn history_task_text_bytes(task: &Task) -> usize {
+    let prompt_bytes = if renderable_history_text(task.description(), 4096) {
+        task.description().len()
+    } else {
+        0
+    };
+    task.turns().iter().fold(prompt_bytes, |total, turn| {
+        let reply_bytes = match turn.outcome() {
+            Some(TurnOutcome::Success { result })
+                if renderable_history_text(result, MAX_REPLY_BYTES) =>
+            {
+                result.len()
+            }
+            _ => 0,
+        };
+        total.saturating_add(reply_bytes)
+    })
+}
+
+fn renderable_history_text(text: &str, max_bytes: usize) -> bool {
+    text.len() <= max_bytes && safe_text(text) == text
+}
+
+fn has_interrupted_work(session: &TaskSession) -> bool {
+    session.list_tasks().last().is_some_and(|task| {
+        task.state() == TaskState::Running
+            || task
+                .turns()
+                .iter()
+                .any(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
+    })
+}
+
+fn add_history_note(app: &App, transcript: &ScrollBox, text: &str) {
+    let note = Text::new(app, text)
+        .fg(app.theme().muted)
         .height(1)
         .truncate(true)
         .shrink(0.0)
@@ -1845,8 +2293,15 @@ mod tests {
                 workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
                 route: None,
                 follow_ups: SessionFollowUpQueue::default(),
+                active_chat: None,
+                recent_sessions: Vec::new(),
+                session_list_available: true,
+                skipped_sessions: 0,
             },
         );
+        if let Some(home) = chat.borrow_mut().home.take() {
+            home.dismiss();
+        }
         let resize_chat = chat.clone();
         app.on_resize(move |cx, cols, rows| {
             shell.resize(cols, rows);
@@ -1854,6 +2309,65 @@ mod tests {
         });
         app.render();
         (app, chat)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn restored_history_renders_core_messages_and_hides_failure_diagnostics() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let successful = session.create_task("Summarize the workspace").id();
+        let successful_task = session.get_task_mut(successful).unwrap();
+        successful_task.transition(TaskState::Running).unwrap();
+        let successful_turn = successful_task.create_turn().unwrap();
+        successful_task
+            .transition_turn(successful_turn, TurnState::Running)
+            .unwrap();
+        session
+            .complete_turn(
+                successful,
+                successful_turn,
+                TurnOutcome::Success {
+                    result: "The workspace contains two modules.".into(),
+                },
+            )
+            .unwrap();
+        session
+            .get_task_mut(successful)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+
+        let failed = session.create_task("Check the config").id();
+        let failed_task = session.get_task_mut(failed).unwrap();
+        failed_task.transition(TaskState::Running).unwrap();
+        let failed_turn = failed_task.create_turn().unwrap();
+        failed_task
+            .transition_turn(failed_turn, TurnState::Running)
+            .unwrap();
+        session
+            .complete_turn(
+                failed,
+                failed_turn,
+                TurnOutcome::Failure {
+                    detail: "private /home/path diagnostic".into(),
+                },
+            )
+            .unwrap();
+
+        let app = TestApp::new(72, 20);
+        let shell = Shell::mount(&app, workspace.path(), None);
+        let mut tool_calls = VecDeque::new();
+        render_restored_history(&app, &shell.transcript, &mut tool_calls, &session);
+        let frame = app.render().text();
+        assert!(frame.contains("Summarize the workspace"), "{frame}");
+        assert!(
+            frame.contains("The workspace contains two modules."),
+            "{frame}"
+        );
+        assert!(frame.contains("Check the config"), "{frame}");
+        assert!(frame.contains("Turn failed"), "{frame}");
+        assert!(!frame.contains("private /home/path diagnostic"), "{frame}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3143,6 +3657,10 @@ mod tests {
             workspace: LocalReadWorkspace::capture(&path).unwrap(),
             route: Some(route.clone()),
             follow_ups: SessionFollowUpQueue::default(),
+            active_chat: None,
+            recent_sessions: Vec::new(),
+            session_list_available: true,
+            skipped_sessions: 0,
         };
         let chat = Chat::install(&app, shell, host);
         let (_send, rx) = mpsc::channel();

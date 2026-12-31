@@ -1,7 +1,10 @@
 //! Shared native command palette and dialog browser. Account and request
 //! authority remain in the shared CLI host, not the presentation layer.
 
-use crate::Shell;
+use crate::{
+    home_screen::{safe_session_title, RecentSession},
+    Shell,
+};
 use opentui::prelude::*;
 use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
@@ -196,16 +199,20 @@ pub(crate) enum Command {
     Mode,
     Reasoning,
     Permissions,
+    Sessions,
+    NewChat,
 }
 
 impl Command {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
         Self::Mode,
         Self::Reasoning,
         Self::Permissions,
+        Self::Sessions,
+        Self::NewChat,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -216,6 +223,8 @@ impl Command {
             Self::Reasoning => "/reasoning",
             Self::Permissions => "/permissions",
             Self::Settings => "/settings",
+            Self::Sessions => "/sessions",
+            Self::NewChat => "/new",
         }
     }
 
@@ -227,6 +236,8 @@ impl Command {
             Self::Reasoning => "Reasoning",
             Self::Permissions => "Permissions",
             Self::Settings => "Open settings",
+            Self::Sessions => "Recent sessions",
+            Self::NewChat => "New chat",
         }
     }
 
@@ -256,6 +267,8 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Mode,
             Command::Reasoning,
             Command::Permissions,
+            Command::Sessions,
+            Command::NewChat,
         ]
     };
     order
@@ -278,6 +291,8 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
                     Command::Reasoning => "Choose model reasoning",
                     Command::Permissions => "Choose Build access",
                     Command::Settings => "Choose follow-up behavior",
+                    Command::Sessions => "Resume a saved chat",
+                    Command::NewChat => "Start a separate conversation",
                 }
             }
             .into(),
@@ -312,6 +327,7 @@ enum Target {
     Model(SessionModelRoute),
     Connect,
     Command(Command),
+    Session(String),
     FollowUpSettings,
     FollowUp(FollowUpBehavior),
     WorkMode(TuiWorkMode),
@@ -338,6 +354,9 @@ impl Row {
             Target::Command(Command::Mode) => "Switch between Build and Plan.",
             Target::Command(Command::Reasoning) => "See model-supported reasoning.",
             Target::Command(Command::Permissions) => "Set when Build asks for approval.",
+            Target::Command(Command::Sessions) => "Resume a validated chat in this workspace.",
+            Target::Command(Command::NewChat) => "Return to the workspace home screen.",
+            Target::Session(_) => "Resume this saved chat in the selected workspace.",
             Target::Connect => "Find a provider to connect.",
             Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
@@ -854,6 +873,8 @@ pub(crate) enum MenuAction {
     OpenReasoning,
     SetReasoning(TuiReasoning),
     SetWorkspacePermission(TuiWorkspacePermission),
+    ResumeSession(String),
+    NewChat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -866,6 +887,7 @@ enum BrowseView {
     Mode,
     Reasoning,
     Permissions,
+    Sessions,
 }
 
 impl BrowseView {
@@ -879,6 +901,7 @@ impl BrowseView {
             Self::Mode => "Search modes",
             Self::Reasoning => "Search reasoning options",
             Self::Permissions => "Search permissions",
+            Self::Sessions => "Search recent sessions",
         }
     }
 }
@@ -917,6 +940,8 @@ pub(crate) struct ProviderMenu {
     follow_up_submenu: bool,
     history: Vec<BrowseSnapshot>,
     busy: bool,
+    recent_sessions: Vec<RecentSession>,
+    session_list_available: bool,
 }
 
 impl ProviderMenu {
@@ -1042,6 +1067,8 @@ impl ProviderMenu {
             follow_up_submenu: false,
             history: Vec::new(),
             busy: false,
+            recent_sessions: Vec::new(),
+            session_list_available: true,
         }
     }
 
@@ -1282,6 +1309,8 @@ impl ProviderMenu {
             Command::Models => self.open_models(app, None),
             Command::Mode => self.open_mode(app),
             Command::Permissions => self.open_permissions(app),
+            Command::Sessions => self.open_sessions(app),
+            Command::NewChat => return false,
             Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
@@ -1290,6 +1319,49 @@ impl ProviderMenu {
 
     pub(crate) fn set_active_model(&mut self, route: Option<SessionModelRoute>) {
         self.active_model = route;
+    }
+
+    pub(crate) fn set_recent_sessions(&mut self, sessions: Vec<RecentSession>) {
+        self.recent_sessions = sessions;
+    }
+
+    pub(crate) fn set_session_list_available(&mut self, available: bool) {
+        self.session_list_available = available;
+    }
+
+    fn open_sessions(&mut self, app: &App) {
+        self.history.clear();
+        if !self.session_list_available {
+            self.show_form(
+                app,
+                Page::Info,
+                "Recent sessions",
+                "Saved sessions could not be loaded for this workspace.",
+                "Enter / Esc to close",
+            );
+            return;
+        }
+        if self.recent_sessions.is_empty() {
+            self.show_form(
+                app,
+                Page::Info,
+                "Recent sessions",
+                "No saved sessions are available in this workspace. Send a message to start a new chat.",
+                "Enter / Esc to close",
+            );
+            return;
+        }
+        let rows = self
+            .recent_sessions
+            .iter()
+            .map(|session| Row {
+                label: safe_session_title(&session.title),
+                description: crate::home_screen::updated_label(session.updated_at),
+                category: "Recent".into(),
+                target: Target::Session(session.id.clone()),
+            })
+            .collect();
+        self.show_rows(app, BrowseView::Sessions, rows);
     }
 
     pub(crate) fn set_mode(&mut self, mode: TuiWorkMode) {
@@ -1727,6 +1799,9 @@ impl ProviderMenu {
                         if command == Command::Reasoning && !self.busy {
                             return MenuAction::OpenReasoning;
                         }
+                        if command == Command::NewChat && !self.busy {
+                            return MenuAction::NewChat;
+                        }
                         if command.allowed(self.busy) {
                             self.remember_browse();
                             self.open_command(
@@ -1738,6 +1813,7 @@ impl ProviderMenu {
                             );
                         }
                     }
+                    Some(Target::Session(id)) => return MenuAction::ResumeSession(id),
                     Some(Target::Reasoning(choice)) => {
                         if !self.busy {
                             return MenuAction::SetReasoning(choice);
@@ -2121,6 +2197,66 @@ mod tests {
     }
 
     #[test]
+    fn recent_session_picker_returns_the_validated_core_identity() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_recent_sessions(vec![RecentSession {
+            id: "00000000-0000-4000-8000-000000000076".into(),
+            title: "Saved workspace conversation".into(),
+            updated_at: None,
+        }]);
+        assert!(menu.open_command(
+            &app,
+            Command::Sessions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        ));
+        let frame = app.render().text();
+        assert!(frame.contains("Saved workspace conversation"), "{frame}");
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ResumeSession(id) if id == "00000000-0000-4000-8000-000000000076"
+        ));
+    }
+
+    #[test]
+    fn recent_session_picker_explains_empty_workspace_state() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_command(
+            &app,
+            Command::Sessions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        ));
+        assert!(app.render().text().contains("No saved sessions"));
+        assert!(matches!(menu.activate(&app), MenuAction::Close));
+    }
+
+    #[test]
+    fn recent_session_picker_does_not_confuse_load_failure_with_empty_state() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_session_list_available(false);
+        assert!(menu.open_command(
+            &app,
+            Command::Sessions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        ));
+        assert!(app
+            .render()
+            .text()
+            .contains("could not be loaded for this workspace"));
+    }
+
+    #[test]
     fn search_filters_exact_rows_and_does_not_replace_the_chat_draft() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -2242,7 +2378,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 6);
+        assert_eq!(menu.browser.borrow().rows.len(), 8);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -2252,7 +2388,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 6);
+        assert_eq!(menu.browser.borrow().rows.len(), 8);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
