@@ -1,7 +1,9 @@
 """PTY framing decoder regressions; no network, terminal, build or credentials."""
+import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -120,6 +122,65 @@ finally:
         else:
             self.assertEqual(result["pre_outcome_update_windows"], [None, None])
             self.assertIn("NOT QUALIFIED", proc.stderr)
+
+class PairQualificationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "paired runner requires Bash")
+    def test_retain_all_trials_when_baseline_fails(self):
+        for baseline_output in ("not-qualified-json", "malformed", "empty", "nonfinite"):
+            with self.subTest(baseline_output=baseline_output):
+                self.check_pair(baseline_output)
+
+    def check_pair(self, baseline_output):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = Path(tmp)
+            runner = temp / "measure-workstream-pair.sh"
+            shutil.copyfile(SCRIPT.with_name(runner.name), runner)
+            probe = temp / SCRIPT.name
+            probe.write_text(r"""
+import json, os, sys
+from pathlib import Path
+is_base = Path(sys.argv[1]).name == "base"
+result = {
+    "settled": True, "live_progress_verified": not is_base,
+    "submitted_frames": 20, "submitted_fps": 15.0, "active_tree_cpu_ms": 30,
+    "idle_tree_cpu_ms": 5, "sampled_peak_tree_rss_kib": 2000, "idle_tree_rss_kib": 1000,
+}
+if is_base and os.environ["BASELINE_OUTPUT"] != "not-qualified-json":
+    if os.environ["BASELINE_OUTPUT"] == "malformed":
+        print("not JSON")
+    elif os.environ["BASELINE_OUTPUT"] == "nonfinite":
+        print('{"submitted_fps": 1e999}')
+else:
+    print(json.dumps(result))
+sys.exit(1 if is_base else 0)
+""")
+            for name in ("base", "candidate", "rustc"):
+                executable = temp / name
+                executable.write_text("#!/bin/sh\necho fixture\n")
+                executable.chmod(0o700)
+            proc = subprocess.run(
+                ["bash", str(runner), str(temp / "base"), str(temp / "candidate"),
+                 "a" * 40, "b" * 40],
+                env={**os.environ, "PATH": str(temp) + os.pathsep + os.environ["PATH"],
+                     "BASELINE_OUTPUT": baseline_output},
+                capture_output=True, text=True, timeout=15,
+            )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        records = [json.loads(line) for line in proc.stdout.splitlines()
+                   if line.startswith("{")]
+        self.assertEqual([r["workstream_pair_lane"] for r in records],
+                         ["base", "candidate", "candidate", "base", "base", "candidate"])
+        for r in records:
+            is_base = r["workstream_pair_lane"] == "base"
+            self.assertEqual(r["probe_exit_status"], int(is_base))
+            self.assertEqual(r["qualified"], not is_base)
+            if is_base and baseline_output != "not-qualified-json":
+                self.assertIsNone(r["measurement"])
+            else:
+                self.assertTrue(r["measurement"]["settled"])
+                self.assertEqual(r["measurement"]["live_progress_verified"], not is_base)
+        self.assertIn("3 of 6 trials failed", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

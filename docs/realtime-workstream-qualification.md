@@ -87,7 +87,12 @@ alternating 30-second trials per binary with the identical candidate harness
 and measured 30 Hz event schedule. It records both revisions, compiler,
 platform, native frame cadence, latency and resource samples. Unavailable
 frame/resource measurements fail this optional qualification instead of
-becoming a performance pass. Do not interpret higher submission count alone
+becoming a performance pass. A failed trial does not abort the remaining
+trials: each observation records its lane, revision, trial, probe exit status,
+qualification decision, and returned measurement (null if no valid result).
+The overall comparison fails after all six trials if any trial is unqualified.
+A baseline that cannot demonstrate sustained live updates is a documented
+behavioral limitation, not a valid performance comparison with the candidate. Do not interpret higher submission count alone
 as lower latency or power consumption, and do not compare these public event
 feed trials directly to a remote-provider inference workload. Ordinary PR
 checks and main pushes do not run the optional baseline build or trials.
