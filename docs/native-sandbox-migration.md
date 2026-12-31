@@ -80,7 +80,7 @@ WFP host-state equality and release-package checks. Two opt-in fixed-profile
 CONNECT fixtures also passed on a provisioned Linux host at that revision;
 the optional hosted CONNECT job was skipped, not passed. The fixtures tested
 HTTP CONNECT authorization, isolation, cancellation and cleanup, not TLS or
-application-data transfer. The App Server is an initialization-only probe;
+application-data transfer. At this historical migration checkpoint, the App Server was an initialization-only probe;
 its synthetic fixtures are not production task-execution qualification.
 
 GitHub checks are tied to the exact PR head that ran them. Consult the

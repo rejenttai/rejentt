@@ -1432,7 +1432,7 @@ pub(super) fn lock_provider_settings(
 }
 
 /// Attempt the same provider settings lock without blocking the terminal UI.
-#[cfg(feature = "interactive-host")]
+#[cfg(any(feature = "interactive-host", feature = "app-server"))]
 pub(super) fn try_lock_provider_settings(
     paths: &UserSettingsPaths,
 ) -> Result<Option<CredentialFileLock>, CredentialStoreError> {

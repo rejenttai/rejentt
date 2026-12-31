@@ -95,7 +95,7 @@ Start with a headless test consuming real Rejentt JSON/JSONL, not an invented ev
 
 First acceptance gate: the focused headless fixture must pass with no terminal, network, renderer dependency or changes to existing CLI defaults. Treat approvals and cancellation as existing runtime commands to expose in a later slice, not as inferred actions on disconnect.
 
-When a real transport is needed, associate client info, negotiated version/capabilities and authenticated actor separately. The [pinned upstream initialize schema](https://github.com/openai/codex/blob/fad661242b21a739d24407d9053c4a2b91d2768b/codex-rs/app-server-protocol/schema/json/v1/InitializeParams.json) illustrates the first two fields as a pattern, not a protocol to adopt or a mechanism that authenticates callers.
+The [local owner App Server](app-server-foundation.md) now exposes a bounded, explicitly launched JSON-RPC session using this shared Runtime; its inherited private pipes are owner-bound by launch, not independently authenticated. Any future remote transport must associate client info, negotiated version/capabilities and authenticated actor separately. The [pinned upstream initialize schema](https://github.com/openai/codex/blob/fad661242b21a739d24407d9053c4a2b91d2768b/codex-rs/app-server-protocol/schema/json/v1/InitializeParams.json) illustrates the first two fields as a pattern, not a protocol to adopt or a mechanism that authenticates callers.
 
 ## Verify a renderer on each terminal
 

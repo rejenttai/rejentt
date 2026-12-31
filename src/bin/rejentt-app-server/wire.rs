@@ -11,9 +11,13 @@ pub(super) enum Frame {
 }
 
 pub(super) fn read_request(input: impl BufRead) -> io::Result<Frame> {
+    read_bounded_request(input, MAX_REQUEST_BYTES)
+}
+
+pub(super) fn read_bounded_request(input: impl BufRead, limit: usize) -> io::Result<Frame> {
     // Take at most one byte beyond the payload bound, for its LF or for
     // rejecting an oversized frame without draining the producer.
-    let mut bounded = input.take((MAX_REQUEST_BYTES + 1) as u64);
+    let mut bounded = input.take((limit + 1) as u64);
     let mut bytes = Vec::new();
     let count = bounded.read_until(b'\n', &mut bytes)?;
     if count == 0 {
@@ -23,7 +27,7 @@ pub(super) fn read_request(input: impl BufRead) -> io::Result<Frame> {
         bytes.pop();
         return Ok(Frame::Complete(bytes));
     }
-    Ok(if count > MAX_REQUEST_BYTES {
+    Ok(if count > limit {
         Frame::Oversized
     } else {
         Frame::Truncated

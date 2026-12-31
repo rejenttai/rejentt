@@ -211,6 +211,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             expected_revision.as_deref(),
             permission_gate.as_deref_mut(),
             extension_approval.as_deref_mut(),
+            observed_tool,
             &mut |phase| observe(phase, None),
             observe_output.then_some(&mut output_tap),
         );

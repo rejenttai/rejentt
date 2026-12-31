@@ -268,7 +268,7 @@ fn profile_source(
 
 /// Resolve admission and build the immutable source from one trusted profile
 /// snapshot. Release the settings lock before the first provider operation.
-#[cfg(feature = "interactive-host")]
+#[cfg(any(feature = "interactive-host", feature = "app-server"))]
 pub(super) fn prepare_session_profile_source(
     id: &str,
     model: &str,

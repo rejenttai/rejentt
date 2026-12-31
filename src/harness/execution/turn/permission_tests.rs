@@ -234,6 +234,84 @@ fn ask_and_risk_based_allow_existing_bounded_workspace_actions_without_prompting
 }
 
 #[test]
+fn observed_generic_ask_settles_denied_failed_and_cancelled_prompts_without_effect() {
+    use crate::streaming::ToolProgressPhase as Phase;
+    use std::sync::atomic::Ordering;
+
+    for (decision, cancel_during_prompt, expected, terminal) in [
+        (
+            Ok(false),
+            false,
+            GoalTurnStopReason::ActionFailed,
+            Phase::Failed,
+        ),
+        (
+            Err(()),
+            false,
+            GoalTurnStopReason::ActionFailed,
+            Phase::Failed,
+        ),
+        (
+            Ok(true),
+            true,
+            GoalTurnStopReason::Cancelled,
+            Phase::Cancelled,
+        ),
+    ] {
+        let (mut session, workspace, task_id, turn_id) = running_turn();
+        let policy = TaskExecutionPolicy::for_approval(ApprovalPolicy::UnlessTrusted);
+        session
+            .set_task_execution_policy(task_id, policy.clone())
+            .unwrap();
+        let cancellation = session.task_cancellation_flag(task_id).unwrap();
+        let action = WorkspaceAction::CreateFile {
+            path: "blocked.txt".into(),
+            contents: "not authorized".into(),
+        };
+        let mut prompt_calls = 0;
+        let mut prompt = |seen_task, seen_turn, requested: &WorkspaceAction| {
+            prompt_calls += 1;
+            assert_eq!((seen_task, seen_turn), (task_id, turn_id));
+            assert_eq!(requested, &action);
+            if cancel_during_prompt {
+                cancellation.store(true, Ordering::SeqCst);
+            }
+            decision
+        };
+        let mut gate =
+            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+        let mut choose = |_: &str, _: &[WorkspaceObservation]| action.clone();
+        let mut phases = Vec::new();
+        let mut observe = |obs: ToolDispatchObservation<'_>| {
+            assert_eq!((obs.task, obs.turn), (task_id, turn_id));
+            phases.push(obs.phase);
+        };
+        let result = run_observed_permission_turn(
+            &mut session,
+            task_id,
+            turn_id,
+            "goal",
+            1,
+            &mut choose,
+            &mut gate,
+            &mut observe,
+            None,
+        )
+        .expect("admitted prompt must settle through the observed turn");
+        assert_eq!(result.stop_reason(), expected);
+        if !cancel_during_prompt {
+            assert!(matches!(
+                result.observations(),
+                [WorkspaceObservation::ActionFailed { .. }]
+            ));
+        }
+        assert_eq!(prompt_calls, 1);
+        assert_eq!(phases, [Phase::Admitted, Phase::AwaitingApproval, terminal]);
+        assert!(!workspace.path().join("blocked.txt").exists());
+    }
+}
+
+#[test]
 fn explicit_read_only_sandbox_denies_workspace_mutations_even_with_legacy_approval() {
     let task_id = Uuid::new_v4();
     let turn_id = Uuid::new_v4();

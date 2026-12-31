@@ -1,5 +1,6 @@
 mod initialization;
 mod protocol;
+mod session;
 mod wire;
 
 use protocol::{ErrorCode, Reply};
@@ -11,9 +12,20 @@ fn main() -> ExitCode {
 }
 
 pub fn entry() -> ExitCode {
-    if std::env::args_os().len() != 1 {
-        eprintln!("App Server handshake probe accepts no command-line arguments");
-        return ExitCode::FAILURE;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        return if args.first().is_some_and(|arg| arg == "--stdio") {
+            match session::serve(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!("App Server local session failed");
+                    ExitCode::FAILURE
+                }
+            }
+        } else {
+            eprintln!("Use --stdio with an explicit host workspace and model route");
+            ExitCode::FAILURE
+        };
     }
     match exchange(io::stdin().lock(), io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,

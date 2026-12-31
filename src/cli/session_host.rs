@@ -58,21 +58,22 @@ impl LocalReadWorkspace {
     }
 
     /// Create a retained chat using this exact captured workspace capability.
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub fn new_chat(&self) -> io::Result<super::ChatSession> {
+        self.verify_captured_path()?;
         super::ChatSession::from_captured_workspace(Arc::clone(&self.0))
     }
 
     /// List validated, saved chats for the workspace captured by this host.
     /// A listing is metadata only and never resumes a session or its grants.
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub fn list_chats(&self) -> io::Result<super::ChatSessionList> {
         self.verify_captured_path()?;
         super::ChatSession::list_captured_workspace(&self.0)
     }
 
     /// List only the newest validated chats for the captured workspace.
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub fn list_recent_chats(&self, limit: usize) -> io::Result<super::ChatSessionList> {
         self.verify_captured_path()?;
         super::ChatSession::list_recent_captured_workspace(&self.0, limit)
@@ -80,13 +81,13 @@ impl LocalReadWorkspace {
 
     /// Resume one saved chat after the existing Core validates it against the
     /// captured workspace. No saved process, approval, or permission is restored.
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub fn resume_chat(&self, id: uuid::Uuid) -> io::Result<super::ChatSession> {
         self.verify_captured_path()?;
-        super::ChatSession::resume_captured_workspace(id, &self.0)
+        super::ChatSession::resume_captured_workspace(id, Arc::clone(&self.0))
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     fn verify_captured_path(&self) -> io::Result<()> {
         let current = capture_workspace_root_at(self.0.path())
             .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
@@ -1231,6 +1232,7 @@ pub fn run_chat_session_message_events(
         None,
         false,
         false,
+        true,
     )
 }
 
@@ -1323,7 +1325,87 @@ fn run_chat_session_access_internal<'approval>(
         allow_background
             && access.mode == TuiWorkMode::Build
             && access.effective_sandbox() == TuiSandboxScope::Workspace,
+        true,
     )
+}
+
+/// A trusted, local App Server host may observe public answer and owner-tool
+/// events from a retained chat. A negotiated presentation channel does not
+/// grant Full Access; enable it only with the same one-use proof required
+/// by native chat. Background execution remains disabled here.
+#[cfg(feature = "app-server")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_chat_session_owner_presentation_events<'approval>(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&'approval mut TuiActionApproval<'approval>>,
+    authorization: Option<TuiFullAccessAuthorization>,
+    owner_presentation: bool,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    verify_presentation_capture(workspace, chat)?;
+    if let Err(cause) =
+        check_full_access_authorization(workspace, route, goal, access, cancellation, authorization)
+    {
+        chat.close_background_for_transition()?;
+        return Err(cause);
+    }
+    // Preserve the existing read-only session contract: OnRequest can
+    // operate without a negotiated prompt channel, but cannot approve a
+    // requested action. Other approval modes still require their channel.
+    let read_only_on_request = access.effective_sandbox() == TuiSandboxScope::ReadOnly
+        && access.effective_approval() == TuiApprovalMode::OnRequest;
+    if access.effective_approval().needs_approval_channel()
+        && approval.is_none()
+        && !read_only_on_request
+    {
+        chat.close_background_for_transition()?;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the selected approval policy requires approval-channel support",
+        ));
+    }
+    run_chat_session_message_events_internal(
+        chat,
+        route,
+        goal,
+        cancellation,
+        deliver,
+        access,
+        access.effective_sandbox() == TuiSandboxScope::ReadOnly,
+        approval,
+        true,
+        owner_presentation,
+        None,
+        false,
+        false,
+        false,
+    )
+}
+
+#[cfg(any(feature = "interactive-host", feature = "app-server"))]
+fn verify_presentation_capture(
+    workspace: &LocalReadWorkspace,
+    chat: &mut super::ChatSession,
+) -> io::Result<()> {
+    let result = workspace.verify_captured_path().and_then(|()| {
+        if chat.matches_presentation_capture(workspace.0.as_ref()) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "chat workspace capture does not match",
+            ))
+        }
+    });
+    if result.is_err() {
+        chat.close_background_for_transition()?;
+    }
+    result
 }
 
 /// A native renderer may retain provisional answers and selected reasoning in
@@ -1371,24 +1453,9 @@ fn run_retained_tui_streaming_internal<'approval>(
     authorization: Option<TuiFullAccessAuthorization>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
-    // Compare live capabilities, not paths. A newly captured/replaced directory
-    // or resumed chat cannot reuse an earlier native Full Access proof.
-    let first_task = chat
-        .session()
-        .list_tasks()
-        .first()
-        .ok_or_else(|| io::Error::other("missing chat task"))?;
-    if !chat
-        .session()
-        .task_workspace_root(first_task.id())
-        .is_ok_and(|root| std::ptr::eq(root, workspace.0.as_ref()))
-    {
-        chat.close_background_for_transition()?;
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "chat workspace capture does not match",
-        ));
-    }
+    // Compare live capabilities, not paths, including a chat restored
+    // from the explicitly captured workspace.
+    verify_presentation_capture(workspace, chat)?;
     let reasoning = match reasoning.value_for(route) {
         Ok(reasoning) => reasoning,
         Err(cause) => {
@@ -1428,6 +1495,7 @@ fn run_retained_tui_streaming_internal<'approval>(
         reasoning,
         access.mode == TuiWorkMode::Plan,
         access.mode == TuiWorkMode::Build,
+        false,
     )
 }
 
@@ -1446,6 +1514,7 @@ fn run_chat_session_message_events_internal<'approval>(
     reasoning: Option<bool>,
     plan_mode: bool,
     allow_background: bool,
+    generate_title: bool,
 ) -> io::Result<ChatMessageTurn> {
     let profile_source = match prepare_session_route_source(route, allow_catalog) {
         Ok(source) => source,
@@ -1508,10 +1577,9 @@ fn run_chat_session_message_events_internal<'approval>(
             cancelled: &|| cancellation.requested(),
             report: &context_report,
             on_admission: &|admitted, source| {
-                // The native renderer currently has no thread-title consumer.
-                // Preserve its existing request count; the durable fallback title
-                // remains available without launching an unconsumed metadata job.
-                if first_submission && !stream_answers && !cancellation.requested() {
+                // Title generation is independent of owner presentation.
+                // Hosts without a title consumer keep the durable fallback.
+                if first_submission && generate_title && !cancellation.requested() {
                     *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
                         admitted, source,
                     ));
@@ -1789,7 +1857,7 @@ fn run_session_message_turn_with_mode(
     complete_frontend_result(execution, answer.into_inner())
 }
 
-fn prepare_session_route_source(
+pub(super) fn prepare_session_route_source(
     route: &crate::frontend::session_model::SessionModelRoute,
     allow_catalog: bool,
 ) -> io::Result<Option<crate::brain::ModelDecisionSource>> {
@@ -1817,7 +1885,7 @@ fn prepare_session_route_source(
                     "expected a built-in session provider",
                 ));
             }
-            #[cfg(feature = "interactive-host")]
+            #[cfg(any(feature = "interactive-host", feature = "app-server"))]
             {
                 Some(super::model_selection::prepare_session_profile_source(
                     &route.provider,
@@ -1826,10 +1894,10 @@ fn prepare_session_route_source(
                     route.connection_binding,
                 )?)
             }
-            #[cfg(not(feature = "interactive-host"))]
+            #[cfg(not(any(feature = "interactive-host", feature = "app-server")))]
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "catalog session providers require the TUI feature",
+                "catalog session providers require an interactive host or App Server",
             ));
         },
     )
@@ -2178,6 +2246,149 @@ mod tests {
             chat.session().list_tasks()[0].description(),
             "historical private message"
         );
+    }
+
+    #[test]
+    #[cfg(all(feature = "app-server", any(target_os = "linux", target_os = "macos")))]
+    fn owner_presentation_requires_live_capture_route_and_approval_across_resume() {
+        use crate::frontend::session_model::SessionModelRoute;
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable, TempDir};
+
+        let _environment = lock_environment();
+        let state = TempDir::with_prefix("rejentt-app-server-owner-state-");
+        let _home = RestoreEnvironmentVariable::set("HOME", state.path());
+        let _config = RestoreEnvironmentVariable::remove("XDG_CONFIG_HOME");
+        let base = TempDir::with_prefix("rejentt-app-server-owner-workspace-");
+        let path = base.path().join("workspace");
+        std::fs::create_dir(&path).unwrap();
+        let workspace = LocalReadWorkspace::capture_session(&path).unwrap();
+        let other_capture = LocalReadWorkspace::capture_session(&path).unwrap();
+        let chat = workspace.new_chat().unwrap();
+        let id = chat.thread_id();
+        assert_eq!(
+            workspace.resume_chat(id).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        drop(chat);
+        let mut restored = workspace.resume_chat(id).unwrap();
+
+        let bound =
+            super::super::bind_app_server_model_route("ollama".into(), "fixture-model".into())
+                .unwrap();
+        assert_eq!(bound.provider, "ollama");
+        assert!(bound.connection_binding.is_none());
+        assert!(super::super::bind_app_server_model_route(
+            "nonexistent-profile".into(),
+            "fixture-model".into()
+        )
+        .is_err());
+
+        let route = SessionModelRoute {
+            provider: "nonexistent-profile".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let mut access = TuiWorkModeState::default();
+        let cancel = LocalReadCancellation::default();
+        let mut reject_event = |_| panic!("refused admission must not emit an event");
+        let mut request = |capture: &LocalReadWorkspace,
+                           access: TuiTurnAccess,
+                           proof: Option<TuiFullAccessAuthorization>,
+                           enabled: bool| {
+            run_chat_session_owner_presentation_events(
+                capture,
+                &mut restored,
+                &route,
+                "read fixture",
+                access,
+                &cancel,
+                None,
+                proof,
+                enabled,
+                &mut reject_event,
+            )
+            .err()
+            .unwrap()
+            .kind()
+        };
+        // Ordinary Plan/Read (OnRequest) retains access to an immutable
+        // read turn without a negotiated approval channel under either protocol.
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, false),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, true),
+            io::ErrorKind::InvalidInput
+        );
+        access.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(
+            request(&other_capture, access.snapshot(), None, true),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, true),
+            io::ErrorKind::Unsupported
+        );
+        access
+            .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+            .unwrap();
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, true),
+            io::ErrorKind::PermissionDenied
+        );
+        access
+            .select_build_approval(TuiApprovalMode::Never, true)
+            .unwrap();
+        let mismatched = prepare_tui_full_access_authorization(
+            &workspace,
+            &route,
+            "other goal",
+            access.snapshot(),
+            "yes",
+        )
+        .unwrap();
+        assert_eq!(
+            request(&workspace, access.snapshot(), Some(mismatched), true),
+            io::ErrorKind::PermissionDenied
+        );
+        let matching = prepare_tui_full_access_authorization(
+            &workspace,
+            &route,
+            "read fixture",
+            access.snapshot(),
+            "yes",
+        )
+        .unwrap();
+        // Correct proof reaches route validation, not execution of this unconfigured model.
+        assert_eq!(
+            request(&workspace, access.snapshot(), Some(matching), true),
+            io::ErrorKind::InvalidInput
+        );
+        access
+            .select_build_sandbox(TuiSandboxScope::Workspace)
+            .unwrap();
+        access
+            .select_build_approval(TuiApprovalMode::Never, true)
+            .unwrap();
+        // A valid restored capture reaches source validation, but an absent
+        // configured profile is refused under either negotiated event mode.
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, true),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, false),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::rename(&path, base.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            request(&workspace, access.snapshot(), None, true),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(workspace.new_chat().is_err());
+        assert!(!cancel.task_was_bound());
     }
 
     #[test]

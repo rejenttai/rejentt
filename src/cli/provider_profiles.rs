@@ -625,7 +625,7 @@ impl SelectedProfile<'_> {
         self.profile.protocol.decision_protocol()
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub(super) fn with_wire_model(mut self, name: String) -> Result<Self, &'static str> {
         self.profile.protocol.validate_model(&name)?;
         self.model = name;
