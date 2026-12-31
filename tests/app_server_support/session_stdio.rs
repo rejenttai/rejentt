@@ -293,6 +293,7 @@ impl Ollama {
 const SESSION: &str = "rejentt.session-rpc.v1";
 const EVENTS: &str = "rejentt.live-events.v1";
 const APPROVAL: &str = "rejentt.approval.v1";
+const HISTORY: &str = "rejentt.task-history.v1";
 
 fn req(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
@@ -434,6 +435,13 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
     // first action's actual completed observation while the turn is still live.
     await_tool_progress(&mut owner, &thread, &epoch, &invocation);
     assert_error(owner.reply(req(
+        91,
+        "turn/start",
+        json!({"thread_id":thread,"text":"must not start concurrently"}),
+    )));
+    assert_error(owner.reply(req(92, "thread/start", json!({}))));
+
+    assert_error(owner.reply(req(
         6,
         "turn/interrupt",
         json!({"thread_id":thread,"invocation_id":foreign}),
@@ -513,12 +521,87 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
     owner.close();
 
     eprintln!("stdio fixture phase: resume");
-    let mut minimal = launch(&fixture, "read", &[]);
+    let mut minimal = launch(&fixture, "read", &[HISTORY]);
     let resumed = result(minimal.reply(req(2, "thread/resume", json!({"thread_id":thread}))));
     assert_eq!(resumed["thread_id"], thread);
     assert_ne!(resumed["epoch"], epoch);
     let history = result(minimal.reply(req(3, "thread/read", json!({"thread_id":thread}))));
-    assert!(!history["tasks"].as_array().unwrap().is_empty());
+    let tasks = history["tasks"].as_array().unwrap();
+    assert!(
+        tasks.len() >= 3,
+        "retained read, denial, interruption missing: {history}"
+    );
+    let task_id = tasks[0]["task_id"].clone();
+    let other_task = tasks[1]["task_id"].clone();
+    assert_ne!(task_id, other_task);
+    let first = result(minimal.reply(req(
+        40,
+        "thread/history",
+        json!({
+            "thread_id":thread,"task_id":task_id,"limit":1
+        }),
+    )));
+    let cursor = first["cursor"].clone();
+    assert!(cursor
+        .as_str()
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()));
+    assert_eq!(first["has_more"], true);
+    assert_error(minimal.reply(req(
+        41,
+        "thread/history",
+        json!({"thread_id":thread,
+        "task_id":other_task,"cursor":cursor,"limit":1}),
+    )));
+    assert_error(minimal.reply(req(
+        42,
+        "thread/history",
+        json!({"thread_id":thread,
+        "task_id":task_id,"cursor":foreign,"limit":1}),
+    )));
+    let mut page = first;
+    let mut saw_activity = false;
+    let mut saw_lifecycle = false;
+    let mut complete = false;
+    for id in 43..75 {
+        let events = page["events"].as_array().unwrap();
+        assert!(!events.is_empty() && events.len() <= 2);
+        for event in events {
+            assert_eq!(event["task_id"], task_id);
+            match event["type"].as_str() {
+                Some("task_activity_recorded") => saw_activity = true,
+                Some("task_lifecycle_changed") => saw_lifecycle = true,
+                other => panic!("non-metadata event in durable history: {other:?}"),
+            }
+            assert!(!event.to_string().contains("fixture-file-private-marker"));
+            assert!(!event.to_string().contains("stdio native fixture completed"));
+            assert!(event.get("detail").is_none() && event.get("text").is_none());
+        }
+        if page["has_more"] == false {
+            complete = true;
+            break;
+        }
+        let prior = (
+            page["lifecycle_position"].as_u64().unwrap(),
+            page["activity_position"].as_u64().unwrap(),
+        );
+        let next = result(minimal.reply(req(
+            id,
+            "thread/history",
+            json!({
+                "thread_id":thread,"task_id":task_id,"cursor":page["cursor"],"limit":1
+            }),
+        )));
+        let positions = (
+            next["lifecycle_position"].as_u64().unwrap(),
+            next["activity_position"].as_u64().unwrap(),
+        );
+        assert!(positions.0 >= prior.0 && positions.1 >= prior.1 && positions != prior);
+        page = next;
+    }
+    assert!(
+        saw_activity && saw_lifecycle && complete,
+        "incomplete retained metadata history"
+    );
     assert_error(minimal.reply(req(
         4,
         "event/read",
@@ -588,7 +671,30 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
     assert_eq!(outcome["invocation_id"], ask_turn);
     task_outcome(&mut asking, &ask_turn, "failed");
     assert_error(asking.reply(req(6,"approval/response",json!({"thread_id":asked_thread,"invocation_id":ask_turn,"approval_id":approval_id,"approve":true}))));
+    let revoked = task_start(
+        &mut asking,
+        &asked_thread,
+        7,
+        "Disconnect while approval is pending",
+    );
+    let (request, _) = fixture.accept_action("Disconnect while approval is pending");
+    Ollama::action(
+        request,
+        "create_file",
+        json!({"path":"must-not-exist-after-disconnect.txt","contents":"unapproved write"}),
+    );
+    let pending = notify(&mut asking, "approval/request");
+    assert_eq!(pending["thread_id"], asked_thread);
+    assert_eq!(pending["invocation_id"], revoked);
+    assert!(pending["approval_id"].is_string());
+    // Do not answer the real pending approval. Closing the owner transport
+    // must revoke it and wait for the actual worker's cleanup.
     asking.close();
+    assert!(!fixture
+        .workspace
+        .path()
+        .join("must-not-exist-after-disconnect.txt")
+        .exists());
     assert!(!fixture
         .workspace
         .path()
@@ -612,7 +718,7 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
         "exec_command",
         json!({
             "executable":"/bin/sh",
-            "argv":["-c","printf 'stdio-real-stdout'; printf 'stdio-real-stderr' >&2"],
+            "argv":["-c","printf 'stdio-real-stdout'; /bin/sleep 0.5; printf 'stdio-real-stderr' >&2; /bin/sleep 0.5"],
             "workdir":fixture.workspace.path()
         }),
     );
@@ -638,20 +744,36 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
     assert_eq!(stdout["event"]["text"], "stdio-real-stdout");
     assert_eq!(stderr["event"]["text"], "stdio-real-stderr");
     assert_eq!(stdout["event"]["run_id"], stderr["event"]["run_id"]);
-    let process = full.wait(|frame| {
-        frame["method"] == "event" && frame["params"]["event"]["type"] == "task_process_settled"
+    let finished = full.wait(|frame| {
+        frame["method"] == "event"
+            && frame["params"]["event"]["type"] == "task_tool_progress"
+            && frame["params"]["event"]["operation"] == "exec_command"
+            && frame["params"]["event"]["phase"] == "completed"
     })["params"]
         .clone();
-    assert_eq!(process["invocation_id"], process_turn);
-    assert_eq!(process["event"]["run_id"], stdout["event"]["run_id"]);
-    assert_eq!(process["event"]["outcome"], json!({"exited":0}));
-    assert_eq!(process["event"]["cleanup_confirmed"], true);
-    assert_eq!(process["event"]["recovery_hold"], false);
+    assert_eq!(finished["event"]["run_id"], stdout["event"]["run_id"]);
+    assert_eq!(
+        finished["event"]["detail"]["stdout"]["text"],
+        "stdio-real-stdout"
+    );
+    assert_eq!(
+        finished["event"]["detail"]["stderr"]["text"],
+        "stdio-real-stderr"
+    );
     Ollama::action(
         held,
         "complete_task",
         json!({"result":"stdio real process completed"}),
     );
+    // Foreground process settlement is the authoritative owner progress
+    // detail. The separate TaskProcessSettled event is reserved for a
+    // retained/background process whose eventual state must be reconciled.
+    assert!(stdout["sequence"].as_u64() < finished["sequence"].as_u64());
+    assert!(stderr["sequence"].as_u64() < finished["sequence"].as_u64());
+    assert_eq!(finished["event"]["detail"]["outcome"], json!({"exited":0}));
+    assert_eq!(finished["event"]["detail"]["cleanup_confirmed"], true);
+    assert_eq!(finished["event"]["detail"]["recovery_hold"], false);
+    assert_eq!(finished["event"]["detail"]["output_bytes"], 34);
     let settled = notify(&mut full, "turn/settled");
     assert_eq!(settled["invocation_id"], process_turn);
     assert_eq!(settled["checkpoint_saved"], true);

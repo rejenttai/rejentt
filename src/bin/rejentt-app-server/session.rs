@@ -11,7 +11,16 @@ use rejentt::cli::{
 use rejentt::frontend::session_model::SessionModelRoute;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque, ffi::OsString, io, path::PathBuf, sync::mpsc, thread, time::Duration,
+    collections::VecDeque,
+    ffi::OsString,
+    io,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -173,6 +182,46 @@ impl Replay {
     }
 }
 
+/// The pipe endpoints can revoke admission and cancellation immediately,
+/// independently of the bounded controller mailbox. Installing a new
+/// cancellation handle after revocation requests cancellation before it can
+/// enter the shared Runtime. The flag is never reset on this connection.
+#[derive(Clone, Default)]
+struct Connection {
+    closed: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<rejentt::cli::LocalReadCancellation>>>,
+}
+impl Connection {
+    fn live(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+    fn install(&self, cancellation: rejentt::cli::LocalReadCancellation) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.live() {
+            cancellation.request()
+        }
+        *active = Some(cancellation);
+    }
+    fn clear(&self) {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+    fn revoke(&self) {
+        self.closed.store(true, Ordering::Release);
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cancellation) = active.as_ref() {
+            cancellation.request()
+        }
+    }
+}
 enum Incoming {
     Request(rpc::Request),
     Invalid(rpc::Fault),
@@ -235,7 +284,11 @@ impl Session {
         &mut self,
         request: rpc::Command,
         input: &mpsc::SyncSender<Incoming>,
+        connection: &Connection,
     ) -> ParamsResult {
+        if !connection.live() {
+            return Err(rpc::Fault::State("connection_closed"));
+        }
         use rpc::Command as C;
         if let C::Initialize(p) = request {
             if self.initialized {
@@ -292,6 +345,13 @@ impl Session {
             C::Initialize(_) => unreachable!(),
             C::ThreadStart => {
                 self.idle()?;
+                if self
+                    .chat
+                    .as_ref()
+                    .is_some_and(ChatSession::background_cleanup_pending)
+                {
+                    return Err(rpc::Fault::State("cleanup_pending"));
+                }
                 let chat = self
                     .host
                     .workspace
@@ -302,7 +362,15 @@ impl Session {
             C::ThreadResume(p) => {
                 self.idle()?;
                 if self.thread_id == Some(p.thread_id) {
-                    return Ok(json!({"thread_id":p.thread_id,"epoch":self.replay.epoch}));
+                    return Ok(json!({"thread_id":p.thread_id,"epoch":self.replay.epoch,
+                    "cleanup_pending":self.chat.as_ref().is_some_and(ChatSession::background_cleanup_pending)}));
+                }
+                if self
+                    .chat
+                    .as_ref()
+                    .is_some_and(ChatSession::background_cleanup_pending)
+                {
+                    return Err(rpc::Fault::State("cleanup_pending"));
                 }
                 let mut chat = self
                     .host
@@ -434,6 +502,9 @@ impl Session {
                     .chat
                     .take()
                     .ok_or(rpc::Fault::State("thread_not_attached"))?;
+                // Register the cancellation path before spawning any worker.
+                // EOF racing this admission cannot leave unbound work.
+                connection.install(control.clone());
                 let active = worker::start(
                     &self.host,
                     chat,
@@ -443,6 +514,7 @@ impl Session {
                         approval: self.approval,
                         cancellation: control,
                         authorization,
+                        connection: connection.clone(),
                     },
                     input.clone(),
                 );
@@ -470,6 +542,9 @@ impl Session {
                     .as_mut()
                     .filter(|a| a.id == p.invocation_id)
                     .ok_or(rpc::Fault::State("invocation_not_active"))?;
+                if !connection.live() {
+                    return Err(rpc::Fault::State("connection_closed"));
+                }
                 active.respond(p.approval_id, p.approve)?;
                 Ok(json!({"accepted":true}))
             }
@@ -486,6 +561,7 @@ impl Session {
         &mut self,
         message: worker::Observation,
         out: &mpsc::SyncSender<Value>,
+        connection: &Connection,
     ) -> io::Result<()> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
@@ -519,6 +595,7 @@ impl Session {
                     .ok_or_else(|| io::Error::other("lost invocation"))?;
                 active.cancel_approval();
                 active.join()?;
+                connection.clear();
                 send(
                     out,
                     rpc::notification("turn/settled", settlement.message(thread, id)),
@@ -547,6 +624,9 @@ fn send(out: &mpsc::SyncSender<Value>, value: Value) -> io::Result<()> {
 /// the active invocation, and waits for the actual Runtime worker to settle.
 pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
     let host = Host::from_args(args)?;
+    let connection = Connection::default();
+    let reader_connection = connection.clone();
+    let writer_connection = connection.clone();
     let (input, rx) = mpsc::sync_channel(MAILBOX);
     let (out, output) = mpsc::sync_channel(MAILBOX);
     let reader = input.clone();
@@ -560,6 +640,7 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
                     Err(fault) => Incoming::Invalid(fault),
                 },
                 _ => {
+                    reader_connection.revoke();
                     let _ = reader.send(Incoming::Closed);
                     return;
                 }
@@ -576,6 +657,7 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
         let mut stdout = stdout.lock();
         for value in output {
             if super::wire::write_reply(&mut stdout, &value).is_err() {
+                writer_connection.revoke();
                 let _ = writer.send(Incoming::Closed);
                 let _ = writer_finished.try_send(());
                 return;
@@ -612,11 +694,16 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if !connection.live() && connected {
+            connected = false;
+            session.close()?;
+        }
         if !connected {
             if let Incoming::Worker(worker::Observation::Settled { chat, .. }) = msg {
                 if let Some(mut active) = session.active.take() {
                     active.join()?
                 }
+                connection.clear();
                 if chat.background_cleanup_pending() {
                     return Err(io::Error::other("process cleanup remains unconfirmed"));
                 }
@@ -632,12 +719,13 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
             Incoming::Request(req) => {
                 let result = req
                     .command
-                    .and_then(|command| session.request(command, &input));
+                    .and_then(|command| session.request(command, &input, &connection));
                 send(&out, rpc::reply(req.id, result))
             }
-            Incoming::Worker(message) => session.observe(message, &out),
+            Incoming::Worker(message) => session.observe(message, &out, &connection),
         };
         if result.is_err() {
+            connection.revoke();
             connected = false;
             session.close()?;
             if session.active.is_none() {
@@ -650,6 +738,13 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
     // never join an untrusted pipe. Runtime settlement was completed above.
     drop(out);
     let _ = writer_done.recv_timeout(Duration::from_millis(500));
+    if session
+        .chat
+        .as_ref()
+        .is_some_and(ChatSession::background_cleanup_pending)
+    {
+        return Err(io::Error::other("process cleanup remains unconfirmed"));
+    }
     Ok(())
 }
 
@@ -658,6 +753,21 @@ mod tests {
     use super::*;
     use rejentt::streaming::{StreamEnvelope, StreamEvent};
 
+    #[test]
+    fn pipe_revocation_cancels_existing_and_racing_admission() {
+        let conn = Connection::default();
+        let existing = rejentt::cli::LocalReadCancellation::default();
+        conn.install(existing.clone());
+        assert!(conn.live());
+        conn.clone().revoke();
+        assert!(existing.requested());
+        assert!(!conn.live());
+        conn.clear();
+        let next = rejentt::cli::LocalReadCancellation::default();
+        conn.install(next.clone());
+        assert!(next.requested());
+        assert!(!conn.live());
+    }
     #[test]
     fn replay_rejects_expired_or_foreign_cursor_without_silent_gap() {
         let mut replay = Replay::new();

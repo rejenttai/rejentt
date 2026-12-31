@@ -1,4 +1,4 @@
-use super::{rpc, Host, Incoming};
+use super::{rpc, Connection, Host, Incoming};
 use rejentt::{
     agent_loop::WorkspaceAction,
     cli::{
@@ -159,12 +159,22 @@ fn intent(action: &WorkspaceAction) -> Option<String> {
     }
     Some(escaped)
 }
+fn approval_still_allowed(
+    approved: bool,
+    connection: &Connection,
+    control: &LocalReadCancellation,
+    deadline: Instant,
+) -> bool {
+    approved && connection.live() && !control.requested() && Instant::now() < deadline
+}
+
 pub(super) struct TurnLaunch {
     pub goal: String,
     pub live: bool,
     pub approval: bool,
     pub cancellation: LocalReadCancellation,
     pub authorization: Option<rejentt::cli::TuiFullAccessAuthorization>,
+    pub connection: Connection,
 }
 pub(super) fn start(
     host: &Host,
@@ -178,6 +188,7 @@ pub(super) fn start(
         approval,
         cancellation,
         authorization,
+        connection,
     } = launch;
     let id = Uuid::new_v4();
     let control = cancellation.clone();
@@ -190,7 +201,7 @@ pub(super) fn start(
                 let Some(intent) = intent(action) else {
                     return Ok(false);
                 };
-                if control.requested() {
+                if !connection.live() || control.requested() {
                     return Ok(false);
                 }
                 let (answer, response) = mpsc::sync_channel(1);
@@ -206,7 +217,7 @@ pub(super) fn start(
                     })))
                     .map_err(|_| ())?;
                 loop {
-                    if control.requested() || Instant::now() >= deadline {
+                    if !connection.live() || control.requested() || Instant::now() >= deadline {
                         return Ok(false);
                     }
                     match response.recv_timeout(
@@ -215,7 +226,12 @@ pub(super) fn start(
                             .min(Duration::from_millis(50)),
                     ) {
                         Ok(allowed) => {
-                            return Ok(allowed && !control.requested() && Instant::now() < deadline)
+                            return Ok(approval_still_allowed(
+                                allowed,
+                                &connection,
+                                &control,
+                                deadline,
+                            ))
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
@@ -226,6 +242,9 @@ pub(super) fn start(
         let prompt = approval.then_some(&mut prompt as &mut TuiActionApproval<'_>);
         let mut outcome = None;
         let mut admitted = false;
+        if !connection.live() {
+            control.request();
+        }
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_chat_session_owner_presentation_events(
                 &workspace,
@@ -306,6 +325,26 @@ mod tests {
     use super::*;
     use rejentt::{OfflineReadOnlyExecRequest, SandboxExecutable};
 
+    #[test]
+    fn pipe_revocation_is_authoritative_even_before_task_cancellation_arrives() {
+        let connection = Connection::default();
+        let control = LocalReadCancellation::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(approval_still_allowed(
+            true,
+            &connection,
+            &control,
+            deadline
+        ));
+        connection.revoke();
+        assert!(!control.requested());
+        assert!(!approval_still_allowed(
+            true,
+            &connection,
+            &control,
+            deadline
+        ));
+    }
     #[test]
     fn expired_approval_cannot_be_granted() {
         let (answer, receiver) = mpsc::sync_channel(1);
