@@ -71,9 +71,9 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     archive: ScrollBox,
     #[cfg(feature = "runtime-host")]
-    archive_selected: Cell<bool>,
+    archive_selected: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
-    transcript_room: Cell<bool>,
+    transcript_room: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
     message_clock: message_clock::MessageClock,
     status: working_status::WorkingStatus,
@@ -207,9 +207,9 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             archive,
             #[cfg(feature = "runtime-host")]
-            archive_selected: Cell::new(false),
+            archive_selected: Rc::new(Cell::new(false)),
             #[cfg(feature = "runtime-host")]
-            transcript_room: Cell::new(true),
+            transcript_room: Rc::new(Cell::new(true)),
             #[cfg(feature = "runtime-host")]
             message_clock: message_clock::MessageClock::default(),
             status,

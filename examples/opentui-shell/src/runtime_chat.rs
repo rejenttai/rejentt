@@ -3088,6 +3088,8 @@ mod tests {
         chat.borrow().shell.transcript.add(&live_tail);
         app.resize(80, 22);
         assert!(!app.render().text().contains("live-output-while-archived"));
+        assert!(chat.borrow().shell.archive.is_visible());
+        assert!(!chat.borrow().shell.transcript.is_visible());
         let geometry = || {
             let chat = chat.borrow();
             let live = &chat.shell.transcript;
