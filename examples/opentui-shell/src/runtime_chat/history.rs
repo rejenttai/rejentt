@@ -444,16 +444,29 @@ impl HistoryWindow {
         )
     }
 
+    pub(super) fn layout_pending(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    // Must run after the native frame publishes its Public geometry, not
+    // inside layout-changed (which still exposes the preceding frame).
     pub(super) fn reconcile_anchor(&mut self, transcript: &ScrollBox) {
         if let Some((row, relative_y)) = self.anchor.take() {
-            // Keep the same widget at the same visible row after layout.
-            // Native clamping or a pending end request may already have
-            // changed the offset; the old content coordinate cannot recover
-            // the viewport anchor after a front tile has been evicted.
-            let displacement = row.rect().screen_y - transcript.rect().screen_y - relative_y;
-            if displacement.abs() >= 1.0 {
-                let (x, y) = transcript.scroll_position();
-                transcript.scroll_to(x, (y + displacement).max(0.0));
+            let rect = row.rect();
+            let (x, y) = transcript.scroll_position();
+            let target = (f64::from(rect.top) - relative_y).max(0.0);
+            #[cfg(test)]
+            if std::env::var_os("REJENTT_TEST_NATIVE_HISTORY_HOME").is_some() {
+                eprintln!(
+                    "history anchor apply id={} local={} screen={} height={} y={y} target={target}",
+                    row.id(),
+                    rect.top,
+                    rect.screen_y,
+                    rect.height
+                );
+            }
+            if (target - y).abs() >= 1.0 {
+                transcript.scroll_to(x, target);
             }
         }
     }
@@ -504,16 +517,27 @@ impl HistoryWindow {
         if (older && edge == Cursor::default()) || (!older && edge >= tail_page.end) {
             return false;
         }
+        let (scroll_x, scroll_y) = transcript.scroll_position();
+        let viewport_height = f64::from(transcript.rect().height);
         let anchor = transcript
             .children()
             .into_iter()
             .find(|r| {
                 let rect = r.rect();
+                // Direct children are laid out in content coordinates,
+                // independent of clipping and translated screen positions.
                 rect.height > 0.0
-                    && rect.screen_y + f64::from(rect.height) > transcript.rect().screen_y
+                    && f64::from(rect.top + rect.height) > scroll_y
+                    && f64::from(rect.top) < scroll_y + viewport_height
             })
             .map(|row| {
-                let relative = row.rect().screen_y - transcript.rect().screen_y;
+                let rect = row.rect();
+                let relative = f64::from(rect.top) - scroll_y;
+                #[cfg(test)]
+                if std::env::var_os("REJENTT_TEST_NATIVE_HISTORY_HOME").is_some() {
+                    eprintln!("history anchor capture id={} local={} screen={} height={} y={scroll_y} relative={relative}",
+                        row.id(), rect.top, rect.screen_y, rect.height);
+                }
                 (row, relative)
             });
         if self.tiles.is_empty() {
@@ -589,7 +613,26 @@ impl HistoryWindow {
             } else {
                 self.tiles.pop_front()
             };
-            for row in far.expect("nonempty window").rows {
+            let far = far.expect("nonempty window");
+            if !older {
+                // Both rows belong to previously laid-out adjacent tiles.
+                // Their content-local positions include wrapping and margins,
+                // so compensate the measured evicted prefix before painting.
+                // The deferred anchor correction verifies the final extent.
+                if let (Some(first), Some(next)) = (
+                    far.rows.first(),
+                    self.tiles.front().and_then(|tile| tile.rows.first()),
+                ) {
+                    let removed = f64::from(next.rect().top - first.rect().top).max(0.0);
+                    #[cfg(test)]
+                    if std::env::var_os("REJENTT_TEST_NATIVE_HISTORY_HOME").is_some() {
+                        eprintln!("history anchor front eviction first={} next={} removed={removed} y={scroll_y}",
+                            first.id(), next.id());
+                    }
+                    transcript.scroll_to(scroll_x, (scroll_y - removed).max(0.0));
+                }
+            }
+            for row in far.rows {
                 row.detach();
             }
         }
@@ -758,6 +801,14 @@ impl ActiveArchive {
     }
 
     #[cfg(test)]
+    pub(super) fn has_newer_page(&self) -> bool {
+        self.window
+            .tiles
+            .back()
+            .is_some_and(|tile| tile.page.end < self.window.boundary)
+    }
+
+    #[cfg(test)]
     pub(super) fn seam_diagnostics(&self) -> String {
         format!(
             "align_bottom={} {}",
@@ -770,6 +821,10 @@ impl ActiveArchive {
         self.window = HistoryWindow::default();
         self.calls.clear();
         self.align_bottom = false;
+    }
+
+    pub(super) fn layout_pending(&self) -> bool {
+        self.align_bottom || self.window.layout_pending()
     }
 
     pub(super) fn reconcile(&mut self, archive: &ScrollBox) {
@@ -857,11 +912,11 @@ mod tests {
             .iter()
             .find(|row| {
                 let rect = row.rect();
-                rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > scroll.rect().screen_y
+                rect.height > 0.0 && f64::from(rect.top + rect.height) > old_offset
             })
             .expect("visible anchor")
             .clone();
-        let relative = anchor.rect().screen_y - scroll.rect().screen_y;
+        let relative = f64::from(anchor.rect().top) - old_offset;
         let mut history = HistoryWindow {
             anchor: Some((anchor.clone(), relative)),
             ..HistoryWindow::default()

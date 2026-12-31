@@ -848,33 +848,45 @@ impl Chat {
             }
         });
         let weak = Rc::downgrade(&state);
-        app.on_layout_changed(move |_, _, _| {
-            if let Some(state) = weak.upgrade() {
-                if let Ok(mut chat) = state.try_borrow_mut() {
-                    let transcript = chat.shell.transcript.clone();
-                    chat.history.reconcile_anchor(&transcript);
-                    if chat.live_top_pending
-                        && !chat.shell.archive_selected.get()
-                        && transcript.is_visible()
-                        && transcript.rect().height > 0.0
-                        && transcript.content_view().rect().height > 0.0
-                    {
-                        // A hidden native ScrollBox can report a zero scroll
-                        // range. OpenTUI treats that as bottom-following even
-                        // after scroll_to(0). Restore the seam only after a
-                        // visible layout, with sticky disabled until the real
-                        // top position has been applied.
-                        transcript.scroll_to(0.0, 0.0).sticky(true);
-                        chat.live_top_pending = false;
-                    }
-                    if chat.shell.archive_selected.get() {
-                        let archive = chat.shell.archive.clone();
-                        if let Some(active) = chat.archive.as_mut() {
-                            active.reconcile(&archive);
+        app.on_layout_changed(move |cx, _, _| {
+            let Some(state) = weak.upgrade() else { return };
+            // OpenTUI's layout notification still observes the previous
+            // Public widget geometry. Defer until this frame publishes its
+            // content-local positions; the next input sees the restored anchor.
+            if !state.try_borrow().is_ok_and(|chat| {
+                chat.history.layout_pending()
+                    || chat.live_top_pending
+                    || chat
+                        .archive
+                        .as_ref()
+                        .is_some_and(ActiveArchive::layout_pending)
+            }) {
+                return;
+            }
+            let weak = Rc::downgrade(&state);
+            cx.app().defer(move |_| {
+                if let Some(state) = weak.upgrade() {
+                    if let Ok(mut chat) = state.try_borrow_mut() {
+                        let transcript = chat.shell.transcript.clone();
+                        chat.history.reconcile_anchor(&transcript);
+                        if chat.live_top_pending
+                            && !chat.shell.archive_selected.get()
+                            && transcript.is_visible()
+                            && transcript.rect().height > 0.0
+                            && transcript.content_view().rect().height > 0.0
+                        {
+                            transcript.scroll_to(0.0, 0.0).sticky(true);
+                            chat.live_top_pending = false;
+                        }
+                        if chat.shell.archive_selected.get() {
+                            let archive = chat.shell.archive.clone();
+                            if let Some(active) = chat.archive.as_mut() {
+                                active.reconcile(&archive);
+                            }
                         }
                     }
                 }
-            }
+            });
         });
         let surfaces = {
             let chat = state.borrow();
@@ -883,7 +895,11 @@ impl Chat {
         for surface in surfaces {
             let weak = Rc::downgrade(&state);
             surface.on_mouse(move |cx, event| {
-                use opentui::input::MouseEventKind;
+                use opentui::input::{Modifiers, MouseEventKind};
+                // Shift+wheel is horizontal and must not browse history.
+                if event.modifiers.contains(Modifiers::SHIFT) {
+                    return;
+                }
                 let older = match event.kind {
                     MouseEventKind::ScrollUp => true,
                     MouseEventKind::ScrollDown => false,
@@ -891,7 +907,13 @@ impl Chat {
                 };
                 if let Some(state) = weak.upgrade() {
                     if let Ok(mut chat) = state.try_borrow_mut() {
-                        chat.prefetch_history(cx.app(), older);
+                        if chat.prefetch_history(cx.app(), older) {
+                            // Native dispatch calls this handler before its
+                            // ScrollBox wheel behavior. A pending layout owns
+                            // this event; do not scroll against the old range.
+                            cx.prevent_default();
+                            cx.stop_propagation();
+                        }
                     }
                 }
             });
@@ -1308,6 +1330,15 @@ impl Chat {
     fn prefetch_history(&mut self, app: &App, older: bool) -> bool {
         if self.menu.is_open() || self.approval.is_some() || self.live_top_pending {
             return self.live_top_pending;
+        }
+        if if self.shell.archive_selected.get() {
+            self.archive
+                .as_ref()
+                .is_some_and(ActiveArchive::layout_pending)
+        } else {
+            self.history.layout_pending()
+        } {
+            return true;
         }
         let transcript = self.shell.visible_transcript();
         let y = transcript.scroll_position().1;
@@ -3127,11 +3158,56 @@ mod tests {
         assert!(app.render().text().contains("history-message-00"));
         let mut visited = [false; 72];
         let mut previous_geometry = String::new();
+        let mut wheel_burst_verified = false;
         for step in 0..180 {
             // Collect frames before and after the native layout correction.
             // Every settled answer must be reachable across the archive/live seam.
             for frame in [app.render().text(), {
-                app.press("pagedown");
+                let wheel_target = {
+                    let chat = chat.borrow();
+                    let archive = &chat.shell.archive;
+                    let height = f64::from(archive.rect().height);
+                    let remaining = f64::from(archive.content_view().rect().height)
+                        - height
+                        - archive.scroll_position().1;
+                    (!wheel_burst_verified
+                        && chat.shell.archive_selected.get()
+                        && remaining <= height
+                        && chat
+                            .archive
+                            .as_ref()
+                            .is_some_and(ActiveArchive::has_newer_page))
+                    .then(|| {
+                        (
+                            (archive.rect().screen_x + 1.0) as u16,
+                            (archive.rect().screen_y + 1.0) as u16,
+                        )
+                    })
+                };
+                if let Some((x, y)) = wheel_target {
+                    use opentui::input::MouseEventKind;
+                    app.mouse(MouseEventKind::ScrollDown, x, y);
+                    let archive = chat.borrow().shell.archive.clone();
+                    let offset = archive.scroll_position();
+                    assert!(
+                        chat.borrow()
+                            .archive
+                            .as_ref()
+                            .is_some_and(ActiveArchive::layout_pending),
+                        "first wheel event must mount the adjacent tile"
+                    );
+                    for _ in 0..4 {
+                        app.mouse(MouseEventKind::ScrollDown, x, y);
+                    }
+                    assert_eq!(
+                        archive.scroll_position(),
+                        offset,
+                        "wheel burst must not scroll against a stale extent"
+                    );
+                    wheel_burst_verified = true;
+                } else {
+                    app.press("pagedown");
+                }
                 app.render().text()
             }] {
                 let visible: Vec<_> = (0..72)
@@ -3155,6 +3231,10 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, seen)| (!seen).then_some(i))
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            wheel_burst_verified,
+            "must exercise actual native wheel at a rolling seam"
         );
         let latest = app.render().text();
         assert!(!chat.borrow().shell.archive_selected.get());
