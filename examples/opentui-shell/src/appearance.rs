@@ -83,7 +83,7 @@ pub(super) fn style_composer_selection(app: &App, editor: &Textarea) {
     if !ColorPolicy::is_monochrome(app) {
         return;
     }
-    use opentui::native::{Highlight, SyntaxStyle};
+    use opentui::native::{EditQuery, Highlight, SyntaxStyle};
     use std::{cell::Cell, rc::Rc};
     // Native styling is optional if the renderer cannot allocate a style.
     let Ok(table) = SyntaxStyle::new(app.session().context()) else {
@@ -100,7 +100,11 @@ pub(super) fn style_composer_selection(app: &App, editor: &Textarea) {
         let Ok(selected) = view.selection() else {
             return;
         };
-        if selected == previous.get() {
+        let Ok(info) = buffer.info() else {
+            return;
+        };
+        let state = (selected, info.content_epoch);
+        if Some(state) == previous.get() {
             return;
         }
         // Reserved for the selection overlay; keep syntax and other native
@@ -109,21 +113,35 @@ pub(super) fn style_composer_selection(app: &App, editor: &Textarea) {
         if buffer.remove_highlights(TAG).is_err() {
             return;
         }
-        if let Some((start, end)) = selected {
-            if buffer
-                .highlight(Highlight {
-                    start,
-                    end,
-                    style_id,
-                    priority: 255,
-                    tag: TAG,
-                })
-                .is_err()
+        if let Some((lo, hi)) = selected {
+            // Editor selections count the newline cell. Native ADD_RANGE
+            // highlights omit it. Subtract each endpoint's zero-based line
+            // index, without copying the draft or treating bytes as columns.
+            let position = |n| {
+                buffer
+                    .position(EditQuery::Offset(n))
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.offset.checked_sub(p.row))
+            };
+            let (Some(start), Some(end)) = (position(lo), position(hi)) else {
+                return;
+            };
+            if start < end
+                && buffer
+                    .highlight(Highlight {
+                        start,
+                        end,
+                        style_id,
+                        priority: 255,
+                        tag: TAG,
+                    })
+                    .is_err()
             {
                 return;
             }
         }
-        previous.set(selected);
+        previous.set(Some(state));
     });
     let move_sync = Rc::clone(&sync);
     editor.on_cursor_change(move |_, _, _| move_sync());
@@ -134,6 +152,11 @@ pub(super) fn style_composer_selection(app: &App, editor: &Textarea) {
     let key_sync = Rc::clone(&sync);
     app.on_key_capture(move |cx, _| {
         let sync = Rc::clone(&key_sync);
+        cx.app().defer(move |_| sync());
+    });
+    let mouse_sync = Rc::clone(&sync);
+    app.on_mouse(move |cx, _| {
+        let sync = Rc::clone(&mouse_sync);
         cx.app().defer(move |_| sync());
     });
     app.on_selection(move |_, _| sync());
@@ -291,6 +314,35 @@ mod tests {
             .any(|cell| cell.symbol == "e" && cell.attributes.contains(Attributes::INVERSE)));
         t.press("right");
         assert!(input.selected_text().is_empty());
+        assert!(!t
+            .render()
+            .cells
+            .iter()
+            .any(|cell| cell.attributes.contains(Attributes::INVERSE)));
+    }
+
+    #[test]
+    fn multiline_selection_uses_native_display_columns_not_newlines_or_utf8_bytes() {
+        let t = TestApp::with_options(32, 10, ColorPolicy::Monochrome.options());
+        let app = t.app();
+        ColorPolicy::Monochrome.apply(app).unwrap();
+        let (composer, _, input) = crate::mount_composer(app);
+        app.root().child(&composer);
+        input.focus();
+        input.set_text("東京\ncd");
+        t.press("end");
+        t.press("shift+left");
+        assert_eq!(input.selected_text(), "d");
+        let frame = t.render();
+        assert!(frame
+            .cells
+            .iter()
+            .any(|cell| cell.symbol == "d" && cell.attributes.contains(Attributes::INVERSE)));
+        assert!(!frame
+            .cells
+            .iter()
+            .any(|cell| cell.symbol == "c" && cell.attributes.contains(Attributes::INVERSE)));
+        t.press("left");
         assert!(!t
             .render()
             .cells

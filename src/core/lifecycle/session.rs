@@ -2087,6 +2087,7 @@ impl TaskSession {
     }
 
     /// Continue one exact task and turn bound native sandbox process session.
+    #[cfg(test)]
     pub(crate) fn write_stdin(
         &self,
         task_id: Uuid,
@@ -2108,6 +2109,7 @@ impl TaskSession {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn write_stdin_with_owner_wait(
         &self,
         task_id: Uuid,

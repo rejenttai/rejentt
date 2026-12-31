@@ -200,6 +200,10 @@ pub(super) fn dispatch_observed_extension<T>(
         Err(()) => return Err(ExtensionDispatchError::ApprovalPromptFailed),
     }
 
+    // Present the hand-off, never the effect itself. A slow or re-entrant
+    // observer must not hold the workspace lease or separate final host
+    // authorization/one-shot consumption from invoking the handler.
+    progress(crate::streaming::ToolProgressPhase::Dispatched);
     let result = session
         .with_extension_workspace_snapshot(
             task_id,
@@ -228,7 +232,6 @@ pub(super) fn dispatch_observed_extension<T>(
                 );
                 let final_digest = final_intent.digest()?;
                 permit.consume(final_digest, Instant::now())?;
-                progress(crate::streaming::ToolProgressPhase::Dispatched);
                 Ok((selected.execute)(arguments))
             },
         )

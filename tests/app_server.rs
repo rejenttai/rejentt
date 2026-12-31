@@ -152,3 +152,31 @@ fn typed_client_requires_exactly_one_bounded_complete_response() {
         Err(HandshakeError::InvalidFrame)
     );
 }
+
+#[test]
+fn transient_presentation_is_not_available_to_unnegotiated_stdio_clients() {
+    // The installed probe is only initialization, not a live presentation
+    // endpoint. Neither optional nor required unknown event capabilities
+    // should grant access to the in-process owner presentation path.
+    for proposal in [
+        "task_tool_progress",
+        "task_tool_output",
+        "public_reasoning_summary_delta",
+    ] {
+        let request = |capability_field: &str| {
+            let mut request = json!({"version":1,"request_id":7,"method":"initialize"});
+            request[capability_field] = json!([proposal]);
+            let mut framed = serde_json::to_vec(&request).unwrap();
+            framed.push(b'\n');
+            reply(&framed)
+        };
+        assert_eq!(
+            request("optional_capabilities"),
+            json!({"request_id":7,"status":"ok","version":1,"capabilities":[]})
+        );
+        assert_eq!(
+            request("required_capabilities"),
+            json!({"request_id":7,"status":"error","code":"unsupported_required_capability"})
+        );
+    }
+}

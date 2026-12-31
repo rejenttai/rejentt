@@ -77,6 +77,29 @@ pub enum ProcessExecutionProfile {
 }
 
 impl ProcessExecutionProfile {
+    /// Whether truncated display capture, by itself, is permitted for this result.
+    pub fn permits_truncated_settlement(self) -> bool {
+        matches!(
+            self,
+            Self::DangerFullAccessExecCommandV1
+                | Self::ExternalSandboxExecCommandV1
+                | Self::SandboxedExecCommandV1
+        )
+    }
+    /// Interpret the same settlement facts for the full result and its metadata projection.
+    pub fn settlement_succeeded(
+        self,
+        outcome: ProcessOutcome,
+        truncated: bool,
+        cleanup_confirmed: bool,
+        recovery_hold: bool,
+    ) -> bool {
+        outcome == ProcessOutcome::Exited(0)
+            && (!truncated || self.permits_truncated_settlement())
+            && cleanup_confirmed
+            && !recovery_hold
+    }
+
     fn is_offline_cargo_test(&self) -> bool {
         *self == Self::OfflineCargoTest
     }
@@ -275,16 +298,12 @@ impl ProcessResult {
     /// command contract; other process profiles must produce complete output. Full Access cannot
     /// establish that a process did not escape its process group.
     pub fn succeeded(&self) -> bool {
-        self.outcome == ProcessOutcome::Exited(0)
-            && (!self.truncated
-                || matches!(
-                    self.profile,
-                    ProcessExecutionProfile::DangerFullAccessExecCommandV1
-                        | ProcessExecutionProfile::ExternalSandboxExecCommandV1
-                        | ProcessExecutionProfile::SandboxedExecCommandV1
-                ))
-            && self.cleanup_confirmed
-            && !self.recovery_hold
+        self.profile.settlement_succeeded(
+            self.outcome,
+            self.truncated,
+            self.cleanup_confirmed,
+            self.recovery_hold,
+        )
     }
 }
 

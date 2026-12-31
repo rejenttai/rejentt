@@ -258,6 +258,7 @@ impl StreamEvent {
 pub enum ToolProgressPhase {
     Admitted,
     AwaitingApproval,
+    /// Handed to the authorized dispatcher, not evidence of a started or successful effect.
     Dispatched,
     Yielded,
     Completed,

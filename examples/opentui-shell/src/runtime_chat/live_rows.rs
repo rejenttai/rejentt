@@ -408,8 +408,12 @@ mod tests {
 
     #[test]
     fn concurrent_invocations_are_stable_and_reconcile_while_expanded() {
-        let app = TestApp::new(86, 28);
-        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let app = TestApp::with_options(
+            86,
+            28,
+            crate::appearance::ColorPolicy::RejenttDark.options(),
+        );
+        let shell = Shell::mount(&app, Path::new("workspace"), None);
         let slot = super::super::mount_activity_slot(&app, &shell.transcript, 0);
         let mut p = super::super::Projection {
             session: Some("session".into()),
@@ -449,6 +453,14 @@ mod tests {
             expanded.contains("stdout: building") && !expanded.contains("DUPLICATE"),
             "{expanded}"
         );
+        crate::golden_frames::check(
+            "live-tools",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/golden/live-tools.frame"
+            )),
+            app.render(),
+        );
         let mut finish = progress("a", Phase::Completed, 9);
         if let StreamEvent::TaskToolProgress { detail, .. } = &mut finish {
             *detail = Some(ToolPresentationDetail::Written { bytes: 14 });
@@ -467,6 +479,14 @@ mod tests {
             tool_call_id: Some("reused-provider-call".into())
         }));
         assert!(p.activity_events.is_empty());
+        crate::golden_frames::check(
+            "settled-tools",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/golden/settled-tools.frame"
+            )),
+            app.render(),
+        );
         let final_frame = app.render().text();
         assert!(
             final_frame.contains("completed · 9 ms")
@@ -479,8 +499,12 @@ mod tests {
 
     #[test]
     fn summaries_require_active_decision_and_explicit_public_fragments() {
-        let app = TestApp::new(72, 22);
-        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let app = TestApp::with_options(
+            72,
+            22,
+            crate::appearance::ColorPolicy::RejenttDark.options(),
+        );
+        let shell = Shell::mount(&app, Path::new("workspace"), None);
         let slot = super::super::mount_activity_slot(&app, &shell.transcript, 0);
         let mut p = super::super::Projection::default();
         let summary = |decision, text: &str| StreamEvent::PublicReasoningSummaryDelta {
@@ -511,6 +535,14 @@ mod tests {
         let collapsed = app.render().text();
         assert!(collapsed.contains("Thinking summary") && !collapsed.contains("Checking"));
         p.live.toggle();
+        crate::golden_frames::check(
+            "public-summary",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/golden/public-summary.frame"
+            )),
+            app.render(),
+        );
         assert!(app.render().text().contains("Checking the index"));
         assert_eq!(slot.children().len(), 1);
         assert_eq!(p.live.take_calls(&app).len(), 1);

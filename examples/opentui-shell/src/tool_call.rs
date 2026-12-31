@@ -382,15 +382,15 @@ pub(super) fn process_outcome(summary: ProcessSummary) -> (String, Outcome) {
         ProcessOutcome::OutcomeUnknown => ("outcome unknown".into(), Outcome::Unknown),
         ProcessOutcome::Running => ("still running".into(), Outcome::Notice),
     };
-    if matches!(summary.outcome, ProcessOutcome::Exited(0)) && !process_succeeded(summary) {
-        if summary.truncated
-            && !matches!(
-                summary.profile,
-                ProcessExecutionProfile::DangerFullAccessExecCommandV1
-                    | ProcessExecutionProfile::ExternalSandboxExecCommandV1
-                    | ProcessExecutionProfile::SandboxedExecCommandV1
-            )
-        {
+    if matches!(summary.outcome, ProcessOutcome::Exited(0))
+        && !summary.profile.settlement_succeeded(
+            summary.outcome,
+            summary.truncated,
+            summary.cleanup_confirmed,
+            summary.recovery_hold,
+        )
+    {
+        if summary.truncated && !summary.profile.permits_truncated_settlement() {
             status.push_str(" · output truncated");
         }
         if !summary.cleanup_confirmed {
@@ -402,19 +402,6 @@ pub(super) fn process_outcome(summary: ProcessSummary) -> (String, Outcome) {
         return (status, Outcome::Unknown);
     }
     (status, outcome)
-}
-
-fn process_succeeded(summary: ProcessSummary) -> bool {
-    summary.outcome == ProcessOutcome::Exited(0)
-        && (!summary.truncated
-            || matches!(
-                summary.profile,
-                ProcessExecutionProfile::DangerFullAccessExecCommandV1
-                    | ProcessExecutionProfile::ExternalSandboxExecCommandV1
-                    | ProcessExecutionProfile::SandboxedExecCommandV1
-            ))
-        && summary.cleanup_confirmed
-        && !summary.recovery_hold
 }
 
 fn profile_name(profile: ProcessExecutionProfile) -> &'static str {

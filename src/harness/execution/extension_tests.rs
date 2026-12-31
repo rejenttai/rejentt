@@ -330,6 +330,35 @@ fn denial_schema_failure_and_revocation_during_prompt_never_invoke_handler() {
     ));
     assert_eq!(HANDLER_CALLS.load(Ordering::SeqCst), 0);
 
+    // Delivering a presentation frame can block. Revoke the grant during
+    // delivery: final checks must still reject it without invoking the handler.
+    revoked.set(false);
+    let mut prompt = |_: &ExtensionApprovalRequest| Ok(true);
+    let mut gate = ExtensionApprovalGate::new(&mut current_context, &mut prompt);
+    let result = super::dispatch::dispatch_observed_extension(
+        &session,
+        task_id,
+        turn_id,
+        &registry,
+        context,
+        &mut gate,
+        "external_read",
+        &json!({"path": "notes.txt"}),
+        &mut |phase| {
+            if phase == crate::streaming::ToolProgressPhase::Dispatched {
+                revoked.set(true);
+            }
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(ExtensionDispatchError::Bridge(BridgeError::Denied(
+            CapabilityDenial::StaleGrant
+        )))
+    ));
+    assert!(revoked.get());
+    assert_eq!(HANDLER_CALLS.load(Ordering::SeqCst), 0);
+
     let mut unavailable_context = || Err(());
     let prompt_calls = Cell::new(0);
     let mut prompt = |_: &ExtensionApprovalRequest| {

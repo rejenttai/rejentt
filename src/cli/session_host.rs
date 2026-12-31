@@ -1970,6 +1970,9 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod tool_frame_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

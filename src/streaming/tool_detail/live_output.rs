@@ -4,6 +4,9 @@
 use super::printable;
 use rejentt_sandbox::ProcessOutputStream;
 
+// Keep enough room for a complete correlated JSON envelope in the bounded
+// native frame sink. Count JSON string escaping in addition to the source
+// bytes rather than allowing 8 KiB of quotes to expand to 16 KiB.
 const MAX_PREVIEW_BYTES: usize = 8192;
 
 #[derive(Default)]
@@ -12,7 +15,7 @@ pub(crate) struct ToolOutputPreview {
     stdout_tail: Vec<u8>,
     stderr_tail: Vec<u8>,
     bytes_read: usize,
-    bytes_emitted: usize,
+    encoded_bytes_emitted: usize,
     closed: bool,
 }
 
@@ -92,12 +95,19 @@ impl ToolOutputPreview {
     }
 
     fn emit(&mut self, ch: char, text: &mut String) -> bool {
-        if ch.len_utf8() > MAX_PREVIEW_BYTES - self.bytes_emitted {
+        // printable() ensures the only permitted control character is LF.
+        // serde_json escapes LF, quote, and backslash using two bytes; all
+        // other characters use their ordinary UTF-8 width.
+        let encoded_bytes = match ch {
+            '"' | '\\' | '\n' => 2,
+            _ => ch.len_utf8(),
+        };
+        if encoded_bytes > MAX_PREVIEW_BYTES - self.encoded_bytes_emitted {
             self.close();
             return false;
         }
         text.push(ch);
-        self.bytes_emitted += ch.len_utf8();
+        self.encoded_bytes_emitted += encoded_bytes;
         true
     }
 }
@@ -138,5 +148,22 @@ mod tests {
         // ESC expands to three bytes; a replacement must not split its scalar.
         assert_eq!(p.push(Stderr, b"\x1b"), Some((String::new(), true)));
         assert_eq!(p.push(Stderr, b"rest"), None);
+    }
+
+    #[test]
+    fn json_escape_cost_shares_one_budget_across_chunks() {
+        let mut p = ToolOutputPreview::default();
+        let escaped = "\n\\\"".repeat(1000);
+        let first = p.push(Stdout, escaped.as_bytes()).unwrap();
+        assert!(!first.1);
+        let second = p.push(Stderr, &vec![b'"'; 2000]).unwrap();
+        assert!(second.1);
+        assert_eq!(
+            serde_json::to_string(&first.0).unwrap().len()
+                + serde_json::to_string(&second.0).unwrap().len()
+                - 4,
+            MAX_PREVIEW_BYTES
+        );
+        assert_eq!(p.push(Stdout, b"x"), None);
     }
 }
