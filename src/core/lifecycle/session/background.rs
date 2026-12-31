@@ -135,6 +135,20 @@ impl TaskSession {
                 result.recovery_hold = true;
                 result.diagnostic = Some("background process workspace revision could not be advanced; held for recovery".into());
             }
+            let turn_index = self
+                .get_task(owner.task_id)
+                .ok_or("background origin task missing")?
+                .turns()
+                .iter()
+                .position(|turn| turn.id() == owner.turn_id)
+                .ok_or("background origin turn missing")?;
+            let activity = TurnActivitySummary::ProcessFinished {
+                succeeded: result.succeeded(),
+                output_bytes: result.stdout.len().saturating_add(result.stderr.len()),
+            };
+            self.get_task_mut(owner.task_id)
+                .ok_or("background origin task missing")?
+                .record_activity(turn_index, &[activity.into()]);
             let mut snapshots = self
                 .permission_modes
                 .lock()

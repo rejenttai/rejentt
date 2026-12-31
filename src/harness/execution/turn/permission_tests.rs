@@ -961,9 +961,9 @@ fn session_background_uses_fresh_exact_current_turn_authorization() {
     ));
     let mut saved = Vec::new();
     session.export_chat_checkpoint(&mut saved).unwrap();
+    let captured = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
     let restored =
-        TaskSession::restore_chat_checkpoint(std::io::Cursor::new(saved), workspace.path())
-            .unwrap();
+        TaskSession::restore_chat_checkpoint(std::io::Cursor::new(saved), &captured).unwrap();
     assert!(restored.retained_process_cleanup_pending());
     assert!(
         restored.retained_background_entries().unwrap().is_empty(),

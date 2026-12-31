@@ -8,6 +8,7 @@ use super::settings::{
     persist_private_file_with, user_settings_paths, CredentialFileLock,
 };
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
 use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -76,9 +77,11 @@ impl ChatSession {
     /// Reopen a saved chat only in its original validated workspace.
     /// No saved action or permission grant is executed or restored here.
     pub fn resume(id: Uuid, workspace: &Path) -> io::Result<Self> {
-        Self::resume_with_workspace_state(
+        let captured = capture_workspace_root_at(workspace)
+            .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+        Self::resume_with_captured_root(
             id,
-            workspace,
+            &captured,
             &session_directory()?,
             &workspace_state_directory()?,
         )
@@ -87,13 +90,45 @@ impl ChatSession {
     /// List saved threads in the selected workspace without taking writer locks.
     /// Entries are snapshots, not proof that a thread can be opened right now.
     pub fn list(workspace: &Path) -> io::Result<ChatSessionList> {
-        Self::list_at(workspace, &session_directory()?)
+        let captured = capture_workspace_root_at(workspace)
+            .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+        Self::list_at(&captured, &session_directory()?)
     }
 
     /// List only the newest validated chats for a workspace. The returned
     /// summary memory stays bounded by `limit` while the directory is scanned.
     pub fn list_recent(workspace: &Path, limit: usize) -> io::Result<ChatSessionList> {
+        let captured = capture_workspace_root_at(workspace)
+            .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+        Self::list_recent_at(&captured, &session_directory()?, limit)
+    }
+
+    #[cfg(feature = "interactive-host")]
+    pub(super) fn list_captured_workspace(
+        workspace: &WorkspaceRoot,
+    ) -> io::Result<ChatSessionList> {
+        Self::list_at(workspace, &session_directory()?)
+    }
+
+    #[cfg(feature = "interactive-host")]
+    pub(super) fn list_recent_captured_workspace(
+        workspace: &WorkspaceRoot,
+        limit: usize,
+    ) -> io::Result<ChatSessionList> {
         Self::list_recent_at(workspace, &session_directory()?, limit)
+    }
+
+    #[cfg(feature = "interactive-host")]
+    pub(super) fn resume_captured_workspace(
+        id: Uuid,
+        workspace: &WorkspaceRoot,
+    ) -> io::Result<Self> {
+        Self::resume_with_captured_root(
+            id,
+            workspace,
+            &session_directory()?,
+            &workspace_state_directory()?,
+        )
     }
 
     /// The public chat identifier is the existing Core session ID, not a task ID.
@@ -586,19 +621,29 @@ impl ChatSession {
         Self::resume_with_workspace_state(id, workspace, directory, directory)
     }
 
+    #[cfg(test)]
     fn resume_with_workspace_state(
         id: Uuid,
         workspace: &Path,
         directory: &Path,
         workspace_state: &Path,
     ) -> io::Result<Self> {
-        let captured = crate::tools::capture_workspace_root_at(workspace)
+        let captured = capture_workspace_root_at(workspace)
             .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
-        verify_private_state_outside_workspace(&captured, directory)?;
-        verify_private_state_outside_workspace(&captured, workspace_state)?;
+        Self::resume_with_captured_root(id, &captured, directory, workspace_state)
+    }
+
+    fn resume_with_captured_root(
+        id: Uuid,
+        captured: &WorkspaceRoot,
+        directory: &Path,
+        workspace_state: &Path,
+    ) -> io::Result<Self> {
+        verify_private_state_outside_workspace(captured, directory)?;
+        verify_private_state_outside_workspace(captured, workspace_state)?;
         let path = session_path(directory, id);
         let lock = acquire_lock(&path, id)?;
-        let (mut session, _) = read_saved_session(&path, id, workspace)?;
+        let (mut session, _) = read_saved_session(&path, id, captured)?;
         session.close_processes_on_retained_turn_end();
         let root = session
             .task_workspace_root(session.list_tasks()[0].id())
@@ -669,12 +714,12 @@ impl ChatSession {
         self.save()
     }
 
-    fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
+    fn list_at(workspace: &WorkspaceRoot, directory: &Path) -> io::Result<ChatSessionList> {
         Self::list_at_limited(workspace, directory, None)
     }
 
     fn list_recent_at(
-        workspace: &Path,
+        workspace: &WorkspaceRoot,
         directory: &Path,
         limit: usize,
     ) -> io::Result<ChatSessionList> {
@@ -682,7 +727,7 @@ impl ChatSession {
     }
 
     fn list_at_limited(
-        workspace: &Path,
+        workspace: &WorkspaceRoot,
         directory: &Path,
         limit: Option<usize>,
     ) -> io::Result<ChatSessionList> {
@@ -1323,7 +1368,7 @@ fn process_lifetime_pending(path: &Path) -> io::Result<bool> {
 fn read_saved_session(
     path: &Path,
     id: Uuid,
-    workspace: &Path,
+    workspace: &WorkspaceRoot,
 ) -> io::Result<(TaskSession, Option<SystemTime>)> {
     let file = open_private_file(path)?;
     let metadata = file.metadata()?;
@@ -1515,14 +1560,15 @@ mod tests {
         assert_ne!(other.thread_id(), id);
         assert_ne!(other.session().list_tasks()[0].id(), first_task);
         assert_eq!(other.title(), NEW_CHAT);
-        let listed = ChatSession::list_at(workspace.path(), &directory).unwrap();
+        let captured = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
+        let listed = ChatSession::list_at(&captured, &directory).unwrap();
         assert_eq!(listed.sessions.len(), 2);
         assert_eq!(listed.skipped, 0);
         assert!(listed
             .sessions
             .iter()
             .any(|entry| { entry.thread_id == id && entry.title == "Fix parser" }));
-        let recent = ChatSession::list_recent_at(workspace.path(), &directory, 1).unwrap();
+        let recent = ChatSession::list_recent_at(&captured, &directory, 1).unwrap();
         assert_eq!(recent.sessions.len(), 1);
         assert_eq!(recent.sessions[0].thread_id, listed.sessions[0].thread_id);
         assert_eq!(recent.skipped, 0);
@@ -1676,6 +1722,21 @@ mod tests {
         assert_eq!(earlier.len(), 1);
         assert!(earlier[0].cleanup_confirmed);
         assert_eq!(earlier[0].outcome, crate::ProcessOutcome::Cancelled);
+        assert!(matches!(
+            chat.session()
+                .get_task(first)
+                .unwrap()
+                .get_turn(first_turn)
+                .unwrap()
+                .activity_history()
+                .last(),
+            Some(
+                crate::task_lifecycle::TurnActivitySummary::ProcessFinished {
+                    succeeded: false,
+                    ..
+                }
+            )
+        ));
         assert_eq!(
             chat.session().get_task(first).unwrap().state(),
             TaskState::Succeeded
@@ -1697,6 +1758,22 @@ mod tests {
         other_chat.save().unwrap();
         drop(chat);
         let mut restored = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert!(matches!(
+            restored
+                .session()
+                .get_task(first)
+                .unwrap()
+                .get_turn(first_turn)
+                .unwrap()
+                .activity_history()
+                .last(),
+            Some(
+                crate::task_lifecycle::TurnActivitySummary::ProcessFinished {
+                    succeeded: false,
+                    ..
+                }
+            )
+        ));
         assert!(restored.begin_submission("New authorized task").is_ok());
     }
 

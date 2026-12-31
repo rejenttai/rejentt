@@ -977,18 +977,7 @@ impl Chat {
                 self.refresh_sessions(app);
                 self.mount_home(app);
                 self.close_menu(app);
-                self.notice(
-                    app,
-                    if settled == 0 {
-                        if cleanup_pending {
-                            "New chat · previous process cleanup is unresolved"
-                        } else {
-                            "New chat · send a message to begin"
-                        }
-                    } else {
-                        "New chat · background activity settled before switching"
-                    },
-                );
+                self.notice(app, new_chat_status(settled, cleanup_pending));
             }
             Err(_) => self.notice(app, "Could not safely close the current chat"),
         }
@@ -1025,13 +1014,15 @@ impl Chat {
             self.notice(app, "Saved chat recovery could not be completed safely");
             return;
         }
-        let (settled, cleanup_pending) = match self.close_active_chat() {
+        let target_cleanup_pending = resumed.background_cleanup_pending();
+        let (settled, prior_cleanup_pending) = match self.close_active_chat() {
             Ok(settled) => settled,
             Err(_) => {
                 self.notice(app, "Could not safely close the current chat");
                 return;
             }
         };
+        let cleanup_pending = resume_cleanup_pending(target_cleanup_pending, prior_cleanup_pending);
         self.clear_transcript();
         self.reset_session_authority();
         render_restored_history(
@@ -1043,16 +1034,7 @@ impl Chat {
         self.host.active_chat = Some(Arc::new(Mutex::new(resumed)));
         self.refresh_sessions(app);
         self.close_menu(app);
-        self.notice(
-            app,
-            if cleanup_pending {
-                String::from("Resumed saved chat · previous process cleanup remains unresolved")
-            } else if settled == 0 {
-                String::from("Resumed saved chat")
-            } else {
-                String::from("Resumed chat · background activity settled before switching")
-            },
-        );
+        self.notice(app, resumed_chat_status(settled, cleanup_pending));
         self.idle_footer();
         self.shell.resize(app.size().0, app.size().1);
     }
@@ -1994,9 +1976,35 @@ fn cleanup_pending_after_close(
             .any(|(cleanup_confirmed, recovery_hold)| !cleanup_confirmed || recovery_hold)
 }
 
+fn new_chat_status(settled: usize, cleanup_pending: bool) -> &'static str {
+    if cleanup_pending {
+        "New chat · previous process cleanup is unresolved"
+    } else if settled == 0 {
+        "New chat · send a message to begin"
+    } else {
+        "New chat · background activity settled before switching"
+    }
+}
+
+fn resumed_chat_status(settled: usize, cleanup_pending: bool) -> &'static str {
+    if cleanup_pending {
+        "Resumed saved chat · process cleanup remains unresolved"
+    } else if settled == 0 {
+        "Resumed saved chat"
+    } else {
+        "Resumed chat · background activity settled before switching"
+    }
+}
+
+fn resume_cleanup_pending(target_chat_pending: bool, previous_chat_pending: bool) -> bool {
+    target_chat_pending || previous_chat_pending
+}
+
 #[cfg(test)]
 mod cleanup_pending_after_close_tests {
-    use super::cleanup_pending_after_close;
+    use super::{
+        cleanup_pending_after_close, new_chat_status, resume_cleanup_pending, resumed_chat_status,
+    };
 
     #[test]
     fn close_reports_unconfirmed_cleanup_from_results_or_core_marker() {
@@ -2004,7 +2012,27 @@ mod cleanup_pending_after_close_tests {
         assert!(!cleanup_pending_after_close([(true, false)], false));
         assert!(cleanup_pending_after_close([(false, false)], false));
         assert!(cleanup_pending_after_close([(true, true)], false));
+        assert!(cleanup_pending_after_close(
+            [(true, false), (false, false)],
+            false
+        ));
         assert!(cleanup_pending_after_close([], true));
+    }
+
+    #[test]
+    fn unresolved_cleanup_takes_precedence_over_a_settled_process_count() {
+        assert_eq!(
+            new_chat_status(2, true),
+            "New chat · previous process cleanup is unresolved"
+        );
+        assert_eq!(
+            resumed_chat_status(2, true),
+            "Resumed saved chat · process cleanup remains unresolved"
+        );
+        assert_eq!(resumed_chat_status(0, false), "Resumed saved chat");
+        assert!(resume_cleanup_pending(true, false));
+        assert!(resume_cleanup_pending(false, true));
+        assert!(!resume_cleanup_pending(false, false));
     }
 }
 
