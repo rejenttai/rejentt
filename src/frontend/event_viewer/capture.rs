@@ -528,7 +528,8 @@ mod tests {
             })
             .unwrap();
         }
-        assert_eq!(live.text(), "");
+        assert!(live.display_text().is_none());
+        assert_eq!(live.text(), "No reply text recorded.");
         assert!(live.outcome.is_none());
         assert_eq!(
             live.live_status(true).label(80),

@@ -84,7 +84,7 @@ mod tests {
     fn folds_only_complete_diff_fences_within_one_reply() {
         let input = "before\n```diff\n- old\n+ new\n```\nafter";
         assert_eq!(
-            fold(input, &[0..input.len()], &[], true),
+            fold(input, std::slice::from_ref(&(0..input.len())), &[], true),
             "before\n```diff\n[Diff hidden]\n```\nafter"
         );
         let split = input.find("+ new").unwrap();
@@ -94,10 +94,23 @@ mod tests {
         );
         let unfinished = "before\n```diff\n- old\n+ new";
         assert_eq!(
-            fold(unfinished, &[0..unfinished.len()], &[], false),
+            fold(
+                unfinished,
+                std::slice::from_ref(&(0..unfinished.len())),
+                &[],
+                false
+            ),
             unfinished
         );
         let literal = "````text\n```diff\n- old\n+ new\n```\n````";
-        assert_eq!(fold(literal, &[0..literal.len()], &[], true), literal);
+        assert_eq!(
+            fold(
+                literal,
+                std::slice::from_ref(&(0..literal.len())),
+                &[],
+                true
+            ),
+            literal
+        );
     }
 }
