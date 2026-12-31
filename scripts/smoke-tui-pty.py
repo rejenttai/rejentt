@@ -2956,7 +2956,7 @@ def smoke_local_model_pilot(binary):
             # subsequent submission must get its own read and completion.
             replies = [replies[0], *replies]
         # Bind first: do not contact an Ollama service the user already runs.
-        with OllamaFixture(replies, port=11434, literal_goal=goal, expected_streaming=True) as model, tempfile.TemporaryDirectory() as directory:
+        with OllamaFixture(replies, port=11434, literal_goal=goal) as model, tempfile.TemporaryDirectory() as directory:
             work = Path(directory) / "workspace"
             work.mkdir()
             document = work / file_name
