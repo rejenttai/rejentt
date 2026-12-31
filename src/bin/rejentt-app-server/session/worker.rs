@@ -22,7 +22,19 @@ pub(super) struct Pending {
     pub turn_id: Uuid,
     pub intent: String,
     pub deadline: Instant,
-    pub answer: mpsc::SyncSender<bool>,
+    pub answer: mpsc::SyncSender<ApprovalDecision>,
+}
+pub(super) struct ApprovalDecision {
+    approved: bool,
+    recipient: Option<Connection>,
+}
+impl Pending {
+    pub fn deny(self) {
+        let _ = self.answer.try_send(ApprovalDecision {
+            approved: false,
+            recipient: None,
+        });
+    }
 }
 pub(super) struct Active {
     pub id: Uuid,
@@ -40,10 +52,15 @@ impl Active {
     }
     pub fn cancel_approval(&mut self) {
         if let Some(p) = self.approval.take() {
-            let _ = p.answer.try_send(false);
+            p.deny();
         }
     }
-    pub fn respond(&mut self, id: Uuid, approve: bool) -> Result<(), rpc::Fault> {
+    pub fn respond(
+        &mut self,
+        id: Uuid,
+        approve: bool,
+        recipient: Option<Connection>,
+    ) -> Result<(), rpc::Fault> {
         if self.cancelled()
             || self
                 .approval
@@ -56,7 +73,10 @@ impl Active {
             .take()
             .ok_or(rpc::Fault::State("approval_not_pending"))?
             .answer
-            .try_send(approve)
+            .try_send(ApprovalDecision {
+                approved: approve,
+                recipient,
+            })
             .map_err(|_| rpc::Fault::State("approval_expired"))
     }
     pub fn finished(&self) -> bool {
@@ -175,6 +195,7 @@ pub(super) struct TurnLaunch {
     pub cancellation: LocalReadCancellation,
     pub authorization: Option<rejentt::cli::TuiFullAccessAuthorization>,
     pub connection: Connection,
+    pub allow_background: bool,
 }
 pub(super) fn start(
     host: &Host,
@@ -189,8 +210,10 @@ pub(super) fn start(
         cancellation,
         authorization,
         connection,
+        allow_background,
     } = launch;
     let id = Uuid::new_v4();
+    let thread_id = chat.thread_id();
     let control = cancellation.clone();
     let workspace = host.workspace.clone();
     let route = host.route.clone();
@@ -207,14 +230,17 @@ pub(super) fn start(
                 let (answer, response) = mpsc::sync_channel(1);
                 let deadline = Instant::now() + Duration::from_secs(60);
                 sender
-                    .send(Incoming::Worker(Observation::Approval(Pending {
-                        id: Uuid::new_v4(),
-                        task_id,
-                        turn_id,
-                        intent,
-                        deadline,
-                        answer,
-                    })))
+                    .send(Incoming::Worker(
+                        thread_id,
+                        Observation::Approval(Pending {
+                            id: Uuid::new_v4(),
+                            task_id,
+                            turn_id,
+                            intent,
+                            deadline,
+                            answer,
+                        }),
+                    ))
                     .map_err(|_| ())?;
                 loop {
                     if !connection.live() || control.requested() || Instant::now() >= deadline {
@@ -225,9 +251,10 @@ pub(super) fn start(
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(50)),
                     ) {
-                        Ok(allowed) => {
+                        Ok(decision) => {
                             return Ok(approval_still_allowed(
-                                allowed,
+                                decision.approved
+                                    && decision.recipient.as_ref().is_none_or(Connection::live),
                                 &connection,
                                 &control,
                                 deadline,
@@ -256,6 +283,7 @@ pub(super) fn start(
                 prompt,
                 authorization,
                 live,
+                allow_background,
                 &mut |event| {
                     if matches!(
                         event.event,
@@ -270,7 +298,10 @@ pub(super) fn start(
                         rejentt::streaming::StreamEvent::TurnStarted { .. }
                     );
                     sender
-                        .send(Incoming::Worker(Observation::Event(Box::new(event))))
+                        .send(Incoming::Worker(
+                            thread_id,
+                            Observation::Event(Box::new(event)),
+                        ))
                         .map_err(|_| {
                             control.request();
                             io::Error::other("local delivery closed")
@@ -307,10 +338,13 @@ pub(super) fn start(
             result: result.ok(),
             outcome,
         };
-        let _ = sender.send(Incoming::Worker(Observation::Settled {
-            chat: Box::new(chat),
-            settlement: Box::new(settlement),
-        }));
+        let _ = sender.send(Incoming::Worker(
+            thread_id,
+            Observation::Settled {
+                chat: Box::new(chat),
+                settlement: Box::new(settlement),
+            },
+        ));
     });
     Active {
         id,
@@ -362,13 +396,13 @@ mod tests {
             }),
             worker: None,
         };
-        assert!(active.respond(id, true).is_err());
+        assert!(active.respond(id, true, None).is_err());
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
         active.cancel_approval();
-        assert!(!receiver.recv().unwrap());
+        assert!(!receiver.recv().unwrap().approved);
     }
 
     #[test]

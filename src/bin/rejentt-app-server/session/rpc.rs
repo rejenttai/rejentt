@@ -92,6 +92,23 @@ fn parse_command(method: &str, params: &RawValue) -> Result<Command, Fault> {
         "turn/interrupt" => Command::Interrupt(decode(params)?),
         "approval/response" => Command::Approval(decode(params)?),
         "event/read" => Command::EventRead(decode(params)?),
+        #[cfg(feature = "app-server-websocket")]
+        "thread/attach" => Command::ThreadAttach(decode(params)?),
+        #[cfg(feature = "app-server-websocket")]
+        "thread/detach" => Command::ThreadDetach(decode(params)?),
+        #[cfg(feature = "app-server-websocket")]
+        "client/grant" => Command::ClientGrant(decode(params)?),
+        #[cfg(feature = "app-server-websocket")]
+        "client/revoke" => Command::ClientRevoke(decode(params)?),
+        #[cfg(feature = "app-server-websocket")]
+        "server/shutdown" => {
+            decode::<Empty>(params)?;
+            Command::ServerShutdown
+        }
+        #[cfg(feature = "app-server-websocket")]
+        "background/list" => Command::BackgroundList(decode(params)?),
+        #[cfg(feature = "app-server-websocket")]
+        "background/close" => Command::BackgroundClose(decode(params)?),
         _ => return Err(Fault::Unknown),
     })
 }
@@ -162,6 +179,27 @@ pub(super) struct EventRead {
     pub after: u64,
     pub limit: usize,
 }
+#[cfg(feature = "app-server-websocket")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Grant {
+    pub thread_id: Uuid,
+    pub role: String,
+}
+#[cfg(feature = "app-server-websocket")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Revoke {
+    pub actor_id: Uuid,
+}
+#[cfg(feature = "app-server-websocket")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Background {
+    pub thread_id: Uuid,
+    #[serde(default)]
+    pub process_id: Option<i32>,
+}
 pub(super) enum Command {
     Initialize(Init),
     ThreadStart,
@@ -174,6 +212,20 @@ pub(super) enum Command {
     Interrupt(Invocation),
     Approval(Approval),
     EventRead(EventRead),
+    #[cfg(feature = "app-server-websocket")]
+    ThreadAttach(Thread),
+    #[cfg(feature = "app-server-websocket")]
+    ThreadDetach(Thread),
+    #[cfg(feature = "app-server-websocket")]
+    ClientGrant(Grant),
+    #[cfg(feature = "app-server-websocket")]
+    ClientRevoke(Revoke),
+    #[cfg(feature = "app-server-websocket")]
+    ServerShutdown,
+    #[cfg(feature = "app-server-websocket")]
+    BackgroundList(Thread),
+    #[cfg(feature = "app-server-websocket")]
+    BackgroundClose(Background),
 }
 
 fn excerpt(text: &str) -> Value {
@@ -228,6 +280,36 @@ pub(super) fn read_history(
         .deliver(&mut emitter)
         .map_err(|_| Fault::State("history_unavailable"))?;
     Ok((emitter.into_inner().0, progress))
+}
+
+pub(super) type HistoryCursors =
+    std::collections::VecDeque<(Uuid, Uuid, rejentt::streaming::TaskHistoryCursor)>;
+pub(super) fn history_page(
+    chat: &ChatSession,
+    cursors: &mut HistoryCursors,
+    p: History,
+) -> super::ParamsResult {
+    let after = match p.cursor {
+        Some(cursor) => Some(
+            cursors
+                .iter()
+                .find(|(key, task, _)| *key == cursor && *task == p.task_id)
+                .map(|(_, _, position)| *position)
+                .ok_or(Fault::State("cursor_expired"))?,
+        ),
+        None => None,
+    };
+    let (events, progress) = read_history(chat, p.task_id, after, p.limit)?;
+    let token = Uuid::new_v4();
+    if cursors.len() >= 64 {
+        cursors.pop_front();
+    }
+    cursors.push_back((token, p.task_id, progress.acknowledged));
+    Ok(
+        json!({"events":events,"cursor":token,"has_more":progress.has_more,
+        "lifecycle_position":progress.acknowledged.lifecycle_position(),
+        "activity_position":progress.acknowledged.activity_position()}),
+    )
 }
 
 /// Read only the selected ChatSession's authoritative checkpoint state while

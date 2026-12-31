@@ -265,4 +265,4 @@ Third-party components and vendored data retain their own licenses. In particula
   <a href="https://github.com/rejenttai">RejenttAI</a> · Origin: Thailand 🇹🇭
 </p>
 
-For the optional, explicitly built local App Server and owner-authorized stdio session, see [App Server foundation](docs/app-server-foundation.md). It is not a network listener or a bundled CLI dependency.
+For the optional local App Server, see [owner-authorized stdio and authenticated loopback WebSocket](docs/app-server-foundation.md). The ordinary CLI and stdio builds do not include the WebSocket transport or start a listener.

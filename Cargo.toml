@@ -56,6 +56,7 @@ required-features = ["app-server"]
 [features]
 # RPC identities are serialized on every host; do not rely on Linux keyring feature unification.
 app-server = ["serde_json/raw_value", "uuid/serde"]
+app-server-websocket = ["app-server", "dep:tungstenite"]
 interactive-host = []
 opentui-launcher = []
 bounded-workspace-host-fixture = ["rejentt-sandbox/bounded-workspace-host-fixture"]
@@ -81,6 +82,7 @@ tree-sitter-bash = "=0.25.1"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tempfile = "3.27"
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
 url = "=2.5.9"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
