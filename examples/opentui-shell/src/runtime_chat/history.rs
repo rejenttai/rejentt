@@ -426,6 +426,24 @@ impl HistoryWindow {
         self.tiles.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn seam_diagnostics(&self) -> String {
+        format!(
+            "boundary={:?} groups={:?} tiles={:?} parked={} anchor={}",
+            self.boundary,
+            self.groups
+                .iter()
+                .map(|g| (g.end, g.rows.len()))
+                .collect::<Vec<_>>(),
+            self.tiles
+                .iter()
+                .map(|t| (t.page.start, t.page.end, t.rows.len(), t.live))
+                .collect::<Vec<_>>(),
+            self.parked.is_some(),
+            self.anchor.is_some(),
+        )
+    }
+
     pub(super) fn reconcile_anchor(&mut self, transcript: &ScrollBox) {
         if let Some((row, relative_y)) = self.anchor.take() {
             let displacement = row.rect().screen_y - transcript.rect().screen_y
@@ -729,6 +747,15 @@ impl ActiveArchive {
         self.view = view;
         self.window.boundary = live.boundary;
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn seam_diagnostics(&self) -> String {
+        format!(
+            "align_bottom={} {}",
+            self.align_bottom,
+            self.window.seam_diagnostics()
+        )
     }
 
     pub(super) fn hide(&mut self) {

@@ -3088,20 +3088,51 @@ mod tests {
         chat.borrow().shell.transcript.add(&live_tail);
         app.resize(80, 22);
         assert!(!app.render().text().contains("live-output-while-archived"));
+        let geometry = || {
+            let chat = chat.borrow();
+            let live = &chat.shell.transcript;
+            let archive = &chat.shell.archive;
+            format!(
+                "archive_selected={} live_top_pending={} live_y={:.1}/{}x{} archive_y={:.1}/{}x{} live_rows={} archive_rows={} live=[{}] archive=[{}]",
+                chat.shell.archive_selected.get(),
+                chat.live_top_pending,
+                live.scroll_position().1,
+                live.rect().height,
+                live.content_view().rect().height,
+                archive.scroll_position().1,
+                archive.rect().height,
+                archive.content_view().rect().height,
+                live.children().len(),
+                archive.children().len(),
+                chat.history.seam_diagnostics(),
+                chat.archive.as_ref().map(ActiveArchive::seam_diagnostics).unwrap_or_default()
+            )
+        };
+        eprintln!("history seam before settlement: {}", geometry());
         release.send(()).unwrap();
         chat.borrow_mut().finish(&app, None);
+        eprintln!("history seam after settlement: {}", geometry());
         assert!(chat.borrow().shell.archive_selected.get());
         assert!(app.render().text().contains("history-message-00"));
         let mut visited = [false; 72];
-        for _ in 0..180 {
+        let mut previous_geometry = String::new();
+        for step in 0..180 {
             // Collect frames before and after the native layout correction.
             // Every settled answer must be reachable across the archive/live seam.
             for frame in [app.render().text(), {
                 app.press("pagedown");
                 app.render().text()
             }] {
-                for (i, seen) in visited.iter_mut().enumerate() {
-                    *seen |= frame.contains(&format!("answer-{i:02}"));
+                let visible: Vec<_> = (0..72)
+                    .filter(|i| frame.contains(&format!("answer-{i:02}")))
+                    .collect();
+                let current_geometry = format!("{:?} {}", visible, geometry());
+                if current_geometry != previous_geometry && step < 100 {
+                    eprintln!("history seam step {step}: {current_geometry}");
+                    previous_geometry = current_geometry;
+                }
+                for i in visible {
+                    visited[i] = true;
                 }
             }
         }
