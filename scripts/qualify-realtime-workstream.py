@@ -72,7 +72,7 @@ def check(binary, mode, turns, size, helpers):
     replies = [("complete_task", {"result": payload + marker(i)}) for i in range(count)]
     samples, rss, worst_latency = [], [], 0.0
     # Bind first: if another service owns the port, do not connect the product.
-    with OllamaFixture(replies, port=11434, terminal_usage=(150, 12)) as provider:
+    with OllamaFixture(replies, port=11434, terminal_usage=(150, 12), expected_streaming=True) as provider:
         with tempfile.TemporaryDirectory(prefix="rejentt-workstream-") as tmp:
             root = Path(tmp)
             workspace, home = root / "workspace", root / "home"
@@ -116,7 +116,11 @@ def check(binary, mode, turns, size, helpers):
                                 data.clear()
                             provider.after_stream_item = observe_before_settlement
                         provider.step(i + 1)
-                        read_until(fd, data, b"Worked for" if mode == "stream" else marker(i).encode())
+                        # Ordinary native turns can also display provisional output.
+                        # Require authoritative settlement before the next submission.
+                        read_until(fd, data, b"Worked for")
+                        if mode != "stream" and marker(i).encode() not in data:
+                            read_until(fd, data, marker(i).encode())
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "

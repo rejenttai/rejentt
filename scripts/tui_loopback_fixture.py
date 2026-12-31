@@ -22,6 +22,7 @@ class OllamaFixture(HTTPServer):
         timing_events=None,
         before_reply=None,
         after_stream_item=None,
+        expected_streaming=False,
         validate_task_request=None,
     ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
@@ -36,6 +37,7 @@ class OllamaFixture(HTTPServer):
         self.timing_events = timing_events
         self.before_reply = before_reply
         self.after_stream_item = after_stream_item
+        self.expected_streaming = expected_streaming
         self.validate_task_request = validate_task_request
         self.cancel_before_reply = None
 
@@ -131,7 +133,8 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                 and "short chat title" in (item.get("content") or "")
                 for item in request.get("messages", ())
             )
-            if request["stream"] is not (not metadata and self.server.after_stream_item is not None):
+            stage = "negotiated streaming mode"
+            if request["stream"] is not (not metadata and self.server.expected_streaming):
                 raise ValueError("unexpected negotiated streaming mode")
             if metadata:
                 reply = None
@@ -184,7 +187,12 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         if self.server.terminal_usage is not None:
             prompt, output = self.server.terminal_usage
             response.update(done=True, prompt_eval_count=prompt, eval_count=output)
-        if not metadata and self.server.after_stream_item is not None:
+        if not metadata and self.server.before_reply is not None:
+            self.server.before_reply(self.server.request_count)
+        cancel, self.server.cancel_before_reply = self.server.cancel_before_reply, None
+        if cancel is not None:
+            cancel()
+        if not metadata and self.server.expected_streaming:
             # Split two real protocol records at a host-controlled barrier. The
             # test must observe a provisional result while final usage/settlement
             # is still withheld; sleeping after a complete HTTP response cannot
@@ -195,23 +203,24 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             if self.server.terminal_usage is not None:
                 final["prompt_eval_count"], final["eval_count"] = self.server.terminal_usage
             frames = [(json.dumps(x) + "\n").encode() for x in (item, final)]
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.send_header("Content-Length", str(sum(map(len, frames))))
-            self.end_headers()
-            self.wfile.write(frames[0])
-            self.wfile.flush()
-            self.server.after_stream_item()
-            self.wfile.write(frames[1])
-            self.wfile.flush()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(sum(map(len, frames))))
+                self.end_headers()
+                self.wfile.write(frames[0])
+                self.wfile.flush()
+                if self.server.after_stream_item is not None:
+                    self.server.after_stream_item()
+                self.wfile.write(frames[1])
+                self.wfile.flush()
+                self.server.record_timing("reply_written")
+            except (BrokenPipeError, ConnectionResetError):
+                if cancel is None:
+                    raise
             self.server.request_count += 1
             return
         body = json.dumps(response).encode()
-        if not metadata and self.server.before_reply is not None:
-            self.server.before_reply(self.server.request_count)
-        cancel, self.server.cancel_before_reply = self.server.cancel_before_reply, None
-        if cancel is not None:
-            cancel()
         try:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
