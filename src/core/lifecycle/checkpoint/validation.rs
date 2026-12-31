@@ -117,7 +117,7 @@ pub(super) fn validate_task_checkpoint(task: &Task) -> Result<(), TaskSessionChe
 
     let activity_by_turn = index_restored_activity_history(task, &turns_by_id)?;
 
-    for turn in &task.turns {
+    for turn in task.turns() {
         if turn.task_id != task.id
             || turn_states.get(&turn.id) != Some(&turn.state)
             || turn_event_indices.get(&turn.id) != Some(&turn.events.len())

@@ -632,7 +632,7 @@ impl TaskActivityEvent {
 }
 
 /// A task-owned turn with a stable identifier and append-only transition history.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Turn {
     pub(super) id: Uuid,
     pub(super) task_id: Uuid,
@@ -742,14 +742,14 @@ impl Turn {
 #[derive(Debug)]
 pub struct Task {
     pub(super) id: Uuid,
-    pub(super) description: String,
+    pub(super) description: Arc<String>,
     pub(super) workspace_root: Result<Arc<WorkspaceRoot>, CliError>,
     pub(super) workspace_revision: Arc<WorkspaceRevisionFence>,
     pub(super) state: TaskState,
     pub(super) events: Vec<TaskEvent>,
     pub(super) history: Vec<TaskHistoryEvent>,
-    pub(super) activity_history: Vec<TaskActivityEvent>,
-    pub(super) turns: Vec<Turn>,
+    pub(super) activity_history: Arc<Vec<TaskActivityEvent>>,
+    pub(super) turns: Arc<Vec<Turn>>,
 }
 
 /// Serializes Product-managed workspace mutations for one captured workspace identity against
@@ -999,14 +999,14 @@ impl Task {
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
-            description: description.into(),
+            description: Arc::new(description.into()),
             workspace_root,
             workspace_revision,
             state: TaskState::Pending,
             events: Vec::new(),
             history: Vec::new(),
-            activity_history: Vec::new(),
-            turns: Vec::new(),
+            activity_history: Arc::new(Vec::new()),
+            turns: Arc::new(Vec::new()),
         }
     }
 
@@ -1026,7 +1026,7 @@ impl Task {
         if self.state != TaskState::Pending || !self.turns.is_empty() {
             return false;
         }
-        self.description = description;
+        self.description = Arc::new(description);
         true
     }
 
@@ -1119,7 +1119,7 @@ impl Task {
         let turn = Turn::new(self.id);
         let turn_id = turn.id();
         let initial_state = turn.state();
-        self.turns.push(turn);
+        Arc::make_mut(&mut self.turns).push(turn);
         self.history.push(TaskHistoryEvent {
             task_id: self.id,
             sequence: self.history.len() as u64 + 1,
@@ -1145,8 +1145,7 @@ impl Task {
         let task_id = self.id;
         let task_state = self.state;
         let previous_state = {
-            let turn = self
-                .turns
+            let turn = Arc::make_mut(&mut self.turns)
                 .iter_mut()
                 .find(|turn| turn.id == turn_id)
                 .ok_or(TurnTransitionError::UnknownTurn { turn_id })?;
@@ -1205,10 +1204,11 @@ impl Task {
 
         let terminal_state = outcome.terminal_state();
         self.history.reserve(1);
-        self.turns[turn_index].events.reserve(1);
+        Arc::make_mut(&mut self.turns)[turn_index].events.reserve(1);
         self.record_activity(turn_index, activity);
-        self.turns[turn_index].outcome = Some(outcome);
-        self.turns[turn_index].record_transition(terminal_state);
+        let turn = &mut Arc::make_mut(&mut self.turns)[turn_index];
+        turn.outcome = Some(outcome);
+        turn.record_transition(terminal_state);
         Self::record_turn_history(
             &mut self.history,
             self.id,
@@ -1224,19 +1224,17 @@ impl Task {
         turn_index: usize,
         activity: &[CorrelatedTurnActivity],
     ) {
-        self.activity_history.reserve(activity.len());
-        self.turns[turn_index]
-            .activity_history
-            .reserve(activity.len());
-        let turn_id = self.turns[turn_index].id;
+        let history = Arc::make_mut(&mut self.activity_history);
+        history.reserve(activity.len());
+        let turn = &mut Arc::make_mut(&mut self.turns)[turn_index];
+        turn.activity_history.reserve(activity.len());
+        let turn_id = turn.id;
         for activity in activity {
-            self.turns[turn_index]
-                .activity_history
-                .push(activity.summary);
-            self.activity_history.push(TaskActivityEvent {
+            turn.activity_history.push(activity.summary);
+            history.push(TaskActivityEvent {
                 task_id: self.id,
                 turn_id,
-                sequence: self.activity_history.len() as u64 + 1,
+                sequence: history.len() as u64 + 1,
                 summary: activity.summary,
                 tool_call_id: activity.tool_call_id.clone(),
                 invocation_id: activity.invocation_id,
@@ -1263,7 +1261,7 @@ impl Task {
             });
         }
 
-        for turn in &mut self.turns {
+        for turn in Arc::make_mut(&mut self.turns) {
             if let Some(previous_state) = turn.cancel_if_active() {
                 Self::record_turn_history(
                     &mut self.history,

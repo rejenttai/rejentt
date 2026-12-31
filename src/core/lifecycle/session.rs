@@ -21,10 +21,12 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod background;
+mod history_view;
 mod process_grant_installation;
 mod snapshot;
 mod workspace;
 
+pub use history_view::{TaskHistoryRecord, TaskHistoryView};
 pub use snapshot::{TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
 
 /// A creation-ordered collection of tasks with a stable session identifier.
@@ -190,10 +192,11 @@ impl TaskSession {
         turn: Uuid,
         usage: crate::core::usage::DecisionUsage,
     ) {
-        if let Some(turn) = self
-            .get_task_mut(task)
-            .and_then(|t| t.turns.iter_mut().find(|t| t.id() == turn))
-        {
+        if let Some(turn) = self.get_task_mut(task).and_then(|t| {
+            Arc::make_mut(&mut t.turns)
+                .iter_mut()
+                .find(|t| t.id() == turn)
+        }) {
             turn.decision_usage = Some(usage);
         }
     }
@@ -2397,11 +2400,11 @@ impl TaskSession {
         }
         if reset_initial {
             let task = self.tasks.last_mut().ok_or("chat admission task missing")?;
-            task.description = initial_description.to_owned();
+            task.description = Arc::new(initial_description.to_owned());
             task.state = TaskState::Pending;
             task.events.clear();
             task.history.clear();
-            task.turns.clear();
+            Arc::make_mut(&mut task.turns).clear();
         } else {
             let _ = self.tasks.pop();
         }

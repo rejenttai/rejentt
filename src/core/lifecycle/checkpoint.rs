@@ -993,7 +993,7 @@ fn checkpoint_task(
     })?;
     Ok(CheckpointTask {
         id: task.id.to_string(),
-        description: task.description.clone(),
+        description: task.description().to_owned(),
         workspace_path: encode_workspace_path(workspace_root.path().as_os_str()),
         workspace_device: workspace_identity.volume,
         workspace_inode: workspace_identity.file,
@@ -1160,14 +1160,14 @@ impl CheckpointTask {
 
         Ok(Task {
             id: task_id,
-            description: self.description,
+            description: Arc::new(self.description),
             workspace_root: Ok(Arc::new(workspace_root)),
             workspace_revision,
             state: self.state.into(),
             events,
             history,
-            activity_history,
-            turns,
+            activity_history: Arc::new(activity_history),
+            turns: Arc::new(turns),
         })
     }
 }
