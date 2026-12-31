@@ -44,7 +44,7 @@ const MAX_RESTORED_ACTIVITY_ROWS: usize = 32;
 const MAX_RECENT_SESSIONS: usize = 20;
 const MAX_HISTORY_TASKS: usize = 24;
 const MAX_HISTORY_BYTES: usize = 64 * 1024;
-const MAX_REPLY_BYTES: usize = 16 * 1024;
+const MAX_REPLY_BYTES: usize = rejentt::streaming::MAX_FRONTEND_RESULT_BYTES;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Host {
@@ -749,6 +749,24 @@ impl Chat {
                     chat.activate_menu(cx.app());
                 }
                 return;
+            }
+            if key.matches("alt+right") || key.matches("alt+left") {
+                let forward = key.matches("alt+right");
+                let chat = keys.borrow();
+                if chat
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.projection.live.page_details(forward))
+                    || chat
+                        .tool_calls
+                        .iter()
+                        .rev()
+                        .any(|call| call.page_details(forward))
+                {
+                    cx.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
             }
             if key.matches("ctrl+p") {
                 cx.prevent_default();
@@ -1609,7 +1627,15 @@ impl Chat {
             let Some(running) = &mut self.running else {
                 return;
             };
-            if running.pending_finish.is_some() {
+            // Reserve space for one wire frame before receiving it. A full
+            // native paint queue backpressures the sync channel instead of
+            // losing an accepted delta or marking the rest of the answer bad.
+            if running.pending_finish.is_some()
+                || running
+                    .assistant
+                    .as_ref()
+                    .is_some_and(|m| !m.can_buffer(rejentt::streaming::MAX_FRONTEND_DELTA_BYTES))
+            {
                 break;
             }
             match running.rx.try_recv() {
@@ -1682,7 +1708,10 @@ impl Chat {
                                     .unwrap_or_else(|| self.shell.transcript.children().len()),
                             )
                         });
-                        running.projection.live.apply(app, slot, &envelope.event);
+                        running
+                            .projection
+                            .live
+                            .apply_at(app, slot, &envelope.event, received_at);
                         if running.projection.live.has_details() {
                             set_idle_footer(&self.shell, &self.host, self.shown_reasoning, true);
                         }
@@ -1751,7 +1780,7 @@ impl Chat {
                             if running.cancellation.requested() || running.assistant_blocked {
                                 continue;
                             }
-                            if text.len() > MAX_REPLY_BYTES
+                            if text.len() > rejentt::streaming::MAX_FRONTEND_DELTA_BYTES
                                 || safe_text(&text) != text
                                 || running
                                     .assistant_decision
@@ -1772,8 +1801,7 @@ impl Chat {
                                     time.as_ref(),
                                 )
                             });
-                            // The 16-KiB total limit is below the 32-KiB paint queue.
-                            // The sync_channel provides bounded host backpressure.
+                            // The receive loop reserves one frame before consuming it.
                             running.assistant_blocked = message.append(&text).is_err();
                         }
                         StreamEvent::TaskActivityRecorded { .. } => {}
@@ -1853,6 +1881,9 @@ impl Chat {
             }
         }
         if let Some(running) = self.running.as_mut() {
+            if !running.cancellation.requested() && running.projection.terminal.is_none() {
+                running.projection.live.refresh_elapsed(app, Instant::now());
+            }
             if let Some(message) = running.assistant.as_mut() {
                 if message.has_pending()
                     && message.paint_tick() == Ok(true)
@@ -1983,7 +2014,7 @@ impl Chat {
                                 }
                             }
                             if reply.truncated {
-                                "Completed · Reply truncated (4096 characters)"
+                                "Completed · Reply truncated at host delivery limit"
                             } else {
                                 ""
                             }

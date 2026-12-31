@@ -46,7 +46,7 @@ pub(crate) use http::{
     post_hosted_with_headers, post_profile_with_bearer, post_responses_text_stream,
     validate_endpoint, validate_profile_endpoint,
 };
-pub(crate) use limits::{OLLAMA_ADDRESS, SYSTEM_INSTRUCTIONS};
+pub(crate) use limits::{MAX_MODEL_RESPONSE_BYTES, OLLAMA_ADDRESS, SYSTEM_INSTRUCTIONS};
 #[allow(unused_imports)] // action-only wrappers remain for internal compatibility
 pub(crate) use parse::{
     parse_model_plan_response, parse_responses_response, parse_responses_response_with_metadata,

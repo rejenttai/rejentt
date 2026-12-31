@@ -118,9 +118,10 @@ impl Settlement {
                 "recovery_confirmed":self.recovery_confirmed,"cleanup_pending":self.cleanup_pending});
         };
         let message = result.turn.final_message.map(|message| {
+            let (text, clipped) = rpc::settlement_excerpt(&message.text);
             json!({
                 "session_id":message.session_id,"task_id":message.task_id,"turn_id":message.turn_id,
-                "text":message.text,"truncated":message.truncated
+                "text":text,"truncated":message.truncated || clipped
             })
         });
         json!({"thread_id":thread,"invocation_id":invocation,"exit_code":result.turn.exit_code,

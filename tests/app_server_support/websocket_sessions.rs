@@ -23,6 +23,87 @@ fn start(peer: &mut Peer, thread: &Value, text: &str) -> Value {
 }
 
 #[test]
+fn installed_owner_reads_large_final_result_across_pages_and_reattachment() {
+    const RESULT: &str = "rejentt.turn-result-pages.v1";
+    let _lock = FIXTURE_LOCK.lock().unwrap();
+    let fixture = Ollama::new();
+    let mut server = LocalServer::launch(
+        fixture.workspace.path(),
+        fixture.config.path(),
+        "read",
+        &["--port", "0"],
+    );
+    let mut owner = initialized(server.address, &server.token, &[RESULT]);
+    let thread = owner.result("thread/start", json!({}))["thread_id"].clone();
+    let (_, viewer_token) = grant(&mut owner, &thread, "viewer");
+    let (_, control_token) = grant(&mut owner, &thread, "controller");
+    let goal = "Produce a long final answer";
+    let invocation = start(&mut owner, &thread, goal);
+    let held = fixture.accept_action(goal).0;
+    // The encoded result exceeds the old whole-frame WebSocket budget;
+    // JSON quotes and newlines also exercise worst-case expansion.
+    let raw = format!("{}done", "🦀\"\n\u{202e}".repeat(34_000));
+    Ollama::action(held, "complete_task", json!({"result":raw}));
+    let settled =
+        owner.wait(|f| f["method"] == "turn/settled" && f["params"]["invocation_id"] == invocation);
+    assert!(serde_json::to_vec(&settled).unwrap().len() <= 128 * 1024);
+    let result = &settled["params"]["final_message"];
+    assert_eq!(settled["params"]["exit_code"], 0);
+    assert_eq!(settled["params"]["checkpoint_saved"], true);
+    assert_eq!(result["truncated"], true);
+    let expected = raw.replace('\u{202e}', "");
+    let preview = result["text"].as_str().unwrap();
+    assert!(!preview.is_empty() && expected.starts_with(preview) && preview != expected);
+    let ids = json!({"thread_id":thread,"task_id":result["task_id"],"turn_id":result["turn_id"]});
+    // Access to scoped metadata/control does not confer access to the answer.
+    for token in [viewer_token, control_token] {
+        let mut peer = initialized(server.address, &token, &[RESULT]);
+        peer.result("thread/attach", json!({"thread_id":thread}));
+        peer.reject("turn/result", ids.clone());
+    }
+    owner.result("thread/detach", json!({"thread_id":thread}));
+    owner.reject("turn/result", ids.clone());
+    drop(owner);
+    // New retained owner gets the same answer without re-executing it.
+    let mut owner = initialized(server.address, &server.token, &[RESULT]);
+    owner.result("thread/attach", json!({"thread_id":thread}));
+    for (key, value) in [
+        ("after", json!(1)), // inside a UTF-8 scalar
+        ("limit_bytes", json!(1)),
+        ("limit_bytes", json!(u64::MAX)),
+        ("task_id", json!("00000000-0000-4000-8000-000000000001")),
+        ("turn_id", json!("00000000-0000-4000-8000-000000000002")),
+    ] {
+        let mut invalid = ids.clone();
+        invalid[key] = value;
+        owner.reject("turn/result", invalid);
+    }
+    let mut after = 0;
+    let mut joined = String::new();
+    let mut pages = 0;
+    loop {
+        let mut params = ids.clone();
+        params["after"] = json!(after);
+        let page = owner.result("turn/result", params);
+        pages += 1;
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 128 * 1024);
+        assert_eq!(page["task_id"], ids["task_id"]);
+        assert_eq!(page["turn_id"], ids["turn_id"]);
+        joined.push_str(page["text"].as_str().unwrap());
+        let Some(next) = page["next"].as_u64() else {
+            break;
+        };
+        assert!(next > after);
+        after = next;
+    }
+    assert!(pages > 1);
+    assert_eq!(joined, expected);
+    owner.result("server/shutdown", json!({}));
+    drop(owner);
+    server.close();
+}
+
+#[test]
 fn installed_websocket_roles_reconnect_scoped_replay_and_disconnect() {
     let _lock = FIXTURE_LOCK.lock().unwrap();
     let fixture = Ollama::new();

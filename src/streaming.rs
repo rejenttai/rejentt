@@ -4,6 +4,13 @@
 //! project existing runtime observations into events and deliver them using
 //! their own transport. No event is persisted by this module.
 
+/// The owner-facing result may retain the response already admitted by the provider
+/// transport. This is a resource boundary, not a widget or viewport limit.
+pub const MAX_FRONTEND_RESULT_BYTES: usize = crate::brain::MAX_MODEL_RESPONSE_BYTES;
+/// A typed assistant text event carries at most 1024 Unicode scalars (4 KiB).
+pub const MAX_FRONTEND_DELTA_CHARS: usize = 1024;
+pub const MAX_FRONTEND_DELTA_BYTES: usize = 4 * MAX_FRONTEND_DELTA_CHARS;
+
 mod emitter;
 mod events;
 mod projection;

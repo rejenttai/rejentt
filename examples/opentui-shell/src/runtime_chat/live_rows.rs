@@ -4,9 +4,12 @@
 use crate::tool_call::{Outcome, ToolCall};
 use opentui::prelude::*;
 use rejentt::streaming::{ProcessOutputStream, StreamEvent, ToolProgressPhase as Phase};
+use std::time::Instant;
 
 const MAX_ROWS: usize = super::MAX_RETAINED_TOOL_DETAILS;
-const MAX_BODY: usize = 8192;
+// Bound retained local observation bytes to the same per-decision envelope as
+// the host. The native expandable detail independently pages this text.
+const MAX_BODY: usize = rejentt::streaming::MAX_FRONTEND_RESULT_BYTES;
 
 #[derive(Default)]
 pub(super) struct LiveRows {
@@ -17,7 +20,6 @@ pub(super) struct LiveRows {
 struct Row {
     key: Key,
     call: ToolCall,
-    body: String,
     clipped: bool,
 }
 
@@ -29,6 +31,8 @@ enum Key {
         run: Option<String>,
         phase: Phase,
         elapsed_ms: u64,
+        observed_at: Instant,
+        displayed_second: u64,
         output_seq: u64,
         last_stream: Option<ProcessOutputStream>,
     },
@@ -95,20 +99,21 @@ fn valid_identity(id: &str, provider: Option<&str>, operation: &str, run: Option
 }
 
 impl Row {
-    fn append(&mut self, app: &App, text: &str, truncated: bool) {
+    fn append(&mut self, _app: &App, text: &str, truncated: bool) {
         if self.clipped {
             return;
         }
-        let mut end = text.len().min(MAX_BODY.saturating_sub(self.body.len()));
+        let mut end = text
+            .len()
+            .min(MAX_BODY.saturating_sub(self.call.body_len()));
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.body.push_str(&text[..end]);
+        self.call.append_body(&text[..end]);
         self.clipped = truncated || end < text.len();
         if self.clipped {
-            self.body.push_str("\n[display truncated]");
+            self.call.append_body("\n[display truncated]");
         }
-        self.call.set_body(app, &self.body);
     }
 }
 
@@ -157,12 +162,25 @@ impl LiveRows {
             .set_header(app, &format!("{operation} · {status}"), tone);
         // Keep the latest authorized retained text but put authoritative cleanup
         // facts first; even a clipped stream cannot hide a recovery hold.
-        let prior = std::mem::take(&mut row.body);
-        row.clipped = false;
-        row.append(app,&format!("Settlement: {status}\nCleanup: {} · recovery hold: {}\nRetained output: {} bytes{}\n{prior}",
-            if summary.cleanup_confirmed {"confirmed"} else {"unconfirmed"},
-            if summary.recovery_hold {"active"} else {"none"},
-            summary.retained_output_bytes,if summary.truncated {" · truncated"} else {""}),false);
+        row.call.prepend_body(&format!(
+            "Settlement: {status}\nCleanup: {} · recovery hold: {}\nRetained output: {} bytes{}\n",
+            if summary.cleanup_confirmed {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            },
+            if summary.recovery_hold {
+                "active"
+            } else {
+                "none"
+            },
+            summary.retained_output_bytes,
+            if summary.truncated {
+                " · truncated"
+            } else {
+                ""
+            }
+        ));
     }
 
     pub(super) fn take_calls(&mut self, app: &App) -> Vec<ToolCall> {
@@ -193,6 +211,10 @@ impl LiveRows {
         self.rows.iter().any(|r| r.call.has_details())
     }
 
+    pub(super) fn page_details(&self, forward: bool) -> bool {
+        self.rows.iter().rev().any(|r| r.call.page_details(forward))
+    }
+
     pub(super) fn toggle(&mut self) {
         for r in &mut self.rows {
             r.call.toggle_details();
@@ -213,7 +235,47 @@ impl LiveRows {
         false
     }
 
+    // The owner's monotonic observation clock is not a new progress event.
+    // Do not advance yielded, terminal, or unconfirmed work. A new host event
+    // always replaces this estimate, even when its actual duration is shorter.
+    pub(super) fn refresh_elapsed(&mut self, app: &App, now: Instant) {
+        for row in &mut self.rows {
+            let Key::Tool {
+                operation,
+                phase,
+                elapsed_ms,
+                observed_at,
+                displayed_second,
+                ..
+            } = &mut row.key
+            else {
+                continue;
+            };
+            if rank(*phase) >= rank(Phase::Yielded) {
+                continue;
+            }
+            let age = now.saturating_duration_since(*observed_at);
+            if age.as_secs() == 0 || age.as_secs() == *displayed_second {
+                continue;
+            }
+            *displayed_second = age.as_secs();
+            let estimated =
+                elapsed_ms.saturating_add(u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+            let (status, tone) = label(*phase);
+            row.call.set_header(
+                app,
+                &format!("{operation} · {status} · ~{}s elapsed", estimated / 1000),
+                tone,
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn apply(&mut self, app: &App, slot: &View, event: &StreamEvent) {
+        self.apply_at(app, slot, event, Instant::now())
+    }
+
+    pub(super) fn apply_at(&mut self, app: &App, slot: &View, event: &StreamEvent, at: Instant) {
         match event {
             StreamEvent::TaskToolProgress {
                 invocation_id,
@@ -250,6 +312,8 @@ impl LiveRows {
                         provider_id,
                         phase: previous,
                         elapsed_ms: ms,
+                        observed_at,
+                        displayed_second,
                         run,
                         ..
                     } = &mut row.key
@@ -269,6 +333,8 @@ impl LiveRows {
                     }
                     *previous = *phase;
                     *ms = *elapsed_ms;
+                    *observed_at = at;
+                    *displayed_second = 0;
                     if run.is_none() {
                         run.clone_from(run_id);
                     }
@@ -276,9 +342,8 @@ impl LiveRows {
                     if let Some(detail) = detail {
                         // The authoritative retained result replaces the streaming
                         // preview, including truncation and settlement metadata.
-                        row.body.clear();
+                        row.call.set_body(app, &detail.display_text());
                         row.clipped = false;
-                        row.append(app, &detail.display_text(), false);
                     }
                 } else if *phase == Phase::Admitted && self.room(app, slot) {
                     self.rows.push(Row {
@@ -289,11 +354,12 @@ impl LiveRows {
                             run: run_id.clone(),
                             phase: *phase,
                             elapsed_ms: *elapsed_ms,
+                            observed_at: at,
+                            displayed_second: 0,
                             output_seq: 0,
                             last_stream: None,
                         },
                         call: ToolCall::mount(app, slot, &title, tone, String::new()),
-                        body: String::new(),
                         clipped: false,
                     });
                 }
@@ -343,7 +409,7 @@ impl LiveRows {
                     ProcessOutputStream::Stdout => "stdout",
                     ProcessOutputStream::Stderr => "stderr",
                 };
-                let sep = if row.body.is_empty() { "" } else { "\n" };
+                let sep = if row.call.body_len() == 0 { "" } else { "\n" };
                 row.append(app, &format!("{sep}{stream}: {text}"), *truncated);
             }
             StreamEvent::PublicReasoningSummaryDelta {
@@ -359,7 +425,7 @@ impl LiveRows {
                     let i = self.rows.len();
                     self.rows.push(Row {key:Key::Summary(*decision,*item_index,*part_index),
                         call:ToolCall::mount(app,slot,"Thinking summary",Outcome::Notice,String::new()),
-                        body:String::new(),clipped:false});
+                        clipped:false});
                     i
                 } else {return;};
                 self.rows[i].append(app, text, false);
@@ -404,6 +470,30 @@ mod tests {
             stream: ProcessOutputStream::Stdout,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn elapsed_is_observational_and_settlement_replaces_the_estimate() {
+        use std::time::Duration;
+        let app = TestApp::new(90, 28);
+        let shell = Shell::mount(&app, Path::new("workspace"), None);
+        let slot = super::super::mount_activity_slot(&app, &shell.transcript, 0);
+        let mut rows = LiveRows::default();
+        let at = Instant::now();
+        rows.apply_at(&app, &slot, &progress("a", Phase::Admitted, 0), at);
+        rows.apply_at(&app, &slot, &progress("a", Phase::Dispatched, 450), at);
+        rows.refresh_elapsed(&app, at + Duration::from_secs(2));
+        assert!(app.render().text().contains("dispatched · ~2s elapsed"));
+        rows.apply_at(
+            &app,
+            &slot,
+            &progress("a", Phase::Completed, 760),
+            at + Duration::from_secs(3),
+        );
+        rows.refresh_elapsed(&app, at + Duration::from_secs(8));
+        let frame = app.render().text();
+        assert!(frame.contains("completed · 760 ms"));
+        assert!(!frame.contains("~2s elapsed"));
     }
 
     #[test]

@@ -4,10 +4,12 @@
 //! diagnostics. This component renders only its typed operation, outcome and
 //! bounded counts; it never reconstructs details from assistant text.
 
+mod details;
 use opentui::prelude::*;
 use rejentt::streaming::TaskActivityKind;
 use rejentt::task_lifecycle::{TurnActivityAction, TurnActivitySummary};
 use rejentt::{ProcessExecutionProfile, ProcessOutcome};
+use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
@@ -19,8 +21,7 @@ pub(super) enum Outcome {
 
 pub(crate) struct ToolCall {
     header: Text,
-    detail_slot: View,
-    details: Option<Text>,
+    details: Rc<RefCell<details::Detail>>,
 }
 
 #[derive(Clone, Copy)]
@@ -253,20 +254,12 @@ impl ToolCall {
             .truncate(true)
             .shrink(0.0);
         let detail_slot = View::new(app).column().shrink(0.0).visible(false);
-        let body = detail_slot.clone();
+        let details = details::Detail::new(app, &detail_slot, detail);
+        let activated = details.clone();
         header.on_click(move |cx, _| {
-            if !body.children().is_empty() {
+            if activated.borrow_mut().toggle() {
                 cx.stop_propagation();
-                body.visible(!body.is_visible());
             }
-        });
-        let details = (!detail.is_empty()).then(|| {
-            let details = Text::new(app, detail)
-                .fg(app.theme().muted)
-                .wrap(WrapMode::Word)
-                .shrink(0.0);
-            detail_slot.add(&details);
-            details
         });
         let row = View::new(app)
             .column()
@@ -276,11 +269,7 @@ impl ToolCall {
             .child(&detail_slot);
         crate::transcript_layout::align_message(app, &row);
         transcript.add(&row);
-        Self {
-            header,
-            detail_slot,
-            details,
-        }
+        Self { header, details }
     }
 
     fn header_spans(app: &App, name: &str, outcome: Outcome) -> Vec<Span<'static>> {
@@ -300,39 +289,29 @@ impl ToolCall {
         self.header.set_text(Self::header_spans(app, label, tone));
     }
 
-    pub(super) fn set_body(&mut self, app: &App, body: &str) {
-        if body.is_empty() {
-            self.prune_details();
-        } else if let Some(widget) = &self.details {
-            widget.set_text(body.to_owned());
-        } else {
-            let widget = Text::new(app, body.to_owned())
-                .fg(app.theme().muted)
-                .wrap(WrapMode::Word)
-                .shrink(0.0);
-            self.detail_slot.add(&widget);
-            self.details = Some(widget);
-        }
+    pub(super) fn set_body(&mut self, _app: &App, body: &str) {
+        self.details.borrow_mut().replace(body.to_owned())
     }
-
+    pub(super) fn append_body(&self, text: &str) {
+        self.details.borrow_mut().append(text);
+    }
+    pub(super) fn prepend_body(&self, text: &str) {
+        self.details.borrow_mut().prepend(text);
+    }
+    pub(super) fn body_len(&self) -> usize {
+        self.details.borrow().len()
+    }
+    pub(super) fn page_details(&self, forward: bool) -> bool {
+        self.details.borrow_mut().page(forward)
+    }
     pub(crate) fn has_details(&self) -> bool {
-        self.details.is_some()
+        !self.details.borrow().is_empty()
     }
-
     pub(crate) fn toggle_details(&mut self) -> bool {
-        if self.details.is_none() {
-            return false;
-        }
-        self.detail_slot.visible(!self.detail_slot.is_visible());
-        true
+        self.details.borrow_mut().toggle()
     }
-
-    /// Keep the compact transcript row while releasing its expandable body.
     pub(crate) fn prune_details(&mut self) {
-        if self.details.take().is_some() {
-            self.detail_slot.clear();
-            self.detail_slot.visible(false);
-        }
+        self.details.borrow_mut().clear();
     }
 }
 
@@ -565,9 +544,8 @@ mod tests {
                 truncated: false,
             },
         );
-        assert_eq!(call.detail_slot.children().len(), 1);
+        assert!(call.has_details());
         call.prune_details();
-        assert!(call.detail_slot.children().is_empty());
         assert!(!call.has_details());
         assert!(!call.toggle_details());
         let frame = app.render().text();

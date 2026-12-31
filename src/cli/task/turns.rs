@@ -384,11 +384,13 @@ pub(super) fn run_task_turns(
                             } else if let (true, TaskDecisionSource::Single { source, .. }) =
                                 (frontend_answers && frontend_progress, &mut *decision_source)
                             {
-                                let mut answer_remaining = super::ANSWER_LIMIT;
-                                let mut summary_remaining = super::ANSWER_LIMIT;
+                                let mut answer_remaining =
+                                    crate::streaming::MAX_FRONTEND_RESULT_BYTES;
+                                let mut summary_remaining =
+                                    crate::streaming::MAX_FRONTEND_RESULT_BYTES;
                                 source.choose_frontend_action(
                                     decision_goal,
-                                    observations,
+                                    model_observations,
                                     project_guidance,
                                     cancellation,
                                     &mut |delta| {
@@ -414,14 +416,25 @@ pub(super) fn run_task_turns(
                                         {
                                             return;
                                         }
-                                        let mut clean =
-                                            super::answer_chars(&delta).take(*remaining).peekable();
+                                        let mut clean = super::answer_chars(&delta).peekable();
                                         // Keep even escaped JSON below the typed frame limit.
                                         while clean.peek().is_some()
                                             && !task_cancellation_requested(cancellation)
                                         {
-                                            let text: String = clean.by_ref().take(1024).collect();
-                                            *remaining -= text.chars().count();
+                                            let mut text = String::new();
+                                            for _ in 0..crate::streaming::MAX_FRONTEND_DELTA_CHARS {
+                                                let Some(&ch) = clean.peek() else { break };
+                                                if ch.len_utf8() > *remaining {
+                                                    *remaining = 0;
+                                                    break;
+                                                }
+                                                text.push(ch);
+                                                *remaining -= ch.len_utf8();
+                                                clean.next();
+                                            }
+                                            if text.is_empty() {
+                                                break;
+                                            }
                                             let event =
                                                 if let Some((item_index, part_index)) = summary {
                                                     StreamEvent::PublicReasoningSummaryDelta {

@@ -104,6 +104,11 @@ impl AssistantMessage {
         Ok(())
     }
 
+    #[cfg(feature = "runtime-host")]
+    pub(crate) fn can_buffer(&self, bytes: usize) -> bool {
+        bytes <= MAX_PENDING_BYTES.saturating_sub(self.pending.len())
+    }
+
     /// Schedule a paint only while work is pending; idle messages do not
     /// require a recurring timer or redraw.
     pub(crate) fn has_pending(&self) -> bool {

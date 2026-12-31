@@ -307,7 +307,7 @@ pub struct FinalMessage {
     pub task_id: uuid::Uuid,
     pub turn_id: uuid::Uuid,
     pub text: String,
-    /// True when the cleaned reply exceeded the legacy 4096-character limit.
+    /// True if the sanitized owner response exceeded the applicable delivery budget.
     pub truncated: bool,
 }
 
@@ -1622,7 +1622,8 @@ fn run_chat_session_message_events_internal<'approval>(
         },
         &|flag| cancellation.bind(flag),
         &|session_id, task_id, turn_id, result| {
-            *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
+            *answer.borrow_mut() =
+                Some(retained_final_message(session_id, task_id, turn_id, result));
         },
         workspace_reads_only,
         approval,
@@ -2023,6 +2024,34 @@ fn session_turn_arguments_with_policy(
     ]
     .map(std::ffi::OsString::from)
     .into()
+}
+
+fn retained_final_message(
+    session_id: uuid::Uuid,
+    task_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    result: &str,
+) -> FinalMessage {
+    let mut text = String::with_capacity(
+        result
+            .len()
+            .min(crate::streaming::MAX_FRONTEND_RESULT_BYTES),
+    );
+    let mut truncated = false;
+    for ch in super::task::answer_chars(result) {
+        if ch.len_utf8() > crate::streaming::MAX_FRONTEND_RESULT_BYTES - text.len() {
+            truncated = true;
+            break;
+        }
+        text.push(ch);
+    }
+    FinalMessage {
+        session_id,
+        task_id,
+        turn_id,
+        text,
+        truncated,
+    }
 }
 
 fn final_message(
@@ -3175,6 +3204,24 @@ mod tests {
             complete_frontend_result(Err(io::Error::other("execution failed")), Some(reply),)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retained_final_reply_uses_host_budget_without_splitting_or_leaking_controls() {
+        let (session, task, turn) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let large = "ภาษาไทย".repeat(1200);
+        let reply = retained_final_message(session, task, turn, &format!("{large}\x1b"));
+        assert_eq!(reply.text, large);
+        assert!(!reply.truncated);
+        let limit = crate::streaming::MAX_FRONTEND_RESULT_BYTES;
+        let near_limit = format!("{}ก", "x".repeat(limit - 1));
+        let clipped = retained_final_message(session, task, turn, &near_limit);
+        assert_eq!(clipped.text.len(), limit - 1);
+        assert!(clipped.truncated);
     }
 
     #[test]
