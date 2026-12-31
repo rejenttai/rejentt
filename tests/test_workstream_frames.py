@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "measure-workstream-frames.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "measure-workstream-frames.py"
 module = runpy.run_path(str(SCRIPT))
 Counter = module["Counter"]
 FrameScreen = module["FrameScreen"]
