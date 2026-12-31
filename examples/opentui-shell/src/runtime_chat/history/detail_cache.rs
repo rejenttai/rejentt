@@ -373,7 +373,7 @@ mod tests {
             start: Cursor::default(),
             end: Cursor::at_task(1),
         }
-        .render(&app, &shell.transcript, &mut calls, &session, &cache);
+        .render(&app, &shell.transcript, &mut calls, &view, &cache);
         assert_eq!(
             calls.len(),
             3,
