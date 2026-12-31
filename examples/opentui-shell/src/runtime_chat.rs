@@ -2311,6 +2311,7 @@ fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentui::testing::TestApp;
 
     #[test]
     fn projection_rejects_stale_mismatched_and_duplicate_activity_events() {
@@ -2397,10 +2398,6 @@ mod tests {
         assert_eq!(activities, vec![TaskActivityKind::ProcessFinished]);
         assert_eq!(processes.len(), 1);
     }
-
-    // These fixtures construct the real workspace host, which is Linux/macOS-only.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use opentui::testing::TestApp;
 
     #[cfg(windows)]
     #[test]
