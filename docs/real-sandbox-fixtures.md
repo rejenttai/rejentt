@@ -449,6 +449,18 @@ delegated user scope when required:
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_generic_scoped_connect_hard_budget_never_acknowledges_unusable_broker`: when the delegated pids controller is available, an insufficient actual native process limit produces a kernel PID event, no payload marker/ACK, and confirmed cleanup. Otherwise report `NOT_RUN`; do not count it as a pass.
 - `tools::process::host::linux_resource_tests::network_tests::real_linux_scoped_generation_revocation_before_ack_settles_broker_and_helper`: actual native readiness reached then trusted host changes the same task policy before ACK; no payload marker, confirmed cleanup and no route applied claim.
 
+- `tools::process::host::linux_resource_tests::network_tests::real_linux_stale_scoped_authority_before_dns_denies_payload_and_cleans_broker`: stale task authority denies startup before DNS or payload execution, with the original broker cleanup obligation settled.
+
 Require actual outcomes and all assertions; ignored/unavailable tests do not
 count as passes. Record exact SHA/tree, prerequisites, outcomes and unchanged
 host policy/cleanup. The code alone is not a native qualification result.
+
+Historical qualification: [scoped TCP PR](https://github.com/rejenttai/rejentt/pull/1035)
+head `f5f6ca8e024aa4e9a8f50923413ad88b49353e9d` passed all six selected
+fixtures in the [Ubuntu 26.04 native job](https://github.com/rejenttai/rejentt/actions/runs/52748177122/job/163258521501).
+[HTTP/SOCKS PR #1042](https://github.com/rejenttai/rejentt/pull/1042) head
+`a996c006e3d315c078a1030620bb018428a0d9db` passed all seven selected fixtures in its
+[Linux native job](https://github.com/rejenttai/rejentt/actions/runs/52789236669/job/163401325659).
+The runner OS image is a qualification environment, not a Product minimum OS
+version. Re-run applicable fixtures on the actual candidate; earlier results
+are not substitutes for exact-head evidence.
