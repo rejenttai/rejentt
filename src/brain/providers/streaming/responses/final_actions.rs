@@ -229,10 +229,12 @@ mod tests {
                 name == "complete_task"
             );
             if name == "complete_task" {
-                assembly.consume_with_metadata(&frame(
-                    "response.function_call_arguments.done",
-                    json!({"output_index":0}),
-                )).unwrap();
+                assembly
+                    .consume_with_metadata(&frame(
+                        "response.function_call_arguments.done",
+                        json!({"output_index":0}),
+                    ))
+                    .unwrap();
                 assert!(assembly.consume_with_metadata(&frame(
                     "response.output_item.done",
                     json!({"output_index":0,"item":{"type":"function_call","call_id":"call_fixture","name":"read_file"}}),

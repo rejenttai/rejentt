@@ -98,10 +98,12 @@ impl GeminiStream {
                     let size = serde_json::to_vec(&call["args"])
                         .map_err(|_| ModelError::ProviderInvalidJson(ModelProvider::Gemini))?
                         .len();
-                    if size > crate::brain::limits::streamed_argument_limit(
-                        call.get("name").and_then(Value::as_str).unwrap_or_default(),
-                        MAX_STREAMED_TOOL_ARGUMENT_BYTES,
-                    ) {
+                    if size
+                        > crate::brain::limits::streamed_argument_limit(
+                            call.get("name").and_then(Value::as_str).unwrap_or_default(),
+                            MAX_STREAMED_TOOL_ARGUMENT_BYTES,
+                        )
+                    {
                         return Err(ModelError::ProviderResponseTooLarge(ModelProvider::Gemini));
                     }
                     self.function_call = Some(call.clone());

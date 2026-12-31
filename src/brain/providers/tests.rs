@@ -2757,7 +2757,10 @@ fn gemini_native_stream_retains_large_final_result() {
         endpoint,
     );
     assert_eq!(
-        source.choose_with_streaming("goal", &[], None, None, true).unwrap().action,
+        source
+            .choose_with_streaming("goal", &[], None, None, true)
+            .unwrap()
+            .action,
         WorkspaceAction::Complete { result }
     );
     server.join().expect("server completed");

@@ -205,7 +205,11 @@ impl AnthropicFinalActions {
                         .ok_or_else(Self::invalid_tool_call)?;
                     if self.completed_blocks.contains(&index)
                         || self.closed_blocks.contains(&index)
-                        || arguments.len().saturating_add(chunk.len()) > crate::brain::limits::streamed_argument_limit(name, self.max_bytes_per_call)
+                        || arguments.len().saturating_add(chunk.len())
+                            > crate::brain::limits::streamed_argument_limit(
+                                name,
+                                self.max_bytes_per_call,
+                            )
                     {
                         return Err(Self::invalid_tool_call());
                     }
@@ -543,15 +547,24 @@ mod tests {
         let arguments = json!({"result":result}).to_string();
         for name in ["complete_task", "read_file"] {
             let mut actions = AnthropicFinalActions::new(MAX_STREAMED_TOOL_ARGUMENT_BYTES);
-            actions.push(&frame(
-                "content_block_start",
-                json!({"index":0,"content_block":{"type":"tool_use","name":name}}),
-            )).unwrap();
+            actions
+                .push(&frame(
+                    "content_block_start",
+                    json!({"index":0,"content_block":{"type":"tool_use","name":name}}),
+                ))
+                .unwrap();
             let accepted = actions.push(&argument_delta(0, &arguments)).is_ok();
             assert_eq!(accepted, name == "complete_task");
             if accepted {
-                actions.push(&frame("content_block_stop", json!({"index":0}))).unwrap();
-                actions.push(&frame("message_delta", json!({"delta":{"stop_reason":"tool_use"}}))).unwrap();
+                actions
+                    .push(&frame("content_block_stop", json!({"index":0})))
+                    .unwrap();
+                actions
+                    .push(&frame(
+                        "message_delta",
+                        json!({"delta":{"stop_reason":"tool_use"}}),
+                    ))
+                    .unwrap();
                 actions.push(&frame("message_stop", json!({}))).unwrap();
                 let (actual_name, value) = actions.finish().unwrap();
                 assert_eq!(actual_name, name);
