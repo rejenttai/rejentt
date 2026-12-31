@@ -68,3 +68,20 @@ and sample active RSS once per second. Run several trials with equivalent
 load, terminal dimensions, toolchain/build flags and sample count. No secrets
 or model network traffic are required. Run the other cases above for actual
 owner-session lifecycle and full interactive coverage.
+
+
+### Opt-in paired Linux release qualification
+
+For a same-host release-profile comparison, manually dispatch **Verify** with
+`full_platforms=true`, `measure_workstream_performance=true`, and the full
+SHA of a distinct ancestor `workstream_baseline`. The optional Linux step
+verifies the ancestor within a bounded public history fetch, builds its
+qualified release bundle separately from the candidate, and runs three
+alternating 30-second trials per binary with the identical candidate harness
+and measured 30 Hz event schedule. It records both revisions, compiler,
+platform, native frame cadence, latency and resource samples. Unavailable
+frame/resource measurements fail this optional qualification instead of
+becoming a performance pass. Do not interpret higher submission count alone
+as lower latency or power consumption, and do not compare these public event
+feed trials directly to a remote-provider inference workload. Ordinary PR
+checks and main pushes do not run the optional baseline build or trials.
