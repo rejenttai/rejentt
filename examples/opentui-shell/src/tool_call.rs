@@ -1,0 +1,717 @@
+//! Native presentation of authoritative task activity.
+//!
+//! The frontend contract deliberately omits paths, arguments, content and
+//! diagnostics. This component renders only its typed operation, outcome and
+//! bounded counts; it never reconstructs details from assistant text.
+
+use opentui::prelude::*;
+use rejentt::streaming::TaskActivityKind;
+use rejentt::task_lifecycle::{TurnActivityAction, TurnActivitySummary};
+use rejentt::{ProcessExecutionProfile, ProcessOutcome};
+
+#[derive(Clone, Copy)]
+pub(super) enum Outcome {
+    Complete,
+    Failed,
+    Notice,
+    Unknown,
+}
+
+pub(crate) struct ToolCall {
+    header: Text,
+    detail_slot: View,
+    details: Option<Text>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessSummary {
+    pub(crate) profile: ProcessExecutionProfile,
+    pub(crate) outcome: ProcessOutcome,
+    pub(crate) cleanup_confirmed: bool,
+    pub(crate) recovery_hold: bool,
+    pub(crate) retained_output_bytes: usize,
+    pub(crate) truncated: bool,
+}
+
+pub(crate) fn settlement_activity_kinds(
+    profile: ProcessExecutionProfile,
+) -> &'static [TaskActivityKind] {
+    use TaskActivityKind::{
+        OfflineCargoTestFinished, OfflineReadOnlyExecFinished, ProcessFinished,
+    };
+
+    match profile {
+        // Cargo summaries retain the generic process category and append a
+        // specialized test category for the same observation.
+        ProcessExecutionProfile::OfflineCargoTest => &[ProcessFinished, OfflineCargoTestFinished],
+        ProcessExecutionProfile::OfflineReadOnlyExecV1
+        | ProcessExecutionProfile::GitStatusV1
+        | ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
+        | ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 => &[OfflineReadOnlyExecFinished],
+        ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
+        | ProcessExecutionProfile::DangerFullAccessExecCommandV1
+        | ProcessExecutionProfile::ExternalSandboxExecCommandV1
+        | ProcessExecutionProfile::SandboxedExecCommandV1 => &[ProcessFinished],
+    }
+}
+
+impl ToolCall {
+    pub(crate) fn activity(
+        app: &App,
+        transcript: &impl Container,
+        kind: TaskActivityKind,
+    ) -> Option<Self> {
+        let (name, outcome) = match kind {
+            // These categories do not include an outcome in the public event.
+            TaskActivityKind::ProcessFinished => ("Process", Outcome::Unknown),
+            TaskActivityKind::OfflineCargoTestFinished => ("Cargo test", Outcome::Unknown),
+            TaskActivityKind::OfflineReadOnlyExecFinished => {
+                ("Read-only command", Outcome::Unknown)
+            }
+            TaskActivityKind::FileRead => ("File read", Outcome::Complete),
+            TaskActivityKind::FileRangeRead => ("File range read", Outcome::Complete),
+            TaskActivityKind::DirectoryCreated => ("Directory created", Outcome::Complete),
+            TaskActivityKind::FileCreated => ("File created", Outcome::Complete),
+            TaskActivityKind::TextReplaced => ("Text replaced", Outcome::Complete),
+            TaskActivityKind::DirectoryListed => ("Directory listed", Outcome::Complete),
+            TaskActivityKind::TextSearched => ("Text search", Outcome::Complete),
+            TaskActivityKind::TreeTextSearched => ("Workspace search", Outcome::Complete),
+            TaskActivityKind::ActionFailed => ("Workspace action", Outcome::Failed),
+            TaskActivityKind::BudgetExhausted => ("Action budget", Outcome::Notice),
+            TaskActivityKind::Completed
+            | TaskActivityKind::ExtensionCompleted
+            | TaskActivityKind::Continued
+            | TaskActivityKind::Cancelled => return None,
+        };
+        Some(Self::mount(app, transcript, name, outcome, String::new()))
+    }
+
+    /// Render Core's validated retained summary without reconstructing an
+    /// argument, path, command line, duration, or raw result that was not saved.
+    pub(crate) fn retained_activity(
+        app: &App,
+        transcript: &impl Container,
+        summary: TurnActivitySummary,
+    ) -> Option<Self> {
+        let (name, outcome, detail) = match summary {
+            TurnActivitySummary::ProcessFinished {
+                succeeded,
+                output_bytes,
+            } => (
+                if succeeded {
+                    "Process · succeeded"
+                } else {
+                    "Process · outcome unconfirmed"
+                },
+                if succeeded {
+                    Outcome::Complete
+                } else {
+                    Outcome::Unknown
+                },
+                format!("Retained output: {output_bytes} bytes"),
+            ),
+            TurnActivitySummary::OfflineCargoTestFinished {
+                filter_hash,
+                passed,
+                retry_any_filter,
+            } => (
+                if passed {
+                    "Cargo test · passed"
+                } else {
+                    "Cargo test · did not pass"
+                },
+                if passed {
+                    Outcome::Complete
+                } else {
+                    Outcome::Notice
+                },
+                format!(
+                    "Filter: {}\nRetry any filter: {}",
+                    if filter_hash.is_some() {
+                        "selected"
+                    } else {
+                        "full suite"
+                    },
+                    if retry_any_filter { "yes" } else { "no" }
+                ),
+            ),
+            TurnActivitySummary::OfflineReadOnlyExecFinished {
+                succeeded,
+                output_bytes,
+            } => (
+                if succeeded {
+                    "Read-only command · succeeded"
+                } else {
+                    "Read-only command · outcome unconfirmed"
+                },
+                if succeeded {
+                    Outcome::Complete
+                } else {
+                    Outcome::Unknown
+                },
+                format!("Retained output: {output_bytes} bytes"),
+            ),
+            TurnActivitySummary::FileRead { bytes_read } => (
+                "File read",
+                Outcome::Complete,
+                format!("Read {bytes_read} bytes"),
+            ),
+            TurnActivitySummary::FileRangeRead {
+                start_line,
+                end_line,
+                bytes_returned,
+            } => (
+                "File range read",
+                Outcome::Complete,
+                format!("Lines {start_line}–{end_line} · {bytes_returned} bytes"),
+            ),
+            TurnActivitySummary::DirectoryCreated => {
+                ("Directory created", Outcome::Complete, String::new())
+            }
+            TurnActivitySummary::FileCreated { bytes_written } => (
+                "File created",
+                Outcome::Complete,
+                format!("Wrote {bytes_written} bytes"),
+            ),
+            TurnActivitySummary::TextReplaced { bytes_written } => (
+                "Text replaced",
+                Outcome::Complete,
+                format!("Resulting file: {bytes_written} bytes"),
+            ),
+            TurnActivitySummary::DirectoryListed { entry_count } => (
+                "Directory listed",
+                Outcome::Complete,
+                format!("{entry_count} entries"),
+            ),
+            TurnActivitySummary::TextSearched { location_count } => (
+                "Text search",
+                Outcome::Complete,
+                format!("{location_count} matching locations"),
+            ),
+            TurnActivitySummary::TreeTextSearched { location_count } => (
+                "Workspace search",
+                Outcome::Complete,
+                format!("{location_count} matching locations"),
+            ),
+            TurnActivitySummary::BudgetExhausted { actions } => (
+                "Action budget",
+                Outcome::Notice,
+                format!("Stopped after {actions} actions"),
+            ),
+            TurnActivitySummary::Cancelled => ("Cancelled", Outcome::Notice, String::new()),
+            TurnActivitySummary::ActionFailed { action } => (
+                "Workspace action · failed",
+                Outcome::Failed,
+                failed_action_label(action).into(),
+            ),
+            TurnActivitySummary::Completed
+            | TurnActivitySummary::ExtensionCompleted
+            | TurnActivitySummary::Continued => return None,
+            _ => return None,
+        };
+        Some(Self::mount(app, transcript, name, outcome, detail))
+    }
+
+    pub(crate) fn process(app: &App, transcript: &impl Container, summary: ProcessSummary) -> Self {
+        let (status, tone) = process_outcome(summary);
+        let mut lines = vec![
+            format!("Profile: {}", profile_name(summary.profile)),
+            format!("Result: {status}"),
+            format!(
+                "Retained output: {} bytes{}",
+                summary.retained_output_bytes,
+                if summary.truncated {
+                    " · truncated"
+                } else {
+                    ""
+                }
+            ),
+            format!(
+                "Cleanup: {}",
+                if summary.cleanup_confirmed {
+                    "confirmed"
+                } else {
+                    "unconfirmed"
+                }
+            ),
+        ];
+        if summary.recovery_hold {
+            lines.push("Recovery hold: active".to_owned());
+        }
+        Self::mount(app, transcript, "Process", tone, lines.join("\n"))
+    }
+
+    pub(super) fn mount(
+        app: &App,
+        transcript: &impl Container,
+        name: &str,
+        outcome: Outcome,
+        detail: String,
+    ) -> Self {
+        let header = Text::new(app, Self::header_spans(app, name, outcome))
+            .height(1)
+            .truncate(true)
+            .shrink(0.0);
+        let detail_slot = View::new(app).column().shrink(0.0).visible(false);
+        let body = detail_slot.clone();
+        header.on_click(move |cx, _| {
+            if !body.children().is_empty() {
+                cx.stop_propagation();
+                body.visible(!body.is_visible());
+            }
+        });
+        let details = (!detail.is_empty()).then(|| {
+            let details = Text::new(app, detail)
+                .fg(app.theme().muted)
+                .wrap(WrapMode::Word)
+                .shrink(0.0);
+            detail_slot.add(&details);
+            details
+        });
+        let row = View::new(app)
+            .column()
+            .shrink(0.0)
+            .margin_edge(Edge::Top, 1)
+            .child(&header)
+            .child(&detail_slot);
+        crate::transcript_layout::align_message(app, &row);
+        transcript.add(&row);
+        Self {
+            header,
+            detail_slot,
+            details,
+        }
+    }
+
+    fn header_spans(app: &App, name: &str, outcome: Outcome) -> Vec<Span<'static>> {
+        let (marker, color) = match outcome {
+            Outcome::Complete => ("✓", app.theme().success),
+            Outcome::Failed => ("×", app.theme().error),
+            Outcome::Notice => ("•", app.theme().warning),
+            Outcome::Unknown => ("?", app.theme().muted),
+        };
+        vec![
+            Span::styled(marker, Style::new().fg(color).bold()),
+            Span::raw(format!(" {name}")),
+        ]
+    }
+
+    pub(super) fn set_header(&self, app: &App, label: &str, tone: Outcome) {
+        self.header.set_text(Self::header_spans(app, label, tone));
+    }
+
+    pub(super) fn set_body(&mut self, app: &App, body: &str) {
+        if body.is_empty() {
+            self.prune_details();
+        } else if let Some(widget) = &self.details {
+            widget.set_text(body.to_owned());
+        } else {
+            let widget = Text::new(app, body.to_owned())
+                .fg(app.theme().muted)
+                .wrap(WrapMode::Word)
+                .shrink(0.0);
+            self.detail_slot.add(&widget);
+            self.details = Some(widget);
+        }
+    }
+
+    pub(crate) fn has_details(&self) -> bool {
+        self.details.is_some()
+    }
+
+    pub(crate) fn toggle_details(&mut self) -> bool {
+        if self.details.is_none() {
+            return false;
+        }
+        self.detail_slot.visible(!self.detail_slot.is_visible());
+        true
+    }
+
+    /// Keep the compact transcript row while releasing its expandable body.
+    pub(crate) fn prune_details(&mut self) {
+        if self.details.take().is_some() {
+            self.detail_slot.clear();
+            self.detail_slot.visible(false);
+        }
+    }
+}
+
+fn failed_action_label(action: TurnActivityAction) -> &'static str {
+    match action {
+        TurnActivityAction::GitStatus => "Git status",
+        TurnActivityAction::OfflineCargoTest => "Offline Cargo test",
+        TurnActivityAction::OfflineReadOnlyExec => "Offline read-only command",
+        TurnActivityAction::OfflineBoundedWorkspaceExec => "Offline workspace command",
+        TurnActivityAction::ExecCommand => "Workspace command",
+        TurnActivityAction::ReadFile => "File read",
+        TurnActivityAction::ReadRange => "File range read",
+        TurnActivityAction::ListDirectory => "Directory listing",
+        TurnActivityAction::CreateDirectory => "Directory creation",
+        TurnActivityAction::CreateFile => "File creation",
+        TurnActivityAction::ReplaceText => "Text replacement",
+        TurnActivityAction::SearchText => "Text search",
+        TurnActivityAction::SearchTreeText => "Workspace search",
+        TurnActivityAction::Unsupported => "Unsupported action",
+        _ => "Workspace action",
+    }
+}
+
+pub(super) fn process_outcome(summary: ProcessSummary) -> (String, Outcome) {
+    let (mut status, outcome) = match summary.outcome {
+        ProcessOutcome::Exited(0) => ("exited with code 0".into(), Outcome::Complete),
+        ProcessOutcome::Exited(code) => (format!("exited with code {code}"), Outcome::Failed),
+        ProcessOutcome::Signaled(signal) => {
+            (format!("stopped by signal {signal}"), Outcome::Failed)
+        }
+        ProcessOutcome::Denied => ("denied".into(), Outcome::Notice),
+        ProcessOutcome::TimedOut => ("timed out".into(), Outcome::Failed),
+        ProcessOutcome::Cancelled => ("cancelled".into(), Outcome::Notice),
+        ProcessOutcome::InvalidTestFilter => ("invalid test filter".into(), Outcome::Failed),
+        ProcessOutcome::NoTestsMatched => ("no tests matched".into(), Outcome::Failed),
+        ProcessOutcome::SandboxUnavailable => ("sandbox unavailable".into(), Outcome::Failed),
+        ProcessOutcome::SandboxSetupFailed => ("sandbox setup failed".into(), Outcome::Failed),
+        ProcessOutcome::HostExecutionUnavailable => {
+            ("host execution unavailable".into(), Outcome::Failed)
+        }
+        ProcessOutcome::SpawnFailed => ("spawn failed".into(), Outcome::Failed),
+        ProcessOutcome::ResourceLimitExceeded { resource } => (
+            format!("resource limit exceeded: {resource:?}"),
+            Outcome::Failed,
+        ),
+        ProcessOutcome::OutputLimitExceeded => ("output limit exceeded".into(), Outcome::Failed),
+        ProcessOutcome::OutcomeUnknown => ("outcome unknown".into(), Outcome::Unknown),
+        ProcessOutcome::Running => ("still running".into(), Outcome::Notice),
+    };
+    if matches!(summary.outcome, ProcessOutcome::Exited(0))
+        && !summary.profile.settlement_succeeded(
+            summary.outcome,
+            summary.truncated,
+            summary.cleanup_confirmed,
+            summary.recovery_hold,
+        )
+    {
+        if summary.truncated && !summary.profile.permits_truncated_settlement() {
+            status.push_str(" · output truncated");
+        }
+        if !summary.cleanup_confirmed {
+            status.push_str(" · cleanup unconfirmed");
+        }
+        if summary.recovery_hold {
+            status.push_str(" · recovery hold active");
+        }
+        return (status, Outcome::Unknown);
+    }
+    (status, outcome)
+}
+
+fn profile_name(profile: ProcessExecutionProfile) -> &'static str {
+    match profile {
+        ProcessExecutionProfile::OfflineCargoTest => "Offline Cargo test",
+        ProcessExecutionProfile::OfflineReadOnlyExecV1 => "Offline/read-only command",
+        ProcessExecutionProfile::GitStatusV1 => "Git status",
+        ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1 => "Loopback-only command",
+        ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 => "Scoped-network command",
+        ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1 => "Bounded workspace command",
+        ProcessExecutionProfile::DangerFullAccessExecCommandV1 => "Full-access command",
+        ProcessExecutionProfile::ExternalSandboxExecCommandV1 => "External-sandbox command",
+        ProcessExecutionProfile::SandboxedExecCommandV1 => "Sandboxed command",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentui::testing::TestApp;
+    use std::path::Path;
+
+    #[test]
+    fn activity_frames_show_only_authoritative_safe_summary_fields() {
+        let app = TestApp::new(60, 16);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let call = ToolCall::activity(&app, &shell.transcript, TaskActivityKind::FileRead).unwrap();
+        let collapsed = app.render().text();
+        assert!(collapsed.contains("File read"));
+        assert!(!collapsed.contains("secret.txt"));
+        assert!(!call.has_details());
+    }
+
+    #[test]
+    fn restored_process_summary_does_not_infer_a_failure_from_a_false_success_flag() {
+        let app = TestApp::new(60, 16);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::retained_activity(
+            &app,
+            &shell.transcript,
+            TurnActivitySummary::ProcessFinished {
+                succeeded: false,
+                output_bytes: 37,
+            },
+        )
+        .unwrap();
+        let collapsed = app.render().text();
+        assert!(
+            collapsed.contains("? Process · outcome unconfirmed"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains("Process · failed"), "{collapsed}");
+        assert!(call.toggle_details());
+        let expanded = app.render().text();
+        assert!(expanded.contains("Retained output: 37 bytes"), "{expanded}");
+    }
+
+    #[test]
+    fn restored_read_only_and_cargo_summaries_keep_false_states_truthful() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        ToolCall::retained_activity(
+            &app,
+            &shell.transcript,
+            TurnActivitySummary::OfflineReadOnlyExecFinished {
+                succeeded: false,
+                output_bytes: 0,
+            },
+        )
+        .unwrap();
+        ToolCall::retained_activity(
+            &app,
+            &shell.transcript,
+            TurnActivitySummary::OfflineCargoTestFinished {
+                filter_hash: None,
+                passed: false,
+                retry_any_filter: false,
+            },
+        )
+        .unwrap();
+
+        let frame = app.render().text();
+        assert!(
+            frame.contains("? Read-only command · outcome unconfirmed"),
+            "{frame}"
+        );
+        assert!(frame.contains("• Cargo test · did not pass"), "{frame}");
+        assert!(!frame.contains("Read-only command · failed"), "{frame}");
+        assert!(!frame.contains("Cargo test · failed"), "{frame}");
+    }
+
+    #[test]
+    fn settled_process_frame_has_expandable_authoritative_cleanup_details() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        let collapsed = app.render().text();
+        assert!(collapsed.contains("Process"));
+        assert!(!collapsed.contains("0.4s"));
+        assert!(!collapsed.contains("Cleanup: confirmed"));
+        assert!(call.toggle_details());
+        let expanded = app.render().text();
+        assert!(expanded.contains("Offline/read-only command"));
+        assert!(expanded.contains("exited with code 0"));
+        assert!(expanded.contains("Retained output: 12 bytes"));
+        assert!(expanded.contains("Cleanup: confirmed"));
+    }
+
+    #[test]
+    fn zero_exit_with_unconfirmed_cleanup_is_not_presented_as_success() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Exited(0),
+                cleanup_confirmed: false,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        let collapsed = app.render().text();
+        assert!(collapsed.contains("? Process"), "{collapsed}");
+        assert!(!collapsed.contains("✓ Process"), "{collapsed}");
+        assert!(call.toggle_details());
+        let expanded = app.render().text();
+        assert!(
+            expanded.contains("exited with code 0 · cleanup unconfirmed"),
+            "{expanded}"
+        );
+        assert!(expanded.contains("Cleanup: unconfirmed"), "{expanded}");
+    }
+
+    #[test]
+    fn pruning_details_keeps_the_summary_row_and_removes_its_detail_widget() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 987,
+                truncated: false,
+            },
+        );
+        assert_eq!(call.detail_slot.children().len(), 1);
+        call.prune_details();
+        assert!(call.detail_slot.children().is_empty());
+        assert!(!call.has_details());
+        assert!(!call.toggle_details());
+        let frame = app.render().text();
+        assert!(frame.contains("Process"));
+        assert!(!frame.contains("987 bytes"));
+    }
+
+    #[test]
+    fn process_failure_and_denial_have_distinct_status_tones() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let _failed = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Exited(2),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 0,
+                truncated: false,
+            },
+        );
+        let frame = app.render();
+        let (cols, rows) = app.size();
+        assert!((0..u32::from(rows)).any(|y| {
+            (0..u32::from(cols)).any(|x| {
+                frame
+                    .cell(x, y)
+                    .is_some_and(|cell| cell.fg == app.theme().error)
+            })
+        }));
+        let _denied = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Denied,
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 0,
+                truncated: false,
+            },
+        );
+        let frame = app.render();
+        assert!((0..u32::from(rows)).any(|y| {
+            (0..u32::from(cols)).any(|x| {
+                frame
+                    .cell(x, y)
+                    .is_some_and(|cell| cell.fg == app.theme().warning)
+            })
+        }));
+    }
+
+    #[test]
+    fn older_process_activity_without_result_is_not_rendered_as_success() {
+        let app = TestApp::new(72, 12);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let _call =
+            ToolCall::activity(&app, &shell.transcript, TaskActivityKind::ProcessFinished).unwrap();
+        let frame = app.render();
+        assert!(frame.text().contains("? Process"), "{}", frame.text());
+        assert!(!frame.text().contains("✓ Process"));
+    }
+
+    #[test]
+    fn settlement_activity_categories_match_the_authoritative_process_profile() {
+        assert_eq!(
+            settlement_activity_kinds(ProcessExecutionProfile::OfflineCargoTest),
+            &[
+                TaskActivityKind::ProcessFinished,
+                TaskActivityKind::OfflineCargoTestFinished
+            ]
+        );
+        assert_eq!(
+            settlement_activity_kinds(ProcessExecutionProfile::OfflineReadOnlyExecV1),
+            &[TaskActivityKind::OfflineReadOnlyExecFinished]
+        );
+        assert_eq!(
+            settlement_activity_kinds(ProcessExecutionProfile::DangerFullAccessExecCommandV1),
+            &[TaskActivityKind::ProcessFinished]
+        );
+    }
+
+    #[test]
+    fn activity_rows_keep_reader_position_and_follow_tail_only_from_bottom() {
+        let app = TestApp::new(56, 14);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        app.render();
+        let composer_y = shell.composer.rect().screen_y;
+        for index in 0..28 {
+            shell
+                .transcript
+                .add(&Text::new(&app, format!("fixture row {index}")).height(1));
+        }
+        app.render();
+        let bottom = shell.transcript.scroll_position().1;
+        assert!(bottom > 0.0);
+
+        shell.transcript.scroll_to(0.0, 0.0);
+        app.render();
+        let _call =
+            ToolCall::activity(&app, &shell.transcript, TaskActivityKind::FileRangeRead).unwrap();
+        app.render();
+        assert_eq!(shell.transcript.scroll_position().1, 0.0);
+        assert_eq!(shell.composer.rect().screen_y, composer_y);
+
+        shell.transcript.scroll_to_bottom();
+        app.render();
+        let at_bottom = shell.transcript.scroll_position().1;
+        let _call =
+            ToolCall::activity(&app, &shell.transcript, TaskActivityKind::FileRead).unwrap();
+        app.render();
+        assert!(shell.transcript.scroll_position().1 >= at_bottom);
+    }
+
+    #[test]
+    fn process_details_reflow_when_terminal_width_changes() {
+        let app = TestApp::new(60, 16);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: true,
+                retained_output_bytes: 640,
+                truncated: true,
+            },
+        );
+        assert!(call.toggle_details());
+        let wide = app.render().text();
+        assert!(wide.contains("Recovery hold: active"), "{wide}");
+        app.resize(28, 12);
+        shell.resize(28, 12);
+        let narrow = app.render().text();
+        let narrow_flat = narrow.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            narrow_flat.contains("Retained output: 640 bytes"),
+            "{narrow}"
+        );
+        assert!(narrow_flat.contains("Recovery hold:"), "{narrow}");
+        assert!(narrow_flat.contains("active"), "{narrow}");
+    }
+}

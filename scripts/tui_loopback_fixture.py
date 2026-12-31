@@ -112,12 +112,18 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             ):
                 raise ValueError("unexpected local fixture request")
             stage = "literal goal"
-            if self.server.literal_goal is not None and not any(
-                item.get("role") == "user"
-                and self.server.literal_goal in (item.get("content") or "")
-                for item in request.get("messages", ())
-            ):
-                raise ValueError("unexpected literal goal")
+            if self.server.literal_goal is not None:
+                literal_goal_forms = (
+                    self.server.literal_goal,
+                    json.dumps(self.server.literal_goal, ensure_ascii=False)[1:-1],
+                )
+                if not any(
+                    goal_form in (item.get("content") or "")
+                    for goal_form in literal_goal_forms
+                    for item in request.get("messages", ())
+                    if item.get("role") == "user"
+                ):
+                    raise ValueError("unexpected literal goal")
             metadata = any(
                 item.get("role") == "system"
                 and "short chat title" in (item.get("content") or "")

@@ -26,6 +26,31 @@ Rejentt response parser supports it. Keep declared, verified, and observed
 capabilities distinct as required by the
 [provider architecture contract](provider-architecture-contract.md#p6-implementation-capability-resolution-and-runtime-evidence).
 
+## Frontend public summaries
+
+The frontend JSONL path on the built-in Responses adapter forwards only text
+that the provider designates as a public reasoning summary. With SSE enabled,
+the event and body must both identify `response.reasoning_summary_text.delta`.
+Without SSE, only typed `summary_text` parts of a reasoning item's `summary`
+are projected, after validating the completed decision. The task, turn,
+decision, output item index and summary part index identify each fragment.
+Summaries have their own bounded character budget, separate from the answer.
+They are display data, never a tool result, success signal or Runtime decision.
+
+No model or account is assumed to support summary generation. An operator
+with a supported built-in OpenAI model/account can request
+`reasoning.summary=auto` for that model by setting
+`REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL` to the exact selected model ID.
+`REJENTT_RESPONSES_STREAM=1` separately enables SSE. An unset or nonmatching
+summary option leaves normal requests unchanged. Explicit public summaries
+returned by an eligible route can still be displayed without this option.
+Other adapter protocols do not project any reasoning content. Hidden thought,
+reasoning text, opaque data and signatures are not fallback summaries.
+Token usage and host progress remain distinct events. Loopback tests exercise
+these protocol paths; they do not establish live account availability.
+See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning/)
+and [Codex Responses SSE decoding](https://github.com/openai/codex/blob/68d847b/codex-rs/codex-api/src/sse/responses.rs).
+
 ## Provider findings
 
 ### `gemini`

@@ -16,6 +16,28 @@ pub(super) fn execute_action_with_revision(
     expected_revision: Option<&str>,
     owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
 ) -> Result<ActionExecution, GoalTurnError> {
+    execute_action_with_revision_and_output(
+        session,
+        task_id,
+        turn_id,
+        action,
+        expected_revision,
+        owner_wait,
+        &mut crate::tools::process::discard_process_output,
+    )
+}
+
+/// The caller owns the output audience; providing an observer grants no
+/// execution authority. Presentation must not receive pre-verification Git bytes.
+pub(super) fn execute_action_with_revision_and_output(
+    session: &TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    action: &WorkspaceAction,
+    expected_revision: Option<&str>,
+    owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+    output: &mut dyn crate::ProcessOutputObserver,
+) -> Result<ActionExecution, GoalTurnError> {
     if session.task_cancellation_requested(task_id) {
         return Ok(ActionExecution::Cancel);
     }
@@ -35,7 +57,12 @@ pub(super) fn execute_action_with_revision(
         }
         WorkspaceAction::OfflineCargoTest { test_filter } => {
             let result = session
-                .run_offline_cargo_tests(task_id, turn_id, test_filter.as_deref())
+                .run_offline_cargo_tests_with_output_observer(
+                    task_id,
+                    turn_id,
+                    test_filter.as_deref(),
+                    output,
+                )
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::Process(result.outcome);
             let succeeded = result.succeeded();
@@ -53,7 +80,7 @@ pub(super) fn execute_action_with_revision(
         }
         WorkspaceAction::OfflineReadOnlyExec { request } => {
             let result = session
-                .run_offline_read_only_exec(task_id, turn_id, request)
+                .run_offline_read_only_exec_with_output_observer(task_id, turn_id, request, output)
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ReadOnlyProcess(result.outcome);
             let succeeded = result.succeeded();
@@ -66,7 +93,9 @@ pub(super) fn execute_action_with_revision(
         }
         WorkspaceAction::OfflineBoundedWorkspaceExec { request } => {
             let result = session
-                .run_offline_bounded_workspace_exec(task_id, turn_id, request)
+                .run_offline_bounded_workspace_exec_with_output_observer(
+                    task_id, turn_id, request, output,
+                )
                 .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::BoundedWorkspaceProcess(result.outcome);
             let succeeded = result.succeeded();
@@ -78,17 +107,9 @@ pub(super) fn execute_action_with_revision(
             })
         }
         WorkspaceAction::ExecCommand { request } => {
-            let result = match owner_wait {
-                Some(hook) => session.run_exec_command_with_owner_wait(
-                    task_id,
-                    turn_id,
-                    request,
-                    &mut crate::tools::process::discard_process_output,
-                    Some(hook),
-                ),
-                None => session.run_exec_command(task_id, turn_id, request),
-            }
-            .map_err(GoalTurnError::WorkspaceRead)?;
+            let result = session
+                .run_exec_command_with_owner_wait(task_id, turn_id, request, output, owner_wait)
+                .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);
             let succeeded = result.succeeded();
             let accepted = succeeded || result.outcome == crate::ProcessOutcome::Running;
@@ -110,26 +131,18 @@ pub(super) fn execute_action_with_revision(
             yield_time_ms,
             max_output_tokens,
         } => {
-            let result = match owner_wait {
-                Some(hook) => session.write_stdin_with_owner_wait(
+            let result = session
+                .write_stdin_with_owner_wait_and_output(
                     task_id,
                     turn_id,
                     *session_id,
                     chars,
                     *yield_time_ms,
                     *max_output_tokens,
-                    Some(hook),
-                ),
-                None => session.write_stdin(
-                    task_id,
-                    turn_id,
-                    *session_id,
-                    chars,
-                    *yield_time_ms,
-                    *max_output_tokens,
-                ),
-            }
-            .map_err(GoalTurnError::WorkspaceRead)?;
+                    owner_wait,
+                    output,
+                )
+                .map_err(GoalTurnError::WorkspaceRead)?;
             let error = GoalTurnError::ExecCommand(result.outcome);
             let accepted = result.succeeded() || result.outcome == crate::ProcessOutcome::Running;
             let observation = WorkspaceObservation::ProcessFinished { result };
@@ -290,3 +303,6 @@ mod read_range_error_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod output_tests;

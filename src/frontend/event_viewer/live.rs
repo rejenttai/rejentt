@@ -125,10 +125,8 @@ mod tests {
         for fd in [read.as_raw_fd(), write.as_raw_fd()] {
             // SAFETY: both descriptors are owned pipe ends created for this
             // fixture. No other caller can have its flags changed here.
-            assert_eq!(
-                unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
-                0
-            );
+            let status = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+            assert_eq!(status, 0);
         }
         let mut view = LiveEvents::from_fd(read.as_raw_fd()).unwrap();
         drop(read);

@@ -111,6 +111,31 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
     name: &str,
     arguments: &Value,
 ) -> Result<T, ExtensionDispatchError> {
+    dispatch_observed_extension(
+        session,
+        task_id,
+        turn_id,
+        registry,
+        context,
+        approval,
+        name,
+        arguments,
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_observed_extension<T>(
+    session: &crate::task_lifecycle::TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    registry: &[RegisteredExtensionWithArguments<'_, T>],
+    context: CapabilityContext,
+    approval: &mut ExtensionApprovalGate<'_>,
+    name: &str,
+    arguments: &Value,
+    progress: &mut dyn FnMut(crate::streaming::ToolProgressPhase),
+) -> Result<T, ExtensionDispatchError> {
     session
         .validate_running_turn(task_id, turn_id)
         .map_err(ExtensionDispatchError::Turn)?;
@@ -168,12 +193,17 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
         intent_digest,
     };
     let mut permit = OneShotApprovalPermit::issue(intent_digest, Instant::now())?;
+    progress(crate::streaming::ToolProgressPhase::AwaitingApproval);
     match (approval.prompt)(&request) {
         Ok(true) => {}
         Ok(false) => return Err(ExtensionDispatchError::ApprovalDenied),
         Err(()) => return Err(ExtensionDispatchError::ApprovalPromptFailed),
     }
 
+    // Present the hand-off, never the effect itself. A slow or re-entrant
+    // observer must not hold the workspace lease or separate final host
+    // authorization/one-shot consumption from invoking the handler.
+    progress(crate::streaming::ToolProgressPhase::Dispatched);
     let result = session
         .with_extension_workspace_snapshot(
             task_id,

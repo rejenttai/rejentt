@@ -174,14 +174,17 @@ fn task_activity_call_id_stays_on_its_summary_position() {
             },
             &[
                 CorrelatedTurnActivity {
+                    invocation_id: None,
                     summary: summaries[0],
                     tool_call_id: Some(crate::ToolCallId::parse("call-first").unwrap()),
                 },
                 CorrelatedTurnActivity {
+                    invocation_id: None,
                     summary: summaries[1],
                     tool_call_id: None,
                 },
                 CorrelatedTurnActivity {
+                    invocation_id: None,
                     summary: summaries[2],
                     tool_call_id: None,
                 },
@@ -296,6 +299,7 @@ fn checkpoint_version_three_round_trips_a_valid_call_id() {
                 result: "completed".to_owned(),
             },
             &[CorrelatedTurnActivity {
+                invocation_id: None,
                 summary,
                 tool_call_id: Some(crate::ToolCallId::parse("call-round-trip").unwrap()),
             }],
@@ -337,6 +341,7 @@ fn checkpoint_version_three_rejects_an_invalid_call_id() {
                 result: "completed".to_owned(),
             },
             &[CorrelatedTurnActivity {
+                invocation_id: None,
                 summary: TurnActivitySummary::FileRead { bytes_read: 4 },
                 tool_call_id: Some(crate::ToolCallId::parse("call-valid").unwrap()),
             }],

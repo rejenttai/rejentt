@@ -1,5 +1,5 @@
 //! Standalone compatibility modes; neither opens a model session.
-use super::{App, AppOptions, RejenttDark, Shell};
+use super::Shell;
 use crate::provider_menu::{MenuAction, ProviderMenu};
 use opentui::prelude::*;
 use rejentt::frontend::scripted_preview::Run;
@@ -8,7 +8,7 @@ use std::{cell::RefCell, error::Error, rc::Rc, time::Duration};
 type Result = std::result::Result<(), Box<dyn Error>>;
 
 pub(super) fn preview() -> Result {
-    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
+    let app = crate::appearance::ColorPolicy::open()?;
     let shell = Shell::mount(&app, &std::env::current_dir()?, None);
     let transcript = shell.transcript.clone();
     let status = shell.footer.clone();
@@ -86,7 +86,7 @@ pub(super) fn preview() -> Result {
 }
 
 pub(super) fn pick_model() -> Result {
-    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
+    let app = crate::appearance::ColorPolicy::open()?;
     let workspace = std::env::current_dir()?;
     let shell = Shell::mount(&app, &workspace, None);
     let mut picker = ProviderMenu::mount(&app, &shell);

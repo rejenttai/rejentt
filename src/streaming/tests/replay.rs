@@ -143,6 +143,7 @@ fn checkpoint_restore_reprojects_call_ids_and_deduplicates_by_history_position()
     let workspace = crate::test_support::TempDir::new();
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
     let task_id = start_task(&mut session);
+    let invocation = uuid::Uuid::new_v4();
     let first_turn = start_turn(&mut session, task_id);
     session
         .complete_turn_with_correlated_activity(
@@ -152,6 +153,7 @@ fn checkpoint_restore_reprojects_call_ids_and_deduplicates_by_history_position()
                 result: "completed before restart".to_owned(),
             },
             &[crate::core::task::CorrelatedTurnActivity {
+                invocation_id: Some(invocation),
                 summary: TurnActivitySummary::FileCreated { bytes_written: 5 },
                 tool_call_id: Some(crate::ToolCallId::parse("call-before-restart").unwrap()),
             }],
@@ -164,6 +166,9 @@ fn checkpoint_restore_reprojects_call_ids_and_deduplicates_by_history_position()
     let mut original_emitter = StreamEmitter::new(RecordingSink::default());
     emit_task_history_page(&before, &mut original_emitter).unwrap();
     let original_events = original_emitter.into_inner().0;
+    assert!(original_events.iter().any(|envelope| matches!(&envelope.event,
+        StreamEvent::TaskActivityRecorded {invocation_id: Some(id), ..} if id == &invocation.to_string())));
+
     assert_eq!(
         original_events
             .iter()
@@ -206,6 +211,7 @@ fn checkpoint_restore_reprojects_call_ids_and_deduplicates_by_history_position()
                 result: "completed after restart".to_owned(),
             },
             &[crate::core::task::CorrelatedTurnActivity {
+                invocation_id: None,
                 summary: TurnActivitySummary::FileCreated { bytes_written: 6 },
                 tool_call_id: Some(crate::ToolCallId::parse("call-after-restart").unwrap()),
             }],

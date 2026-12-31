@@ -63,6 +63,42 @@ impl LocalReadWorkspace {
         super::ChatSession::from_captured_workspace(Arc::clone(&self.0))
     }
 
+    /// List validated, saved chats for the workspace captured by this host.
+    /// A listing is metadata only and never resumes a session or its grants.
+    #[cfg(feature = "interactive-host")]
+    pub fn list_chats(&self) -> io::Result<super::ChatSessionList> {
+        self.verify_captured_path()?;
+        super::ChatSession::list_captured_workspace(&self.0)
+    }
+
+    /// List only the newest validated chats for the captured workspace.
+    #[cfg(feature = "interactive-host")]
+    pub fn list_recent_chats(&self, limit: usize) -> io::Result<super::ChatSessionList> {
+        self.verify_captured_path()?;
+        super::ChatSession::list_recent_captured_workspace(&self.0, limit)
+    }
+
+    /// Resume one saved chat after the existing Core validates it against the
+    /// captured workspace. No saved process, approval, or permission is restored.
+    #[cfg(feature = "interactive-host")]
+    pub fn resume_chat(&self, id: uuid::Uuid) -> io::Result<super::ChatSession> {
+        self.verify_captured_path()?;
+        super::ChatSession::resume_captured_workspace(id, &self.0)
+    }
+
+    #[cfg(feature = "interactive-host")]
+    fn verify_captured_path(&self) -> io::Result<()> {
+        let current = capture_workspace_root_at(self.0.path())
+            .map_err(|cause| io::Error::other(cause.message().to_owned()))?;
+        if current.identity()? != self.0.identity()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the selected workspace path no longer names its captured directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_path(path: &str) -> io::Result<()> {
         if path.is_empty()
             || path.len() > 4096
@@ -1464,6 +1500,9 @@ fn run_chat_session_message_events_internal<'approval>(
             route,
             plan_mode,
             report_process_settlement: stream_answers || allow_background,
+            // Only the host-validated retained interactive chat owns output;
+            // background leases or metadata access alone never authorize payloads.
+            owner_tool_output: stream_answers,
             // Only hosts implementing explicit lifecycle controls opt in.
             allow_background,
             cancelled: &|| cancellation.requested(),
@@ -1931,6 +1970,9 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod tool_frame_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1959,6 +2001,34 @@ mod tests {
                 .unwrap(),
             native.0.identity().unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn captured_native_chat_does_not_follow_workspace_path_replacement() {
+        let parent =
+            crate::test_support::TempDir::with_prefix("rejentt-captured-chat-replacement-");
+        let path = parent.path().join("workspace");
+        let moved = parent.path().join("captured-workspace");
+        std::fs::create_dir(&path).unwrap();
+
+        let captured = LocalReadWorkspace::capture_session(&path).unwrap();
+        let original = captured.new_chat().unwrap();
+        let original_id = original.thread_id();
+        drop(original);
+
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let replacement = LocalReadWorkspace::capture_session(&path).unwrap();
+        let replacement_chat = replacement.new_chat().unwrap();
+        let replacement_id = replacement_chat.thread_id();
+
+        assert!(captured.list_recent_chats(20).is_err());
+        assert!(captured.resume_chat(original_id).is_err());
+        assert!(captured.resume_chat(replacement_id).is_err());
     }
 
     #[test]

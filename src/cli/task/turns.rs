@@ -11,8 +11,8 @@ use crate::brain::ModelDecisionSource;
 use crate::contracts::goal_turn::{task_cancellation_requested, DecisionSelection};
 use crate::harness::context::semantic::ActiveContext;
 use crate::harness::execution::{
-    run_goal_turn_with_budget_and_permission_gate, workspace_action_name, ActionPermissionGate,
-    GoalTurnResult,
+    run_goal_turn_with_budget_and_permission_gate, run_observed_permission_turn,
+    workspace_action_name, ActionPermissionGate, GoalTurnResult,
 };
 use crate::harness::recovery::prepare_checkpoint_for_pause;
 use crate::harness::verification::reconcile_task_state;
@@ -106,6 +106,9 @@ pub(super) fn run_task_turns(
         task_cancellation,
         initial_selection: mut last_reported_selection,
     } = sources;
+    let owner_tool_output = pending_chat_context
+        .as_ref()
+        .is_some_and(|context| context.owner_tool_output);
     let report_process_settlement = pending_chat_context
         .as_ref()
         .is_some_and(|context| context.report_process_settlement);
@@ -237,6 +240,14 @@ pub(super) fn run_task_turns(
             (result, stop_reason, false, iteration_actions)
         } else {
             let result = {
+                // The decision source and the dispatcher run synchronously and never re-enter
+                // one another. Both must use the same admitted transport, failure and sequence.
+                let delivery = std::cell::RefCell::new((
+                    &mut *writers,
+                    &mut stream_event_sequence,
+                    &mut usage_stream_damaged,
+                    &mut usage_delivery_error,
+                ));
                 let mut decision_source = CliDecisionSource {
                     source: task_decision_source,
                     decide: |task_decision_source: &mut Option<TaskDecisionSource>,
@@ -244,6 +255,8 @@ pub(super) fn run_task_turns(
                              observations: &[WorkspaceObservation],
                              project_guidance: Option<&str>,
                              cancellation: Option<&AtomicBool>| {
+                        let mut delivery = delivery.borrow_mut();
+                        let (writers, seq, damaged, delivery_error) = &mut *delivery;
                         let cancellation = cancellation.or(task_cancellation);
                         while displayed_observations < observations.len() {
                             if let Err(cause) = write_observation(
@@ -283,19 +296,17 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model decision progress".to_owned(),
                                 });
                             }
-                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                            if frontend_progress && usage_turn_announced && !**damaged {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
                                     turn_id: turn_id.to_string(),
                                     decision: decisions as u64,
                                     phase: TaskPhase::SelectingAction,
                                 };
-                                if let Err(cause) =
-                                    write_stream_event(writers, &mut stream_event_sequence, event)
-                                {
+                                if let Err(cause) = write_stream_event(writers, seq, event) {
                                     // Presentation failure is not an execution decision.
-                                    usage_stream_damaged = true;
-                                    usage_delivery_error.get_or_insert(cause);
+                                    **damaged = true;
+                                    delivery_error.get_or_insert(cause);
                                 }
                             }
                             let decision_goal =
@@ -352,16 +363,13 @@ pub(super) fn run_task_turns(
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
                                 let mut emit_text = |text| {
-                                    if output_error.is_none() && !usage_stream_damaged {
+                                    if output_error.is_none() && !**damaged {
                                         let event = StreamEvent::TextDelta {
                                             item_id: item_id.clone(),
                                             text,
                                         };
-                                        if let Err(cause) = write_stream_event(
-                                            writers,
-                                            &mut stream_event_sequence,
-                                            event,
-                                        ) {
+                                        if let Err(cause) = write_stream_event(writers, seq, event)
+                                        {
                                             record_output_error(&mut output_error, cause);
                                         }
                                     }
@@ -376,41 +384,67 @@ pub(super) fn run_task_turns(
                             } else if let (true, TaskDecisionSource::Single { source, .. }) =
                                 (frontend_answers && frontend_progress, &mut *decision_source)
                             {
-                                let mut remaining = super::ANSWER_LIMIT;
+                                let mut answer_remaining = super::ANSWER_LIMIT;
+                                let mut summary_remaining = super::ANSWER_LIMIT;
                                 source.choose_frontend_action(
                                     decision_goal,
                                     observations,
                                     project_guidance,
                                     cancellation,
                                     &mut |delta| {
+                                        use crate::brain::FrontendDelta;
+                                        let (delta, remaining, summary) = match delta {
+                                            FrontendDelta::Answer(text) => {
+                                                (text, &mut answer_remaining, None)
+                                            }
+                                            FrontendDelta::PublicSummary {
+                                                item_index,
+                                                part_index,
+                                                text,
+                                            } => (
+                                                text,
+                                                &mut summary_remaining,
+                                                Some((item_index, part_index)),
+                                            ),
+                                        };
                                         if !usage_turn_announced
-                                            || usage_stream_damaged
-                                            || remaining == 0
+                                            || **damaged
+                                            || *remaining == 0
                                             || task_cancellation_requested(cancellation)
                                         {
                                             return;
                                         }
                                         let mut clean =
-                                            super::answer_chars(&delta).take(remaining).peekable();
+                                            super::answer_chars(&delta).take(*remaining).peekable();
                                         // Keep even escaped JSON below the typed frame limit.
                                         while clean.peek().is_some()
                                             && !task_cancellation_requested(cancellation)
                                         {
                                             let text: String = clean.by_ref().take(1024).collect();
-                                            remaining -= text.chars().count();
-                                            let event = StreamEvent::AssistantTextDelta {
-                                                task_id: task_id.to_string(),
-                                                turn_id: turn_id.to_string(),
-                                                decision: decisions as u64,
-                                                text,
-                                            };
-                                            if let Err(cause) = write_stream_event(
-                                                writers,
-                                                &mut stream_event_sequence,
-                                                event,
-                                            ) {
-                                                usage_stream_damaged = true;
-                                                usage_delivery_error.get_or_insert(cause);
+                                            *remaining -= text.chars().count();
+                                            let event =
+                                                if let Some((item_index, part_index)) = summary {
+                                                    StreamEvent::PublicReasoningSummaryDelta {
+                                                        task_id: task_id.to_string(),
+                                                        turn_id: turn_id.to_string(),
+                                                        decision: decisions as u64,
+                                                        item_index,
+                                                        part_index,
+                                                        text,
+                                                    }
+                                                } else {
+                                                    StreamEvent::AssistantTextDelta {
+                                                        task_id: task_id.to_string(),
+                                                        turn_id: turn_id.to_string(),
+                                                        decision: decisions as u64,
+                                                        text,
+                                                    }
+                                                };
+                                            if let Err(cause) =
+                                                write_stream_event(writers, seq, event)
+                                            {
+                                                **damaged = true;
+                                                delivery_error.get_or_insert(cause);
                                                 break;
                                             }
                                         }
@@ -446,9 +480,7 @@ pub(super) fn run_task_turns(
                             }
                             if let (Some((provider, model)), Some(usage)) = (
                                 final_usage_route.filter(|_| {
-                                    output_error.is_none()
-                                        && !usage_stream_damaged
-                                        && usage_turn_announced
+                                    output_error.is_none() && !**damaged && usage_turn_announced
                                 }),
                                 usage,
                             ) {
@@ -465,16 +497,14 @@ pub(super) fn run_task_turns(
                                     cached_prompt_tokens: usage.cached_prompt_tokens,
                                     reasoning_completion_tokens: usage.reasoning_completion_tokens,
                                 };
-                                if let Err((cause, started)) = write_usage_stream_event(
-                                    writers,
-                                    &mut stream_event_sequence,
-                                    event,
-                                ) {
+                                if let Err((cause, started)) =
+                                    write_usage_stream_event(writers, seq, event)
+                                {
                                     // Legacy CLI can continue after a wholly unsent report.
                                     // Opt-in frontends detach on any delivery failure.
-                                    usage_stream_damaged |= started || frontend_progress;
-                                    if usage_delivery_error.is_none() {
-                                        usage_delivery_error = Some(cause);
+                                    **damaged |= started || frontend_progress;
+                                    if delivery_error.is_none() {
+                                        **delivery_error = Some(cause);
                                     }
                                 }
                             }
@@ -485,7 +515,7 @@ pub(super) fn run_task_turns(
                             if std::mem::take(&mut semantic_compacted)
                                 && frontend_progress
                                 && usage_turn_announced
-                                && !usage_stream_damaged
+                                && !**damaged
                             {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
@@ -493,32 +523,23 @@ pub(super) fn run_task_turns(
                                     decision: decisions as u64,
                                     phase: TaskPhase::ContextCompacted,
                                 };
-                                if let Err(cause) =
-                                    write_stream_event(writers, &mut stream_event_sequence, event)
-                                {
-                                    usage_stream_damaged = true;
-                                    usage_delivery_error.get_or_insert(cause);
+                                if let Err(cause) = write_stream_event(writers, seq, event) {
+                                    **damaged = true;
+                                    delivery_error.get_or_insert(cause);
                                 }
                             }
                             if let Some(report) = decision_source.take_observation_compaction() {
-                                if frontend_progress
-                                    && usage_turn_announced
-                                    && !usage_stream_damaged
-                                {
+                                if frontend_progress && usage_turn_announced && !**damaged {
                                     let event = StreamEvent::TaskPhaseChanged {
                                         task_id: task_id.to_string(),
                                         turn_id: turn_id.to_string(),
                                         decision: decisions as u64,
                                         phase: TaskPhase::ContextCompacted,
                                     };
-                                    if let Err(cause) = write_stream_event(
-                                        writers,
-                                        &mut stream_event_sequence,
-                                        event,
-                                    ) {
+                                    if let Err(cause) = write_stream_event(writers, seq, event) {
                                         // Presentation failure is not an execution decision.
-                                        usage_stream_damaged = true;
-                                        usage_delivery_error.get_or_insert(cause);
+                                        **damaged = true;
+                                        delivery_error.get_or_insert(cause);
                                     }
                                 }
                                 let event = serde_json::json!({
@@ -576,7 +597,7 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model action".to_owned(),
                                 });
                             }
-                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                            if frontend_progress && usage_turn_announced && !**damaged {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
                                     turn_id: turn_id.to_string(),
@@ -585,12 +606,10 @@ pub(super) fn run_task_turns(
                                         operation: workspace_action_name(&action).to_owned(),
                                     },
                                 };
-                                if let Err(cause) =
-                                    write_stream_event(writers, &mut stream_event_sequence, event)
-                                {
+                                if let Err(cause) = write_stream_event(writers, seq, event) {
                                     // Presentation failure is not an execution decision.
-                                    usage_stream_damaged = true;
-                                    usage_delivery_error.get_or_insert(cause);
+                                    **damaged = true;
+                                    delivery_error.get_or_insert(cause);
                                 }
                             }
                             return selection;
@@ -636,15 +655,75 @@ pub(super) fn run_task_turns(
                         selection_without_id(action)
                     },
                 };
-                run_goal_turn_with_budget_and_permission_gate(
-                    session,
-                    task_id,
-                    turn_id,
-                    goal,
-                    max_actions - actions_taken,
-                    &mut decision_source,
-                    permission_gate,
-                )
+                if frontend_progress && usage_turn_announced {
+                    let owner_session = session.id();
+                    let mut preview: Option<(uuid::Uuid, crate::streaming::ToolOutputPreview)> =
+                        None;
+                    let mut output =
+                        |invocation: uuid::Uuid, chunk: crate::ProcessOutputChunk<'_>| {
+                            let mut delivery = delivery.borrow_mut();
+                            let (writers, seq, damaged, delivery_error) = &mut *delivery;
+                            if **damaged {
+                                return;
+                            }
+                            if preview.as_ref().is_none_or(|(key, _)| *key != invocation) {
+                                preview = Some((invocation, Default::default()));
+                            }
+                            let Some((text, truncated)) = preview
+                                .as_mut()
+                                .and_then(|(_, preview)| preview.push(chunk.stream, chunk.bytes))
+                            else {
+                                return;
+                            };
+                            let event = StreamEvent::TaskToolOutput {
+                                session_id: owner_session.to_string(),
+                                task_id: task_id.to_string(),
+                                turn_id: turn_id.to_string(),
+                                invocation_id: invocation.to_string(),
+                                run_id: chunk.run_id.to_string(),
+                                output_sequence: chunk.sequence,
+                                stream: chunk.stream,
+                                text,
+                                truncated,
+                            };
+                            if let Err(error) = write_stream_event(writers, seq, event) {
+                                **damaged = true;
+                                delivery_error.get_or_insert(error);
+                            }
+                        };
+                    run_observed_permission_turn(
+                        session,
+                        task_id,
+                        turn_id,
+                        goal,
+                        max_actions - actions_taken,
+                        &mut decision_source,
+                        permission_gate,
+                        &mut |observation| {
+                            let mut delivery = delivery.borrow_mut();
+                            let (writers, seq, damaged, delivery_error) = &mut *delivery;
+                            if **damaged {
+                                return;
+                            }
+                            let event = observation.to_event(owner_tool_output);
+                            if let Err(error) = write_stream_event(writers, seq, event) {
+                                **damaged = true;
+                                delivery_error.get_or_insert(error);
+                            }
+                        },
+                        owner_tool_output.then_some(&mut output),
+                    )
+                } else {
+                    run_goal_turn_with_budget_and_permission_gate(
+                        session,
+                        task_id,
+                        turn_id,
+                        goal,
+                        max_actions - actions_taken,
+                        &mut decision_source,
+                        permission_gate,
+                    )
+                }
                 .map_err(io::Error::other)?
             };
             let stop_reason = result.stop_reason();
@@ -1285,6 +1364,7 @@ mod text_stream_tests {
                 context,
                 model_goal: goal.into(),
                 report_process_settlement: opt_in,
+                owner_tool_output: false,
                 path: state.path().join("summary"),
                 cancelled: &|| false,
                 report: &report,

@@ -194,6 +194,16 @@ impl ProviderProfileSource {
     }
 }
 
+/// Only public, typed provider presentation data crosses this observer.
+pub(crate) enum FrontendDelta {
+    Answer(String),
+    PublicSummary {
+        item_index: u64,
+        part_index: u64,
+        text: String,
+    },
+}
+
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
     fn chat_connection(&self, _thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
@@ -226,7 +236,7 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
         observations: &[WorkspaceObservation],
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
-        _on_result: &mut dyn FnMut(String),
+        _on_result: &mut dyn FnMut(FrontendDelta),
     ) -> Result<DecisionSelection, ModelError> {
         Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
     }
@@ -342,7 +352,7 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
         observations: &[WorkspaceObservation],
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
-        on_result: &mut dyn FnMut(String),
+        on_result: &mut dyn FnMut(FrontendDelta),
     ) -> Result<DecisionSelection, ModelError> {
         if self.supports_cli_text_deltas() && self.native_stream_enabled() {
             self.stream_observed(
@@ -353,6 +363,8 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
                 |_| Ok(()),
                 Some(on_result),
             )
+        } else if self.supports_cli_text_deltas() {
+            self.choose_buffered(goal, observations, guidance, cancellation, Some(on_result))
         } else {
             Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
         }
@@ -411,7 +423,7 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
         observations: &[WorkspaceObservation],
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
-        on_result: &mut dyn FnMut(String),
+        on_result: &mut dyn FnMut(FrontendDelta),
     ) -> Result<DecisionSelection, ModelError> {
         if self.supports_cli_text_deltas() && self.native_stream_enabled() {
             self.stream_observed(
@@ -420,7 +432,7 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
                 guidance,
                 cancellation,
                 |_| Ok(()),
-                Some(on_result),
+                Some(&mut |text| on_result(FrontendDelta::Answer(text))),
             )
         } else {
             Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
@@ -469,9 +481,15 @@ impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
         observations: &[WorkspaceObservation],
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
-        on_result: &mut dyn FnMut(String),
+        on_result: &mut dyn FnMut(FrontendDelta),
     ) -> Result<DecisionSelection, ModelError> {
-        self.choose_observed(goal, observations, guidance, cancellation, Some(on_result))
+        self.choose_observed(
+            goal,
+            observations,
+            guidance,
+            cancellation,
+            Some(&mut |text| on_result(FrontendDelta::Answer(text))),
+        )
     }
 
     fn set_repository_context(&mut self, context: Value) -> Result<(), &'static str> {
@@ -773,7 +791,7 @@ impl ModelDecisionSource {
         observations: &[WorkspaceObservation],
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
-        on_result: &mut dyn FnMut(String),
+        on_result: &mut dyn FnMut(FrontendDelta),
     ) -> DecisionSelection {
         self.choose_with_context(
             goal,

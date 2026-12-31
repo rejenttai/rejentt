@@ -1496,11 +1496,26 @@ impl TaskSession {
         turn_id: Uuid,
         request: &crate::OfflineBoundedWorkspaceExecRequest,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.run_offline_bounded_workspace_exec_with_output_observer(
+            task_id,
+            turn_id,
+            request,
+            &mut crate::tools::process::discard_process_output,
+        )
+    }
+
+    pub(crate) fn run_offline_bounded_workspace_exec_with_output_observer(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        request: &crate::OfflineBoundedWorkspaceExecRequest,
+        observer: &mut dyn crate::ProcessOutputObserver,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         self.run_direct_sandbox_exec(
             task_id,
             turn_id,
             DirectExecIntent::BoundedWorkspace(request.clone()),
-            &mut crate::tools::process::discard_process_output,
+            observer,
         )
     }
 
@@ -1928,7 +1943,9 @@ impl TaskSession {
                 policy.resources,
                 Arc::clone(&cancellation),
                 spawn_gate,
-                observer,
+                // This profile promises an all-or-nothing, validated porcelain result.
+                // Partial bytes and diagnostics from a rejected status are not releasable.
+                &mut crate::tools::process::discard_process_output,
             );
             drop((process_guard, adaptive_reservation));
             result
@@ -2070,6 +2087,7 @@ impl TaskSession {
     }
 
     /// Continue one exact task and turn bound native sandbox process session.
+    #[cfg(test)]
     pub(crate) fn write_stdin(
         &self,
         task_id: Uuid,
@@ -2091,6 +2109,7 @@ impl TaskSession {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn write_stdin_with_owner_wait(
         &self,
         task_id: Uuid,
@@ -2100,6 +2119,30 @@ impl TaskSession {
         yield_time_ms: u64,
         max_output_tokens: Option<usize>,
         owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        self.write_stdin_with_owner_wait_and_output(
+            task_id,
+            turn_id,
+            process_id,
+            chars,
+            yield_time_ms,
+            max_output_tokens,
+            owner_wait,
+            &mut crate::tools::process::discard_process_output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_stdin_with_owner_wait_and_output(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+        process_id: i32,
+        chars: &str,
+        yield_time_ms: u64,
+        max_output_tokens: Option<usize>,
+        owner_wait: Option<&mut dyn FnMut() -> std::ops::ControlFlow<()>>,
+        observer: &mut dyn crate::ProcessOutputObserver,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
         let task = self.running_workspace_task(task_id, turn_id)?;
         let background = self.consume_background_interaction(
@@ -2168,13 +2211,13 @@ impl TaskSession {
         let result = match owner_wait {
             Some(hook) => self.process_sessions.poll_with_owner_wait(
                 request,
-                &mut crate::tools::process::discard_process_output,
+                observer,
                 cancellation,
                 Some(hook),
             ),
             None => self.process_sessions.poll_with_interaction_cancellation(
                 request,
-                &mut crate::tools::process::discard_process_output,
+                observer,
                 cancellation,
             ),
         };

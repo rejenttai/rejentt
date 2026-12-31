@@ -1,0 +1,4 @@
+{"version":1,"sequence":1,"type":"turn_started","task_id":"task","turn_id":"turn"}
+{"version":1,"sequence":2,"type":"task_phase_changed","task_id":"task","turn_id":"turn","decision":1,"phase":{"type":"selecting_action"}}
+{"version":1,"sequence":3,"type":"public_reasoning_summary_delta","task_id":"task","turn_id":"turn","decision":1,"item_index":0,"part_index":0,"text":"Public progress: "}
+{"version":1,"sequence":4,"type":"public_reasoning_summary_delta","task_id":"task","turn_id":"turn","decision":1,"item_index":0,"part_index":0,"text":"ready"}

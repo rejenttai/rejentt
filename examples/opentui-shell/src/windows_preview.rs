@@ -2,7 +2,7 @@
 use crate::{
     provider_menu::{MenuAction, ProviderMenu},
     windows_console::Console,
-    RejenttDark, Shell,
+    Shell,
 };
 use opentui::prelude::*;
 use rejentt::frontend::scripted_preview::Run;
@@ -50,7 +50,9 @@ impl Preview {
 
 pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let console = Console::open()?;
-    let (app, link) = console.app(AppOptions::default().with_theme(RejenttDark::theme()))?;
+    let policy = crate::appearance::ColorPolicy::detect();
+    let (app, link) = console.app(policy.options())?;
+    policy.apply(&app)?;
     let shell = Shell::mount(&app, &std::env::current_dir()?, None);
     shell.draft.bind("ctrl+o", EditorAction::Newline);
     shell.footer.set_text("Scripted preview · Esc to exit");

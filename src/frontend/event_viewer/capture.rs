@@ -331,7 +331,15 @@ impl EventCapture {
                     });
                 }
             }
-            StreamEvent::TurnCompleted { task_id, .. }
+            // Transient owner-session presentation must not contribute text
+            // or authoritative status to the read-only viewer. Still enforce
+            // its single-task boundary, as for the other scoped records.
+            StreamEvent::TaskToolProgress { task_id, .. }
+            | StreamEvent::TaskToolOutput { task_id, .. }
+            | StreamEvent::PublicReasoningSummaryDelta { task_id, .. }
+            | StreamEvent::AssistantTextDelta { task_id, .. }
+            | StreamEvent::TaskPhaseChanged { task_id, .. }
+            | StreamEvent::TurnCompleted { task_id, .. }
             | StreamEvent::ProcessOutputDelta { task_id, .. }
             | StreamEvent::TaskProcessSettled { task_id, .. }
             | StreamEvent::ActivityPositionUpdated { task_id, .. } => {
@@ -432,6 +440,101 @@ mod tests {
             turn_id: Uuid::new_v4().to_string(),
             outcome: TaskInvocationOutcome::Succeeded,
         }
+    }
+
+    #[test]
+    fn capture_ignores_transient_owner_presentation_but_checks_task_identity() {
+        use crate::streaming::{ProcessOutputStream, ToolPresentationDetail, ToolProgressPhase};
+
+        let task_id = Uuid::new_v4().to_string();
+        let other_id = Uuid::new_v4().to_string();
+        let turn_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let invocation_id = Uuid::new_v4().to_string();
+        let run_id = Uuid::new_v4().to_string();
+        let events = |task_id: &str| {
+            [
+                StreamEvent::TaskToolProgress {
+                    session_id: session_id.clone(),
+                    task_id: task_id.into(),
+                    turn_id: turn_id.clone(),
+                    invocation_id: invocation_id.clone(),
+                    tool_call_id: None,
+                    operation: "operation-marker".into(),
+                    phase: ToolProgressPhase::Completed,
+                    elapsed_ms: 42,
+                    run_id: Some(run_id.clone()),
+                    detail: Some(
+                        serde_json::from_value::<ToolPresentationDetail>(serde_json::json!({
+                            "kind": "extension",
+                            "result": {"text":"owner-result-marker","clipped":false}
+                        }))
+                        .unwrap(),
+                    ),
+                },
+                StreamEvent::TaskToolOutput {
+                    session_id: session_id.clone(),
+                    task_id: task_id.into(),
+                    turn_id: turn_id.clone(),
+                    invocation_id: invocation_id.clone(),
+                    run_id: run_id.clone(),
+                    output_sequence: 1,
+                    stream: ProcessOutputStream::Stdout,
+                    text: "owner-output-marker".into(),
+                    truncated: false,
+                },
+                StreamEvent::PublicReasoningSummaryDelta {
+                    task_id: task_id.into(),
+                    turn_id: turn_id.clone(),
+                    decision: 1,
+                    item_index: 0,
+                    part_index: 0,
+                    text: "public-summary-marker".into(),
+                },
+                StreamEvent::AssistantTextDelta {
+                    task_id: task_id.into(),
+                    turn_id: turn_id.clone(),
+                    decision: 1,
+                    text: "transient-answer-marker".into(),
+                },
+            ]
+        };
+        let start = StreamEvent::TurnStarted {
+            task_id: task_id.clone(),
+            turn_id: turn_id.clone(),
+        };
+        for event in events(&other_id) {
+            assert!(EventCapture::decode(&encode([start.clone(), event])).is_err());
+        }
+        let view = EventCapture::decode(&encode(
+            [start.clone()]
+                .into_iter()
+                .chain(events(&task_id))
+                .chain([delta("authorized answer")]),
+        ))
+        .unwrap();
+        assert_eq!(view.text(), "authorized answer");
+        assert!(view.outcome.is_none());
+        assert_eq!(
+            view.live_status(true).label(80),
+            "Stream ended; outcome unknown"
+        );
+        let mut live = EventCapture::live();
+        for (sequence, event) in [start].into_iter().chain(events(&task_id)).enumerate() {
+            live.apply(StreamEnvelope {
+                version: crate::streaming::STREAM_ENVELOPE_VERSION,
+                sequence: sequence as u64 + 1,
+                event,
+            })
+            .unwrap();
+        }
+        assert!(live.display_text().is_none());
+        assert_eq!(live.text(), "No reply text recorded.");
+        assert!(live.outcome.is_none());
+        assert_eq!(
+            live.live_status(true).label(80),
+            "Stream ended; outcome unknown"
+        );
     }
 
     #[test]
@@ -583,6 +686,7 @@ mod tests {
                     turn_id: second.to_string(),
                     activity_position: 1,
                     kind: TaskActivityKind::FileRead,
+                    invocation_id: None,
                     tool_call_id: None,
                 },
                 None,
@@ -635,6 +739,7 @@ mod tests {
             turn_id: Uuid::new_v4().to_string(),
             activity_position: 1,
             kind,
+            invocation_id: None,
             tool_call_id: Some("test-only-tool-identifier".into()),
         };
         for kind in [TaskActivityKind::FileRead, TaskActivityKind::FileRangeRead] {
@@ -673,6 +778,7 @@ mod tests {
             turn_id: turn.to_string(),
             activity_position,
             kind,
+            invocation_id: None,
             tool_call_id: Some("hidden-tool-id".into()),
         };
         let bytes = encode([
@@ -722,6 +828,7 @@ mod tests {
             turn_id: turn_id.to_owned(),
             activity_position: position,
             kind,
+            invocation_id: None,
             tool_call_id: None,
         };
         let bytes = encode([
@@ -763,6 +870,7 @@ mod tests {
             turn_id: turn.to_string(),
             activity_position: position,
             kind,
+            invocation_id: None,
             tool_call_id: Some("hidden-tool-id".into()),
         };
         let events = [
@@ -810,6 +918,7 @@ mod tests {
                 turn_id: turn.to_string(),
                 activity_position: sequence,
                 kind,
+                invocation_id: None,
                 tool_call_id: Some("hidden-change-tool-id".into()),
             },
         };
@@ -844,6 +953,7 @@ mod tests {
             turn_id: turn_id.clone(),
             activity_position: 1,
             kind: TaskActivityKind::BudgetExhausted,
+            invocation_id: None,
             tool_call_id: Some("hidden-budget-tool-id".into()),
         };
         let bytes = encode(vec![activity.clone()]);
@@ -884,6 +994,7 @@ mod tests {
             turn_id: turn.to_string(),
             activity_position: 1,
             kind,
+            invocation_id: None,
             tool_call_id: Some("hidden-directory-tool-id".into()),
         };
         let bytes = encode(vec![
@@ -934,6 +1045,7 @@ mod tests {
                     turn_id: turn.to_string(),
                     activity_position: sequence,
                     kind,
+                    invocation_id: None,
                     tool_call_id: Some("hidden-search-tool-id".into()),
                 },
             })
@@ -960,6 +1072,7 @@ mod tests {
                 turn_id: Uuid::new_v4().to_string(),
                 activity_position: 1,
                 kind: TaskActivityKind::OfflineCargoTestFinished,
+                invocation_id: None,
                 tool_call_id: Some("synthetic-id-not-for-display".into()),
             },
             outcome(task),
@@ -1001,6 +1114,7 @@ mod tests {
             turn_id: turn.clone(),
             activity_position,
             kind,
+            invocation_id: None,
             tool_call_id: Some("synthetic-process-id".into()),
         };
         let events = encode([
@@ -1048,6 +1162,7 @@ mod tests {
                 turn_id: Uuid::new_v4().to_string(),
                 activity_position: 1,
                 kind: TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
             delta(&"a".repeat(MAX_TEXT_BYTES)),
@@ -1081,6 +1196,7 @@ mod tests {
                 turn_id: Uuid::new_v4().to_string(),
                 activity_position: 1,
                 kind: TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
             outcome(task),

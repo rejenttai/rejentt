@@ -59,7 +59,6 @@ pub(crate) use parse_gemini::parse_gemini_response;
 pub(crate) use parse_gemini::parse_gemini_response_with_metadata;
 pub(crate) use plan::MAX_PLAN_OPERATIONS;
 pub(crate) use providers::capability_evidence;
-pub(crate) use providers::ModelTokenUsage;
 #[cfg(test)]
 pub(crate) use providers::ProviderDecisionSource;
 pub use providers::{
@@ -74,6 +73,7 @@ pub(crate) use providers::{
     OpenAiCompatibleCredentials, ProviderAuthField, ProviderDecisionSourceRegistry,
     ProviderDescriptor, ProviderEndpoint, ProviderSourceConfig, ProviderSourceCredentials,
 };
+pub(crate) use providers::{FrontendDelta, ModelTokenUsage};
 #[cfg(test)]
 pub(crate) use request::{build_anthropic_request, build_gemini_request, build_responses_request};
 pub use request::{

@@ -237,9 +237,15 @@ def smoke_companion(binary, workspace, env):
     with native_terminal(companion, ["--take-terminal", "--chat", workspace], workspace, env) as fd:
         data = bytearray()
         read_until(fd, data, b"Ctrl+P")
+        read_until(fd, data, b"Recent sessions")
+        read_until(fd, data, b"No saved sessions in this workspace")
+        os.write(fd, b"/sessions\r")
+        read_until(fd, data, b"No saved sessions are available in this workspace.")
+        os.write(fd, b"\x1b")
+        time.sleep(0.15)  # Let the palette dismissal render before the next key.
         os.write(fd, b"\x03")
         read_until(fd, data, b"\x1b[?1049l")
-    print("PASS: standalone OpenTUI preview, model picker, and explicit workspace chat")
+    print("PASS: standalone OpenTUI preview, model picker, workspace home and empty session picker")
 
 
 def smoke_model_composer(binary, workspace, env):
@@ -297,6 +303,17 @@ def smoke_model_composer(binary, workspace, env):
                     assert not select.select([provider.socket], [], [], 0.15)[0]
                     draft_and_submit("fixture followup", "fixture fresh")
                     provider.step(2)
+                if case == "read":
+                    # The next provider reply is deliberately withheld: these are
+                    # live Runtime-owned widgets, not a rebuild from final history.
+                    read_until(fd, data, b"read_file")
+                    read_until(fd, data, b"Ctrl+Shift+D details")
+                    detail = f"{document.stat().st_size} bytes read".encode()
+                    assert detail not in data, "collapsed tool details already visible"
+                    os.write(fd, b"\x1b[100;6u")  # Ctrl+Shift+D in CSI-u.
+                    read_until(fd, data, detail)
+                    assert b"disposable read fixture" not in data, "file contents disclosed"
+                    assert b"Thinking summary" not in data, "unsupported summary fabricated"
                 provider.step(2 if case == "read" else 3)
                 read_until(fd, data, complete[1]["result"].encode())
                 assert config.read_text(encoding="utf-8") == settings
@@ -305,6 +322,26 @@ def smoke_model_composer(binary, workspace, env):
                 os.write(fd, b"\x03")
                 read_until(fd, data, b"\x1b[?1049l")
     print("PASS: native OpenTUI multiline model submission, workspace write denial, cancellation and fresh submission")
+
+
+def smoke_monochrome(binary, workspace, env):
+    # Exercise the real installed entry point, not merely the theme resolver.
+    # Keep truecolor capability advertised: the explicit opt-out must win.
+    plain = {**env, "NO_COLOR": "1", "REJENTT_TUI_REDUCED_MOTION": "1"}
+    with native_terminal(binary, [], workspace, plain) as fd:
+        data = bytearray()
+        read_until(fd, data, b"Ctrl+P")
+        os.write(fd, b"plaindraft")
+        read_until(fd, data, b"plaindraft")
+        os.write(fd, b"\x03")
+        read_until(fd, data, b"\x1b[?1049l")
+        sgr = re.findall(rb"\x1b\[([0-9;:]*)m", data)
+        # Default colors (39/49), inverse, bold and reset are still valid.
+        for sequence in sgr:
+            fields = {int(n) for n in re.split(rb"[;:]", sequence) if n}
+            color = set(range(30, 39)) | set(range(40, 49)) | set(range(90, 98)) | set(range(100, 108))
+            assert fields.isdisjoint(color), f"NO_COLOR emitted a color SGR: {sequence!r}"
+    print("PASS: NO_COLOR kept terminal-default colors on a truecolor PTY")
 
 
 def main():
@@ -338,6 +375,7 @@ def main():
             os.write(fd, b"\x03")
             read_until(fd, data, b"\x1b[?1049l")
             print("PTY: bare rejentt restored the alternate screen", flush=True)
+        smoke_monochrome(binary, workspace, env)
         smoke_viewers(binary, workspace, env)
         smoke_local_read(binary, workspace, env)
         smoke_companion(binary, workspace, env)

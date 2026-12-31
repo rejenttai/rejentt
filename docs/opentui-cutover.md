@@ -24,13 +24,34 @@ Keep the executables and notice files together. Follow the
 [disposable install instructions](local-cli-binary-smoke.md) to test a local
 archive rather than modifying an existing installation.
 
+## Terminal appearance
+
+The native companion keeps RejenttDark on color terminals. Set a nonempty
+`NO_COLOR` before starting it to use the terminal’s default foreground and
+background, including Markdown, overlays and tool activity. Monochrome
+command lists use reverse video to indicate the selected row. The composer
+also marks the selected text range with reverse video. OpenTUI 0.9.19 does
+not expose the same selection bounds on single-line search inputs or on
+selected transcript text: these selections still copy normally, but their
+color-only highlight is not visible in monochrome. `TERM=dumb`,
+`mono` and `monochrome` also opt out of colors. This does not make a
+non-interactive output stream a terminal.
+
+Set `REJENTT_TUI_REDUCED_MOTION=1` for a non-animated working indicator.
+Color and motion preferences are independent of permissions and never
+change which tasks may run. A viewport resize updates layout in place.
+
 ## Open the terminal
 
 - **Linux and macOS:** Run installed `rejentt` without arguments in an
   interactive terminal. It launches the installed sibling only, never a
   different executable from PATH. Use `rejentt-tui --take-terminal` for the
   offline preview, or `--take-terminal --pick-model` to inspect available
-  model choices without connecting to a provider.
+  model choices without connecting to a provider. Interactive chat opens on a
+  workspace home screen with the captured workspace, selected model, and
+  recent validated chats. Use `Ctrl+P` → **Recent sessions** or `/sessions`
+  to resume a saved chat; `/new` returns to the home screen. Resume revalidates
+  the workspace and does not restore process handles or permission grants.
 - **Windows:** Run installed `rejentt-tui.exe --take-terminal` for the offline
   preview. Native workspace chat, model picker and event viewers are not
   available. Input uses the existing verified Win32 keyboard decoder; the

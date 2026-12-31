@@ -155,10 +155,14 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
     use std::cell::Cell;
 
     let (mut session, task_id, turn_id) = running_turn();
+    let namespace = format!("external-{}", "a".repeat(55));
+    let name = format!("read-{}", "b".repeat(59));
+    let operation = format!("{namespace}_{name}");
+    assert_eq!(operation.len(), 129);
     let grant = CapabilityGrant {
         task_id,
-        namespace: "external".into(),
-        operation: "read".into(),
+        namespace: namespace.clone(),
+        operation: name.clone(),
         effect: ExtensionEffect::ReadWorkspace,
         generation: 1,
         host_approved: false,
@@ -167,8 +171,8 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
         tool: ExtensionTool {
             descriptor: ExtensionDescriptor {
                 version: EXTENSION_CONTRACT_VERSION,
-                namespace: "external",
-                name: "read",
+                namespace: &namespace,
+                name: &name,
                 effect: ExtensionEffect::ReadWorkspace,
                 authority: ExtensionAuthority::Task,
             },
@@ -189,7 +193,7 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
     let mut choose = |_: &str, observations: &[WorkspaceObservation]| {
         if observations.is_empty() {
             super::super::WorkspaceAction::Extension {
-                name: "external_read".to_owned(),
+                name: operation.clone(),
                 arguments: json!({}),
             }
         } else {
@@ -199,13 +203,14 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
     let mut current_context = || Ok(extensions.context);
     let prompt_calls = Cell::new(0);
     let mut prompt = |request: &super::super::ExtensionApprovalRequest| {
-        assert_eq!(request.qualified_name, "external_read");
+        assert_eq!(request.qualified_name, operation);
         prompt_calls.set(prompt_calls.get() + 1);
         Ok(true)
     };
     let mut approval = super::super::ExtensionApprovalGate::new(&mut current_context, &mut prompt);
 
-    let result = run_goal_turn_with_budget_and_approved_extensions(
+    let mut events = Vec::new();
+    let result = run_observed_approved_extension_turn(
         &mut session,
         task_id,
         turn_id,
@@ -214,8 +219,52 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
         &mut choose,
         &extensions,
         &mut approval,
+        &mut |event| events.push(event),
     )
     .expect("bounded extension turn");
+    use crate::streaming::{StreamEvent, ToolProgressPhase as P};
+    let mut seen = Vec::new();
+    let mut first = None;
+    for event in &events {
+        let StreamEvent::TaskToolProgress {
+            session_id,
+            task_id: task,
+            turn_id: turn,
+            invocation_id,
+            operation: observed_name,
+            phase,
+            detail,
+            ..
+        } = event
+        else {
+            panic!("unexpected effect");
+        };
+        assert_eq!(session_id, &session.id().to_string());
+        assert_eq!(task, &task_id.to_string());
+        assert_eq!(turn, &turn_id.to_string());
+        assert_eq!(observed_name, &operation);
+        assert!(detail.is_none());
+        assert_eq!(
+            first.get_or_insert_with(|| invocation_id.clone()),
+            invocation_id
+        );
+        seen.push(*phase);
+    }
+    assert_eq!(
+        seen,
+        [
+            P::Admitted,
+            P::AwaitingApproval,
+            P::Dispatched,
+            P::Completed
+        ]
+    );
+    assert!(session
+        .get_task(task_id)
+        .unwrap()
+        .activity_history()
+        .iter()
+        .any(|record| record.invocation_id().map(|id| id.to_string()).as_ref() == first.as_ref()));
     assert_eq!(result.stop_reason(), GoalTurnStopReason::Continued);
     assert_eq!(result.actions_taken(), 2);
     assert_eq!(prompt_calls.get(), 1);

@@ -143,6 +143,7 @@ pub(crate) fn project_task_activity_event(event: &TaskActivityEvent) -> StreamEv
         turn_id: event.turn_id().to_string(),
         activity_position: event.sequence(),
         kind: event.summary().kind(),
+        invocation_id: event.invocation_id().map(|id| id.to_string()),
         tool_call_id: event
             .tool_call_id()
             .map(|tool_call_id| tool_call_id.as_str().to_owned()),

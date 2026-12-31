@@ -82,6 +82,12 @@ impl SessionModelSelection {
     }
 }
 
+/// Compatibility output from the standalone picker; excludes connection metadata.
+#[cfg(feature = "interactive-host")]
+pub fn format_picked_model(route: &SessionModelRoute) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&serde_json::json!({"provider": route.provider, "model": route.model}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,10 +136,4 @@ mod tests {
             assert!(SessionModelSelection::new(default).active_route().is_none());
         }
     }
-}
-
-/// Compatibility output from the standalone picker; excludes connection metadata.
-#[cfg(feature = "interactive-host")]
-pub fn format_picked_model(route: &SessionModelRoute) -> Result<String, serde_json::Error> {
-    serde_json::to_string(&serde_json::json!({"provider": route.provider, "model": route.model}))
 }

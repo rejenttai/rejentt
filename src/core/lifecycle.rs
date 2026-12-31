@@ -5,7 +5,7 @@
 //! `crate::core::lifecycle::*` path keeps working.
 
 // `checkpoint` glob-imports this module, so the shared vocabulary it relies on stays here.
-use crate::tools::{capture_workspace_root, capture_workspace_root_at, WorkspaceRoot};
+use crate::tools::{capture_workspace_root, capture_workspace_root_at};
 use std::fmt;
 use std::path::Path;
 use uuid::Uuid;

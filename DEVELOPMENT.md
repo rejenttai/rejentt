@@ -416,7 +416,40 @@ partial sink failure may cause an already delivered prefix to repeat on retry.
 Activity events include task and turn IDs and a bounded action category, with
 the validated opaque provider tool-call ID when one was recorded on that
 activity. Event payloads exclude goals, results, paths, prompts, provider text
-and full responses, arguments, credentials, and secrets.
+and full responses, arguments, credentials, and secrets. `TaskProcessSettled`
+includes the actual process profile, outcome, cleanup and recovery state,
+bounded output byte count, and truncation status.
+
+The native OpenTUI consumes these versioned events for presentation and input.
+It does not own task state, infer missing metadata, or authorize effects.
+
+### Native OpenTUI retained chat
+
+The OpenTUI runtime host keeps one Core `ChatSession` for the selected chat.
+It creates that session only after a composer submission and uses the existing
+retained streaming host for later turns. The home screen reports the captured
+workspace and selected model; selecting a model does not claim that provider
+connectivity has already been checked.
+
+`Ctrl+P` → **Recent sessions** and `/sessions` list the newest 20 validated
+chat summaries for the captured workspace. Core revalidates the workspace and
+session identity when a row is opened. Resume does not restore process handles,
+approvals, or permission grants. When Core can verify cleanup, its host recovery
+path records an interrupted task before the TUI projects the saved history. If
+cleanup remains unresolved, the TUI keeps the history readable and preserves
+Core's admission block without claiming that the process settled. `/new`
+returns to the workspace home screen without creating an empty Core chat. The
+next explicit composer submission creates and saves the new chat.
+
+The transcript rehydrates saved task descriptions, successful canonical turn
+results, terminal task states, and typed retained activity summaries from Core.
+It displays at most 24 tasks and 64 KiB of prompt and reply text per resumed
+view, with at most 32 retained activity rows. Oversized or unsafe text is
+omitted with an explicit presentation note. Activity details contain only
+fields Core retained, such as outcome and byte counts; the TUI does not rebuild
+arguments, paths, durations, diagnostics, or process output from model text.
+The component also keeps the existing streaming reconciliation path for newly
+arriving assistant messages.
 
 The in-process reconnect adapter, `streaming::prepare_live_task_history_page`,
 owns one bounded projection so the task owner can release its TaskSession borrow
@@ -446,10 +479,11 @@ saved.
 - After each code move, add focused regression coverage and run the relevant
   local suite.
 
-Defer event subscriptions, TUI or Web UI, remote transport, and durable event
-storage until a concrete consumer and approved scope require them. This guide
-does not introduce runtime behavior, dependencies, or a new state or event
-system.
+Defer a general event subscription service, Web UI, remote transport, and
+durable event storage until a concrete consumer and approved scope require
+them. The native OpenTUI consumes existing event contracts and Core retained
+chat history as a presentation surface; it does not add a competing state or
+event system.
 
 ## Structured streaming foundation
 

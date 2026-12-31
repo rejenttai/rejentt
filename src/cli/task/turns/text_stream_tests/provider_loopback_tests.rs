@@ -1579,6 +1579,7 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK", "1")
             .env("REJENTT_RESPONSES_STREAM", "1")
+            .env("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL", "fixture-model")
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
@@ -1599,7 +1600,9 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
-        assert_eq!(read_request(&mut stream)["stream"], true);
+        let request = read_request(&mut stream);
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["reasoning"]["summary"], "auto");
         let event = |kind: &str, mut data: Value| {
             data["type"] = json!(kind);
             frame(kind, data)
@@ -1611,6 +1614,19 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
             )
         };
         let before = text_frame("private-preamble")
+            + &event(
+                "response.reasoning_text.delta",
+                json!({"output_index":0, "summary_index":0, "delta":"fixture-private-reasoning"}),
+            )
+            + &event(
+                "response.reasoning_summary_text.delta",
+                json!({"output_index":0, "summary_index":0,
+                "delta":"Public progress\u{202e}: ", "reasoning_content":"fixture-private-reasoning"}),
+            )
+            + &event(
+                "response.reasoning_summary_text.delta",
+                json!({"output_index":0, "summary_index":0, "delta":"ready"}),
+            )
             + &event(
                 "response.output_item.added",
                 json!({"output_index":1,"item":{
@@ -1671,8 +1687,166 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
     server.join().unwrap();
     let run = run.unwrap();
     let turn = run.turn_results.last().unwrap();
+    let summaries: Vec<_> = String::from_utf8(output.bytes.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["type"] == "public_reasoning_summary_delta")
+        .collect();
+    assert_eq!(summaries.len(), 2);
+    for event in &summaries {
+        assert_eq!(event["task_id"], task_id.to_string());
+        assert_eq!(event["turn_id"], turn.turn_id().to_string());
+        assert_eq!(event["decision"], 1);
+        assert_eq!(event["item_index"], 0);
+        assert_eq!(event["part_index"], 0);
+    }
+    assert_eq!(summaries[0]["text"], "Public progress: ");
+    assert_eq!(summaries[1]["text"], "ready");
+    // Shared with the native chat consumer: only runtime-generated identity and
+    // the envelope position are normalized. Fail on changed fields or contents.
+    let fixture: Vec<Value> = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/cli/public-summary.jsonl"
+    ))
+    .lines()
+    .map(|line| serde_json::from_str(line).unwrap())
+    .collect();
+    let normalized: Vec<_> = std::str::from_utf8(&output.bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| {
+            event["type"] == "turn_started"
+                || event["type"] == "public_reasoning_summary_delta"
+                || event["type"] == "task_phase_changed"
+                    && event["phase"]["type"] == "selecting_action"
+        })
+        .enumerate()
+        .map(|(index, mut envelope)| {
+            envelope["task_id"] = json!("task");
+            envelope["turn_id"] = json!("turn");
+            envelope["sequence"] = json!(index + 1);
+            envelope
+        })
+        .collect();
+    assert_eq!(normalized, fixture);
     assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
     assert!(
         matches!(turn.outcome(), Some(crate::task_lifecycle::TurnOutcome::Success { result }) if result == "สวัสดี\nworld")
     );
+}
+
+#[test]
+fn frontend_responses_buffered_summary_requires_valid_completion() {
+    // No global environment mutation: both switches are absent for this child.
+    if std::env::var_os("REJENTT_TEST_BUFFERED_PUBLIC_SUMMARY").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env("REJENTT_TEST_BUFFERED_PUBLIC_SUMMARY", "1")
+            .env_remove("REJENTT_RESPONSES_STREAM")
+            .env_remove("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for completed in [true, false] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let request = read_request(&mut stream);
+            assert_ne!(request["stream"], true);
+            assert!(request["reasoning"]["summary"].is_null());
+            let body = json!({
+                "status": if completed { "completed" } else { "incomplete" },
+                "output":[{"type":"reasoning","encrypted_content":"private-marker",
+                    "content":[{"type":"reasoning_text","text":"private-marker"}],
+                    "summary":[{"type":"reasoning_text","text":"private-marker"},
+                               {"type":"summary_text","text":"Public only"}]},
+                    {"type":"function_call","call_id":"fixture-call","name":"complete_task",
+                     "arguments":r#"{"result":"accepted answer"}"#}]
+            })
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        });
+        let model = ResponsesDecisionSource::with_endpoint(
+            "fixture-model",
+            ResponsesProvider::OpenAi,
+            "synthetic-key",
+            1,
+            endpoint,
+        );
+        let source = ModelDecisionSource::from_source_for_test(AdapterId::RESPONSES, model);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (run, _, task, _) = drive_text_source_to_outputs(
+            source,
+            false,
+            None,
+            false,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        server.join().unwrap();
+        let run = run.unwrap();
+        let mut events =
+            JsonlEventReader::new(stdout.as_slice(), NonZeroUsize::new(FRAME_LIMIT).unwrap());
+        let (mut count, mut terminal) = (0, None);
+        while let Some(envelope) = events.next_event().unwrap() {
+            match envelope.event {
+                StreamEvent::PublicReasoningSummaryDelta {
+                    task_id,
+                    turn_id,
+                    decision,
+                    item_index,
+                    part_index,
+                    text,
+                } => {
+                    assert!(terminal.is_none());
+                    assert_eq!(
+                        (task_id, turn_id),
+                        (task.to_string(), run.turn_id.to_string())
+                    );
+                    assert_eq!((decision, item_index, part_index), (1, 0, 1));
+                    assert_eq!(text, "Public only");
+                    count += 1;
+                }
+                StreamEvent::TaskOutcome { outcome, .. } => terminal = Some(outcome),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            terminal,
+            Some(if completed {
+                TaskInvocationOutcome::Succeeded
+            } else {
+                TaskInvocationOutcome::Failed
+            })
+        );
+        assert_eq!(count, usize::from(completed));
+        assert!(!String::from_utf8(stdout)
+            .unwrap()
+            .contains("private-marker"));
+        assert!(!String::from_utf8(stderr)
+            .unwrap()
+            .contains("private-marker"));
+    }
 }

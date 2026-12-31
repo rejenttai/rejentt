@@ -43,11 +43,12 @@ pub(crate) use self::planned::{
 pub use self::turn::{run_goal_turn, run_goal_turn_with_budget};
 pub use self::turn::{
     run_goal_turn_with_approved_extensions, run_goal_turn_with_budget_and_approved_extensions,
-    run_goal_turn_with_budget_and_extensions, run_goal_turn_with_extensions, TurnExtensions,
+    run_goal_turn_with_budget_and_extensions, run_goal_turn_with_extensions,
+    run_observed_approved_extension_turn, TurnExtensions,
 };
 pub(crate) use self::turn::{
-    run_goal_turn_with_budget_and_permission_gate, ActionPermissionGate, PermissionPrompt,
-    ProcessInterruptRegistrar,
+    run_goal_turn_with_budget_and_permission_gate, run_observed_permission_turn,
+    ActionPermissionGate, PermissionPrompt, ProcessInterruptRegistrar,
 };
 pub(crate) use crate::contracts::goal_turn::summarize_observation_activity;
 pub use crate::contracts::goal_turn::{

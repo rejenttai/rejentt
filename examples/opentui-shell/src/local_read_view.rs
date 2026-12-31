@@ -1,6 +1,5 @@
 //! Read-only file pilot over the existing workspace-bound task host.
 
-use crate::appearance::RejenttDark;
 use opentui::prelude::*;
 use rejentt::cli::{run_tui_local_read_cancellable, LocalReadCancellation, LocalReadWorkspace};
 use rejentt::frontend::event_viewer::capture::EventCapture;
@@ -65,7 +64,7 @@ type PendingRead = (LocalReadCancellation, mpsc::Receiver<Option<String>>);
 
 pub(crate) fn run(workspace: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let workspace = LocalReadWorkspace::capture(workspace)?;
-    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
+    let app = crate::appearance::ColorPolicy::open()?;
     let pending: Rc<RefCell<Option<PendingRead>>> = Rc::new(RefCell::new(None));
     let heading = Text::new(&app, "Local read (read-only)")
         .height(1)

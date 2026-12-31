@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::{encode_workspace_path, FileIdentity};
+use crate::tools::{encode_workspace_path, FileIdentity, WorkspaceRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
@@ -185,6 +185,8 @@ enum CheckpointTaskHistoryTransition {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointTaskActivityEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invocation_id: Option<String>,
     task_id: String,
     turn_id: String,
     sequence: u64,
@@ -649,14 +651,19 @@ impl TaskSession {
     /// Both formats pass the same workspace and lifecycle validation.
     pub(crate) fn restore_chat_checkpoint(
         mut reader: impl BufRead,
-        workspace: &Path,
+        workspace: &WorkspaceRoot,
     ) -> io::Result<Self> {
         if reader.fill_buf()?.first() != Some(&b'R') {
             let mut bytes = Vec::new();
             reader
                 .take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)?;
-            return Self::restore_checkpoint_in_workspace(&bytes, workspace)
+            if bytes.len() > MAX_TASK_SESSION_CHECKPOINT_BYTES {
+                return Err(io::Error::other(TaskSessionCheckpointError::TooLarge));
+            }
+            let checkpoint: CheckpointSession = serde_json::from_slice(&bytes)
+                .map_err(|_| io::Error::other(TaskSessionCheckpointError::InvalidCheckpoint))?;
+            return Self::restore_decoded_checkpoint_in_root(checkpoint, Some(workspace))
                 .map_err(io::Error::other);
         }
 
@@ -682,7 +689,7 @@ impl TaskSession {
             session_id: header.session_id,
             tasks,
         };
-        let mut session = Self::restore_decoded_checkpoint(checkpoint, Some(workspace))
+        let mut session = Self::restore_decoded_checkpoint_in_root(checkpoint, Some(workspace))
             .map_err(io::Error::other)?;
         if header.unresolved_process_lifetime {
             session.mark_recovered_process_cleanup_pending();
@@ -805,8 +812,6 @@ impl TaskSession {
             });
         }
 
-        let mut identifiers = HashSet::with_capacity(checkpoint.tasks.len() + 1);
-        let session_id = claim_checkpoint_id(&checkpoint.session_id, &mut identifiers)?;
         let current_workspace =
             match workspace_path {
                 Some(workspace_path) => {
@@ -819,10 +824,27 @@ impl TaskSession {
                     TaskSessionCheckpointError::WorkspaceUnavailable { task_id: None }
                 })?),
             };
+        Self::restore_decoded_checkpoint_in_root(checkpoint, current_workspace.as_ref())
+    }
+
+    fn restore_decoded_checkpoint_in_root(
+        checkpoint: CheckpointSession,
+        current_workspace: Option<&WorkspaceRoot>,
+    ) -> Result<Self, TaskSessionCheckpointError> {
+        if checkpoint.version < MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION
+            || checkpoint.version > TASK_SESSION_CHECKPOINT_VERSION
+        {
+            return Err(TaskSessionCheckpointError::UnsupportedVersion {
+                version: checkpoint.version,
+            });
+        }
+
+        let mut identifiers = HashSet::with_capacity(checkpoint.tasks.len() + 1);
+        let session_id = claim_checkpoint_id(&checkpoint.session_id, &mut identifiers)?;
         let mut tasks = Vec::with_capacity(checkpoint.tasks.len());
         for checkpoint_task in checkpoint.tasks {
             let task_id = claim_checkpoint_id(&checkpoint_task.id, &mut identifiers)?;
-            let Some(current_workspace) = current_workspace.as_ref() else {
+            let Some(current_workspace) = current_workspace else {
                 return Err(TaskSessionCheckpointError::WorkspaceUnavailable {
                     task_id: Some(task_id),
                 });
@@ -875,11 +897,10 @@ impl TaskSession {
         Ok(Self {
             id: session_id,
             history_epoch: Uuid::new_v4(),
-            workspace_root: if workspace_path.is_some() {
-                current_workspace.map(Arc::new)
-            } else {
-                None
-            },
+            workspace_root: current_workspace
+                .map(|root| root.duplicate().map(Arc::new))
+                .transpose()
+                .map_err(|_| TaskSessionCheckpointError::WorkspaceUnavailable { task_id: None })?,
             tasks,
             restored_activity_positions,
             process_grants: Default::default(),
@@ -979,6 +1000,7 @@ fn checkpoint_task(
             .activity_history
             .iter()
             .map(|event| CheckpointTaskActivityEvent {
+                invocation_id: event.invocation_id.map(|id| id.to_string()),
                 task_id: event.task_id.to_string(),
                 turn_id: event.turn_id.to_string(),
                 sequence: event.sequence,
@@ -1090,6 +1112,11 @@ impl CheckpointTask {
                     .transpose()
                     .map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
                 Ok(TaskActivityEvent {
+                    invocation_id: event
+                        .invocation_id
+                        .as_deref()
+                        .map(parse_checkpoint_id)
+                        .transpose()?,
                     task_id: parse_checkpoint_id(&event.task_id)?,
                     turn_id: parse_checkpoint_id(&event.turn_id)?,
                     sequence: event.sequence,

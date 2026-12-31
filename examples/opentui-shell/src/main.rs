@@ -1,10 +1,10 @@
 //! Native Rejentt terminal renderer.
 
-// Qualified in isolation until the authoritative chat adapter is connected.
-// Do not mount fixture messages or imply a connected runtime.
+// Shared native Markdown presentation. The runtime adapter mounts it only for
+// authoritative assistant output and reconciles it with the Core final reply.
 #[allow(dead_code)]
 mod streaming_presentation;
-// Mounted but inactive until the authoritative runtime adapter starts a turn.
+// Standalone native previews remain available as separate CLI entry points.
 #[cfg(all(
     feature = "runtime-host",
     any(target_os = "linux", target_os = "macos")
@@ -26,6 +26,8 @@ mod motion;
 mod provider_menu;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
+#[cfg(feature = "runtime-host")]
+mod tool_call;
 #[cfg(all(feature = "runtime-host", windows))]
 mod windows_console;
 #[cfg(all(feature = "runtime-host", windows))]
@@ -36,6 +38,10 @@ mod windows_terminal_queries;
 mod working_status;
 
 mod appearance;
+#[cfg(all(test, feature = "runtime-host"))]
+mod golden_frames;
+#[cfg(feature = "runtime-host")]
+mod home_screen;
 #[cfg(feature = "runtime-host")]
 mod message_clock;
 mod transcript_layout;
@@ -49,9 +55,6 @@ use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-const COMPACT_MAX_ROWS: u16 = 20;
-const OUTER_HORIZONTAL: u16 = 2;
-const OUTER_VERTICAL: u16 = 1;
 const MAX_DRAFT_ROWS: u16 = 6;
 const DRAFT_PLACEHOLDER: &str = "Write a draft...";
 
@@ -351,12 +354,7 @@ impl Shell {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let compact = rows <= COMPACT_MAX_ROWS;
-        // Preserve room for the bordered editor on exceptionally narrow
-        // terminals; normal and compact screens use their standard insets.
-        let horizontal =
-            (if compact { 1 } else { OUTER_HORIZONTAL }).min(cols.saturating_sub(5) / 2);
-        let vertical = if compact { 0 } else { OUTER_VERTICAL };
+        let (horizontal, vertical) = RejenttDark::outer_insets(cols, rows);
         self.root.padding_x(horizontal).padding_y(vertical);
         transcript_layout::resize(&self.transcript, cols, horizontal);
         #[cfg(feature = "runtime-host")]
@@ -426,7 +424,7 @@ impl Shell {
 // Resize adjusts constraints rather than replacing text, cursor or undo history.
 fn mount_composer(app: &App) -> (View, Text, Textarea) {
     let theme = app.theme();
-    let prompt = Text::new(app, "❯ ")
+    let prompt = Text::new(app, format!("{} ", RejenttDark::COMPOSER_GLYPH))
         .fg(theme.foreground)
         .width(2)
         .height(1)
@@ -445,10 +443,11 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         // Until there is a real submission route, neither Enter nor
         // Alt+Enter sends a turn. Never clear the buffer on a fake submit.
         .unbind("alt+enter");
+    crate::appearance::style_composer_selection(app, &draft);
     let composer = View::new(app)
         .row()
         .bg(theme.background)
-        .border(BorderStyle::Rounded)
+        .border(RejenttDark::BORDER)
         .border_color(RejenttDark::COMPOSER_BORDER)
         .focus_border_color(RejenttDark::COMPOSER_FOCUSED_BORDER)
         .shrink(0.0)
@@ -690,7 +689,7 @@ fn open_shell(
     } else {
         None
     };
-    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
+    let app = crate::appearance::ColorPolicy::open()?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]

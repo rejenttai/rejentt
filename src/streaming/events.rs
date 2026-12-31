@@ -30,6 +30,37 @@ pub enum StreamEvent {
         decision: u64,
         phase: TaskPhase,
     },
+    /// Transient observation from the host dispatcher. Neither admission nor dispatch is
+    /// proof of a completed effect. The host identity is independent of provider call IDs.
+    TaskToolProgress {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        invocation_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        operation: String,
+        phase: ToolProgressPhase,
+        /// Time since observed host admission; never a predicted duration.
+        elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// Only produced on a host-owned, output-authorized connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<super::ToolPresentationDetail>,
+    },
+    /// Transient output from an authorized process observer. Not replayed or checkpointed.
+    TaskToolOutput {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        invocation_id: String,
+        run_id: String,
+        output_sequence: u64,
+        stream: ProcessOutputStream,
+        text: String,
+        truncated: bool,
+    },
     ItemStarted {
         item_id: String,
         kind: ItemKind,
@@ -40,6 +71,16 @@ pub enum StreamEvent {
         task_id: String,
         turn_id: String,
         decision: u64,
+        text: String,
+    },
+    /// Display-only, provider-designated public summary. The numeric indices
+    /// are local to this decision, not tool IDs, authorization or answer text.
+    PublicReasoningSummaryDelta {
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        item_index: u64,
+        part_index: u64,
         text: String,
     },
     TextDelta {
@@ -133,6 +174,8 @@ pub enum StreamEvent {
         turn_id: String,
         activity_position: u64,
         kind: TaskActivityKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },
@@ -207,6 +250,21 @@ impl StreamEvent {
             reasoning_completion_tokens: *reasoning_completion_tokens,
         })
     }
+}
+
+/// Host-observed progress of one tool invocation. A yielded process is not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolProgressPhase {
+    Admitted,
+    AwaitingApproval,
+    /// Handed to the authorized dispatcher, not evidence of a started or successful effect.
+    Dispatched,
+    Yielded,
+    Completed,
+    Failed,
+    Cancelled,
+    Unconfirmed,
 }
 
 /// Host-observed model decision boundaries. A selected action is only a

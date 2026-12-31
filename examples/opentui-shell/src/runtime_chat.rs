@@ -1,9 +1,13 @@
-//! Opt-in local chat pilot. All task effects stay in the existing authorized
-//! host; the UI receives its typed metadata and correlated canonical answer.
-//! This is not multi-turn model memory, raw provider preview or a second loop.
+//! Native presentation for retained local chats. All task effects stay in the
+//! existing authorized host; this layer projects validated session history and
+//! typed metadata without owning execution or reconstructing provider output.
+
+mod live_rows;
+use live_rows::LiveRows;
 
 use crate::motion::title::{TitleMode, TitleStatus};
 use crate::{
+    home_screen::{HomeScreen, RecentSession},
     provider_menu::{
         Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu, SlashMenu,
     },
@@ -12,18 +16,22 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
-    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
+    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
+    tui_reasoning_options, ChatProcessCleanupPending, ChatSession, LocalReadCancellation,
+    LocalReadWorkspace, TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState,
+    TuiWorkModeState, TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
+use rejentt::task_lifecycle::{Task, TaskSession, TaskState, TurnOutcome, TurnState};
 use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,6 +39,11 @@ const CHANNEL_CAPACITY: usize = 16;
 const EVENTS_PER_TICK: usize = 8;
 const TICK: Duration = crate::motion::scheduler::FRAME_INTERVAL;
 const MAX_INVOCATIONS: usize = 32;
+const MAX_RETAINED_TOOL_DETAILS: usize = 32;
+const MAX_RESTORED_ACTIVITY_ROWS: usize = 32;
+const MAX_RECENT_SESSIONS: usize = 20;
+const MAX_HISTORY_TASKS: usize = 24;
+const MAX_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
@@ -38,6 +51,10 @@ pub(crate) struct Host {
     workspace: LocalReadWorkspace,
     route: Option<SessionModelRoute>,
     follow_ups: SessionFollowUpQueue,
+    active_chat: Option<Arc<Mutex<ChatSession>>>,
+    recent_sessions: Vec<RecentSession>,
+    session_list_available: bool,
+    skipped_sessions: usize,
 }
 
 impl Host {
@@ -46,17 +63,43 @@ impl Host {
             SessionModelDefault::Manual(route) => Some(route),
             SessionModelDefault::Unconfigured | SessionModelDefault::Automatic => None,
         };
-        Ok(Self {
+        let mut host = Self {
             workspace: LocalReadWorkspace::capture(workspace)?,
             route,
             follow_ups: SessionFollowUpQueue::default(),
-        })
+            active_chat: None,
+            recent_sessions: Vec::new(),
+            session_list_available: true,
+            skipped_sessions: 0,
+        };
+        host.refresh_sessions();
+        Ok(host)
+    }
+
+    fn refresh_sessions(&mut self) {
+        match self.workspace.list_recent_chats(MAX_RECENT_SESSIONS) {
+            Ok(listing) => {
+                self.recent_sessions = listing
+                    .sessions
+                    .into_iter()
+                    .take(MAX_RECENT_SESSIONS)
+                    .map(RecentSession::from)
+                    .collect();
+                self.skipped_sessions = listing.skipped;
+                self.session_list_available = true;
+            }
+            Err(_) => {
+                self.recent_sessions.clear();
+                self.skipped_sessions = 0;
+                self.session_list_available = false;
+            }
+        }
     }
 }
 
 enum Update {
-    Event(StreamEnvelope, Instant),
-    Finished(io::Result<TuiMessageTurn>),
+    Event(Box<StreamEnvelope>, Instant),
+    Finished(io::Result<TuiTurnResult>),
     Approval {
         task_id: String,
         turn_id: String,
@@ -64,6 +107,17 @@ enum Update {
         expires_at: Instant,
         response: SyncSender<bool>,
     },
+}
+
+impl Update {
+    fn event(event: StreamEnvelope, at: Instant) -> Self {
+        Self::Event(Box::new(event), at)
+    }
+}
+
+struct TuiTurnResult {
+    turn: TuiMessageTurn,
+    save_failed: bool,
 }
 
 struct Running {
@@ -78,14 +132,19 @@ struct Running {
     started: Option<Instant>,
     elapsed_success: Option<Duration>,
     assistant: Option<AssistantMessage>,
+    activity_slot: Option<View>,
+    activity_slot_index: Option<usize>,
     assistant_visible: bool,
     assistant_blocked: bool,
     assistant_decision: Option<u64>,
-    pending_finish: Option<io::Result<TuiMessageTurn>>,
+    pending_finish: Option<io::Result<TuiTurnResult>>,
 }
 
 #[derive(Default)]
 struct Projection {
+    session: Option<String>,
+    live: LiveRows,
+    last_sequence: u64,
     task: Option<String>,
     turn: Option<String>,
     terminal: Option<(String, TaskInvocationOutcome)>,
@@ -93,9 +152,32 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     token_label: Option<String>,
+    last_activity_position: u64,
+    activity_events: Vec<rejentt::task_lifecycle::TaskActivityKind>,
+    process_settlements: Vec<(crate::tool_call::ProcessSummary, bool)>,
+    process_run_ids: HashSet<String>,
 }
 
 impl Projection {
+    fn in_turn(&self, task: &str, turn: &str) -> bool {
+        self.terminal.is_none()
+            && self.task.as_deref() == Some(task)
+            && self.turn.as_deref() == Some(turn)
+    }
+
+    fn has_pending_presentations(&self) -> bool {
+        !self.process_settlements.is_empty()
+            || self.activity_events.iter().any(|kind| {
+                !matches!(
+                    kind,
+                    rejentt::task_lifecycle::TaskActivityKind::Completed
+                        | rejentt::task_lifecycle::TaskActivityKind::ExtensionCompleted
+                        | rejentt::task_lifecycle::TaskActivityKind::Continued
+                        | rejentt::task_lifecycle::TaskActivityKind::Cancelled
+                )
+            })
+    }
+
     fn accept(&mut self, event: &StreamEvent) -> bool {
         if self.terminal.is_some() {
             return false;
@@ -114,6 +196,10 @@ impl Projection {
                 self.progress = None;
                 self.usage = None;
                 self.token_label = None;
+                self.last_activity_position = 0;
+                self.activity_events.clear();
+                self.process_settlements.clear();
+                self.process_run_ids.clear();
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -147,9 +233,79 @@ impl Projection {
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
             }
-            StreamEvent::TaskActivityRecorded { task_id, .. }
-                if self.task.as_ref() == Some(task_id) =>
+            StreamEvent::PublicReasoningSummaryDelta {
+                task_id,
+                turn_id,
+                decision,
+                text,
+                ..
+            } => {
+                self.in_turn(task_id, turn_id)
+                    && self.progress.is_some_and(|(d, s)| d == *decision && s < 2)
+                    && !text.is_empty()
+                    && text.len() <= MAX_REPLY_BYTES
+                    && safe_text(text) == *text
+            }
+            StreamEvent::TaskToolProgress {
+                session_id,
+                task_id,
+                turn_id,
+                ..
+            }
+            | StreamEvent::TaskToolOutput {
+                session_id,
+                task_id,
+                turn_id,
+                ..
+            } => self.in_turn(task_id, turn_id) && self.session.as_ref() == Some(session_id),
+            StreamEvent::TaskActivityRecorded {
+                invocation_id,
+                task_id,
+                turn_id,
+                activity_position,
+                kind,
+                ..
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
+                if *activity_position == 0 || *activity_position <= self.last_activity_position {
+                    return false;
+                }
+                self.last_activity_position = *activity_position;
+                if !invocation_id
+                    .as_ref()
+                    .is_some_and(|id| self.live.contains_tool(id))
+                {
+                    self.activity_events.push(*kind);
+                }
+                true
+            }
+            StreamEvent::TaskProcessSettled {
+                task_id,
+                turn_id,
+                run_id,
+                profile,
+                outcome,
+                cleanup_confirmed,
+                recovery_hold,
+                retained_output_bytes,
+                truncated,
+            } if self.task.as_ref() == Some(task_id)
+                && self.turn.as_ref() == Some(turn_id)
+                && event.is_valid_process_settlement() =>
             {
+                if !self.process_run_ids.insert(run_id.clone()) {
+                    return false;
+                }
+                self.process_settlements.push((
+                    crate::tool_call::ProcessSummary {
+                        profile: *profile,
+                        outcome: *outcome,
+                        cleanup_confirmed: *cleanup_confirmed,
+                        recovery_hold: *recovery_hold,
+                        retained_output_bytes: *retained_output_bytes,
+                        truncated: *truncated,
+                    },
+                    self.live.contains_run(run_id),
+                ));
                 true
             }
             StreamEvent::TaskOutcome {
@@ -191,6 +347,107 @@ impl Projection {
                     )
                 });
                 true
+            }
+        }
+    }
+
+    fn take_presentations(
+        &mut self,
+    ) -> (
+        Vec<rejentt::task_lifecycle::TaskActivityKind>,
+        Vec<crate::tool_call::ProcessSummary>,
+    ) {
+        // Settled process summaries are appended after the action observations
+        // in TaskSession history. Activity events omit run IDs, so match the
+        // trailing category for each authoritative process profile in order.
+        let process_kinds: Vec<_> = self
+            .process_settlements
+            .iter()
+            .flat_map(|(summary, _)| {
+                crate::tool_call::settlement_activity_kinds(summary.profile)
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let mut suppress = process_kinds.len();
+        let mut include = vec![true; self.activity_events.len()];
+        for (index, kind) in self.activity_events.iter().enumerate().rev() {
+            if suppress == 0 {
+                break;
+            }
+            if *kind == process_kinds[suppress - 1] {
+                include[index] = false;
+                suppress -= 1;
+            }
+        }
+        let activities = std::mem::take(&mut self.activity_events)
+            .into_iter()
+            .zip(include)
+            .filter_map(|(kind, include)| include.then_some(kind))
+            .collect();
+        let processes = std::mem::take(&mut self.process_settlements)
+            .into_iter()
+            .filter_map(|(summary, live)| (!live).then_some(summary))
+            .collect();
+        (activities, processes)
+    }
+}
+
+fn mount_presentations(
+    app: &App,
+    transcript: &impl Container,
+    projection: &mut Projection,
+) -> Vec<crate::tool_call::ToolCall> {
+    let (activities, processes) = projection.take_presentations();
+    let mut calls = projection.live.take_calls(app);
+    for kind in activities {
+        if let Some(call) = crate::tool_call::ToolCall::activity(app, transcript, kind) {
+            if call.has_details() {
+                calls.push(call);
+            }
+        }
+    }
+    for process in processes {
+        calls.push(crate::tool_call::ToolCall::process(
+            app, transcript, process,
+        ));
+    }
+    calls
+}
+
+fn mount_activity_slot(app: &App, transcript: &ScrollBox, index: usize) -> View {
+    let slot = View::new(app).column().min_width(0).shrink(0.0);
+    transcript.insert(index, &slot);
+    slot
+}
+
+fn ensure_activity_slot(
+    app: &App,
+    transcript: &ScrollBox,
+    slot: &mut Option<View>,
+    slot_index: Option<usize>,
+    projection: &Projection,
+) {
+    if slot.is_none() && projection.has_pending_presentations() {
+        *slot = Some(mount_activity_slot(
+            app,
+            transcript,
+            slot_index.unwrap_or_else(|| transcript.children().len()),
+        ));
+    }
+}
+
+fn retain_tool_details(
+    retained: &mut VecDeque<crate::tool_call::ToolCall>,
+    calls: impl IntoIterator<Item = crate::tool_call::ToolCall>,
+) {
+    for call in calls {
+        if call.has_details() {
+            retained.push_back(call);
+            while retained.len() > MAX_RETAINED_TOOL_DETAILS {
+                if let Some(mut oldest) = retained.pop_front() {
+                    oldest.prune_details();
+                }
             }
         }
     }
@@ -312,12 +569,57 @@ pub(crate) struct Chat {
     title: TitleStatus,
     invocations: usize,
     last_unstarted_prompt: Option<View>,
+    tool_calls: VecDeque<crate::tool_call::ToolCall>,
+    home: Option<HomeScreen>,
+}
+
+fn set_idle_footer(
+    shell: &Shell,
+    host: &Host,
+    shown_reasoning: Option<TuiReasoning>,
+    has_tool_details: bool,
+) {
+    let mut model = Vec::new();
+    let hint = if let Some(route) = &host.route {
+        model.push(Span::raw(safe_text(&route.model)));
+        if let Some(reasoning) = shown_reasoning {
+            model.push(Span::raw(" · "));
+            model.push(Span::styled(
+                reasoning.label(),
+                Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
+            ));
+        }
+        ""
+    } else {
+        "Manual model required · "
+    };
+    shell.set_footer_model(model);
+    let detail_hint = if has_tool_details {
+        " · Ctrl+Shift+D details"
+    } else {
+        ""
+    };
+    let mut footer = crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands");
+    if !detail_hint.is_empty() {
+        footer.push(Span::raw(detail_hint));
+    }
+    shell.footer.set_text(footer);
 }
 
 impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
         let mut menu = ProviderMenu::mount(app, &shell);
         menu.set_active_model(host.route.clone());
+        menu.set_recent_sessions(host.recent_sessions.clone());
+        menu.set_session_list_available(host.session_list_available);
+        let home = Some(HomeScreen::mount(
+            app,
+            &shell,
+            host.route.as_ref(),
+            &host.recent_sessions,
+            host.session_list_available,
+            host.skipped_sessions,
+        ));
         let slash = SlashMenu::mount(app, &shell);
         let draft = shell.draft.clone();
         let state = Rc::new(RefCell::new(Self {
@@ -338,6 +640,8 @@ impl Chat {
             title: TitleStatus::new(app),
             invocations: 0,
             last_unstarted_prompt: None,
+            tool_calls: VecDeque::new(),
+            home,
         }));
         {
             let mut chat = state.borrow_mut();
@@ -451,6 +755,7 @@ impl Chat {
                 cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
                 chat.slash.close(cx.app());
+                chat.refresh_sessions(cx.app());
                 let behavior = chat.follow_up;
                 let busy = chat.running.is_some();
                 chat.menu
@@ -511,6 +816,18 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().recover_follow_up(cx.app());
+            } else if key.matches("ctrl+shift+d") && keys.borrow().has_tool_details() {
+                cx.prevent_default();
+                cx.stop_propagation();
+                let mut chat = keys.borrow_mut();
+                if let Some(running) = &mut chat.running {
+                    running.projection.live.toggle();
+                }
+                for call in &mut chat.tool_calls {
+                    call.toggle_details();
+                }
+                chat.idle_footer();
+                chat.shell.resize(cx.app().size().0, cx.app().size().1);
             } else if key.matches("ctrl+c") {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -531,6 +848,7 @@ impl Chat {
 
     pub(crate) fn resize_menu(&self, app: &App, cols: u16, rows: u16) {
         self.menu.resize_with_app(app, cols, rows);
+        self.menu.keep_selection_visible();
     }
 
     fn activate_menu(&mut self, app: &App) {
@@ -617,6 +935,8 @@ impl Chat {
                 self.follow_up = behavior;
                 self.close_menu(app);
             }
+            MenuAction::ResumeSession(id) => self.resume_session(app, &id),
+            MenuAction::NewChat => self.begin_new_chat(app),
         }
     }
 
@@ -632,6 +952,172 @@ impl Chat {
         if let Some((_, response)) = self.approval.take() {
             let _ = response.try_send(false);
         }
+    }
+
+    fn refresh_sessions(&mut self, app: &App) {
+        self.host.refresh_sessions();
+        self.menu
+            .set_recent_sessions(self.host.recent_sessions.clone());
+        self.menu
+            .set_session_list_available(self.host.session_list_available);
+        if self.home.is_some() {
+            if let Some(home) = self.home.take() {
+                home.dismiss();
+            }
+            self.mount_home(app);
+        }
+    }
+
+    fn mount_home(&mut self, app: &App) {
+        if self.home.is_none() {
+            self.home = Some(HomeScreen::mount(
+                app,
+                &self.shell,
+                self.host.route.as_ref(),
+                &self.host.recent_sessions,
+                self.host.session_list_available,
+                self.host.skipped_sessions,
+            ));
+        }
+    }
+
+    fn prepare_session_transition(&mut self, app: &App) -> bool {
+        if self.running.is_some() || self.reasoning_pending.is_some() {
+            self.notice(app, "Finish the current operation before switching chats");
+            return false;
+        }
+        if self.host.follow_ups.preview().is_some() {
+            if self.host.follow_ups.can_recover() && self.shell.draft.text().is_empty() {
+                self.recover_follow_up(app);
+            } else {
+                self.notice(app, "Resolve the queued request before switching chats");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn close_active_chat(&mut self) -> io::Result<(usize, bool)> {
+        let Some(active) = self.host.active_chat.as_ref() else {
+            return Ok((0, false));
+        };
+        let mut active = active
+            .lock()
+            .map_err(|_| io::Error::other("chat session lock unavailable"))?;
+        if active.background_cleanup_pending() {
+            // The Core lifetime marker keeps future admission blocked. Saved
+            // history remains readable even when cleanup cannot be confirmed.
+            return Ok((0, true));
+        }
+        let settled = active.close_background_processes(None)?;
+        let cleanup_pending = cleanup_pending_after_close(
+            settled
+                .iter()
+                .map(|result| (result.cleanup_confirmed, result.recovery_hold)),
+            active.background_cleanup_pending(),
+        );
+        active.save()?;
+        Ok((
+            settled.len(),
+            cleanup_pending || active.background_cleanup_pending(),
+        ))
+    }
+
+    fn clear_transcript(&mut self) {
+        if let Some(home) = self.home.take() {
+            home.dismiss();
+        }
+        if let Some(prompt) = self.last_unstarted_prompt.take() {
+            prompt.detach();
+        }
+        self.shell.transcript.clear();
+        self.tool_calls.clear();
+    }
+
+    fn reset_session_authority(&mut self) {
+        self.full_access_session.revoke();
+        if self.mode.build_permission() == TuiWorkspacePermission::FullAccess {
+            let _ = self
+                .mode
+                .select_build_permission(TuiWorkspacePermission::Ask, true);
+            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+        }
+        self.shell.set_tokens(None);
+        self.refresh_full_access_availability();
+    }
+
+    fn begin_new_chat(&mut self, app: &App) {
+        if !self.prepare_session_transition(app) {
+            return;
+        }
+        match self.close_active_chat() {
+            Ok((settled, cleanup_pending)) => {
+                self.host.active_chat = None;
+                self.clear_transcript();
+                self.reset_session_authority();
+                self.refresh_sessions(app);
+                self.mount_home(app);
+                self.close_menu(app);
+                self.notice(app, new_chat_status(settled, cleanup_pending));
+            }
+            Err(_) => self.notice(app, "Could not safely close the current chat"),
+        }
+    }
+
+    fn resume_session(&mut self, app: &App, id: &str) {
+        if !self.prepare_session_transition(app) {
+            return;
+        }
+        if self.host.active_chat.as_ref().is_some_and(|active| {
+            active
+                .lock()
+                .is_ok_and(|active| active.thread_id().to_string() == id)
+        }) {
+            self.close_menu(app);
+            return;
+        }
+        let resumed = id
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid saved chat identity"))
+            .and_then(|id| self.host.workspace.resume_chat(id));
+        let mut resumed = match resumed {
+            Ok(session) => session,
+            Err(_) => {
+                self.refresh_sessions(app);
+                self.notice(app, "Saved chat could not be opened or validated");
+                return;
+            }
+        };
+        if !resumed.background_cleanup_pending()
+            && has_interrupted_work(resumed.session())
+            && resumed.recover_after_host_failure().is_err()
+        {
+            self.notice(app, "Saved chat recovery could not be completed safely");
+            return;
+        }
+        let target_cleanup_pending = resumed.background_cleanup_pending();
+        let (settled, prior_cleanup_pending) = match self.close_active_chat() {
+            Ok(settled) => settled,
+            Err(_) => {
+                self.notice(app, "Could not safely close the current chat");
+                return;
+            }
+        };
+        let cleanup_pending = resume_cleanup_pending(target_cleanup_pending, prior_cleanup_pending);
+        self.clear_transcript();
+        self.reset_session_authority();
+        render_restored_history(
+            app,
+            &self.shell.transcript,
+            &mut self.tool_calls,
+            resumed.session(),
+        );
+        self.host.active_chat = Some(Arc::new(Mutex::new(resumed)));
+        self.refresh_sessions(app);
+        self.close_menu(app);
+        self.notice(app, resumed_chat_status(settled, cleanup_pending));
+        self.idle_footer();
+        self.shell.resize(app.size().0, app.size().1);
     }
 
     fn full_access_available(&self) -> bool {
@@ -660,25 +1146,23 @@ impl Chat {
         self.idle_footer();
     }
 
+    fn has_tool_details(&self) -> bool {
+        self.tool_calls
+            .iter()
+            .any(crate::tool_call::ToolCall::has_details)
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.projection.live.has_details())
+    }
+
     fn idle_footer(&self) {
-        let mut model = Vec::new();
-        let hint = if let Some(route) = &self.host.route {
-            model.push(Span::raw(safe_text(&route.model)));
-            if let Some(reasoning) = self.shown_reasoning {
-                model.push(Span::raw(" · "));
-                model.push(Span::styled(
-                    reasoning.label(),
-                    Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
-                ));
-            }
-            ""
-        } else {
-            "Manual model required · "
-        };
-        self.shell.set_footer_model(model);
-        self.shell
-            .footer
-            .set_text(crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands"));
+        set_idle_footer(
+            &self.shell,
+            &self.host,
+            self.shown_reasoning,
+            self.has_tool_details(),
+        );
     }
 
     fn notice(&self, app: &App, text: impl Into<String>) {
@@ -866,12 +1350,25 @@ impl Chat {
     }
 
     fn open_command(&mut self, app: &App, command: Command) {
+        if command == Command::NewChat {
+            if self.running.is_some() {
+                self.notice(app, "Finish the current task before starting a new chat");
+                return;
+            }
+            self.slash.close(app);
+            self.shell.draft.set_text("");
+            self.begin_new_chat(app);
+            return;
+        }
         if command == Command::Reasoning {
             if self.request_reasoning(app, None) {
                 self.slash.close(app);
                 self.shell.draft.set_text("");
             }
             return;
+        }
+        if command == Command::Sessions {
+            self.refresh_sessions(app);
         }
         if self.menu.open_command(
             app,
@@ -940,10 +1437,29 @@ impl Chat {
         } else {
             None
         };
+        let worker_chat = match chat.host.active_chat.clone() {
+            Some(active) => active,
+            None => match chat.host.workspace.new_chat() {
+                Ok(session) => Arc::new(Mutex::new(session)),
+                Err(_) => {
+                    chat.notice(app, "Could not create a saved chat in this workspace");
+                    return false;
+                }
+            },
+        };
+        let session_id = match worker_chat.try_lock() {
+            Ok(session) => session.session().id().to_string(),
+            Err(_) => {
+                chat.notice(app, "Chat session is unavailable");
+                return false;
+            }
+        };
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
+        let worker_workspace = workspace.clone();
+        let worker_thread_chat = worker_chat.clone();
         let worker_goal = goal.clone();
         let worker_route = route.clone();
         let worker = thread::Builder::new()
@@ -982,30 +1498,44 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_access_streaming_message_events(
-                    &workspace,
-                    &worker_route,
-                    &worker_goal,
-                    access,
-                    reasoning,
-                    &worker_control,
-                    Some(approve),
-                    confirmation,
-                    &mut |event| {
-                        tx.send(Update::Event(event, Instant::now()))
-                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-                    },
-                );
+                let result = worker_thread_chat
+                    .lock()
+                    .map_err(|_| io::Error::other("chat session lock unavailable"))
+                    .and_then(|mut session| {
+                        run_retained_tui_streaming_message_events(
+                            &worker_workspace,
+                            &mut session,
+                            &worker_route,
+                            &worker_goal,
+                            access,
+                            reasoning,
+                            &worker_control,
+                            Some(approve),
+                            confirmation,
+                            &mut |event| {
+                                tx.send(Update::event(event, Instant::now()))
+                                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                            },
+                        )
+                        .map(|turn| TuiTurnResult {
+                            turn: turn.turn,
+                            save_failed: turn.save_error.is_some(),
+                        })
+                    });
                 let _ = tx.send(Update::Finished(result));
             });
         let Ok(worker) = worker else {
             chat.notice(app, "Could not start task worker");
             return false;
         };
+        chat.host.active_chat = Some(worker_chat);
         chat.invocations += 1;
         let time = chat.shell.message_clock.capture(app);
         let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
+        if let Some(home) = chat.home.take() {
+            home.dismiss();
+        }
         chat.shell.transcript.add(&prompt);
         if clear_draft {
             chat.shell.draft.set_text("");
@@ -1023,8 +1553,13 @@ impl Chat {
             prompt,
             prompt_time: time,
             submitted: Some(goal),
-            projection: Projection::default(),
+            projection: Projection {
+                session: Some(session_id),
+                ..Default::default()
+            },
             assistant: None,
+            activity_slot: None,
+            activity_slot_index: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
@@ -1079,7 +1614,78 @@ impl Chat {
             }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope, received_at)) => {
+                    if envelope.version != 1
+                        || envelope.sequence <= running.projection.last_sequence
+                    {
+                        continue;
+                    }
+                    running.projection.last_sequence = envelope.sequence;
+                    if let StreamEvent::TurnStarted { task_id, turn_id } = &envelope.event {
+                        let continues_task = running.projection.terminal.is_none()
+                            && running.projection.task.as_ref() == Some(task_id)
+                            && running
+                                .projection
+                                .turn
+                                .as_ref()
+                                .is_some_and(|previous| previous != turn_id);
+                        if continues_task {
+                            if let Some(mut prior) = running.assistant.take() {
+                                let _ = prior.interrupt();
+                            }
+                            let calls = running
+                                .activity_slot
+                                .as_ref()
+                                .map_or_else(Vec::new, |slot| {
+                                    mount_presentations(app, slot, &mut running.projection)
+                                });
+                            if !calls.is_empty() {
+                                retain_tool_details(&mut self.tool_calls, calls);
+                                set_idle_footer(
+                                    &self.shell,
+                                    &self.host,
+                                    self.shown_reasoning,
+                                    self.tool_calls
+                                        .iter()
+                                        .any(crate::tool_call::ToolCall::has_details),
+                                );
+                                self.shell.resize(app.size().0, app.size().1);
+                            }
+                        }
+                    }
                     if !running.projection.accept(&envelope.event) {
+                        continue;
+                    }
+                    ensure_activity_slot(
+                        app,
+                        &self.shell.transcript,
+                        &mut running.activity_slot,
+                        running.activity_slot_index,
+                        &running.projection,
+                    );
+                    if matches!(
+                        envelope.event,
+                        StreamEvent::TaskToolProgress { .. }
+                            | StreamEvent::TaskToolOutput { .. }
+                            | StreamEvent::PublicReasoningSummaryDelta { .. }
+                    ) {
+                        if running.activity_slot.is_none()
+                            && !live_rows::can_mount_first(&envelope.event)
+                        {
+                            continue;
+                        }
+                        let slot = running.activity_slot.get_or_insert_with(|| {
+                            mount_activity_slot(
+                                app,
+                                &self.shell.transcript,
+                                running
+                                    .activity_slot_index
+                                    .unwrap_or_else(|| self.shell.transcript.children().len()),
+                            )
+                        });
+                        running.projection.live.apply(app, slot, &envelope.event);
+                        if running.projection.live.has_details() {
+                            set_idle_footer(&self.shell, &self.host, self.shown_reasoning, true);
+                        }
                         continue;
                     }
                     match envelope.event {
@@ -1090,6 +1696,9 @@ impl Chat {
                             running.assistant_visible = false;
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
+                            running.activity_slot = None;
+                            running.activity_slot_index =
+                                Some(self.shell.transcript.children().len());
                             running.submitted.take();
                             self.host.follow_ups.acknowledge_start();
                             let follow_up = self.host.follow_ups.preview();
@@ -1167,12 +1776,23 @@ impl Chat {
                             // The sync_channel provides bounded host backpressure.
                             running.assistant_blocked = message.append(&text).is_err();
                         }
-                        // The history event remains authoritative, but only
-                        // phase/outcome signals drive live presentation.
                         StreamEvent::TaskActivityRecorded { .. } => {}
+                        StreamEvent::TaskProcessSettled { ref run_id, .. } => {
+                            if let Some((summary, true)) =
+                                running.projection.process_settlements.last()
+                            {
+                                running.projection.live.settle(app, run_id, *summary);
+                            }
+                        }
                         StreamEvent::TaskOutcome {
                             turn_id, outcome, ..
                         } => {
+                            if let Some(slot) = running.activity_slot.as_ref() {
+                                retain_tool_details(
+                                    &mut self.tool_calls,
+                                    mount_presentations(app, slot, &mut running.projection),
+                                );
+                            }
                             if outcome == TaskInvocationOutcome::Succeeded
                                 && running.projection.turn.as_ref() == Some(&turn_id)
                             {
@@ -1180,6 +1800,7 @@ impl Chat {
                                     .started
                                     .and_then(|start| received_at.checked_duration_since(start));
                             }
+                            self.idle_footer();
                             self.shell.status.stop(app);
                             self.shell.resize(app.size().0, app.size().1);
                         }
@@ -1263,7 +1884,7 @@ impl Chat {
         }
     }
 
-    fn finish(&mut self, app: &App, result: Option<io::Result<TuiMessageTurn>>) {
+    fn finish(&mut self, app: &App, result: Option<io::Result<TuiTurnResult>>) {
         if self.approval.is_some() {
             self.close_menu(app);
         }
@@ -1283,11 +1904,18 @@ impl Chat {
             self.slash.refresh(app, &self.shell.draft.text(), false);
         }
         let mut assistant = running.assistant;
-        let projection = running.projection;
+        let mut projection = running.projection;
+        // An interrupted owner stream does not imply a tool result. Preserve
+        // the last observed state and retain details within the usual bound.
+        retain_tool_details(&mut self.tool_calls, projection.live.take_calls(app));
         let submitted = running.submitted;
         drop(running.rx);
         let joined = running.worker.join().is_ok();
-        let reported_turn = result.as_ref().and_then(|result| result.as_ref().ok());
+        self.refresh_sessions(app);
+        let reported_turn = result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|result| &result.turn);
         let delivery_incomplete =
             reported_turn.is_some_and(|turn| turn.event_delivery_error.is_some());
         // The budget reservation belongs to an admitted task. A missing UI
@@ -1311,11 +1939,23 @@ impl Chat {
                         error.is::<rejentt::frontend::session_model::SessionConnectionChanged>()
                     })
             });
+        let cleanup_pending = joined
+            && result.as_ref().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|error| error.is::<ChatProcessCleanupPending>())
+            });
+        let save_failed = result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(|result| result.save_failed);
         if let (true, Some(Ok(result))) = (joined, result) {
-            let outcome = terminal_outcome(&projection, &result);
-            match (outcome, result.exit_code) {
+            let outcome = terminal_outcome(&projection, &result.turn);
+            match (outcome, result.turn.exit_code) {
                 (Some(TaskInvocationOutcome::Succeeded), 0) => {
-                    if let Some(reply) = result.final_message.filter(|reply| {
+                    if let Some(reply) = result.turn.final_message.filter(|reply| {
                         reply_matches(&projection, reply, delivery_incomplete)
                             && !reply.text.trim().is_empty()
                     }) {
@@ -1392,6 +2032,8 @@ impl Chat {
                     running.prompt.detach();
                     label = if connection_changed {
                         "Connection changed · reselect in /model"
+                    } else if cleanup_pending {
+                        "Queued request not started · process cleanup unresolved"
                     } else {
                         "Queued request not started · check model connection"
                     };
@@ -1400,6 +2042,8 @@ impl Chat {
                     self.shell.draft.set_text(&goal);
                     label = if connection_changed {
                         "Connection changed · reselect in /model · draft restored"
+                    } else if cleanup_pending {
+                        "Task not started · process cleanup unresolved · draft restored"
                     } else {
                         "Task not started · check model connection · draft restored"
                     };
@@ -1411,6 +2055,8 @@ impl Chat {
                     }
                     label = if connection_changed {
                         "Connection changed · reselect in /model · submitted text in history"
+                    } else if cleanup_pending {
+                        "Task not started · process cleanup unresolved · submitted text in history"
                     } else {
                         "Task not started · check model connection · submitted text in history"
                     };
@@ -1418,6 +2064,13 @@ impl Chat {
             }
         }
         let mut summary = label.to_owned();
+        if save_failed {
+            if summary.is_empty() {
+                summary.push_str("Completed · chat history save failed");
+            } else {
+                summary.push_str(" · chat history save failed");
+            }
+        }
         if delivery_incomplete {
             if !summary.is_empty() {
                 summary.push_str(" · ");
@@ -1441,34 +2094,272 @@ impl Chat {
     pub(crate) fn shutdown(&mut self) {
         self.timer.take();
         self.reasoning_pending.take();
-        if let Some(running) = self.running.take() {
+        let worker_settled = if let Some(running) = self.running.take() {
             running.cancellation.request();
-            // This executable owns a read-only host worker, not an external
-            // process or a persistent agent. Release blocked sends, then
-            // bound the wait on exit. A stalled network request may remain
-            // in flight until process exit; the task flag prevents dispatch
-            // of a late model action. Never claim that it already stopped.
+            // Release blocked sends, then bound the wait on exit. A stalled
+            // network request may remain in flight until process exit; the
+            // task flag prevents dispatch of a late model action. Never claim
+            // that it already stopped.
             drop(running.rx);
-            finish_worker_on_exit(running.worker);
+            finish_worker_on_exit(running.worker)
+        } else {
+            true
+        };
+        if worker_settled {
+            if let Some(active) = self.host.active_chat.as_ref() {
+                if let Ok(mut active) = active.try_lock() {
+                    let _ = active.recover_after_host_failure();
+                }
+            }
         }
     }
 }
 
-fn finish_worker_on_exit(worker: JoinHandle<()>) {
+fn cleanup_pending_after_close(
+    settled: impl IntoIterator<Item = (bool, bool)>,
+    core_marker_pending: bool,
+) -> bool {
+    core_marker_pending
+        || settled
+            .into_iter()
+            .any(|(cleanup_confirmed, recovery_hold)| !cleanup_confirmed || recovery_hold)
+}
+
+fn new_chat_status(settled: usize, cleanup_pending: bool) -> &'static str {
+    if cleanup_pending {
+        "New chat · previous process cleanup is unresolved"
+    } else if settled == 0 {
+        "New chat · send a message to begin"
+    } else {
+        "New chat · background activity settled before switching"
+    }
+}
+
+fn resumed_chat_status(settled: usize, cleanup_pending: bool) -> &'static str {
+    if cleanup_pending {
+        "Resumed saved chat · process cleanup remains unresolved"
+    } else if settled == 0 {
+        "Resumed saved chat"
+    } else {
+        "Resumed chat · background activity settled before switching"
+    }
+}
+
+fn resume_cleanup_pending(target_chat_pending: bool, previous_chat_pending: bool) -> bool {
+    target_chat_pending || previous_chat_pending
+}
+
+#[cfg(test)]
+mod cleanup_pending_after_close_tests {
+    use super::{
+        cleanup_pending_after_close, new_chat_status, resume_cleanup_pending, resumed_chat_status,
+    };
+
+    #[test]
+    fn close_reports_unconfirmed_cleanup_from_results_or_core_marker() {
+        assert!(!cleanup_pending_after_close([], false));
+        assert!(!cleanup_pending_after_close([(true, false)], false));
+        assert!(cleanup_pending_after_close([(false, false)], false));
+        assert!(cleanup_pending_after_close([(true, true)], false));
+        assert!(cleanup_pending_after_close(
+            [(true, false), (false, false)],
+            false
+        ));
+        assert!(cleanup_pending_after_close([], true));
+    }
+
+    #[test]
+    fn unresolved_cleanup_takes_precedence_over_a_settled_process_count() {
+        assert_eq!(
+            new_chat_status(2, true),
+            "New chat · previous process cleanup is unresolved"
+        );
+        assert_eq!(
+            resumed_chat_status(2, true),
+            "Resumed saved chat · process cleanup remains unresolved"
+        );
+        assert_eq!(resumed_chat_status(0, false), "Resumed saved chat");
+        assert!(resume_cleanup_pending(true, false));
+        assert!(resume_cleanup_pending(false, true));
+        assert!(!resume_cleanup_pending(false, false));
+    }
+}
+
+fn finish_worker_on_exit(worker: JoinHandle<()>) -> bool {
     let deadline = Instant::now() + SHUTDOWN_GRACE;
     while !worker.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
     if worker.is_finished() {
         let _ = worker.join();
+        true
+    } else {
+        // Dropping the handle detaches the stalled worker only while the
+        // executable exits. No further invocation can be started here.
+        false
     }
-    // Dropping the handle detaches the stalled worker only while the
-    // executable exits. No further invocation can be started here.
 }
 
 fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
     let note = Text::new(app, format!("Worked for {:.1}s", elapsed.as_secs_f64()))
         .fg(crate::RejenttDark::SECONDARY)
+        .height(1)
+        .truncate(true)
+        .shrink(0.0)
+        .margin_edge(Edge::Top, 1);
+    crate::transcript_layout::align_message(app, &note);
+    transcript.add(&note);
+}
+
+fn render_restored_history(
+    app: &App,
+    transcript: &ScrollBox,
+    tool_calls: &mut VecDeque<crate::tool_call::ToolCall>,
+    session: &TaskSession,
+) {
+    let tasks = session.list_tasks();
+    let mut selected = Vec::new();
+    let mut planned_bytes = 0_usize;
+    for task in tasks.iter().rev().take(MAX_HISTORY_TASKS) {
+        let task_bytes = history_task_text_bytes(task);
+        if !selected.is_empty() && planned_bytes.saturating_add(task_bytes) > MAX_HISTORY_BYTES {
+            break;
+        }
+        planned_bytes = planned_bytes.saturating_add(task_bytes);
+        selected.push(task);
+    }
+    selected.reverse();
+    let omitted_tasks = tasks.len().saturating_sub(selected.len());
+    let mut rendered_bytes = 0_usize;
+    let mut rendered_activities = 0_usize;
+    let mut omitted_activity = false;
+    if omitted_tasks > 0 {
+        add_history_note(app, transcript, "Earlier saved task history omitted");
+    }
+    for task in selected {
+        let prompt = task.description();
+        if renderable_history_text(prompt, 4096)
+            && rendered_bytes.saturating_add(prompt.len()) <= MAX_HISTORY_BYTES
+        {
+            let message = crate::RejenttDark::submitted_prompt(app, prompt, None);
+            transcript.add(&message);
+            rendered_bytes += prompt.len();
+        } else {
+            add_history_note(
+                app,
+                transcript,
+                "Saved prompt omitted · display limit or terminal text",
+            );
+        }
+
+        for turn in task.turns() {
+            for summary in turn.activity_history() {
+                if rendered_activities >= MAX_RESTORED_ACTIVITY_ROWS {
+                    omitted_activity = true;
+                    continue;
+                }
+                if let Some(call) =
+                    crate::tool_call::ToolCall::retained_activity(app, transcript, *summary)
+                {
+                    tool_calls.push_back(call);
+                    rendered_activities += 1;
+                }
+            }
+            match turn.outcome() {
+                Some(TurnOutcome::Success { result }) => {
+                    if !renderable_history_text(result, MAX_REPLY_BYTES)
+                        || rendered_bytes.saturating_add(result.len()) > MAX_HISTORY_BYTES
+                    {
+                        add_history_note(
+                            app,
+                            transcript,
+                            "Saved reply omitted · display limit or terminal text",
+                        );
+                        continue;
+                    }
+                    let mut message = AssistantMessage::mount(app, transcript, MAX_REPLY_BYTES);
+                    if message.complete(result).is_ok() {
+                        rendered_bytes += result.len();
+                    } else {
+                        add_history_note(app, transcript, "Saved reply could not be displayed");
+                    }
+                }
+                Some(TurnOutcome::Failure { .. }) => {
+                    add_history_note(app, transcript, "Turn failed");
+                }
+                None => match turn.state() {
+                    TurnState::Pending => {
+                        add_history_note(app, transcript, "Saved turn not started")
+                    }
+                    TurnState::Running => {
+                        add_history_note(app, transcript, "Saved turn was interrupted")
+                    }
+                    TurnState::Cancelled => add_history_note(app, transcript, "Turn cancelled"),
+                    TurnState::Failed => add_history_note(app, transcript, "Turn failed"),
+                    TurnState::Succeeded => {
+                        add_history_note(app, transcript, "Turn completed without a saved reply")
+                    }
+                },
+            }
+        }
+        if task.turns().is_empty() {
+            add_history_note(
+                app,
+                transcript,
+                match task.state() {
+                    TaskState::Pending => "Saved task not started",
+                    TaskState::Running => "Saved task was interrupted",
+                    TaskState::Succeeded => "Task completed without a saved turn",
+                    TaskState::Failed => "Task failed",
+                    TaskState::Cancelled => "Task cancelled",
+                },
+            );
+        }
+    }
+    if omitted_activity {
+        add_history_note(app, transcript, "Additional saved activity omitted");
+    }
+    if tasks.is_empty() {
+        add_history_note(app, transcript, "This saved chat has no task history yet");
+    }
+}
+
+fn history_task_text_bytes(task: &Task) -> usize {
+    let prompt_bytes = if renderable_history_text(task.description(), 4096) {
+        task.description().len()
+    } else {
+        0
+    };
+    task.turns().iter().fold(prompt_bytes, |total, turn| {
+        let reply_bytes = match turn.outcome() {
+            Some(TurnOutcome::Success { result })
+                if renderable_history_text(result, MAX_REPLY_BYTES) =>
+            {
+                result.len()
+            }
+            _ => 0,
+        };
+        total.saturating_add(reply_bytes)
+    })
+}
+
+fn renderable_history_text(text: &str, max_bytes: usize) -> bool {
+    text.len() <= max_bytes && safe_text(text) == text
+}
+
+fn has_interrupted_work(session: &TaskSession) -> bool {
+    session.list_tasks().last().is_some_and(|task| {
+        task.state() == TaskState::Running
+            || task
+                .turns()
+                .iter()
+                .any(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
+    })
+}
+
+fn add_history_note(app: &App, transcript: &ScrollBox, text: &str) {
+    let note = Text::new(app, text)
+        .fg(app.theme().muted)
         .height(1)
         .truncate(true)
         .shrink(0.0)
@@ -1530,10 +2421,95 @@ fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // These fixtures construct the real workspace host, which is Linux/macOS-only.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use opentui::testing::TestApp;
+
+    #[test]
+    fn projection_rejects_stale_mismatched_and_duplicate_activity_events() {
+        use rejentt::task_lifecycle::TaskActivityKind;
+
+        let mut projection = Projection::default();
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        let activity = |turn_id: &str, activity_position: u64| StreamEvent::TaskActivityRecorded {
+            task_id: "task".into(),
+            turn_id: turn_id.into(),
+            activity_position,
+            kind: TaskActivityKind::FileRead,
+            invocation_id: None,
+            tool_call_id: None,
+        };
+        assert!(!projection.accept(&activity("old-turn", 1)));
+        assert!(projection.accept(&activity("turn", 1)));
+        assert!(!projection.accept(&activity("turn", 1)));
+        assert!(!projection.accept(&StreamEvent::TaskProcessSettled {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            run_id: "not-a-run-id".into(),
+            profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+            outcome: rejentt::ProcessOutcome::Exited(0),
+            cleanup_confirmed: true,
+            recovery_hold: false,
+            retained_output_bytes: 0,
+            truncated: false,
+        }));
+
+        let process = StreamEvent::TaskProcessSettled {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+            profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+            outcome: rejentt::ProcessOutcome::Exited(0),
+            cleanup_confirmed: true,
+            recovery_hold: false,
+            retained_output_bytes: 0,
+            truncated: false,
+        };
+        assert!(projection.accept(&process));
+        assert!(!projection.accept(&process));
+        assert_eq!(projection.process_settlements.len(), 1);
+    }
+
+    #[test]
+    fn settlement_pairing_suppresses_only_its_profile_specific_activity_categories() {
+        use rejentt::task_lifecycle::TaskActivityKind;
+
+        let mut projection = Projection::default();
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        assert!(projection.accept(&StreamEvent::TaskProcessSettled {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+            profile: rejentt::ProcessExecutionProfile::OfflineCargoTest,
+            outcome: rejentt::ProcessOutcome::Exited(0),
+            cleanup_confirmed: true,
+            recovery_hold: false,
+            retained_output_bytes: 0,
+            truncated: false,
+        }));
+        for (activity_position, kind) in [
+            (1, TaskActivityKind::ProcessFinished),
+            (2, TaskActivityKind::ProcessFinished),
+            (3, TaskActivityKind::OfflineCargoTestFinished),
+        ] {
+            assert!(projection.accept(&StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position,
+                kind,
+                invocation_id: None,
+                tool_call_id: None,
+            }));
+        }
+
+        let (activities, processes) = projection.take_presentations();
+        assert_eq!(activities, vec![TaskActivityKind::ProcessFinished]);
+        assert_eq!(processes.len(), 1);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -1557,8 +2533,15 @@ mod tests {
                 workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
                 route: None,
                 follow_ups: SessionFollowUpQueue::default(),
+                active_chat: None,
+                recent_sessions: Vec::new(),
+                session_list_available: true,
+                skipped_sessions: 0,
             },
         );
+        if let Some(home) = chat.borrow_mut().home.take() {
+            home.dismiss();
+        }
         let resize_chat = chat.clone();
         app.on_resize(move |cx, cols, rows| {
             shell.resize(cols, rows);
@@ -1566,6 +2549,65 @@ mod tests {
         });
         app.render();
         (app, chat)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn restored_history_renders_core_messages_and_hides_failure_diagnostics() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+        let successful = session.create_task("Summarize the workspace").id();
+        let successful_task = session.get_task_mut(successful).unwrap();
+        successful_task.transition(TaskState::Running).unwrap();
+        let successful_turn = successful_task.create_turn().unwrap();
+        successful_task
+            .transition_turn(successful_turn, TurnState::Running)
+            .unwrap();
+        session
+            .complete_turn(
+                successful,
+                successful_turn,
+                TurnOutcome::Success {
+                    result: "The workspace contains two modules.".into(),
+                },
+            )
+            .unwrap();
+        session
+            .get_task_mut(successful)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+
+        let failed = session.create_task("Check the config").id();
+        let failed_task = session.get_task_mut(failed).unwrap();
+        failed_task.transition(TaskState::Running).unwrap();
+        let failed_turn = failed_task.create_turn().unwrap();
+        failed_task
+            .transition_turn(failed_turn, TurnState::Running)
+            .unwrap();
+        session
+            .complete_turn(
+                failed,
+                failed_turn,
+                TurnOutcome::Failure {
+                    detail: "private /home/path diagnostic".into(),
+                },
+            )
+            .unwrap();
+
+        let app = TestApp::new(72, 20);
+        let shell = Shell::mount(&app, workspace.path(), None);
+        let mut tool_calls = VecDeque::new();
+        render_restored_history(&app, &shell.transcript, &mut tool_calls, &session);
+        let frame = app.render().text();
+        assert!(frame.contains("Summarize the workspace"), "{frame}");
+        assert!(
+            frame.contains("The workspace contains two modules."),
+            "{frame}"
+        );
+        assert!(frame.contains("Check the config"), "{frame}");
+        assert!(frame.contains("Turn failed"), "{frame}");
+        assert!(!frame.contains("private /home/path diagnostic"), "{frame}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1588,6 +2630,8 @@ mod tests {
             started: None,
             elapsed_success: None,
             assistant: None,
+            activity_slot: None,
+            activity_slot_index: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
@@ -1685,10 +2729,13 @@ mod tests {
         let mut chat = chat.borrow_mut();
         for result in [
             None,
-            Some(Ok(TuiMessageTurn {
-                exit_code: 1,
-                final_message: None,
-                event_delivery_error: Some(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Some(Ok(TuiTurnResult {
+                turn: TuiMessageTurn {
+                    exit_code: 1,
+                    final_message: None,
+                    event_delivery_error: Some(io::Error::from(io::ErrorKind::BrokenPipe)),
+                },
+                save_failed: false,
             })),
         ] {
             idle_worker(&app, &mut chat);
@@ -1698,6 +2745,52 @@ mod tests {
             assert_eq!(chat.invocations, 1);
             assert!(chat.shell.draft.text().is_empty());
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn successful_reply_reports_when_chat_history_save_failed() {
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+
+        let reply = rejentt::cli::TuiFinalMessage {
+            session_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            task_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            turn_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            text: "The request completed successfully.".into(),
+            truncated: false,
+        };
+        let task = reply.task_id.to_string();
+        let turn = reply.turn_id.to_string();
+        let running = chat.running.as_mut().unwrap();
+        running.submitted = Some("show the saved outcome".into());
+        running.projection.task = Some(task);
+        running.projection.turn = Some(turn.clone());
+        running.projection.terminal = Some((turn, TaskInvocationOutcome::Succeeded));
+        chat.invocations = 1;
+
+        chat.finish(
+            &app,
+            Some(Ok(TuiTurnResult {
+                turn: TuiMessageTurn {
+                    exit_code: 0,
+                    final_message: Some(reply),
+                    event_delivery_error: None,
+                },
+                save_failed: true,
+            })),
+        );
+
+        let frame = app.render().text();
+        assert!(
+            frame.contains("The request completed successfully."),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Completed · chat history save failed"),
+            "{frame}"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1969,6 +3062,242 @@ mod tests {
     }
 
     #[test]
+    fn late_activity_is_inserted_before_the_streamed_answer() {
+        use rejentt::task_lifecycle::TaskActivityKind;
+
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let prompt = crate::RejenttDark::submitted_prompt(&app, "Inspect the workspace", None);
+        shell.transcript.add(&prompt);
+
+        let mut projection = Projection::default();
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        let activity_slot_index = Some(shell.transcript.children().len());
+        let mut activity_slot = None;
+        assert!(projection.accept(&StreamEvent::TaskPhaseChanged {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 1,
+            phase: TaskPhase::SelectingAction,
+        }));
+        let answer_text = "The workspace contains one file.";
+        assert!(projection.accept(&StreamEvent::AssistantTextDelta {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 1,
+            text: answer_text.into(),
+        }));
+        let mut answer = AssistantMessage::mount(&app, &shell.transcript, MAX_REPLY_BYTES);
+        answer.append(answer_text).unwrap();
+        answer.paint_tick().unwrap();
+        assert!(projection.accept(&StreamEvent::TaskActivityRecorded {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            activity_position: 1,
+            kind: TaskActivityKind::FileRead,
+            invocation_id: None,
+            tool_call_id: None,
+        }));
+        ensure_activity_slot(
+            &app,
+            &shell.transcript,
+            &mut activity_slot,
+            activity_slot_index,
+            &projection,
+        );
+        assert!(projection.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Succeeded,
+        }));
+
+        let mut retained = VecDeque::new();
+        retain_tool_details(
+            &mut retained,
+            mount_presentations(
+                &app,
+                activity_slot
+                    .as_ref()
+                    .expect("activity slot mounted on first event"),
+                &mut projection,
+            ),
+        );
+        let frame = app.render().text();
+        let activity_position = frame.find("File read").expect("rendered activity row");
+        let answer_position = frame
+            .find("The workspace")
+            .expect("rendered streamed answer");
+        assert!(activity_position < answer_position, "{frame}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn responses_fixture_streams_and_settles_one_open_native_summary() {
+        use rejentt::streaming::JsonlEventReader;
+        use std::num::NonZeroUsize;
+        // These exact sanitized envelope fields are checked against a real
+        // loopback Responses SSE run in provider_loopback_tests.
+        let trace = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/cli/public-summary.jsonl"
+        ));
+        let mut trace = JsonlEventReader::new(&trace[..], NonZeroUsize::new(4096).unwrap());
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        {
+            let mut state = chat.borrow_mut();
+            idle_worker(&app, &mut state);
+            state.running.as_mut().unwrap().rx = rx;
+        }
+        let send = |event| tx.send(Update::event(event, Instant::now())).unwrap();
+        send(trace.next_event().unwrap().unwrap()); // turn started
+        send(trace.next_event().unwrap().unwrap()); // selecting a decision
+        send(trace.next_event().unwrap().unwrap());
+        chat.borrow_mut().drain(&app);
+        let collapsed = app.render().text();
+        assert!(
+            collapsed.contains("Thinking summary") && !collapsed.contains("Public progress"),
+            "{collapsed}"
+        );
+        app.press("ctrl+shift+d");
+        let first = app.render().text();
+        assert!(
+            first.contains("Public progress:") && !first.contains("Public progress: ready"),
+            "{first}"
+        );
+        send(trace.next_event().unwrap().unwrap());
+        assert!(trace.next_event().unwrap().is_none());
+        chat.borrow_mut().drain(&app);
+        let second = app.render().text();
+        assert!(
+            second.contains("Public progress: ready") && !second.contains("private-reasoning"),
+            "{second}"
+        );
+        assert_eq!(second.matches("Thinking summary").count(), 1);
+        send(StreamEnvelope {
+            version: 1,
+            sequence: 5,
+            event: StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        });
+        chat.borrow_mut().drain(&app);
+        app.press("ctrl+shift+d");
+        assert!(!app.render().text().contains("Public progress: ready"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rejected_progress_and_orphaned_output_do_not_mount_empty_slots() {
+        use rejentt::streaming::{ProcessOutputStream, ToolProgressPhase as Phase};
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let running = chat.running.as_mut().unwrap();
+        running.rx = rx;
+        running.projection.session = Some("owner".into());
+        let send = |sequence, event| {
+            tx.send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap()
+        };
+        let phase = |id: &str, p| StreamEvent::TaskToolProgress {
+            session_id: "owner".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            invocation_id: id.into(),
+            tool_call_id: None,
+            operation: "fixture".into(),
+            phase: p,
+            elapsed_ms: 0,
+            run_id: None,
+            detail: None,
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        send(2, phase("orphan", Phase::Completed));
+        send(3, phase("", Phase::Admitted));
+        send(
+            4,
+            StreamEvent::TaskToolOutput {
+                session_id: "owner".into(),
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                invocation_id: "orphan".into(),
+                run_id: "run".into(),
+                output_sequence: 1,
+                stream: ProcessOutputStream::Stdout,
+                text: "unowned".into(),
+                truncated: false,
+            },
+        );
+        chat.drain(&app);
+        assert!(chat.running.as_ref().unwrap().activity_slot.is_none());
+        let before = chat.shell.transcript.children().len();
+        send(5, phase("verified", Phase::Admitted));
+        send(5, phase("duplicate", Phase::Admitted));
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), before + 1);
+        assert_eq!(
+            chat.running
+                .as_ref()
+                .unwrap()
+                .activity_slot
+                .as_ref()
+                .unwrap()
+                .children()
+                .len(),
+            1
+        );
+        assert!(!app.render().text().contains("unowned"));
+    }
+
+    #[test]
+    fn continued_turns_without_activity_do_not_accumulate_transcript_slots() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let baseline = shell.transcript.children().len();
+        let mut projection = Projection::default();
+        let mut activity_slot = None;
+
+        for index in 0..128 {
+            assert!(projection.accept(&StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: format!("turn-{index}"),
+            }));
+            let slot_index = Some(shell.transcript.children().len());
+            ensure_activity_slot(
+                &app,
+                &shell.transcript,
+                &mut activity_slot,
+                slot_index,
+                &projection,
+            );
+        }
+
+        assert!(activity_slot.is_none());
+        assert_eq!(shell.transcript.children().len(), baseline);
+        assert!(!app.render().text().contains("Process"));
+    }
+
+    #[test]
     fn stale_turn_outcome_cannot_end_current_answer_stream() {
         let mut projection = Projection::default();
         for turn_id in ["prior", "current"] {
@@ -2035,7 +3364,7 @@ mod tests {
                 },
             ),
         ] {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -2278,15 +3607,16 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
+    fn activity_categories_render_in_transcript_without_replacing_work_status() {
         let (app, chat) = test_chat(24);
+        let chat_state = chat.clone();
         let (tx, rx) = mpsc::sync_channel(8);
         let mut chat = chat.borrow_mut();
         idle_worker(&app, &mut chat);
         chat.running.as_mut().unwrap().rx = rx;
         let baseline = chat.shell.transcript.children().len();
         let send = |sequence, event| {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -2318,15 +3648,19 @@ mod tests {
                 task_id: "task".into(),
                 turn_id: "turn".into(),
                 activity_position: 1,
-                kind: rejentt::task_lifecycle::TaskActivityKind::Completed,
+                kind: rejentt::task_lifecycle::TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
         chat.drain(&app);
-        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         let frame = app.render().text();
         assert!(frame.contains("Observation context compacted"), "{frame}");
-        assert!(!frame.contains("activities") && !frame.contains("Activity recorded"));
+        assert!(!frame.contains("File read"), "{frame}");
+        assert!(!chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+        let mut chat = chat_state.borrow_mut();
         chat.cancel(&app);
         assert!(app.render().text().contains("Cancelling"));
         send(
@@ -2339,12 +3673,388 @@ mod tests {
         );
         chat.drain(&app);
         assert!(!app.render().text().contains("Cancelling"));
+        assert!(app.render().text().contains("File read"));
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         assert!(chat.running.as_ref().unwrap().elapsed_success.is_none());
         assert!(!app.render().text().contains("Worked for"));
         drop(tx);
         chat.drain(&app);
         assert!(chat.running.is_none());
-        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settled_process_is_rendered_once_with_authoritative_safe_details() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        send(
+            2,
+            StreamEvent::TaskProcessSettled {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                run_id: "00000000-0000-4000-8000-000000000001".into(),
+                profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: rejentt::ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        send(
+            3,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 1,
+                kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                invocation_id: None,
+                tool_call_id: None,
+            },
+        );
+        send(
+            4,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 2,
+                kind: rejentt::task_lifecycle::TaskActivityKind::ActionFailed,
+                invocation_id: None,
+                tool_call_id: None,
+            },
+        );
+        send(
+            5,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 3,
+                kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                invocation_id: None,
+                tool_call_id: None,
+            },
+        );
+        send(
+            6,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Failed,
+            },
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+        let frame = app.render();
+        assert_eq!(
+            frame.text().matches("? Read-only command").count(),
+            1,
+            "{}",
+            frame.text()
+        );
+        assert!(
+            frame.text().contains("Workspace action"),
+            "{}",
+            frame.text()
+        );
+        assert!(!frame.text().contains("Cleanup: confirmed"));
+        drop(chat);
+        app.press("ctrl+shift+d");
+        let frame = app.render();
+        assert!(frame.text().contains("Offline/read-only command"));
+        assert!(frame.text().contains("Retained output: 12 bytes"));
+        assert!(frame.text().contains("Cleanup: confirmed"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn continued_turn_keeps_prior_activity_and_settled_process_rows() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "first-turn".into(),
+            },
+        );
+        send(
+            2,
+            StreamEvent::TaskProcessSettled {
+                task_id: "task".into(),
+                turn_id: "first-turn".into(),
+                run_id: "00000000-0000-4000-8000-000000000001".into(),
+                profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: rejentt::ProcessOutcome::Exited(0),
+                cleanup_confirmed: true,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        send(
+            3,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "first-turn".into(),
+                activity_position: 1,
+                kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                invocation_id: None,
+                tool_call_id: None,
+            },
+        );
+        send(
+            4,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "second-turn".into(),
+            },
+        );
+        send(
+            5,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "second-turn".into(),
+                activity_position: 2,
+                kind: rejentt::task_lifecycle::TaskActivityKind::FileRead,
+                invocation_id: None,
+                tool_call_id: None,
+            },
+        );
+        send(
+            6,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "second-turn".into(),
+                outcome: TaskInvocationOutcome::Failed,
+            },
+        );
+        chat.drain(&app);
+        let frame = app.render();
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 2);
+        assert!(frame.text().contains("File read"), "{}", frame.text());
+        assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+        app.press("ctrl+shift+d");
+        let frame = app.render();
+        assert!(frame.text().contains("Retained output: 12 bytes"));
+        assert!(frame.text().contains("Cleanup: confirmed"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn all_settled_process_details_can_be_opened_and_collapsed() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        for (sequence, run_id, retained_output_bytes, cleanup_confirmed, recovery_hold) in [
+            (2, "00000000-0000-4000-8000-000000000001", 12, true, false),
+            (3, "00000000-0000-4000-8000-000000000002", 34, false, true),
+        ] {
+            send(
+                sequence,
+                StreamEvent::TaskProcessSettled {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    run_id: run_id.into(),
+                    profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                    outcome: rejentt::ProcessOutcome::Exited(0),
+                    cleanup_confirmed,
+                    recovery_hold,
+                    retained_output_bytes,
+                    truncated: recovery_hold,
+                },
+            );
+        }
+        for (sequence, activity_position) in [(4, 1), (5, 2)] {
+            send(
+                sequence,
+                StreamEvent::TaskActivityRecorded {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    activity_position,
+                    kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                    invocation_id: None,
+                    tool_call_id: None,
+                },
+            );
+        }
+        send(
+            6,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+        assert_eq!(chat.tool_calls.len(), 2);
+        assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+        app.press("ctrl+shift+d");
+        let expanded = app.render().text();
+        assert!(expanded.contains("Retained output: 12 bytes"), "{expanded}");
+        assert!(expanded.contains("Retained output: 34 bytes"), "{expanded}");
+        assert!(expanded.contains("Cleanup: confirmed"), "{expanded}");
+        assert!(expanded.contains("Recovery hold: active"), "{expanded}");
+        app.press("ctrl+shift+d");
+        let collapsed = app.render().text();
+        assert!(
+            !collapsed.contains("Retained output: 12 bytes"),
+            "{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("Retained output: 34 bytes"),
+            "{collapsed}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retained_process_details_are_bounded_and_recent_entries_still_toggle() {
+        let (app, chat_rc) = test_chat(24);
+        let settlement_count = MAX_RETAINED_TOOL_DETAILS + 2;
+        let (tx, rx) = mpsc::sync_channel(settlement_count * 2 + 4);
+        let mut chat = chat_rc.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let mut sequence = 1;
+        let send = |sequence, event| {
+            tx.send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            sequence,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        sequence += 1;
+        for retained_output_bytes in 1..=settlement_count {
+            send(
+                sequence,
+                StreamEvent::TaskProcessSettled {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    run_id: format!("00000000-0000-4000-8000-{retained_output_bytes:012}"),
+                    profile: rejentt::ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                    outcome: rejentt::ProcessOutcome::Exited(0),
+                    cleanup_confirmed: true,
+                    recovery_hold: false,
+                    retained_output_bytes,
+                    truncated: false,
+                },
+            );
+            sequence += 1;
+        }
+        for _ in 0..settlement_count {
+            send(
+                sequence,
+                StreamEvent::TaskActivityRecorded {
+                    task_id: "task".into(),
+                    turn_id: "turn".into(),
+                    activity_position: sequence,
+                    kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                    invocation_id: None,
+                    tool_call_id: None,
+                },
+            );
+            sequence += 1;
+        }
+        send(
+            sequence,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        );
+        for _ in 0..=settlement_count {
+            chat.drain(&app);
+        }
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
+        assert_eq!(chat.tool_calls.len(), MAX_RETAINED_TOOL_DETAILS);
+        assert!(chat.tool_calls.iter().all(|call| call.has_details()));
+        assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
+        drop(chat);
+
+        app.press("ctrl+shift+d");
+        let expanded = app.render().text();
+        assert!(expanded.contains("Retained output: 34 bytes"), "{expanded}");
+        app.press("ctrl+shift+d");
+        let collapsed = app.render().text();
+        assert!(
+            !collapsed.contains("Retained output: 34 bytes"),
+            "{collapsed}"
+        );
     }
 
     #[test]
@@ -2479,6 +4189,10 @@ mod tests {
             workspace: LocalReadWorkspace::capture(&path).unwrap(),
             route: Some(route.clone()),
             follow_ups: SessionFollowUpQueue::default(),
+            active_chat: None,
+            recent_sessions: Vec::new(),
+            session_list_available: true,
+            skipped_sessions: 0,
         };
         let chat = Chat::install(&app, shell, host);
         let (_send, rx) = mpsc::channel();
@@ -2496,6 +4210,8 @@ mod tests {
             projection: Projection::default(),
             pending_finish: None,
             assistant: None,
+            activity_slot: None,
+            activity_slot_index: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,

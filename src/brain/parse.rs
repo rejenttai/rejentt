@@ -176,6 +176,14 @@ pub(in crate::brain) fn parse_responses_decision(
 ) -> Result<(DecisionSelection, Option<ModelTokenUsage>), ModelError> {
     let response: Value =
         serde_json::from_slice(response).map_err(|_| ModelError::ProviderInvalidJson(provider))?;
+    parse_responses_decision_value(&response, provider, advertised_tools)
+}
+
+pub(in crate::brain) fn parse_responses_decision_value(
+    response: &Value,
+    provider: ModelProvider,
+    advertised_tools: &AdvertisedToolNames,
+) -> Result<(DecisionSelection, Option<ModelTokenUsage>), ModelError> {
     if response.get("choices").is_some() {
         return Err(ModelError::ProviderInvalidToolCall(
             provider,
@@ -250,7 +258,7 @@ pub(in crate::brain) fn parse_responses_decision(
     let tool_call_id = parse_tool_call_id(call.get("call_id"), Some(provider))?;
     let action = action_from_provider_call(provider, name, &arguments, advertised_tools)?;
     let usage = (provider == ModelProvider::OpenAi)
-        .then(|| responses_token_usage(&response))
+        .then(|| responses_token_usage(response))
         .flatten();
     Ok((
         DecisionSelection {

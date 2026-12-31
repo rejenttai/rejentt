@@ -225,6 +225,7 @@ impl<'a> ActionPermissionGate<'a> {
         self
     }
 
+    #[cfg(test)]
     pub(super) fn authorize(
         &mut self,
         task_id: Uuid,
@@ -232,10 +233,11 @@ impl<'a> ActionPermissionGate<'a> {
         action: &WorkspaceAction,
         _extensions: Option<&TurnExtensions<'_>>,
     ) -> Result<(), GoalTurnError> {
-        self.authorize_decision(task_id, turn_id, action)
+        self.authorize_decision(task_id, turn_id, action, &mut || {})
             .map(|_| ())
     }
 
+    #[cfg(test)]
     pub(super) fn authorize_for_dispatch(
         &mut self,
         session: &TaskSession,
@@ -243,6 +245,25 @@ impl<'a> ActionPermissionGate<'a> {
         turn_id: Uuid,
         action: &WorkspaceAction,
         extensions: Option<&TurnExtensions<'_>>,
+    ) -> Result<Option<Box<dyn Any>>, GoalTurnError> {
+        self.authorize_for_dispatch_observed(
+            session,
+            task_id,
+            turn_id,
+            action,
+            extensions,
+            &mut || {},
+        )
+    }
+
+    pub(super) fn authorize_for_dispatch_observed(
+        &mut self,
+        session: &TaskSession,
+        task_id: Uuid,
+        turn_id: Uuid,
+        action: &WorkspaceAction,
+        _extensions: Option<&TurnExtensions<'_>>,
+        awaiting: &mut dyn FnMut(),
     ) -> Result<Option<Box<dyn Any>>, GoalTurnError> {
         if session
             .task_execution_policy(task_id)
@@ -257,7 +278,7 @@ impl<'a> ActionPermissionGate<'a> {
             // mints its exact grant at dispatch; attach to the same task
             // cancellation token used by that grant without issuing another
             // grant or requiring a separate approval.
-            self.authorize_decision(task_id, turn_id, action)?;
+            self.authorize_decision(task_id, turn_id, action, awaiting)?;
             let operation = workspace_action_name(action);
             let Some(registrar) = self.interrupt_registrar.as_mut() else {
                 return Ok(None);
@@ -285,11 +306,11 @@ impl<'a> ActionPermissionGate<'a> {
                 == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess)
             {
                 return self
-                    .authorize(task_id, turn_id, action, extensions)
-                    .map(|()| None);
+                    .authorize_decision(task_id, turn_id, action, awaiting)
+                    .map(|_| None);
             }
             let operation = workspace_action_name(action);
-            self.authorize_decision(task_id, turn_id, action)?;
+            self.authorize_decision(task_id, turn_id, action, awaiting)?;
             session
                 .authorize_exec_command_once(
                     task_id,
@@ -338,6 +359,7 @@ impl<'a> ActionPermissionGate<'a> {
                         let prompt = self.prompt.as_deref_mut().ok_or(
                             GoalTurnError::PermissionPromptUnavailable { action: operation },
                         )?;
+                        awaiting();
                         match prompt(task_id, turn_id, action) {
                             Ok(true) => {}
                             Ok(false) => {
@@ -367,7 +389,7 @@ impl<'a> ActionPermissionGate<'a> {
         match action {
             WorkspaceAction::OfflineReadOnlyExec { request } => {
                 let operation = workspace_action_name(action);
-                let host_approved = self.authorize_decision(task_id, turn_id, action)?;
+                let host_approved = self.authorize_decision(task_id, turn_id, action, awaiting)?;
                 if !host_approved {
                     return Err(GoalTurnError::PermissionUnavailable { action: operation });
                 }
@@ -394,7 +416,7 @@ impl<'a> ActionPermissionGate<'a> {
             }
             WorkspaceAction::OfflineBoundedWorkspaceExec { request } => {
                 let operation = workspace_action_name(action);
-                let host_approved = self.authorize_decision(task_id, turn_id, action)?;
+                let host_approved = self.authorize_decision(task_id, turn_id, action, awaiting)?;
                 if !host_approved {
                     return Err(GoalTurnError::PermissionUnavailable { action: operation });
                 }
@@ -420,7 +442,7 @@ impl<'a> ActionPermissionGate<'a> {
                 self.register_interrupt_for_grant(session, task_id, operation)
             }
             WorkspaceAction::OfflineCargoTest { test_filter } => {
-                self.authorize_decision(task_id, turn_id, action)?;
+                self.authorize_decision(task_id, turn_id, action, awaiting)?;
                 if let Some(policy) = self.offline_policy {
                     let policy = policy.fork_for_new_grant().map_err(|_| {
                         GoalTurnError::PermissionUnavailable {
@@ -441,8 +463,8 @@ impl<'a> ActionPermissionGate<'a> {
                 self.register_interrupt_for_grant(session, task_id, "offline_cargo_test")
             }
             _ => self
-                .authorize(task_id, turn_id, action, extensions)
-                .map(|()| None),
+                .authorize_decision(task_id, turn_id, action, awaiting)
+                .map(|_| None),
         }
     }
 
@@ -508,6 +530,7 @@ impl<'a> ActionPermissionGate<'a> {
         task_id: Uuid,
         turn_id: Uuid,
         action: &WorkspaceAction,
+        awaiting: &mut dyn FnMut(),
     ) -> Result<bool, GoalTurnError> {
         use WorkspaceAction;
 
@@ -561,6 +584,7 @@ impl<'a> ActionPermissionGate<'a> {
                         .flatten()
                 });
                 if let Some(prompt) = prompt {
+                    awaiting();
                     return match prompt(task_id, turn_id, action) {
                         Ok(true) => Ok(true),
                         Ok(false) => Err(GoalTurnError::PermissionDenied {
@@ -622,6 +646,7 @@ impl<'a> ActionPermissionGate<'a> {
                         action: action_name,
                     },
                 )?;
+                awaiting();
                 match prompt(task_id, turn_id, action) {
                     Ok(true) => Ok(true),
                     Ok(false) => Err(GoalTurnError::PermissionDenied {
@@ -839,6 +864,8 @@ mod work_mode_tests {
             None,
             Some(&mut gate),
             None,
+            &mut |_| {},
+            None,
         )
         .unwrap();
         let ActionExecution::Observation(WorkspaceObservation::ProcessFinished { result }) =
@@ -868,6 +895,8 @@ mod work_mode_tests {
             None,
             None,
             Some(&mut gate),
+            None,
+            &mut |_| {},
             None,
         )
         .unwrap();
