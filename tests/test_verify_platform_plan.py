@@ -491,6 +491,23 @@ class AggregateGateTests(unittest.TestCase):
                     source,
                 )
 
+    def test_workstream_benchmark_builds_only_the_audited_baseline(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("inputs.workstream_baseline", source)
+        self.assertNotIn("      workstream_baseline:", source)
+        self.assertIn(
+            "WORKSTREAM_BASELINE: 570693fdd7e887f69aed9c5f02af93ae21890bfd",
+            source,
+        )
+        shell = workflow_run("Measure paired native workstream submission cadence and resources")
+        self.assertIn('git merge-base --is-ancestor "$WORKSTREAM_BASELINE" "$GITHUB_SHA"', shell)
+        self.assertIn("https://github.com/rejenttai/rejentt.git", shell)
+        self.assertLess(shell.index("git merge-base --is-ancestor"), shell.index("git worktree add"))
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_workstream_performance",
+            source,
+        )
+
     def test_only_same_pr_runs_are_cancelled(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("github.event.pull_request.number", source)

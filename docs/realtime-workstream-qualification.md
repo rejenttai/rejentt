@@ -73,10 +73,11 @@ owner-session lifecycle and full interactive coverage.
 ### Opt-in paired Linux release qualification
 
 For a same-host release-profile comparison, manually dispatch **Verify** with
-`full_platforms=true`, `measure_workstream_performance=true`, and the full
-SHA of a distinct ancestor `workstream_baseline`. The optional Linux step
-verifies the ancestor within a bounded public history fetch, builds its
-qualified release bundle separately from the candidate, and runs three
+`full_platforms=true` and `measure_workstream_performance=true`. The optional
+Linux step compares with the audited Product baseline
+`570693fdd7e887f69aed9c5f02af93ae21890bfd` (not a caller-supplied revision).
+It verifies that the baseline is an ancestor within a bounded public history
+fetch, builds its qualified release bundle separately from the candidate, and runs three
 alternating 30-second trials per binary with the identical candidate harness
 and measured 30 Hz event schedule. It records both revisions, compiler,
 platform, native frame cadence, latency and resource samples. Unavailable

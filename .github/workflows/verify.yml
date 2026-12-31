@@ -19,10 +19,6 @@ on:
         description: 'Opt-in paired Linux native frame/resource measurement (requires full platforms)'
         type: boolean
         default: false
-      workstream_baseline:
-        description: 'Full SHA of an ancestor for paired workstream measurement'
-        type: string
-        default: '570693fdd7e887f69aed9c5f02af93ae21890bfd'
       qualify_managed_connect:
         description: 'Attempt strict fixed Linux CONNECT qualification (requires a provisioned host)'
         type: boolean
@@ -624,7 +620,7 @@ jobs:
         timeout-minutes: 45
         shell: bash
         env:
-          WORKSTREAM_BASELINE: ${{ inputs.workstream_baseline }}
+          WORKSTREAM_BASELINE: 570693fdd7e887f69aed9c5f02af93ae21890bfd
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -634,7 +630,8 @@ jobs:
           fi
           # The checkout is shallow. Fetch a bounded ancestor graph of the
           # exact candidate from the public repository, without checkout auth.
-          # Never build a caller-supplied non-ancestor branch or repository.
+          # Only build the audited, fixed Product baseline above. An arbitrary
+          # candidate ancestor is not sufficient authority to run its code.
           git -c http.extraheader= fetch --no-tags --depth=128 https://github.com/rejenttai/rejentt.git "$GITHUB_SHA"
           if ! git merge-base --is-ancestor "$WORKSTREAM_BASELINE" "$GITHUB_SHA"; then
             echo "::error::Baseline is not a verified ancestor within the fetched history."
