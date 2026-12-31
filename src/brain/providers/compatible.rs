@@ -928,7 +928,8 @@ impl OpenAiCompatibleDecisionSource {
         }
         let remaining = self.core.consume_decision_budget()?;
         let stream_provider = self.provider.filter(|&provider| {
-            (self.native_streaming_enabled || (on_result.is_some() && self.frontend_streaming_enabled))
+            (self.native_streaming_enabled
+                || (on_result.is_some() && self.frontend_streaming_enabled))
                 && provider_descriptor(ModelProvider::OpenAiCompatible(provider))
                     .native_decision_streaming_for_model(&self.core.model)
                     == Some(true)
