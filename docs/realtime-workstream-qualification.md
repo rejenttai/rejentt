@@ -15,10 +15,14 @@ The supported `complete_task` result is delivered through the regular host,
 provider and native presentation paths; terminal restoration and exit must
 also succeed.
 
-The first case verifies a different final result on each of 40 submitted turns
-without restarting. The second returns a single result over 18 KiB and checks
+The long case verifies a different final result on each of 40 submitted turns
+without restarting. The large case returns a single result over 18 KiB and checks
 its unique tail reaches the terminal. A provider request alone is not a pass.
-`--case long` or `--case large` isolates either case. The fixture's own bounded
+The stream case opts in to Ollama NDJSON and withholds its terminal record
+until the public, typed answer is visible in the PTY. It resizes before
+releasing that record and then requires the real host completion marker;
+rendering an already-settled result does not pass. Select `--case long`,
+`--case large` or `--case stream` to isolate one case. The fixture's own bounded
 workload settings are not product capacity promises.
 
 Capture its JSON alongside the actual Git SHA, build profile, terminal size

@@ -33,6 +33,14 @@ pub(crate) fn gemini_response_object(response: &Value) -> Result<&Map<String, Va
     Ok(object)
 }
 
+/// Only a public part may contribute to an action, even at final settlement.
+/// A thoughtSignature attached to a public function call is opaque metadata;
+/// its presence is not a thought flag and its bytes are never presented.
+pub(in crate::brain) fn gemini_public_part(part: &Map<String, Value>) -> bool {
+    part.get("thought")
+        .is_none_or(|marker| marker.as_bool() == Some(false))
+}
+
 /// GenerateContent decisions require complete, non-continuing arguments.
 pub(crate) fn gemini_has_partial_call_fields(call: &Value) -> bool {
     call.get("partialArgs").is_some() || call.get("willContinue").is_some()
@@ -148,11 +156,12 @@ pub(in crate::brain) fn parse_gemini_decision_with_usage(
             ),
         )?;
         for part in parts {
-            if !part.is_object() {
-                return Err(ModelError::ProviderInvalidToolCall(
-                    provider,
-                    "response candidate has a malformed content part",
-                ));
+            let part = part.as_object().ok_or(ModelError::ProviderInvalidToolCall(
+                provider,
+                "response candidate has a malformed content part",
+            ))?;
+            if !gemini_public_part(part) {
+                continue;
             }
             if let Some(call) = part.get("functionCall") {
                 if !call.is_object() {

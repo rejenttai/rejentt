@@ -94,6 +94,15 @@ terminal states from the workspace-validated session. Their working size
 adapts to the viewport; one larger authorized reply may occupy its own page.
 Paging is presentation-only: it does not change stored results, the host's
 capture/retention limits, authorization, or which details the host saved.
+
+The authorized local observer receives sanitized process output incrementally.
+A transport frame is bounded; its size is not a lifetime output limit. Long
+captured process results, verified patch hunks and extension results can span
+multiple owner-only frames before the single authoritative settlement.
+Read/list operations remain metadata-only. Promotion to a saved checkpoint,
+replay of raw tool bytes, and fetching arbitrary paths are not implied:
+restoration still exposes only what the host retained for that session.
+
 Private diagnostics and unsaved live-only details are not reconstructed.
 
 For a turn with many tool or summary rows, **Alt+Up/Down** or the row

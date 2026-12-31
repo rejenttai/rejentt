@@ -1,12 +1,8 @@
 //! Transient, terminal-safe process output for the authorized local observer.
 //! Bound each JSON frame, not the lifetime of the invocation. Only an incomplete
 //! scalar per pipe is retained between callbacks; no output is archived here.
-use super::printable;
+use super::framing::TextFrame;
 use rejentt_sandbox::ProcessOutputStream;
-
-// A native process chunk can expand when sanitized or JSON escaped. Leave
-// room for the correlated envelope under the frontend's 16 KiB transport.
-const FRAME_TEXT_BUDGET: usize = rejentt_sandbox::MAX_PROCESS_OUTPUT_CHUNK_BYTES;
 
 #[derive(Default)]
 pub(crate) struct ToolOutputPreview {
@@ -30,24 +26,9 @@ impl ToolOutputPreview {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut part = 0;
-        let mut text = String::new();
-        let mut cost = 0;
-        let mut emit = |ch: char| -> Result<(), E> {
-            let ch = printable(ch);
-            let encoded = match ch {
-                '"' | '\\' | '\n' => 2,
-                _ => ch.len_utf8(),
-            };
-            if cost + encoded > FRAME_TEXT_BUDGET {
-                send(part, std::mem::take(&mut text))?;
-                part += 1;
-                cost = 0;
-            }
-            text.push(ch);
-            cost += encoded;
-            Ok(())
-        };
+        let mut frame = TextFrame::default();
+        let mut deliver = |part, _last, text| send(part, text);
+        let mut emit = |ch| frame.push(ch, &mut deliver);
         // Native observers already enforce one bounded raw chunk per callback.
         // Borrow it directly except when a prior split scalar needs joining.
         let mut joined = Vec::new();
@@ -85,15 +66,13 @@ impl ToolOutputPreview {
                 }
             }
         }
-        if !text.is_empty() {
-            send(part, text)?;
-        }
-        Ok(())
+        frame.finish(&mut deliver)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::framing::TEXT_BUDGET as FRAME_TEXT_BUDGET;
     use super::*;
     use ProcessOutputStream::{Stderr, Stdout};
 

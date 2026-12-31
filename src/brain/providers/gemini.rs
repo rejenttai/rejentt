@@ -174,6 +174,25 @@ impl GeminiDecisionSource {
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         streaming: bool,
     ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(
+            goal,
+            observations,
+            project_guidance,
+            cancellation,
+            streaming,
+            None,
+        )
+    }
+
+    pub(super) fn choose_observed(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        streaming: bool,
+        mut on_result: Option<&mut dyn FnMut(FrontendDelta)>,
+    ) -> Result<DecisionSelection, ModelError> {
         self.last_usage = None;
         if task_cancellation_requested(cancellation) {
             return Ok(DecisionSelection {
@@ -201,7 +220,24 @@ impl GeminiDecisionSource {
                 &[],
                 &request,
                 cancellation,
-                |frame| assembled.push(frame),
+                |frame| {
+                    assembled.push(frame)?;
+                    if !task_cancellation_requested(cancellation) && on_result.is_some() {
+                        if let Some(call) = assembled.provisional_public_call() {
+                            if let Some(delta) = super::provisional_completion(
+                                call.get("name").and_then(Value::as_str),
+                                call.get("args"),
+                                call.get("id"),
+                                &advertised_tools,
+                            ) {
+                                if let Some(deliver) = on_result.take() {
+                                    deliver(delta);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
             )?;
             if task_cancellation_requested(cancellation) {
                 return Ok(DecisionSelection {

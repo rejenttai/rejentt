@@ -253,6 +253,12 @@ impl Projection {
                 turn_id,
                 ..
             }
+            | StreamEvent::TaskToolDetailPart {
+                session_id,
+                task_id,
+                turn_id,
+                ..
+            }
             | StreamEvent::TaskToolOutput {
                 session_id,
                 task_id,
@@ -1831,6 +1837,7 @@ impl Chat {
                         envelope.event,
                         StreamEvent::TaskToolProgress { .. }
                             | StreamEvent::TaskToolOutput { .. }
+                            | StreamEvent::TaskToolDetailPart { .. }
                             | StreamEvent::PublicReasoningSummaryDelta { .. }
                     ) {
                         if running.activity_slot.is_none()

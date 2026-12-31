@@ -203,6 +203,25 @@ pub(crate) enum FrontendDelta {
     },
 }
 
+/// Project only the public result of a validated, advertised structured
+/// completion. This is provisional; only a normally terminated response can
+/// select an action. Never inspect content, thoughts, or a tool's output.
+pub(in crate::brain) fn provisional_completion(
+    name: Option<&str>,
+    args: Option<&Value>,
+    id: Option<&Value>,
+    advertised: &AdvertisedToolNames,
+) -> Option<FrontendDelta> {
+    if name != Some("complete_task") || !advertised.contains("complete_task") {
+        return None;
+    }
+    super::action::parse_tool_call_id(id, None).ok()?;
+    match action_from_call("complete_task", args?, advertised).ok()? {
+        WorkspaceAction::Complete { result } => Some(FrontendDelta::Answer(result)),
+        _ => None,
+    }
+}
+
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
     fn chat_connection(&self, _thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
@@ -306,6 +325,17 @@ impl ProviderDecisionSource for OllamaDecisionSource {
         self.summarize_chat_cancellable(prompt, kind, cancellation)
     }
 
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(FrontendDelta),
+    ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, guidance, cancellation, Some(on_result))
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.has_builtin_endpoint()
     }
@@ -320,6 +350,24 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 }
 
 impl ProviderDecisionSource for GeminiDecisionSource {
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(FrontendDelta),
+    ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(
+            goal,
+            observations,
+            guidance,
+            cancellation,
+            stream_flag_enabled(std::env::var_os("REJENTT_GEMINI_STREAM").as_deref()),
+            Some(on_result),
+        )
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         true
     }

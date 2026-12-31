@@ -336,6 +336,7 @@ impl EventCapture {
             // its single-task boundary, as for the other scoped records.
             StreamEvent::TaskToolProgress { task_id, .. }
             | StreamEvent::TaskUsageSnapshot { task_id, .. }
+            | StreamEvent::TaskToolDetailPart { task_id, .. }
             | StreamEvent::TaskToolOutput { task_id, .. }
             | StreamEvent::PublicReasoningSummaryDelta { task_id, .. }
             | StreamEvent::AssistantTextDelta { task_id, .. }
@@ -472,6 +473,17 @@ mod tests {
                         }))
                         .unwrap(),
                     ),
+                },
+                StreamEvent::TaskToolDetailPart {
+                    session_id: session_id.clone(),
+                    task_id: task_id.into(),
+                    turn_id: turn_id.clone(),
+                    invocation_id: invocation_id.clone(),
+                    run_id: None,
+                    field: crate::streaming::ToolDetailField::DiffBefore,
+                    part: 0,
+                    last: true,
+                    text: "owner-diff-marker".into(),
                 },
                 StreamEvent::TaskToolOutput {
                     session_id: session_id.clone(),

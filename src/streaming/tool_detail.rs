@@ -1,8 +1,11 @@
 //! Ephemeral detail for the authorized local observer of a tool, never a
 //! checkpoint, telemetry payload, permission, or source of runtime state.
 
+mod framing;
 mod live_output;
+mod settlement;
 pub(crate) use live_output::ToolOutputPreview;
+pub use settlement::ToolDetailField;
 
 use crate::agent_loop::{GoalTurnError, WorkspaceObservation};
 use crate::ProcessOutcome;
@@ -258,6 +261,15 @@ impl ToolPresentationDetail {
     /// Render an untrusted text excerpt and typed host facts, never raw
     /// terminal commands. The same method is safe on decoded wire values.
     pub fn display_text(&self) -> String {
+        self.display(true)
+    }
+
+    /// Typed settlement facts only, when authorized fields are rendered separately.
+    pub fn display_metadata(&self) -> String {
+        self.display(false)
+    }
+
+    fn display(&self, include_excerpts: bool) -> String {
         match self {
             Self::Process {
                 outcome,
@@ -279,17 +291,21 @@ impl ToolPresentationDetail {
                 if *truncated {
                     parts.push("[capture truncated]".into());
                 }
-                if !stdout.text.is_empty() {
+                if include_excerpts && !stdout.text.is_empty() {
                     parts.push(stdout.section("stdout"));
                 }
-                if !stderr.text.is_empty() {
+                if include_excerpts && !stderr.text.is_empty() {
                     parts.push(stderr.section("stderr"));
                 }
-                if let Some(data) = combined {
+                if let Some(data) = combined.as_ref().filter(|_| include_excerpts) {
                     parts.push(data.section("combined output"));
                 }
                 parts.join("\n")
             }
+            Self::Patch { bytes_written, .. } if !include_excerpts => {
+                format!("Verified patch: {bytes_written} bytes written")
+            }
+            Self::Extension { .. } if !include_excerpts => "Tool result".into(),
             Self::Patch {
                 before,
                 after,

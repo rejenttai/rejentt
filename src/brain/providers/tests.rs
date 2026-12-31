@@ -3187,3 +3187,59 @@ fn nvidia_nim_binds_authorization_to_the_fixed_host_without_text_previews() {
         &source
     ));
 }
+
+#[test]
+fn gemini_private_and_untyped_thought_parts_never_settle_as_actions_or_public_output() {
+    use crate::agent_loop::WorkspaceAction;
+    use crate::brain::AdvertisedToolNames;
+    use crate::contracts::sse::SseFrame;
+    use serde_json::json;
+    for mark in [json!(true), json!("true"), json!(null)] {
+        for with_public in [false, true] {
+            let hidden = json!({"thought":mark,"functionCall":{"name":"complete_task","args":{"result":"hidden-fixture"}}});
+            let mut parts = vec![hidden];
+            if with_public {
+                parts.push(json!({"thought":false,"thoughtSignature":"opaque-fixture","functionCall":{"name":"complete_task","args":{"result":"authorized"}}}));
+            }
+            let response = json!({"candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]});
+            let tools = AdvertisedToolNames::all_builtins();
+            let accepted = crate::brain::parse_gemini::parse_gemini_decision_with_usage(
+                response.to_string().as_bytes(),
+                &tools,
+            );
+            let mut stream = super::streaming::GeminiStream::default();
+            let part = json!({"candidates":[{"content":{"role":"model","parts":parts}}]});
+            stream
+                .push(SseFrame {
+                    event: None,
+                    data: part.to_string(),
+                })
+                .unwrap();
+            assert_eq!(
+                stream
+                    .provisional_public_call()
+                    .and_then(|c| c.pointer("/args/result"))
+                    .and_then(serde_json::Value::as_str),
+                with_public.then_some("authorized")
+            );
+            stream
+                .push(SseFrame {
+                    event: None,
+                    data: json!({"candidates":[{"finishReason":"STOP"}]}).to_string(),
+                })
+                .unwrap();
+            let streamed = stream.finish().and_then(|bytes| {
+                crate::brain::parse_gemini::parse_gemini_decision_with_usage(&bytes, &tools)
+            });
+            for choice in [accepted, streamed] {
+                if with_public {
+                    assert!(
+                        matches!(choice.unwrap().0.action, WorkspaceAction::Complete{result} if result=="authorized")
+                    );
+                } else {
+                    assert!(choice.is_err());
+                }
+            }
+        }
+    }
+}

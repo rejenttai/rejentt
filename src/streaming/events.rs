@@ -65,6 +65,18 @@ pub enum StreamEvent {
         text: String,
         truncated: bool,
     },
+    /// Ephemeral owner-only piece of an actual captured settlement. Never replayed.
+    TaskToolDetailPart {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        invocation_id: String,
+        run_id: Option<String>,
+        field: super::ToolDetailField,
+        part: u32,
+        last: bool,
+        text: String,
+    },
     ItemStarted {
         item_id: String,
         kind: ItemKind,

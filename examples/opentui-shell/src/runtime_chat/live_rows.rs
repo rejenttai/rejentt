@@ -3,7 +3,9 @@
 //! These widgets do not enter TaskSession history or recreate tool authority.
 use crate::tool_call::{Outcome, ToolCall};
 use opentui::prelude::*;
-use rejentt::streaming::{ProcessOutputStream, StreamEvent, ToolProgressPhase as Phase};
+use rejentt::streaming::{
+    ProcessOutputStream, StreamEvent, ToolDetailField, ToolProgressPhase as Phase,
+};
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, time::Instant};
 
 // Bound retained local observation bytes to the same per-decision envelope as
@@ -129,6 +131,40 @@ struct Row {
     call: ToolCall,
     clipped: bool,
     settled: bool,
+    retained: Option<RetainedFieldCursor>,
+}
+
+struct RetainedFieldCursor {
+    fields: Vec<ToolDetailField>,
+    part: u32,
+    last: bool,
+    incomplete: bool,
+}
+
+impl RetainedFieldCursor {
+    /// A valid initial field or a next contiguous part. Reject duplicates and
+    /// never let an orphaned field extend the bounded per-invocation cache.
+    fn advance(&mut self, field: ToolDetailField, part: u32, last: bool) -> bool {
+        if self.fields.last() == Some(&field) {
+            if self.last || part <= self.part {
+                return false;
+            }
+            if self.part.checked_add(1) != Some(part) {
+                self.incomplete = true;
+            }
+        } else {
+            if self.fields.contains(&field) {
+                return false;
+            }
+            if !self.last || part != 0 {
+                self.incomplete = true;
+            }
+            self.fields.push(field);
+        }
+        self.part = part;
+        self.last = last;
+        true
+    }
 }
 
 enum Key {
@@ -550,28 +586,24 @@ impl LiveRows {
                     if let Some(detail) = detail {
                         // The authoritative retained result replaces the streaming
                         // preview, including truncation and settlement metadata.
-                        if row.call.body_len() > 0 {
-                            use rejentt::streaming::ToolPresentationDetail as D;
-                            if let D::Process {
-                                outcome,
-                                elapsed_ms,
-                                output_bytes,
-                                truncated,
-                                cleanup_confirmed,
-                                recovery_hold,
-                                ..
-                            } = detail
-                            {
-                                row.call.prepend_body(&format!(
-                                    "{outcome:?}; {elapsed_ms} ms; {output_bytes} captured bytes\ncleanup confirmed: {cleanup_confirmed}; recovery hold: {recovery_hold}{}\n",
-                                    if *truncated { "\n[capture truncated]" } else { "" }
-                                ));
+                        if let Some(retained) = &row.retained {
+                            let note = if !retained.last || retained.incomplete {
+                                "\n[retained detail delivery incomplete]"
                             } else {
-                                row.replace(app, &detail.display_text(), available);
-                            }
+                                ""
+                            };
+                            row.call
+                                .prepend_body(&format!("{}{note}\n", detail.display_metadata()));
                         } else {
                             row.replace(app, &detail.display_text(), available);
                         }
+                    }
+                    if rank(*phase) >= rank(Phase::Yielded)
+                        && detail.is_none()
+                        && row.retained.is_some()
+                    {
+                        row.call
+                            .prepend_body("[retained detail final metadata unavailable]\n");
                     }
                     self.reaccount(i, before);
                     self.register_run(run.as_deref(), i);
@@ -597,6 +629,7 @@ impl LiveRows {
                             call: ToolCall::mount(app, slot, &title, tone, String::new()),
                             clipped: false,
                             settled: false,
+                            retained: None,
                         },
                     );
                 }
@@ -628,6 +661,7 @@ impl LiveRows {
                     return;
                 };
                 if *phase != Phase::Dispatched
+                    || row.retained.is_some()
                     || run.as_ref().is_some_and(|known| known != run_id)
                     || (*output_sequence, *output_part) <= *output_seq
                 {
@@ -650,6 +684,68 @@ impl LiveRows {
                 }
                 self.reaccount(index, before);
                 self.register_run(Some(run_id), index);
+            }
+
+            StreamEvent::TaskToolDetailPart {
+                invocation_id,
+                run_id,
+                field,
+                part,
+                last,
+                text,
+                ..
+            } if run_id.as_deref().is_none_or(identifier)
+                && text.len() <= 16384
+                && super::safe_text(text) == *text =>
+            {
+                let Some(index) = self.tool_index.get(invocation_id).copied() else {
+                    return;
+                };
+                let available = self.available();
+                let before = self.rows[index].call.body_len();
+                let row = &mut self.rows[index];
+                let Key::Tool { run, phase, .. } = &mut row.key else {
+                    return;
+                };
+                // Parts are owner-authorized observations for this already
+                // admitted invocation, immediately before actual settlement.
+                if rank(*phase) >= rank(Phase::Yielded)
+                    || run
+                        .as_ref()
+                        .is_some_and(|known| run_id.as_ref() != Some(known))
+                {
+                    return;
+                }
+                if run.is_none() {
+                    run.clone_from(run_id);
+                }
+                if row.retained.is_none() {
+                    row.retained = Some(RetainedFieldCursor {
+                        fields: vec![*field],
+                        part: *part,
+                        last: *last,
+                        incomplete: *part != 0,
+                    });
+                    // The authoritative retained output supersedes preview.
+                    // Replace once, not with a second independent raw buffer.
+                    row.replace(
+                        app,
+                        &format!("{}: {text}", field.label()),
+                        available.saturating_add(before),
+                    );
+                } else if let Some(cursor) = &mut row.retained {
+                    let new_field = cursor.fields.last() != Some(field);
+                    if !cursor.advance(*field, *part, *last) {
+                        return;
+                    }
+                    if new_field {
+                        row.append(&format!("\n{}: {text}", field.label()), false, available);
+                    } else {
+                        row.append(text, false, available);
+                    }
+                }
+                self.reaccount(index, before);
+                self.register_run(run_id.as_deref(), index);
             }
 
             StreamEvent::PublicReasoningSummaryDelta {
@@ -679,6 +775,7 @@ impl LiveRows {
                             ),
                             clipped: false,
                             settled: false,
+                            retained: None,
                         },
                     );
                     i
@@ -841,6 +938,53 @@ mod tests {
         rows.toggle();
         while rows.page_details(true) {}
         assert!(app.render().text().contains("suffix-marker"));
+    }
+
+    #[test]
+    fn retained_detail_reconciles_without_replacing_large_suffix_with_excerpt() {
+        use rejentt::streaming::ToolDetailField;
+        let app = TestApp::new(90, 28);
+        let shell = Shell::mount(&app, Path::new("workspace"), None);
+        let slot = super::super::mount_activity_slot(&app, &shell.transcript, 0);
+        let mut rows = LiveRows::default();
+        rows.apply(&app, &slot, &progress("a", Phase::Admitted, 0));
+        rows.apply(&app, &slot, &progress("a", Phase::Dispatched, 0));
+        let fragment = |id: &str, part, last, text: &str| StreamEvent::TaskToolDetailPart {
+            session_id: "session".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            invocation_id: id.into(),
+            run_id: None,
+            field: ToolDetailField::ExtensionResult,
+            part,
+            last,
+            text: text.into(),
+        };
+        rows.apply(&app, &slot, &fragment("foreign", 0, true, "forbidden"));
+        assert_eq!(rows.body_bytes, 0);
+        let first = "🐘".repeat(2048);
+        rows.apply(&app, &slot, &fragment("a", 0, false, &first));
+        rows.apply(&app, &slot, &fragment("a", 1, true, "tail-retained-marker"));
+        let before = rows.body_bytes;
+        rows.apply(&app, &slot, &fragment("a", 1, true, "duplicated"));
+        assert_eq!(rows.body_bytes, before);
+        let mut finish = progress("a", Phase::Completed, 100);
+        if let StreamEvent::TaskToolProgress { detail, .. } = &mut finish {
+            *detail = Some(
+                serde_json::from_value(serde_json::json!({
+                    "kind":"extension","result":{"text":"tiny-settlement-excerpt","clipped":true}
+                }))
+                .unwrap(),
+            );
+        }
+        rows.apply(&app, &slot, &finish);
+        assert!(rows.body_bytes >= before);
+        rows.toggle();
+        while rows.page_details(true) {}
+        let frame = app.render().text();
+        assert!(frame.contains("tail-retained-marker"), "{frame}");
+        assert!(!frame.contains("tiny-settlement-excerpt"));
+        assert!(!frame.contains("duplicated") && !frame.contains("forbidden"));
     }
 
     #[test]

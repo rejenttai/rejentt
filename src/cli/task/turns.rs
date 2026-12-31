@@ -775,8 +775,11 @@ pub(super) fn run_task_turns(
                             if **damaged {
                                 return;
                             }
-                            let event = observation.to_event(owner_tool_output);
-                            if let Err(error) = write_stream_event(writers, seq, event) {
+                            if let Err(error) = observation
+                                .emit_events(owner_tool_output, |event| {
+                                    write_stream_event(writers, seq, event)
+                                })
+                            {
                                 **damaged = true;
                                 delivery_error.get_or_insert(error);
                             }

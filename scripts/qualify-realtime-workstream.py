@@ -14,6 +14,7 @@ import runpy
 from statistics import median
 import sys
 import tempfile
+import termios
 from time import monotonic
 
 from tui_loopback_fixture import OllamaFixture
@@ -80,6 +81,8 @@ def check(binary, mode, turns, size, helpers):
             env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
                    "XDG_CONFIG_HOME": str(home / ".config"), "REJENTT_CONFIG": str(config),
                    "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+            if mode == "stream":
+                env["REJENTT_OLLAMA_STREAM"] = "1"
             # The fixture owns admission and runs in this process. Inherit its
             # bound listener in the supervisor so child teardown cannot race a
             # replacement service, matching the normal native smoke protocol.
@@ -102,8 +105,16 @@ def check(binary, mode, turns, size, helpers):
                     begin = monotonic()
                     os.write(fd, b"\r")
                     try:
+                        if mode == "stream":
+                            def observe_before_settlement():
+                                read_until(fd, data, marker(i).encode(), timeout=3)
+                                if b"Worked for" in data:
+                                    raise RuntimeError("premature settlement")
+                                termios.tcsetwinsize(fd, (32, 90))
+                                data.clear()
+                            provider.after_stream_item = observe_before_settlement
                         provider.step(i + 1)
-                        read_until(fd, data, marker(i).encode())
+                        read_until(fd, data, b"Worked for" if mode == "stream" else marker(i).encode())
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "
@@ -137,7 +148,7 @@ def check(binary, mode, turns, size, helpers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="installed rejentt adjacent to its native TUI")
-    parser.add_argument("--case", choices=("all", "long", "large"), default="all")
+    parser.add_argument("--case", choices=("all", "long", "large", "stream"), default="all")
     parser.add_argument("--turns", type=int, default=40)
     parser.add_argument("--size", type=int, default=18 * 1024, help="bytes before large-result sentinel")
     args = parser.parse_args()
@@ -145,7 +156,7 @@ def main():
         parser.error("choose 1–128 turns and a 1–262144 byte fixture")
     module = runpy.run_path(str(Path(__file__).with_name("smoke-opentui-entrypoint.py")))
     helpers = module["native_terminal"], module["read_until"]
-    cases = ("long", "large") if args.case == "all" else (args.case,)
+    cases = ("long", "large", "stream") if args.case == "all" else (args.case,)
     results, passed = [], True
     for case in cases:
         try:

@@ -1,7 +1,9 @@
 //! Bounded assembly of Gemini Developer API GenerateContent SSE candidates.
 
 use crate::brain::limits::MAX_STREAMED_TOOL_ARGUMENT_BYTES;
-use crate::brain::parse_gemini::{gemini_has_partial_call_fields, gemini_response_object};
+use crate::brain::parse_gemini::{
+    gemini_has_partial_call_fields, gemini_public_part, gemini_response_object,
+};
 use crate::brain::{ModelError, ModelProvider};
 use crate::contracts::sse::SseFrame;
 use serde_json::{json, Value};
@@ -18,6 +20,13 @@ fn invalid(message: &'static str) -> ModelError {
 }
 
 impl GeminiStream {
+    pub(in crate::brain::providers) fn provisional_public_call(&self) -> Option<&Value> {
+        if self.stopped {
+            return None;
+        }
+        self.function_call.as_ref()
+    }
+
     pub(in crate::brain::providers) fn push(&mut self, frame: SseFrame) -> Result<(), ModelError> {
         if frame.event.is_some() {
             return Err(invalid("unexpected named Gemini stream event"));
@@ -72,6 +81,9 @@ impl GeminiStream {
                 let part = part
                     .as_object()
                     .ok_or_else(|| invalid("invalid streamed part"))?;
+                if !gemini_public_part(part) {
+                    continue;
+                }
                 if let Some(call) = part.get("functionCall") {
                     if self.function_call.is_some()
                         || !call.get("args").is_some_and(Value::is_object)

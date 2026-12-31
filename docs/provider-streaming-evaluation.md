@@ -46,6 +46,14 @@ summary option leaves normal requests unchanged. Explicit public summaries
 returned by an eligible route can still be displayed without this option.
 Other adapter protocols do not project any reasoning content. Hidden thought,
 reasoning text, opaque data and signatures are not fallback summaries.
+On the opt-in native Gemini SSE and Ollama NDJSON paths, a complete,
+advertised structured answer can arrive before its terminal record. The owner
+workstream projects that answer once as provisional text (not simulated
+token-by-token output). It never forwards free text, thought blocks, opaque
+signatures, arbitrary tool arguments or tool output in its place. The original
+validator still determines the outcome: a later cancellation, truncation or
+invalid finish does not become a successful answer.
+
 The negotiated owner workstream emits a numeric `task_usage_snapshot` per
 model decision, keyed by session, task, turn and decision. Runtime tracks each
 reported field separately; a missing count or arithmetic overflow makes that
