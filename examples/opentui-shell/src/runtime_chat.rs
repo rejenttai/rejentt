@@ -727,7 +727,7 @@ fn set_idle_footer(
         footer.push(Span::raw(detail_hint));
     }
     if show_history_navigation {
-        footer.push(Span::raw(" · Ctrl+PgUp/PgDn history"));
+        footer.push(Span::raw(" · Scroll for history"));
     }
     shell.footer.set_text(footer);
 }
@@ -821,6 +821,29 @@ impl Chat {
                     chat.shell.layout_slash(cx.app().size().1);
                     chat.menu.keep_selection_visible();
                     chat.slash.keep_selection_visible(cx.app());
+                }
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        app.on_layout_changed(move |_, _, _| {
+            if let Some(state) = weak.upgrade() {
+                if let Ok(mut chat) = state.try_borrow_mut() {
+                    let transcript = chat.shell.transcript.clone();
+                    chat.history.reconcile_anchor(&transcript);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        state.borrow().shell.transcript.on_mouse(move |cx, event| {
+            use opentui::input::MouseEventKind;
+            let older = match event.kind {
+                MouseEventKind::ScrollUp => true,
+                MouseEventKind::ScrollDown => false,
+                _ => return,
+            };
+            if let Some(state) = weak.upgrade() {
+                if let Ok(mut chat) = state.try_borrow_mut() {
+                    chat.prefetch_history(cx.app(), older);
                 }
             }
         });
@@ -962,7 +985,16 @@ impl Chat {
                     }
                 }
             }
-            if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
+            if key.matches("pageup") || key.matches("pagedown") {
+                let mut chat = keys.borrow_mut();
+                let older = key.matches("pageup");
+                chat.prefetch_history(cx.app(), older);
+                let transcript = &chat.shell.transcript;
+                let rows = (f64::from(transcript.rect().height) - 1.0).max(1.0);
+                transcript.scroll_by(0.0, if older { -rows } else { rows });
+                cx.prevent_default();
+                cx.stop_propagation();
+            } else if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
                 && keys
                     .borrow_mut()
                     .navigate_history(cx.app(), key.matches("ctrl+pageup"))
@@ -1198,6 +1230,33 @@ impl Chat {
     fn return_to_tail(&mut self) {
         self.history
             .return_to_tail(&self.shell.transcript, &mut self.tool_calls);
+    }
+
+    fn prefetch_history(&mut self, app: &App, older: bool) {
+        if self.running.is_some() || self.menu.is_open() || self.approval.is_some() {
+            return;
+        }
+        let transcript = &self.shell.transcript;
+        let y = transcript.scroll_position().1;
+        let height = f64::from(transcript.rect().height).max(1.0);
+        let bottom = (f64::from(transcript.content_view().rect().height) - height).max(0.0);
+        if (older && y > height) || (!older && bottom - y > height) {
+            return;
+        }
+        if let Some(session) = self
+            .host
+            .active_chat
+            .as_ref()
+            .and_then(|chat| chat.try_lock().ok())
+        {
+            self.history.extend(
+                app,
+                transcript,
+                &mut self.tool_calls,
+                session.session(),
+                older,
+            );
+        }
     }
 
     fn navigate_history(&mut self, app: &App, older: bool) -> bool {
@@ -2826,6 +2885,24 @@ mod tests {
             latest.contains("answer-71") && !latest.contains("history-message-00"),
             "{latest}"
         );
+        assert_eq!(chat.borrow().shell.draft.text(), "unfinished draft");
+        // Normal scroll keys traverse adjacent native windows without a
+        // manual page switch. Long histories stay bounded at three tiles.
+        for _ in 0..100 {
+            app.press("pageup");
+            app.render();
+        }
+        let oldest = app.render().text();
+        assert!(oldest.contains("history-message-00"), "{oldest}");
+        assert!(chat.borrow().history.tile_count() <= 3);
+        app.resize(64, 18);
+        for _ in 0..160 {
+            app.press("pagedown");
+            app.render();
+        }
+        let tail = app.render().text();
+        assert!(tail.contains("answer-71"), "{tail}");
+        assert!(chat.borrow().history.tile_count() <= 3);
         assert_eq!(chat.borrow().shell.draft.text(), "unfinished draft");
     }
 

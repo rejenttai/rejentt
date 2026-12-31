@@ -248,6 +248,15 @@ struct MountedGroup {
     bytes: usize,
 }
 
+// A rolling window keeps at most three adjacent groups mounted. Keeping
+// shared widget handles preserves selection and expanded rows at a seam.
+struct Tile {
+    page: Page,
+    rows: Vec<AnyWidget>,
+    calls: VecDeque<crate::tool_call::ToolCall>,
+    live: bool,
+}
+
 struct ParkedTail {
     page: Page,
     rows: Vec<AnyWidget>,
@@ -263,6 +272,8 @@ pub(super) struct HistoryWindow {
     details: DetailCache,
     groups: VecDeque<MountedGroup>,
     parked: Option<ParkedTail>,
+    tiles: VecDeque<Tile>,
+    anchor: Option<(AnyWidget, f64)>,
 }
 
 impl HistoryWindow {
@@ -323,7 +334,7 @@ impl HistoryWindow {
                 bytes,
             }]
             .into(),
-            parked: None,
+            ..Self::default()
         }
     }
 
@@ -396,6 +407,8 @@ impl HistoryWindow {
         transcript: &ScrollBox,
         calls: &mut VecDeque<crate::tool_call::ToolCall>,
     ) {
+        self.tiles.clear();
+        self.anchor = None;
         if let Some(tail) = self.parked.take() {
             transcript.clear();
             for row in tail.rows {
@@ -406,6 +419,137 @@ impl HistoryWindow {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub(super) fn reconcile_anchor(&mut self, transcript: &ScrollBox) {
+        if let Some((row, relative_y)) = self.anchor.take() {
+            let displacement = row.rect().screen_y - transcript.rect().screen_y
+                + transcript.scroll_position().1
+                - relative_y;
+            if displacement.abs() >= 1.0 {
+                transcript.scroll_by(0.0, displacement);
+            }
+        }
+    }
+
+    // On approaching a seam, materialize just the adjoining range and evict
+    // the farthest range. All source records remain with TaskSession.
+    pub(super) fn extend(
+        &mut self,
+        app: &App,
+        transcript: &ScrollBox,
+        calls: &mut VecDeque<crate::tool_call::ToolCall>,
+        session: &TaskSession,
+        older: bool,
+    ) -> bool {
+        if self.anchor.is_some() {
+            return false;
+        }
+        let tasks = session.list_tasks();
+        let tail_page = Page {
+            start: self.boundary,
+            end: Cursor::at_task(tasks.len()),
+        };
+        let current = self.parked.as_ref().map_or(tail_page, |p| p.page);
+        let edge = if older {
+            self.tiles.front().map_or(current.start, |t| t.page.start)
+        } else {
+            self.tiles.back().map_or(current.end, |t| t.page.end)
+        };
+        if (older && edge == Cursor::default()) || (!older && edge >= tail_page.end) {
+            return false;
+        }
+        let anchor = transcript.children().into_iter().find(|r| {
+            let rect = r.rect();
+            rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > transcript.rect().screen_y
+        });
+        if self.tiles.is_empty() {
+            let rows = transcript.children();
+            let live = self.parked.is_none();
+            if live {
+                self.parked = Some(ParkedTail {
+                    page: tail_page,
+                    rows: rows.clone(),
+                    calls: calls.clone(),
+                    position: transcript.scroll_position(),
+                });
+            }
+            self.tiles.push_back(Tile {
+                page: current,
+                rows,
+                calls: calls.clone(),
+                live,
+            });
+        }
+        let live = !older && edge == self.boundary;
+        let tile = if live {
+            let tail = self.parked.as_ref().expect("saved live tail");
+            for row in &tail.rows {
+                transcript.add(row);
+            }
+            Tile {
+                page: tail_page,
+                rows: tail.rows.clone(),
+                calls: tail.calls.clone(),
+                live,
+            }
+        } else {
+            let limit = if older {
+                Cursor::default()
+            } else {
+                self.boundary
+            };
+            let page = Page::from_edge(tasks, edge, limit, older, Budget::for_screen(app.size()));
+            let existing = transcript.children().len();
+            let mut detail = VecDeque::new();
+            page.render(app, transcript, &mut detail, session, &self.details);
+            if transcript.children().len() == existing {
+                add_history_note(app, transcript, "No displayable saved entries");
+            }
+            let rows: Vec<_> = transcript.children().into_iter().skip(existing).collect();
+            if older {
+                for (index, row) in rows.iter().enumerate() {
+                    transcript.insert(index, row);
+                }
+            }
+            Tile {
+                page,
+                rows,
+                calls: detail,
+                live,
+            }
+        };
+        if older {
+            self.tiles.push_front(tile);
+        } else {
+            self.tiles.push_back(tile);
+        }
+        if self.tiles.len() > 3 {
+            let far = if older {
+                self.tiles.pop_back()
+            } else {
+                self.tiles.pop_front()
+            };
+            for row in far.expect("nonempty window").rows {
+                row.detach();
+            }
+        }
+        if let Some(row) = anchor {
+            let relative =
+                row.rect().screen_y - transcript.rect().screen_y + transcript.scroll_position().1;
+            self.anchor = Some((row, relative));
+        }
+        *calls = self
+            .tiles
+            .iter()
+            .flat_map(|t| t.calls.iter().cloned())
+            .collect();
+        true
+    }
+
     pub(super) fn navigate(
         &mut self,
         app: &App,
@@ -414,6 +558,29 @@ impl HistoryWindow {
         session: &TaskSession,
         older: bool,
     ) -> bool {
+        if !self.tiles.is_empty() {
+            // Explicit jumps use the same cursor as the rolling viewport;
+            // switching navigation modes must never duplicate a record.
+            let at = if older {
+                self.tiles.front()
+            } else {
+                self.tiles.back()
+            }
+            .unwrap();
+            if older && at.page.start == Cursor::default() {
+                transcript.scroll_to(0.0, 0.0);
+                return true;
+            }
+            if at.live && !older {
+                self.return_to_tail(transcript, calls);
+                return true;
+            }
+            if let Some(parked) = &mut self.parked {
+                parked.page = at.page;
+            }
+            self.tiles.clear();
+            self.anchor = None;
+        }
         let edge = match &self.parked {
             Some(tail) => {
                 if older {
