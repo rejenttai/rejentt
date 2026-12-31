@@ -152,6 +152,11 @@ impl Drop for Server {
 // The two installed transports share the built-in local Ollama port.
 pub(super) static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(super) struct ProviderRequest {
+    connection: TcpStream,
+    streaming: bool,
+}
+
 pub(super) struct Ollama {
     pub(super) workspace: tempfile::TempDir,
     pub(super) config: tempfile::TempDir,
@@ -205,7 +210,7 @@ impl Ollama {
         );
     }
 
-    fn accept(&self) -> (TcpStream, Value) {
+    fn accept(&self) -> (ProviderRequest, Value) {
         let end = Instant::now() + WAIT;
         let mut connection = loop {
             match self.listener.accept() {
@@ -248,25 +253,45 @@ impl Ollama {
         connection.read_exact(&mut body).unwrap();
         let request: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(request["model"], "fixture-model");
-        assert_eq!(request["stream"], false);
-        (connection, request)
+        let streaming = request["stream"]
+            .as_bool()
+            .expect("explicit stream selection");
+        (
+            ProviderRequest {
+                connection,
+                streaming,
+            },
+            request,
+        )
     }
 
-    fn response(mut connection: TcpStream, value: Value) {
-        let bytes = serde_json::to_vec(&value).unwrap();
-        write!(connection,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+    fn response(request: ProviderRequest, value: Value) {
+        let (bytes, mime) = if request.streaming {
+            // A real tool-call record precedes the distinct settlement record
+            // in the streamed fixture. The buffered route remains one object.
+            let partial = json!({"message":value["message"],"done":false});
+            let terminal = json!({"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"});
+            (
+                format!("{partial}\n{terminal}\n").into_bytes(),
+                "application/x-ndjson",
+            )
+        } else {
+            (serde_json::to_vec(&value).unwrap(), "application/json")
+        };
+        let mut connection = request.connection;
+        write!(connection,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
         connection.write_all(&bytes).unwrap();
         connection.flush().unwrap();
     }
 
-    pub(super) fn action(connection: TcpStream, name: &str, arguments: Value) {
+    pub(super) fn action(connection: ProviderRequest, name: &str, arguments: Value) {
         Self::response(
             connection,
             json!({"message":{"role":"assistant","tool_calls":[{"function":{"name":name,"arguments":arguments}}]},"done":true,"done_reason":"stop"}),
         );
     }
 
-    pub(super) fn accept_action(&self, expected_goal: &str) -> (TcpStream, Value) {
+    pub(super) fn accept_action(&self, expected_goal: &str) -> (ProviderRequest, Value) {
         loop {
             let (connection, request) = self.accept();
             if request["messages"].as_array().unwrap().iter().any(|m| {
@@ -381,7 +406,7 @@ fn new_thread(server: &mut Server) -> (Value, Value) {
     )
 }
 
-fn read_file_then_hold(fixture: &Ollama, goal: &str) -> TcpStream {
+fn read_file_then_hold(fixture: &Ollama, goal: &str) -> ProviderRequest {
     let (first, _) = fixture.accept_action(goal);
     Ollama::action(first, "read_file", json!({"path":"fixture.txt"}));
     eprintln!("stdio fixture: first read action sent; waiting for continuation request");

@@ -713,10 +713,24 @@ impl OllamaDecisionSource {
                     }
                     for call in calls {
                         if let Some(arguments) = call.pointer("/function/arguments") {
+                            // A complete_task result is a final response, not an
+                            // executable argument. Keep the same whole-response
+                            // budget as a buffered response, never a wider one.
+                            // All other calls retain their stricter argument cap.
+                            let final_result = call
+                                .pointer("/function/name")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("complete_task")
+                                && advertised_tools.contains("complete_task");
+                            let limit = if final_result {
+                                MAX_MODEL_RESPONSE_BYTES
+                            } else {
+                                MAX_STREAMED_TOOL_ARGUMENT_BYTES
+                            };
                             if serde_json::to_vec(arguments)
                                 .map_err(|_| ModelError::InvalidJson)?
                                 .len()
-                                > MAX_STREAMED_TOOL_ARGUMENT_BYTES
+                                > limit
                             {
                                 return Err(ModelError::ResponseTooLarge);
                             }
