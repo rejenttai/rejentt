@@ -53,7 +53,7 @@ pub(crate) use parse::{
 };
 #[allow(unused_imports)] // action-only wrapper remains for internal compatibility
 pub(crate) use parse_anthropic::parse_anthropic_response;
-pub(crate) use parse_anthropic::parse_anthropic_response_with_metadata;
+
 #[allow(unused_imports)] // action-only wrapper remains for internal compatibility
 pub(crate) use parse_gemini::parse_gemini_response;
 pub(crate) use parse_gemini::parse_gemini_response_with_metadata;

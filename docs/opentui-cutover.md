@@ -95,3 +95,11 @@ adapts to the viewport; one larger authorized reply may occupy its own page.
 Paging is presentation-only: it does not change stored results, the host's
 capture/retention limits, authorization, or which details the host saved.
 Private diagnostics and unsaved live-only details are not reconstructed.
+
+For a turn with many tool or summary rows, **Alt+Up/Down** or the row
+navigator browses older/newer activity; settlement still updates the original
+invocation, even off screen. **Ctrl+Shift+D** expands available details;
+**Alt+Left/Right** or the detail navigator pages within the open output.
+The visible page never grants access to additional private output. Elapsed
+values prefixed by `~` advance from an observed active host event, then stop
+at yield, cancellation, disconnect or actual terminal settlement.

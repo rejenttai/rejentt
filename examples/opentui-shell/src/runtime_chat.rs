@@ -40,7 +40,6 @@ use std::time::{Duration, Instant};
 const CHANNEL_CAPACITY: usize = 16;
 const EVENTS_PER_TICK: usize = 8;
 const TICK: Duration = crate::motion::scheduler::FRAME_INTERVAL;
-const MAX_RETAINED_TOOL_DETAILS: usize = 32; // live_rows still owns its active-invocation budget
 const MAX_RECENT_SESSIONS: usize = 20;
 const MAX_REPLY_BYTES: usize = rejentt::streaming::MAX_FRONTEND_RESULT_BYTES;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -151,6 +150,7 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     token_label: Option<String>,
+    details_advertised: bool,
     last_activity_position: u64,
     activity_events: Vec<rejentt::task_lifecycle::TaskActivityKind>,
     process_settlements: Vec<(crate::tool_call::ProcessSummary, bool)>,
@@ -196,6 +196,7 @@ impl Projection {
                 self.progress = None;
                 self.usage = None;
                 self.token_label = None;
+                self.details_advertised = false;
                 self.last_activity_position = 0;
                 self.activity_events.clear();
                 self.process_settlements.clear();
@@ -329,7 +330,7 @@ impl Projection {
             } => {
                 if !self.in_turn(task_id, turn_id)
                     || self.session.as_ref() != Some(session_id)
-                    || !self.progress.is_some_and(|(active, _)| active == *decision)
+                    || self.progress.is_none_or(|(active, _)| active != *decision)
                     || self.last_usage_snapshot.is_some_and(|old| old >= *decision)
                 {
                     return false;
@@ -515,7 +516,7 @@ fn retain_tool_details(
         .map(crate::tool_call::ToolCall::body_len)
         .sum::<usize>();
     for call in calls {
-        if !call.has_details() {
+        if !call.has_details() && !call.has_activity_navigation() {
             continue;
         }
         bytes = bytes.saturating_add(call.body_len());
@@ -831,6 +832,24 @@ impl Chat {
                     chat.activate_menu(cx.app());
                 }
                 return;
+            }
+            if key.matches("alt+up") || key.matches("alt+down") {
+                let forward = key.matches("alt+down");
+                let chat = keys.borrow();
+                if chat
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.projection.live.page_activity(cx.app(), forward))
+                    || chat
+                        .tool_calls
+                        .iter()
+                        .rev()
+                        .any(|call| call.page_activity(cx.app(), forward))
+                {
+                    cx.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
             }
             if key.matches("alt+right") || key.matches("alt+left") {
                 let forward = key.matches("alt+right");
@@ -1832,7 +1851,10 @@ impl Chat {
                             .projection
                             .live
                             .apply_at(app, slot, &envelope.event, received_at);
-                        if running.projection.live.has_details() {
+                        if !running.projection.details_advertised
+                            && running.projection.live.has_details()
+                        {
+                            running.projection.details_advertised = true;
                             set_idle_footer(
                                 &self.shell,
                                 &self.host,
@@ -3366,6 +3388,7 @@ mod tests {
                 invocation_id: "orphan".into(),
                 run_id: "run".into(),
                 output_sequence: 1,
+                output_part: 0,
                 stream: ProcessOutputStream::Stdout,
                 text: "unowned".into(),
                 truncated: false,

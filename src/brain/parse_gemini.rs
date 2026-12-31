@@ -51,6 +51,47 @@ pub(crate) fn parse_gemini_response_with_metadata(
     response: &[u8],
     advertised_tools: &AdvertisedToolNames,
 ) -> Result<DecisionSelection, ModelError> {
+    parse_gemini_decision_with_usage(response, advertised_tools).map(|(selection, _)| selection)
+}
+
+pub(in crate::brain) fn gemini_usage(value: &Value) -> Option<ModelTokenUsage> {
+    let object = value.as_object()?;
+    let read = |key| object.get(key).and_then(Value::as_u64);
+    // Gemini's candidates count excludes separate thoughts/tool-use counts;
+    // its reported total is not the sum of the two displayed fields.
+    let usage = ModelTokenUsage {
+        prompt_tokens: read("promptTokenCount"),
+        completion_tokens: read("candidatesTokenCount"),
+        total_tokens: read("totalTokenCount"),
+        cached_prompt_tokens: read("cachedContentTokenCount"),
+        reasoning_completion_tokens: None,
+    };
+    if usage
+        .cached_prompt_tokens
+        .zip(usage.prompt_tokens)
+        .is_some_and(|(cached, input)| cached > input)
+        || usage.total_tokens.is_some_and(|n| {
+            [
+                usage.prompt_tokens.or(usage.cached_prompt_tokens),
+                usage.completion_tokens,
+                read("thoughtsTokenCount"),
+                read("toolUsePromptTokenCount"),
+            ]
+            .into_iter()
+            .flatten()
+            .try_fold(0u64, u64::checked_add)
+            .is_none_or(|minimum| minimum > n)
+        })
+    {
+        return None;
+    }
+    (usage != ModelTokenUsage::default()).then_some(usage)
+}
+
+pub(in crate::brain) fn parse_gemini_decision_with_usage(
+    response: &[u8],
+    advertised_tools: &AdvertisedToolNames,
+) -> Result<(DecisionSelection, Option<ModelTokenUsage>), ModelError> {
     let provider = ModelProvider::Gemini;
     let response: Value =
         serde_json::from_slice(response).map_err(|_| ModelError::ProviderInvalidJson(provider))?;
@@ -153,8 +194,38 @@ pub(crate) fn parse_gemini_response_with_metadata(
     ))?;
     let tool_call_id = parse_tool_call_id(call.get("id"), Some(provider))?;
     let action = action_from_provider_call(provider, name, arguments, advertised_tools)?;
-    Ok(DecisionSelection {
-        action,
-        tool_call_id,
-    })
+    Ok((
+        DecisionSelection {
+            action,
+            tool_call_id,
+        },
+        response.get("usageMetadata").and_then(gemini_usage),
+    ))
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::gemini_usage;
+    use serde_json::json;
+
+    #[test]
+    fn total_must_cover_known_components_without_double_counting_cache() {
+        for invalid in [
+            json!({"promptTokenCount":8,"candidatesTokenCount":6,"totalTokenCount":10}),
+            json!({"cachedContentTokenCount":99,"totalTokenCount":10}),
+            json!({"cachedContentTokenCount":5,"promptTokenCount":4}),
+            json!({"promptTokenCount":u64::MAX,"candidatesTokenCount":1,"totalTokenCount":u64::MAX}),
+            json!({"thoughtsTokenCount":8,"toolUsePromptTokenCount":4,"totalTokenCount":10}),
+        ] {
+            assert_eq!(gemini_usage(&invalid), None);
+        }
+        let valid = json!({"promptTokenCount":8,"cachedContentTokenCount":7,"candidatesTokenCount":6,"thoughtsTokenCount":3,"toolUsePromptTokenCount":2,"totalTokenCount":20});
+        assert_eq!(gemini_usage(&valid).unwrap().total_tokens, Some(20));
+        assert_eq!(
+            gemini_usage(&json!({"totalTokenCount":0}))
+                .unwrap()
+                .total_tokens,
+            Some(0)
+        );
+    }
 }

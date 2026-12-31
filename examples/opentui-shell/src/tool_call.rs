@@ -19,9 +19,14 @@ pub(super) enum Outcome {
     Unknown,
 }
 
+type PageActivity = Rc<dyn Fn(&App, bool) -> bool>;
+
 pub(crate) struct ToolCall {
+    row: View,
+    origin: opentui::widget::WeakWidget,
     header: Text,
     details: Rc<RefCell<details::Detail>>,
+    activity_navigation: Option<PageActivity>,
 }
 
 #[derive(Clone, Copy)]
@@ -271,11 +276,32 @@ impl ToolCall {
             .child(&detail_slot);
         crate::transcript_layout::align_message(app, &row);
         transcript.add(&row);
-        Self { header, details }
+        Self {
+            row,
+            origin: transcript.downgrade(),
+            header,
+            details,
+            activity_navigation: None,
+        }
     }
 
+    pub(super) fn row_view(&self) -> View {
+        self.row.clone()
+    }
+
+    pub(super) fn bind_activity_navigation(&mut self, page: PageActivity) {
+        self.activity_navigation = Some(page);
+    }
+    pub(crate) fn has_activity_navigation(&self) -> bool {
+        self.activity_navigation.is_some()
+    }
+    pub(crate) fn page_activity(&self, app: &App, forward: bool) -> bool {
+        self.activity_navigation
+            .as_ref()
+            .is_some_and(|page| page(app, forward))
+    }
     pub(crate) fn belongs_to(&self, transcript: &ScrollBox) -> bool {
-        let mut parent = self.header.parent();
+        let mut parent = self.origin.upgrade();
         while let Some(node) = parent {
             if node.is(transcript) {
                 return true;
@@ -284,7 +310,6 @@ impl ToolCall {
         }
         false
     }
-
     fn header_spans(app: &App, name: &str, outcome: Outcome) -> Vec<Span<'static>> {
         let (marker, color) = match outcome {
             Outcome::Complete => ("✓", app.theme().success),

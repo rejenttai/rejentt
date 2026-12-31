@@ -44,6 +44,7 @@ pub struct AnthropicDecisionSource {
     pub(super) core: HostedSourceCore,
     workspace_id: Option<AnthropicWorkspaceId>,
     text_deltas_supported: bool,
+    pub(super) last_usage: Option<ModelTokenUsage>,
 }
 
 fn map_anthropic_assembly_error(error: super::streaming::AnthropicAssemblyError) -> ModelError {
@@ -167,6 +168,7 @@ impl AnthropicDecisionSource {
                 extension_declarations,
             ),
             workspace_id: None,
+            last_usage: None,
             text_deltas_supported,
         }
     }
@@ -277,6 +279,7 @@ impl AnthropicDecisionSource {
     where
         F: FnMut(String) -> Result<(), ModelError>,
     {
+        self.last_usage = None;
         if task_cancellation_requested(cancellation) {
             return Ok(DecisionSelection {
                 action: WorkspaceAction::Cancel,
@@ -334,10 +337,11 @@ impl AnthropicDecisionSource {
                 tool_call_id: None,
             });
         }
+        let usage = assembly.usage;
         let (tool_call_id, name, arguments) = assembly
             .finish_with_metadata()
             .map_err(map_anthropic_assembly_error)?;
-        Ok(DecisionSelection {
+        let selection = DecisionSelection {
             action: action_from_provider_call(
                 ModelProvider::Anthropic,
                 &name,
@@ -345,7 +349,9 @@ impl AnthropicDecisionSource {
                 &advertised_tools,
             )?,
             tool_call_id,
-        })
+        };
+        self.last_usage = (usage != ModelTokenUsage::default()).then_some(usage);
+        Ok(selection)
     }
 
     pub(super) fn native_stream_enabled(&self) -> bool {
@@ -376,6 +382,7 @@ impl AnthropicDecisionSource {
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<DecisionSelection, ModelError> {
+        self.last_usage = None;
         if task_cancellation_requested(cancellation) {
             return Ok(DecisionSelection {
                 action: WorkspaceAction::Cancel,
@@ -399,6 +406,7 @@ impl AnthropicDecisionSource {
         observations: &[WorkspaceObservation],
         project_guidance: Option<&str>,
     ) -> Result<DecisionSelection, ModelError> {
+        self.last_usage = None;
         let remaining = self.core.consume_decision_budget()?;
         let request = build_anthropic_request_with_extensions(
             &self.core.model,
@@ -419,7 +427,13 @@ impl AnthropicDecisionSource {
             &workspace_headers,
             &request,
         )?;
-        parse_anthropic_response_with_metadata(&response, &advertised_tools)
+        let (selection, usage) =
+            crate::brain::parse_anthropic::parse_anthropic_decision_with_usage(
+                &response,
+                &advertised_tools,
+            )?;
+        self.last_usage = usage;
+        Ok(selection)
     }
 }
 

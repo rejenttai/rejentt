@@ -38,24 +38,32 @@ fn escaped_live_and_settled_detail_fit_the_real_frontend_sink() {
 
     let hostile = "\\\"\n".repeat(8192);
     let mut preview = ToolOutputPreview::default();
-    let (text, truncated) = preview
-        .push(ProcessOutputStream::Stdout, hostile.as_bytes())
-        .unwrap();
-    assert!(truncated);
-    assert!(preview
-        .push(ProcessOutputStream::Stderr, b"omitted")
-        .is_none());
-    send(StreamEvent::TaskToolOutput {
-        session_id: session.clone(),
-        task_id: task.clone(),
-        turn_id: turn.clone(),
-        invocation_id: invocation.clone(),
-        run_id: run.clone(),
-        output_sequence: 1,
-        stream: ProcessOutputStream::Stdout,
-        text,
-        truncated,
-    });
+    let observed = format!("{hostile}ก😺_tail");
+    let mut emitted = 0usize;
+    for (index, bytes) in observed
+        .as_bytes()
+        .chunks(rejentt_sandbox::MAX_PROCESS_OUTPUT_CHUNK_BYTES)
+        .enumerate()
+    {
+        preview
+            .frames(ProcessOutputStream::Stdout, bytes, |part, text| {
+                send(StreamEvent::TaskToolOutput {
+                    session_id: session.clone(),
+                    task_id: task.clone(),
+                    turn_id: turn.clone(),
+                    invocation_id: invocation.clone(),
+                    run_id: run.clone(),
+                    output_sequence: index as u64 + 1,
+                    output_part: part,
+                    stream: ProcessOutputStream::Stdout,
+                    text,
+                    truncated: false,
+                });
+                emitted += 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+    }
 
     let mut result = crate::ProcessResult::empty_for_profile(
         crate::ProcessOutcome::Exited(1),
@@ -97,5 +105,32 @@ fn escaped_live_and_settled_detail_fit_the_real_frontend_sink() {
         turn_id: turn,
         status: "completed".into(),
     });
-    assert_eq!(got.len(), 5);
+    assert_eq!(got.len(), emitted + 4);
+    let mut projected = String::new();
+    let mut cursor = (0, 0);
+    for envelope in &got[..emitted] {
+        let StreamEvent::TaskToolOutput {
+            output_sequence,
+            output_part,
+            stream,
+            text,
+            truncated,
+            ..
+        } = &envelope.event
+        else {
+            panic!("expected native output")
+        };
+        assert_eq!(*stream, ProcessOutputStream::Stdout);
+        assert!(!truncated);
+        let next = (*output_sequence, *output_part);
+        assert!(next > cursor);
+        if next.0 == cursor.0 {
+            assert_eq!(next.1, cursor.1 + 1);
+        } else {
+            assert_eq!(next.1, 0);
+        }
+        cursor = next;
+        projected.push_str(text);
+    }
+    assert_eq!(projected, observed);
 }

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 pub(in crate::brain::providers) struct GeminiStream {
     function_call: Option<Value>,
     stopped: bool,
+    pub(in crate::brain::providers) usage: Option<crate::brain::ModelTokenUsage>,
 }
 
 fn invalid(message: &'static str) -> ModelError {
@@ -24,6 +25,13 @@ impl GeminiStream {
         let response: Value = serde_json::from_str(&frame.data)
             .map_err(|_| ModelError::ProviderInvalidJson(ModelProvider::Gemini))?;
         let object = gemini_response_object(&response)?;
+        // Only terminal or post-terminal usage is a final cumulative report.
+        // Earlier snapshots never become a measured final count.
+        if self.stopped {
+            if let Some(value) = object.get("usageMetadata") {
+                self.usage = crate::brain::parse_gemini::gemini_usage(value);
+            }
+        }
         let candidates = match object.get("candidates") {
             None if object.get("usageMetadata").is_some_and(Value::is_object) => return Ok(()),
             Some(value) => value
@@ -86,7 +94,12 @@ impl GeminiStream {
         if let Some(reason) = candidate.get("finishReason") {
             match reason.as_str() {
                 Some("") => {}
-                Some("STOP") => self.stopped = true,
+                Some("STOP") => {
+                    self.stopped = true;
+                    self.usage = object
+                        .get("usageMetadata")
+                        .and_then(crate::brain::parse_gemini::gemini_usage);
+                }
                 Some(_) | None => {
                     return Err(invalid(
                         "provider did not finish the streamed candidate normally",

@@ -480,6 +480,7 @@ mod tests {
                     invocation_id: invocation_id.clone(),
                     run_id: run_id.clone(),
                     output_sequence: 1,
+                    output_part: 0,
                     stream: ProcessOutputStream::Stdout,
                     text: "owner-output-marker".into(),
                     truncated: false,

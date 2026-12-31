@@ -920,7 +920,7 @@ fn decision_sources_carry_extension_declarations_into_requests() {
 /// Exercise the real HTTP/SSE transport, assembly and action validator
 /// without contacting a provider or executing the returned workspace action.
 fn assert_responses_stream_validates_action(provider: super::ResponsesProvider) {
-    use super::{ModelTokenUsage, ResponsesDecisionSource, ResponsesProvider};
+    use super::{ModelTokenUsage, ResponsesDecisionSource};
     use crate::agent_loop::WorkspaceAction;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -1024,7 +1024,7 @@ fn assert_responses_stream_validates_action(provider: super::ResponsesProvider) 
     );
     assert_eq!(
         source.take_token_usage(),
-        (provider == ResponsesProvider::OpenAi).then_some(ModelTokenUsage {
+        Some(ModelTokenUsage {
             prompt_tokens: Some(16),
             completion_tokens: Some(4),
             total_tokens: Some(20),
@@ -2526,7 +2526,7 @@ fn gemini_native_stream_uses_generate_content_request_on_exact_stream_route() {
         json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{
             "functionCall":{"name":"complete_task","args":{"result":"done"}}
         }]}}]}),
-        json!({"candidates":[{"index":0,"finishReason":"STOP"}]})
+        json!({"candidates":[{"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":7,"totalTokenCount":62,"thoughtsTokenCount":15}})
     );
     let (base_endpoint, server) = serve_local_sse(&response);
     let mut source = GeminiDecisionSource::with_stream_endpoint_for_test(
@@ -2541,6 +2541,17 @@ fn gemini_native_stream_uses_generate_content_request_on_exact_stream_route() {
         crate::agent_loop::WorkspaceAction::Complete { .. }
     ));
 
+    use super::ProviderDecisionSource;
+    let usage = source.take_token_usage().unwrap();
+    assert_eq!(
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens
+        ),
+        (Some(40), Some(7), Some(62))
+    );
+    assert_eq!(source.take_token_usage(), None);
     let request = server.join().expect("server completed");
     let header_end = request
         .windows(4)
@@ -2970,6 +2981,8 @@ fn anthropic_stream_selection_preserves_the_provider_call_id() {
     use crate::agent_loop::WorkspaceAction;
 
     let body = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":3,\"output_tokens\":1}}}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
         "event: content_block_delta\n",
@@ -2991,7 +3004,7 @@ fn anthropic_stream_selection_preserves_the_provider_call_id() {
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15},\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
@@ -3018,6 +3031,17 @@ fn anthropic_stream_selection_preserves_the_provider_call_id() {
         selection.tool_call_id.as_ref().map(|id| id.as_str()),
         Some("anthropic-stream-call")
     );
+    let usage = source.take_token_usage().expect("settled cumulative usage");
+    assert_eq!(
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens
+        ),
+        (Some(33), Some(15), None)
+    );
+    assert_eq!(usage.cached_prompt_tokens, Some(10));
+    assert_eq!(source.take_token_usage(), None);
     server.join().expect("server completed");
 }
 

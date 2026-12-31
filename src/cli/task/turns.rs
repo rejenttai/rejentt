@@ -51,6 +51,7 @@ pub(super) struct TaskTurnOptions<'a> {
     pub(super) model_usage_jsonl: bool,
     pub(super) usage_route: Option<(&'static str, &'a str)>,
     pub(super) frontend_progress: bool,
+    pub(super) usage_snapshots: bool,
     pub(super) frontend_answers: bool,
 }
 
@@ -97,6 +98,7 @@ pub(super) fn run_task_turns(
         model_usage_jsonl,
         usage_route,
         frontend_progress,
+        usage_snapshots,
         frontend_answers,
     } = options;
     let TaskTurnSources {
@@ -155,7 +157,7 @@ pub(super) fn run_task_turns(
         .as_ref()
         .and_then(|p| p.context.report.context_window);
     let mut history_summarized = false;
-    let track_usage = frontend_progress || usage_route.is_some();
+    let track_usage = usage_snapshots || usage_route.is_some();
     let session_identity = session.id();
     let (mut previous_usage, untracked_prior_turns) = if track_usage {
         session.decision_usage()
@@ -549,7 +551,7 @@ pub(super) fn run_task_turns(
                                     total: counts.total_tokens,
                                 };
                                 turn_usage.observe(last);
-                                if frontend_progress
+                                if usage_snapshots
                                     && output_error.is_none()
                                     && !**damaged
                                     && usage_turn_announced
@@ -738,24 +740,23 @@ pub(super) fn run_task_turns(
                             if preview.as_ref().is_none_or(|(key, _)| *key != invocation) {
                                 preview = Some((invocation, Default::default()));
                             }
-                            let Some((text, truncated)) = preview
-                                .as_mut()
-                                .and_then(|(_, preview)| preview.push(chunk.stream, chunk.bytes))
-                            else {
-                                return;
-                            };
-                            let event = StreamEvent::TaskToolOutput {
-                                session_id: owner_session.to_string(),
-                                task_id: task_id.to_string(),
-                                turn_id: turn_id.to_string(),
-                                invocation_id: invocation.to_string(),
-                                run_id: chunk.run_id.to_string(),
-                                output_sequence: chunk.sequence,
-                                stream: chunk.stream,
-                                text,
-                                truncated,
-                            };
-                            if let Err(error) = write_stream_event(writers, seq, event) {
+                            let preview = &mut preview.as_mut().expect("initialized invocation").1;
+                            let sent = preview.frames(chunk.stream, chunk.bytes, |part, text| {
+                                let event = StreamEvent::TaskToolOutput {
+                                    session_id: owner_session.to_string(),
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    invocation_id: invocation.to_string(),
+                                    run_id: chunk.run_id.to_string(),
+                                    output_sequence: chunk.sequence,
+                                    output_part: part,
+                                    stream: chunk.stream,
+                                    text,
+                                    truncated: false,
+                                };
+                                write_stream_event(writers, seq, event)
+                            });
+                            if let Err(error) = sent {
                                 **damaged = true;
                                 delivery_error.get_or_insert(error);
                             }
@@ -977,7 +978,7 @@ pub(super) fn run_task_turns(
                 // Only the combined opt-in needs each continued turn's
                 // start. Preserve the original startup-only event otherwise.
                 if task_start_event
-                    && (usage_route.is_some() || frontend_progress)
+                    && (usage_route.is_some() || usage_snapshots)
                     && !usage_stream_damaged
                 {
                     let start = StreamEvent::TurnStarted {
@@ -1470,6 +1471,7 @@ mod text_stream_tests {
                     model_usage_jsonl: false,
                     usage_route: None,
                     frontend_progress: true,
+                    usage_snapshots: true,
                     frontend_answers: false,
                 },
                 TaskTurnSources {
@@ -1772,6 +1774,7 @@ mod text_stream_tests {
                     model_usage_jsonl: outputs.model_usage_jsonl,
                     usage_route: outputs.usage_route,
                     frontend_progress: outputs.frontend_progress,
+                    usage_snapshots: outputs.frontend_progress,
                     frontend_answers: outputs.frontend_progress,
                 },
                 TaskTurnSources {
@@ -2526,6 +2529,7 @@ mod text_stream_tests {
                     history_start: None,
                     model_usage_jsonl: false,
                     frontend_progress: false,
+                    usage_snapshots: false,
                     frontend_answers: false,
                     usage_route: None,
                 },

@@ -257,9 +257,7 @@ pub(in crate::brain) fn parse_responses_decision_value(
     })?;
     let tool_call_id = parse_tool_call_id(call.get("call_id"), Some(provider))?;
     let action = action_from_provider_call(provider, name, &arguments, advertised_tools)?;
-    let usage = (provider == ModelProvider::OpenAi)
-        .then(|| responses_token_usage(response))
-        .flatten();
+    let usage = responses_token_usage(response);
     Ok((
         DecisionSelection {
             action,

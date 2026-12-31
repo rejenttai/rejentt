@@ -38,6 +38,7 @@ impl TryFrom<&str> for GeminiModelName {
 pub struct GeminiDecisionSource {
     pub(super) core: HostedSourceCore,
     stream_endpoint: Option<String>,
+    pub(super) last_usage: Option<ModelTokenUsage>,
 }
 
 impl GeminiDecisionSource {
@@ -154,6 +155,7 @@ impl GeminiDecisionSource {
     ) -> Self {
         Self {
             stream_endpoint: None,
+            last_usage: None,
             core: HostedSourceCore::new(
                 model,
                 api_key,
@@ -172,6 +174,7 @@ impl GeminiDecisionSource {
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         streaming: bool,
     ) -> Result<DecisionSelection, ModelError> {
+        self.last_usage = None;
         if task_cancellation_requested(cancellation) {
             return Ok(DecisionSelection {
                 action: WorkspaceAction::Cancel,
@@ -206,10 +209,13 @@ impl GeminiDecisionSource {
                     tool_call_id: None,
                 });
             }
-            return super::parse_gemini_response_with_metadata(
+            let usage = assembled.usage;
+            let selection = super::parse_gemini_response_with_metadata(
                 &assembled.finish()?,
                 &advertised_tools,
-            );
+            )?;
+            self.last_usage = usage;
+            return Ok(selection);
         }
         let response = super::post_hosted(
             &self.core.agent,
@@ -219,7 +225,12 @@ impl GeminiDecisionSource {
             None,
             &request,
         )?;
-        super::parse_gemini_response_with_metadata(&response, &advertised_tools)
+        let (selection, usage) = crate::brain::parse_gemini::parse_gemini_decision_with_usage(
+            &response,
+            &advertised_tools,
+        )?;
+        self.last_usage = usage;
+        Ok(selection)
     }
 
     #[cfg(test)]

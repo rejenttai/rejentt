@@ -12,6 +12,7 @@ on:
       - 'scripts/opentui_msvc_link_evidence.py'
       - 'scripts/tests/test_opentui_msvc_link_evidence.py'
       - 'scripts/smoke-opentui-entrypoint.py'
+      - 'scripts/qualify-realtime-workstream.py'
       - 'scripts/tests/test_qualify_opentui_no_video.py'
       - 'scripts/tests/test_stage_native_candidate.py'
       - 'scripts/tests/test_opentui_terminal_supervisor.py'

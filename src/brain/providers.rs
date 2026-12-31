@@ -9,11 +9,10 @@ use super::{
     build_anthropic_request_with_extensions, build_gemini_request_with_extensions,
     build_responses_request_with_extensions, consume_decision_budget, enable_responses_streaming,
     encode_model_request, gemini_generate_content_endpoint, hosted_model_agent,
-    parse_anthropic_response_with_metadata, parse_gemini_response_with_metadata, post_hosted,
-    post_hosted_sse_with_headers_cancellation, post_hosted_with_headers, post_profile_with_bearer,
-    post_responses_text_stream, tool_definitions, validate_endpoint, validate_model_name,
-    validate_model_name_for_provider, AdvertisedToolNames, ModelError, OllamaDecisionSource,
-    SYSTEM_INSTRUCTIONS,
+    parse_gemini_response_with_metadata, post_hosted, post_hosted_sse_with_headers_cancellation,
+    post_hosted_with_headers, post_profile_with_bearer, post_responses_text_stream,
+    tool_definitions, validate_endpoint, validate_model_name, validate_model_name_for_provider,
+    AdvertisedToolNames, ModelError, OllamaDecisionSource, SYSTEM_INSTRUCTIONS,
 };
 use crate::contracts::goal_turn::{
     task_cancellation_requested, BoundedDecisionSource, DecisionSelection, WorkspaceAction,
@@ -321,6 +320,13 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 }
 
 impl ProviderDecisionSource for GeminiDecisionSource {
+    fn supports_final_token_usage(&self) -> bool {
+        true
+    }
+    fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
+        self.last_usage.take()
+    }
+
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(self.core.chat_connection_tag(thread, &[]))
     }
@@ -402,6 +408,13 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 }
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
+    fn supports_final_token_usage(&self) -> bool {
+        true
+    }
+    fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
+        self.last_usage.take()
+    }
+
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(
             self.core

@@ -1557,7 +1557,8 @@ fn run_chat_session_message_events_internal<'approval>(
             return Err(cause);
         }
     };
-    let frontend_answers = stream_answers && profile_source.is_none();
+    // Protocol adapters own negotiated presentation support; opaque routes remain final-only.
+    let frontend_answers = stream_answers;
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
@@ -1881,7 +1882,7 @@ fn run_session_message_turn_with_mode(
         },
         super::task::PinnedFrontendOptions {
             frontend_usage: delivery.report_usage(),
-            frontend_answers: delivery.stream_answers() && profile_source.is_none(),
+            frontend_answers: delivery.stream_answers(),
             profile_source,
             #[cfg(feature = "interactive-host")]
             reasoning,

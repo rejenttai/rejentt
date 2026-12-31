@@ -57,6 +57,10 @@ pub enum StreamEvent {
         invocation_id: String,
         run_id: String,
         output_sequence: u64,
+        /// Stable sub-frame index when one native chunk expands during safe JSON encoding.
+        /// Older single-frame events decode as part zero.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        output_part: u32,
         stream: ProcessOutputStream,
         text: String,
         truncated: bool,
@@ -369,4 +373,8 @@ mod usage_tests {
             None
         );
     }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
