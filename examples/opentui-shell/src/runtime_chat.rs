@@ -333,7 +333,9 @@ impl Projection {
             } => {
                 if !self.in_turn(task_id, turn_id)
                     || self.session.as_ref() != Some(session_id)
-                    || self.progress.is_none_or(|(active, _)| active != *decision)
+                    || self
+                        .progress
+                        .is_none_or(|(active, stage)| active != *decision || stage != 0)
                     || self
                         .last_usage_snapshot
                         .is_some_and(|last| last >= *decision)
@@ -4440,8 +4442,28 @@ mod tests {
             decision: 1,
             phase: TaskPhase::SelectingAction
         }));
+        let sample = |owner: &str, decision| StreamEvent::TaskUsageProgress {
+            session_id: owner.into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision,
+            reported: rejentt::core::usage::ReportedTokens {
+                input: Some(7),
+                output: None,
+                total: None,
+            },
+            estimated_remaining_tokens: None,
+        };
+        assert!(!p.accept(&sample("other", 1)));
+        assert!(!p.accept(&sample("owner", 2)));
+        assert!(p.accept(&sample("owner", 1)));
+        assert_eq!(
+            p.token_label.as_deref(),
+            Some("7 input tokens · current decision")
+        );
         assert!(!p.accept(&event("other", 1)));
         assert!(p.accept(&event("owner", 1)));
+        assert!(!p.accept(&sample("owner", 1)));
         assert!(!p.accept(&event("owner", 1)));
         assert_eq!(p.token_label.as_deref(), Some("9 tokens · last decision"));
         assert_eq!(
