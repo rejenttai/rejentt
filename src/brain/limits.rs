@@ -3,6 +3,18 @@
 /// Maximum bytes accepted for a streamed tool-call argument payload.
 pub(crate) const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
 
+/// A typed final response shares the whole-response budget; executable and
+/// extension arguments keep the stricter per-call bound. Explicit smaller
+/// constructor limits are never widened.
+pub(crate) fn streamed_argument_limit(name: &str, limit: usize) -> usize {
+    if name == "complete_task" && limit == MAX_STREAMED_TOOL_ARGUMENT_BYTES {
+        MAX_MODEL_RESPONSE_BYTES
+    } else {
+        limit
+    }
+}
+
+
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 

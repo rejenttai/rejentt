@@ -722,11 +722,10 @@ impl OllamaDecisionSource {
                                 .and_then(serde_json::Value::as_str)
                                 == Some("complete_task")
                                 && advertised_tools.contains("complete_task");
-                            let limit = if final_result {
-                                MAX_MODEL_RESPONSE_BYTES
-                            } else {
-                                MAX_STREAMED_TOOL_ARGUMENT_BYTES
-                            };
+                            let limit = streamed_argument_limit(
+                                if final_result { "complete_task" } else { "" },
+                                MAX_STREAMED_TOOL_ARGUMENT_BYTES,
+                            );
                             if serde_json::to_vec(arguments)
                                 .map_err(|_| ModelError::InvalidJson)?
                                 .len()

@@ -2738,6 +2738,32 @@ fn gemini_native_stream_preserves_missing_function_call_id_parity() {
 }
 
 #[test]
+fn gemini_native_stream_retains_large_final_result() {
+    use super::GeminiDecisionSource;
+    use crate::agent_loop::WorkspaceAction;
+    use serde_json::json;
+
+    let result = "x".repeat(crate::brain::limits::MAX_STREAMED_TOOL_ARGUMENT_BYTES);
+    let response = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{
+            "functionCall":{"name":"complete_task","args":{"result":result}}
+        }]}}]}),
+        json!({"candidates":[{"index":0,"finishReason":"STOP"}]})
+    );
+    let (endpoint, server) = serve_local_sse(&response);
+    let mut source = GeminiDecisionSource::with_stream_endpoint_for_test(
+        "http://127.0.0.1:1/not-used".to_owned(),
+        endpoint,
+    );
+    assert_eq!(
+        source.choose_with_streaming("goal", &[], None, None, true).unwrap().action,
+        WorkspaceAction::Complete { result }
+    );
+    server.join().expect("server completed");
+}
+
+#[test]
 fn gemini_native_stream_rejects_oversized_function_arguments() {
     use super::GeminiDecisionSource;
     use serde_json::json;
