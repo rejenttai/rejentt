@@ -2,6 +2,9 @@
 //! existing authorized host; this layer projects validated session history and
 //! typed metadata without owning execution or reconstructing provider output.
 
+mod live_rows;
+use live_rows::LiveRows;
+
 use crate::motion::title::{TitleMode, TitleStatus};
 use crate::{
     home_screen::{HomeScreen, RecentSession},
@@ -95,7 +98,7 @@ impl Host {
 }
 
 enum Update {
-    Event(StreamEnvelope, Instant),
+    Event(Box<StreamEnvelope>, Instant),
     Finished(io::Result<TuiTurnResult>),
     Approval {
         task_id: String,
@@ -104,6 +107,12 @@ enum Update {
         expires_at: Instant,
         response: SyncSender<bool>,
     },
+}
+
+impl Update {
+    fn event(event: StreamEnvelope, at: Instant) -> Self {
+        Self::Event(Box::new(event), at)
+    }
 }
 
 struct TuiTurnResult {
@@ -133,6 +142,9 @@ struct Running {
 
 #[derive(Default)]
 struct Projection {
+    session: Option<String>,
+    live: LiveRows,
+    last_sequence: u64,
     task: Option<String>,
     turn: Option<String>,
     terminal: Option<(String, TaskInvocationOutcome)>,
@@ -142,11 +154,17 @@ struct Projection {
     token_label: Option<String>,
     last_activity_position: u64,
     activity_events: Vec<rejentt::task_lifecycle::TaskActivityKind>,
-    process_settlements: Vec<crate::tool_call::ProcessSummary>,
+    process_settlements: Vec<(crate::tool_call::ProcessSummary, bool)>,
     process_run_ids: HashSet<String>,
 }
 
 impl Projection {
+    fn in_turn(&self, task: &str, turn: &str) -> bool {
+        self.terminal.is_none()
+            && self.task.as_deref() == Some(task)
+            && self.turn.as_deref() == Some(turn)
+    }
+
     fn has_pending_presentations(&self) -> bool {
         !self.process_settlements.is_empty()
             || self.activity_events.iter().any(|kind| {
@@ -215,7 +233,33 @@ impl Projection {
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
             }
+            StreamEvent::PublicReasoningSummaryDelta {
+                task_id,
+                turn_id,
+                decision,
+                text,
+                ..
+            } => {
+                self.in_turn(task_id, turn_id)
+                    && self.progress.is_some_and(|(d, s)| d == *decision && s < 2)
+                    && !text.is_empty()
+                    && text.len() <= MAX_REPLY_BYTES
+                    && safe_text(text) == *text
+            }
+            StreamEvent::TaskToolProgress {
+                session_id,
+                task_id,
+                turn_id,
+                ..
+            }
+            | StreamEvent::TaskToolOutput {
+                session_id,
+                task_id,
+                turn_id,
+                ..
+            } => self.in_turn(task_id, turn_id) && self.session.as_ref() == Some(session_id),
             StreamEvent::TaskActivityRecorded {
+                invocation_id,
                 task_id,
                 turn_id,
                 activity_position,
@@ -226,7 +270,12 @@ impl Projection {
                     return false;
                 }
                 self.last_activity_position = *activity_position;
-                self.activity_events.push(*kind);
+                if !invocation_id
+                    .as_ref()
+                    .is_some_and(|id| self.live.contains_tool(id))
+                {
+                    self.activity_events.push(*kind);
+                }
                 true
             }
             StreamEvent::TaskProcessSettled {
@@ -246,15 +295,17 @@ impl Projection {
                 if !self.process_run_ids.insert(run_id.clone()) {
                     return false;
                 }
-                self.process_settlements
-                    .push(crate::tool_call::ProcessSummary {
+                self.process_settlements.push((
+                    crate::tool_call::ProcessSummary {
                         profile: *profile,
                         outcome: *outcome,
                         cleanup_confirmed: *cleanup_confirmed,
                         recovery_hold: *recovery_hold,
                         retained_output_bytes: *retained_output_bytes,
                         truncated: *truncated,
-                    });
+                    },
+                    self.live.contains_run(run_id),
+                ));
                 true
             }
             StreamEvent::TaskOutcome {
@@ -312,7 +363,7 @@ impl Projection {
         let process_kinds: Vec<_> = self
             .process_settlements
             .iter()
-            .flat_map(|summary| {
+            .flat_map(|(summary, _)| {
                 crate::tool_call::settlement_activity_kinds(summary.profile)
                     .iter()
                     .copied()
@@ -334,7 +385,10 @@ impl Projection {
             .zip(include)
             .filter_map(|(kind, include)| include.then_some(kind))
             .collect();
-        let processes = std::mem::take(&mut self.process_settlements);
+        let processes = std::mem::take(&mut self.process_settlements)
+            .into_iter()
+            .filter_map(|(summary, live)| (!live).then_some(summary))
+            .collect();
         (activities, processes)
     }
 }
@@ -345,7 +399,7 @@ fn mount_presentations(
     projection: &mut Projection,
 ) -> Vec<crate::tool_call::ToolCall> {
     let (activities, processes) = projection.take_presentations();
-    let mut calls = Vec::new();
+    let mut calls = projection.live.take_calls(app);
     for kind in activities {
         if let Some(call) = crate::tool_call::ToolCall::activity(app, transcript, kind) {
             if call.has_details() {
@@ -762,16 +816,13 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().recover_follow_up(cx.app());
-            } else if key.matches("ctrl+shift+d")
-                && keys
-                    .borrow()
-                    .tool_calls
-                    .iter()
-                    .any(crate::tool_call::ToolCall::has_details)
-            {
+            } else if key.matches("ctrl+shift+d") && keys.borrow().has_tool_details() {
                 cx.prevent_default();
                 cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
+                if let Some(running) = &mut chat.running {
+                    running.projection.live.toggle();
+                }
                 for call in &mut chat.tool_calls {
                     call.toggle_details();
                 }
@@ -1095,14 +1146,22 @@ impl Chat {
         self.idle_footer();
     }
 
+    fn has_tool_details(&self) -> bool {
+        self.tool_calls
+            .iter()
+            .any(crate::tool_call::ToolCall::has_details)
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.projection.live.has_details())
+    }
+
     fn idle_footer(&self) {
         set_idle_footer(
             &self.shell,
             &self.host,
             self.shown_reasoning,
-            self.tool_calls
-                .iter()
-                .any(crate::tool_call::ToolCall::has_details),
+            self.has_tool_details(),
         );
     }
 
@@ -1388,6 +1447,13 @@ impl Chat {
                 }
             },
         };
+        let session_id = match worker_chat.try_lock() {
+            Ok(session) => session.session().id().to_string(),
+            Err(_) => {
+                chat.notice(app, "Chat session is unavailable");
+                return false;
+            }
+        };
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
@@ -1447,7 +1513,7 @@ impl Chat {
                             Some(approve),
                             confirmation,
                             &mut |event| {
-                                tx.send(Update::Event(event, Instant::now()))
+                                tx.send(Update::event(event, Instant::now()))
                                     .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
                             },
                         )
@@ -1487,7 +1553,10 @@ impl Chat {
             prompt,
             prompt_time: time,
             submitted: Some(goal),
-            projection: Projection::default(),
+            projection: Projection {
+                session: Some(session_id),
+                ..Default::default()
+            },
             assistant: None,
             activity_slot: None,
             activity_slot_index: None,
@@ -1545,6 +1614,12 @@ impl Chat {
             }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope, received_at)) => {
+                    if envelope.version != 1
+                        || envelope.sequence <= running.projection.last_sequence
+                    {
+                        continue;
+                    }
+                    running.projection.last_sequence = envelope.sequence;
                     if let StreamEvent::TurnStarted { task_id, turn_id } = &envelope.event {
                         let continues_task = running.projection.terminal.is_none()
                             && running.projection.task.as_ref() == Some(task_id)
@@ -1587,6 +1662,32 @@ impl Chat {
                         running.activity_slot_index,
                         &running.projection,
                     );
+                    if matches!(
+                        envelope.event,
+                        StreamEvent::TaskToolProgress { .. }
+                            | StreamEvent::TaskToolOutput { .. }
+                            | StreamEvent::PublicReasoningSummaryDelta { .. }
+                    ) {
+                        if running.activity_slot.is_none()
+                            && !live_rows::can_mount_first(&envelope.event)
+                        {
+                            continue;
+                        }
+                        let slot = running.activity_slot.get_or_insert_with(|| {
+                            mount_activity_slot(
+                                app,
+                                &self.shell.transcript,
+                                running
+                                    .activity_slot_index
+                                    .unwrap_or_else(|| self.shell.transcript.children().len()),
+                            )
+                        });
+                        running.projection.live.apply(app, slot, &envelope.event);
+                        if running.projection.live.has_details() {
+                            set_idle_footer(&self.shell, &self.host, self.shown_reasoning, true);
+                        }
+                        continue;
+                    }
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
                             if let Some(mut prior) = running.assistant.take() {
@@ -1676,7 +1777,13 @@ impl Chat {
                             running.assistant_blocked = message.append(&text).is_err();
                         }
                         StreamEvent::TaskActivityRecorded { .. } => {}
-                        StreamEvent::TaskProcessSettled { .. } => {}
+                        StreamEvent::TaskProcessSettled { ref run_id, .. } => {
+                            if let Some((summary, true)) =
+                                running.projection.process_settlements.last()
+                            {
+                                running.projection.live.settle(app, run_id, *summary);
+                            }
+                        }
                         StreamEvent::TaskOutcome {
                             turn_id, outcome, ..
                         } => {
@@ -1797,7 +1904,10 @@ impl Chat {
             self.slash.refresh(app, &self.shell.draft.text(), false);
         }
         let mut assistant = running.assistant;
-        let projection = running.projection;
+        let mut projection = running.projection;
+        // An interrupted owner stream does not imply a tool result. Preserve
+        // the last observed state and retain details within the usual bound.
+        retain_tool_details(&mut self.tool_calls, projection.live.take_calls(app));
         let submitted = running.submitted;
         drop(running.rx);
         let joined = running.worker.join().is_ok();
@@ -2327,6 +2437,7 @@ mod tests {
             turn_id: turn_id.into(),
             activity_position,
             kind: TaskActivityKind::FileRead,
+            invocation_id: None,
             tool_call_id: None,
         };
         assert!(!projection.accept(&activity("old-turn", 1)));
@@ -2390,6 +2501,7 @@ mod tests {
                 turn_id: "turn".into(),
                 activity_position,
                 kind,
+                invocation_id: None,
                 tool_call_id: None,
             }));
         }
@@ -2986,6 +3098,7 @@ mod tests {
             turn_id: "turn".into(),
             activity_position: 1,
             kind: TaskActivityKind::FileRead,
+            invocation_id: None,
             tool_call_id: None,
         }));
         ensure_activity_slot(
@@ -3018,6 +3131,142 @@ mod tests {
             .find("The workspace")
             .expect("rendered streamed answer");
         assert!(activity_position < answer_position, "{frame}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn responses_fixture_streams_and_settles_one_open_native_summary() {
+        use rejentt::streaming::JsonlEventReader;
+        use std::num::NonZeroUsize;
+        // These exact sanitized envelope fields are checked against a real
+        // loopback Responses SSE run in provider_loopback_tests.
+        let trace = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/cli/public-summary.jsonl"
+        ));
+        let mut trace = JsonlEventReader::new(&trace[..], NonZeroUsize::new(4096).unwrap());
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        {
+            let mut state = chat.borrow_mut();
+            idle_worker(&app, &mut state);
+            state.running.as_mut().unwrap().rx = rx;
+        }
+        let send = |event| tx.send(Update::event(event, Instant::now())).unwrap();
+        send(trace.next_event().unwrap().unwrap()); // turn started
+        send(trace.next_event().unwrap().unwrap()); // selecting a decision
+        send(trace.next_event().unwrap().unwrap());
+        chat.borrow_mut().drain(&app);
+        let collapsed = app.render().text();
+        assert!(
+            collapsed.contains("Thinking summary") && !collapsed.contains("Public progress"),
+            "{collapsed}"
+        );
+        app.press("ctrl+shift+d");
+        let first = app.render().text();
+        assert!(
+            first.contains("Public progress:") && !first.contains("Public progress: ready"),
+            "{first}"
+        );
+        send(trace.next_event().unwrap().unwrap());
+        assert!(trace.next_event().unwrap().is_none());
+        chat.borrow_mut().drain(&app);
+        let second = app.render().text();
+        assert!(
+            second.contains("Public progress: ready") && !second.contains("private-reasoning"),
+            "{second}"
+        );
+        assert_eq!(second.matches("Thinking summary").count(), 1);
+        send(StreamEnvelope {
+            version: 1,
+            sequence: 5,
+            event: StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Succeeded,
+            },
+        });
+        chat.borrow_mut().drain(&app);
+        app.press("ctrl+shift+d");
+        assert!(!app.render().text().contains("Public progress: ready"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rejected_progress_and_orphaned_output_do_not_mount_empty_slots() {
+        use rejentt::streaming::{ProcessOutputStream, ToolProgressPhase as Phase};
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let running = chat.running.as_mut().unwrap();
+        running.rx = rx;
+        running.projection.session = Some("owner".into());
+        let send = |sequence, event| {
+            tx.send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap()
+        };
+        let phase = |id: &str, p| StreamEvent::TaskToolProgress {
+            session_id: "owner".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            invocation_id: id.into(),
+            tool_call_id: None,
+            operation: "fixture".into(),
+            phase: p,
+            elapsed_ms: 0,
+            run_id: None,
+            detail: None,
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        send(2, phase("orphan", Phase::Completed));
+        send(3, phase("", Phase::Admitted));
+        send(
+            4,
+            StreamEvent::TaskToolOutput {
+                session_id: "owner".into(),
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                invocation_id: "orphan".into(),
+                run_id: "run".into(),
+                output_sequence: 1,
+                stream: ProcessOutputStream::Stdout,
+                text: "unowned".into(),
+                truncated: false,
+            },
+        );
+        chat.drain(&app);
+        assert!(chat.running.as_ref().unwrap().activity_slot.is_none());
+        let before = chat.shell.transcript.children().len();
+        send(5, phase("verified", Phase::Admitted));
+        send(5, phase("duplicate", Phase::Admitted));
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), before + 1);
+        assert_eq!(
+            chat.running
+                .as_ref()
+                .unwrap()
+                .activity_slot
+                .as_ref()
+                .unwrap()
+                .children()
+                .len(),
+            1
+        );
+        assert!(!app.render().text().contains("unowned"));
     }
 
     #[test]
@@ -3115,7 +3364,7 @@ mod tests {
                 },
             ),
         ] {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -3367,7 +3616,7 @@ mod tests {
         chat.running.as_mut().unwrap().rx = rx;
         let baseline = chat.shell.transcript.children().len();
         let send = |sequence, event| {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -3400,6 +3649,7 @@ mod tests {
                 turn_id: "turn".into(),
                 activity_position: 1,
                 kind: rejentt::task_lifecycle::TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
@@ -3443,7 +3693,7 @@ mod tests {
         chat.running.as_mut().unwrap().rx = rx;
         let baseline = chat.shell.transcript.children().len();
         let send = |sequence, event| {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -3481,6 +3731,7 @@ mod tests {
                 turn_id: "turn".into(),
                 activity_position: 1,
                 kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
@@ -3491,6 +3742,7 @@ mod tests {
                 turn_id: "turn".into(),
                 activity_position: 2,
                 kind: rejentt::task_lifecycle::TaskActivityKind::ActionFailed,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
@@ -3501,6 +3753,7 @@ mod tests {
                 turn_id: "turn".into(),
                 activity_position: 3,
                 kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
@@ -3545,7 +3798,7 @@ mod tests {
         chat.running.as_mut().unwrap().rx = rx;
         let baseline = chat.shell.transcript.children().len();
         let send = |sequence, event| {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -3583,6 +3836,7 @@ mod tests {
                 turn_id: "first-turn".into(),
                 activity_position: 1,
                 kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
@@ -3600,6 +3854,7 @@ mod tests {
                 turn_id: "second-turn".into(),
                 activity_position: 2,
                 kind: rejentt::task_lifecycle::TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
         );
@@ -3633,7 +3888,7 @@ mod tests {
         chat.running.as_mut().unwrap().rx = rx;
         let baseline = chat.shell.transcript.children().len();
         let send = |sequence, event| {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -3677,6 +3932,7 @@ mod tests {
                     turn_id: "turn".into(),
                     activity_position,
                     kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                    invocation_id: None,
                     tool_call_id: None,
                 },
             );
@@ -3724,7 +3980,7 @@ mod tests {
         let baseline = chat.shell.transcript.children().len();
         let mut sequence = 1;
         let send = |sequence, event| {
-            tx.send(Update::Event(
+            tx.send(Update::event(
                 StreamEnvelope {
                     version: 1,
                     sequence,
@@ -3767,6 +4023,7 @@ mod tests {
                     turn_id: "turn".into(),
                     activity_position: sequence,
                     kind: rejentt::task_lifecycle::TaskActivityKind::OfflineReadOnlyExecFinished,
+                    invocation_id: None,
                     tool_call_id: None,
                 },
             );

@@ -153,12 +153,13 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
         // Only use a bounded name present in the host-owned registry.
         let operation = match (&action, extensions) {
             (WorkspaceAction::Extension { name, .. }, Some(ext))
-                if name.len() <= 128
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && ext
-                        .registry
-                        .iter()
-                        .any(|entry| entry.tool.descriptor.qualified_name() == *name) =>
+                if ext.registry.iter().any(|entry| {
+                    entry.tool.descriptor.qualified_name() == *name
+                        && crate::contracts::extensions::validate_descriptors(std::slice::from_ref(
+                            &entry.tool.descriptor,
+                        ))
+                        .is_ok()
+                }) =>
             {
                 name.as_str()
             }
@@ -217,9 +218,10 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             Ok(ActionExecution::Observation(obs)) => {
                 observe(super::observer::observation_phase(obs), Some(obs))
             }
-            Ok(ActionExecution::Failed { observation, .. }) => {
-                observe(Phase::Failed, Some(observation))
-            }
+            Ok(ActionExecution::Failed { observation, .. }) => observe(
+                super::observer::observation_phase(observation),
+                Some(observation),
+            ),
             Ok(ActionExecution::Cancel) => observe(Phase::Cancelled, None),
             Err(_) => observe(Phase::Failed, None),
             _ => {}

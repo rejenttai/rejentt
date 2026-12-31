@@ -1703,6 +1703,34 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
     }
     assert_eq!(summaries[0]["text"], "Public progress: ");
     assert_eq!(summaries[1]["text"], "ready");
+    // Shared with the native chat consumer: only runtime-generated identity and
+    // the envelope position are normalized. Fail on changed fields or contents.
+    let fixture: Vec<Value> = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/cli/public-summary.jsonl"
+    ))
+    .lines()
+    .map(|line| serde_json::from_str(line).unwrap())
+    .collect();
+    let normalized: Vec<_> = std::str::from_utf8(&output.bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| {
+            event["type"] == "turn_started"
+                || event["type"] == "public_reasoning_summary_delta"
+                || event["type"] == "task_phase_changed"
+                    && event["phase"]["type"] == "selecting_action"
+        })
+        .enumerate()
+        .map(|(index, mut envelope)| {
+            envelope["task_id"] = json!("task");
+            envelope["turn_id"] = json!("turn");
+            envelope["sequence"] = json!(index + 1);
+            envelope
+        })
+        .collect();
+    assert_eq!(normalized, fixture);
     assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
     assert!(
         matches!(turn.outcome(), Some(crate::task_lifecycle::TurnOutcome::Success { result }) if result == "สวัสดี\nworld")

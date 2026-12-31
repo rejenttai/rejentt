@@ -303,10 +303,19 @@ def smoke_model_composer(binary, workspace, env):
                     assert not select.select([provider.socket], [], [], 0.15)[0]
                     draft_and_submit("fixture followup", "fixture fresh")
                     provider.step(2)
+                if case == "read":
+                    # The next provider reply is deliberately withheld: these are
+                    # live Runtime-owned widgets, not a rebuild from final history.
+                    read_until(fd, data, b"read_file")
+                    read_until(fd, data, b"Ctrl+Shift+D details")
+                    detail = f"{document.stat().st_size} bytes read".encode()
+                    assert detail not in data, "collapsed tool details already visible"
+                    os.write(fd, b"\x1b[100;6u")  # Ctrl+Shift+D in CSI-u.
+                    read_until(fd, data, detail)
+                    assert b"disposable read fixture" not in data, "file contents disclosed"
+                    assert b"Thinking summary" not in data, "unsupported summary fabricated"
                 provider.step(2 if case == "read" else 3)
                 read_until(fd, data, complete[1]["result"].encode())
-                if case == "read":
-                    assert b"File read" in data, "completed task activity was not rendered"
                 assert config.read_text(encoding="utf-8") == settings
                 assert document.read_bytes() == b"disposable read fixture"
                 assert set(workspace.iterdir()) == original_files

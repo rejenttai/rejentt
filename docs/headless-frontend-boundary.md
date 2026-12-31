@@ -128,3 +128,48 @@ claiming native support. This checklist does not change the
 The [pinned upstream TUI manifest](https://github.com/openai/codex/blob/fad661242b21a739d24407d9053c4a2b91d2768b/codex-rs/tui/Cargo.toml) couples Ratatui/crossterm and rendering to protocol/client, login, model, and sandbox crates. Inspect widget/rendering modules for selective reuse; do not import the entire crate or adopt the upstream runtime. The pinned [license](https://github.com/openai/codex/blob/fad661242b21a739d24407d9053c4a2b91d2768b/LICENSE) and [NOTICE](https://github.com/openai/codex/blob/fad661242b21a739d24407d9053c4a2b91d2768b/NOTICE) apply to any reuse; review each candidate file and transitive dependency before copying. No source is copied by this note.
 
 Later compare startup latency, p50/p95 frame time, idle RSS/CPU and binary size on the same host, terminal and replay trace, including 10,000 history rows, streaming updates, resize and Unicode. Record raw measurements and confirm terminal restoration after panic and disconnect before selecting a renderer. Keep the renderer optional; if adopting upstream widgets requires importing its execution stack, try a smaller selection rather than moving runtime logic. Use the [renderer-free CLI fallback](opentui-cutover.md#keep-a-headless-cli) without changing source or user state. Existing checkpoint files, CLI flags, provider routing and permission paths remain owned by Rejentt rather than the renderer.
+
+## Live workstream presentation
+
+A provider's selected action is a proposal. A tool row starts when the host
+admits an operation, not when an assistant writes a command or predicts its
+result. The shared dispatcher observes the real approval prompt (when one is
+needed), dispatch and result. It carries session, task, turn and invocation
+identities; a provider call ID is optional. Two calls to the same tool therefore
+remain distinct. Elapsed time is observed, not a forecast. No percentage is
+shown when the tool does not report a total.
+
+The retained interactive chat can subscribe to bounded output and detail after
+the host validates its workspace and access. This is not a new permission and
+metadata-only clients do not inherit it. When supervised pipes are observable,
+their chunks and process run IDs retain their actual provenance. A continuation
+may have its own invocation and the same run ID. The final observation replaces
+a transient preview. A yielded run is not a success; an interrupted presentation
+alone does not prove cancellation, process exit or cleanup. Git inspections that
+require all-or-nothing output do not reveal speculative partial results.
+
+The native transcript updates entries in place. Ctrl+Shift+D toggles the bounded
+details, including provider-designated public summaries where offered. Structured
+patch observations may show bounded before/after excerpts; omitted data is not
+reconstructed into a complete diff. Output is untrusted display data, never an
+instruction or an execution result inferred from answer text. The retained
+checkpoint includes typed activity and optional invocation correlation, not pipe
+contents, patch excerpts, reasoning summaries or approval grants. Restored
+sessions show only what was retained. For summary eligibility and tests see the
+[provider streaming contract](provider-streaming-evaluation.md).
+
+The design follows the active/committed transcript distinction in
+[Codex](https://github.com/openai/codex/blob/68d847b/codex-rs/tui/src/history_cell/mod.rs)
+and typed tool parts in [OpenCode](https://github.com/anomalyco/opencode/blob/v1.3.3/packages/opencode/src/cli/cmd/tui/routes/session/index.tsx).
+Rendering and frame tests use the existing Rust [OpenTUI test surface](https://github.com/anomalyco/opentui/blob/v0.9.19/packages/rust/crates/opentui/src/testing.rs).
+These are references, not added execution or rendering dependencies.
+
+Hosts that install registered extensions can use
+`run_observed_approved_extension_turn` with their existing registry and
+approval gate. The native chat does not install a registry, synthesize an
+extension response, or grant a missing tool merely to demonstrate the UI.
+Interleaved presentation can distinguish concurrent invocations; it does not
+change the admitted turn's dispatch scheduling. The retained interactive host
+also preserves existing platform limits: a Windows configuration without a
+supported native workspace capability remains unsupported rather than falling
+back to a different authority.

@@ -1,4 +1,4 @@
-//! Native, metadata-only presentation of authoritative task activity.
+//! Native presentation of authoritative task activity.
 //!
 //! The frontend contract deliberately omits paths, arguments, content and
 //! diagnostics. This component renders only its typed operation, outcome and
@@ -10,7 +10,7 @@ use rejentt::task_lifecycle::{TurnActivityAction, TurnActivitySummary};
 use rejentt::{ProcessExecutionProfile, ProcessOutcome};
 
 #[derive(Clone, Copy)]
-enum Outcome {
+pub(super) enum Outcome {
     Complete,
     Failed,
     Notice,
@@ -18,9 +18,9 @@ enum Outcome {
 }
 
 pub(crate) struct ToolCall {
+    header: Text,
     detail_slot: View,
     details: Option<Text>,
-    expanded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -241,30 +241,25 @@ impl ToolCall {
         Self::mount(app, transcript, "Process", tone, lines.join("\n"))
     }
 
-    fn mount(
+    pub(super) fn mount(
         app: &App,
         transcript: &impl Container,
         name: &str,
         outcome: Outcome,
         detail: String,
     ) -> Self {
-        let (marker, color) = match outcome {
-            Outcome::Complete => ("✓", app.theme().success),
-            Outcome::Failed => ("×", app.theme().error),
-            Outcome::Notice => ("•", app.theme().warning),
-            Outcome::Unknown => ("?", app.theme().muted),
-        };
-        let header = Text::new(
-            app,
-            vec![
-                Span::styled(marker, Style::new().fg(color).bold()),
-                Span::raw(format!(" {name}")),
-            ],
-        )
-        .height(1)
-        .truncate(true)
-        .shrink(0.0);
+        let header = Text::new(app, Self::header_spans(app, name, outcome))
+            .height(1)
+            .truncate(true)
+            .shrink(0.0);
         let detail_slot = View::new(app).column().shrink(0.0).visible(false);
+        let body = detail_slot.clone();
+        header.on_click(move |cx, _| {
+            if !body.children().is_empty() {
+                cx.stop_propagation();
+                body.visible(!body.is_visible());
+            }
+        });
         let details = (!detail.is_empty()).then(|| {
             let details = Text::new(app, detail)
                 .fg(app.theme().muted)
@@ -282,9 +277,41 @@ impl ToolCall {
         crate::transcript_layout::align_message(app, &row);
         transcript.add(&row);
         Self {
+            header,
             detail_slot,
             details,
-            expanded: false,
+        }
+    }
+
+    fn header_spans(app: &App, name: &str, outcome: Outcome) -> Vec<Span<'static>> {
+        let (marker, color) = match outcome {
+            Outcome::Complete => ("✓", app.theme().success),
+            Outcome::Failed => ("×", app.theme().error),
+            Outcome::Notice => ("•", app.theme().warning),
+            Outcome::Unknown => ("?", app.theme().muted),
+        };
+        vec![
+            Span::styled(marker, Style::new().fg(color).bold()),
+            Span::raw(format!(" {name}")),
+        ]
+    }
+
+    pub(super) fn set_header(&self, app: &App, label: &str, tone: Outcome) {
+        self.header.set_text(Self::header_spans(app, label, tone));
+    }
+
+    pub(super) fn set_body(&mut self, app: &App, body: &str) {
+        if body.is_empty() {
+            self.prune_details();
+        } else if let Some(widget) = &self.details {
+            widget.set_text(body.to_owned());
+        } else {
+            let widget = Text::new(app, body.to_owned())
+                .fg(app.theme().muted)
+                .wrap(WrapMode::Word)
+                .shrink(0.0);
+            self.detail_slot.add(&widget);
+            self.details = Some(widget);
         }
     }
 
@@ -296,8 +323,7 @@ impl ToolCall {
         if self.details.is_none() {
             return false;
         }
-        self.expanded = !self.expanded;
-        self.detail_slot.visible(self.expanded);
+        self.detail_slot.visible(!self.detail_slot.is_visible());
         true
     }
 
@@ -306,7 +332,6 @@ impl ToolCall {
         if self.details.take().is_some() {
             self.detail_slot.clear();
             self.detail_slot.visible(false);
-            self.expanded = false;
         }
     }
 }
@@ -331,7 +356,7 @@ fn failed_action_label(action: TurnActivityAction) -> &'static str {
     }
 }
 
-fn process_outcome(summary: ProcessSummary) -> (String, Outcome) {
+pub(super) fn process_outcome(summary: ProcessSummary) -> (String, Outcome) {
     let (mut status, outcome) = match summary.outcome {
         ProcessOutcome::Exited(0) => ("exited with code 0".into(), Outcome::Complete),
         ProcessOutcome::Exited(code) => (format!("exited with code {code}"), Outcome::Failed),

@@ -55,8 +55,8 @@ pub(super) fn observation_phase(obs: &WorkspaceObservation) -> ToolProgressPhase
             P::Running => S::Yielded,
             P::OutcomeUnknown => S::Unconfirmed,
             P::Cancelled => S::Cancelled,
-            P::Exited(0) if result.cleanup_confirmed && !result.recovery_hold => S::Completed,
-            P::Exited(0) => S::Unconfirmed,
+            P::Exited(0) if result.succeeded() => S::Completed,
+            P::Exited(0) if !result.cleanup_confirmed || result.recovery_hold => S::Unconfirmed,
             _ => S::Failed,
         },
         WorkspaceObservation::ActionFailed { .. }
@@ -76,5 +76,52 @@ pub(super) fn observation_phase(obs: &WorkspaceObservation) -> ToolProgressPhase
         | WorkspaceObservation::TextReplaced { .. }
         | WorkspaceObservation::PatchApplied { .. }
         | WorkspaceObservation::ExtensionCompleted { .. } => S::Completed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProcessExecutionProfile as Profile, ProcessOutcome as Outcome, ProcessResult};
+    use ToolProgressPhase as P;
+
+    #[test]
+    fn continuation_and_fixed_profiles_retain_the_observed_settlement() {
+        let project = |outcome, profile, truncated, cleanup, hold| {
+            let mut result = ProcessResult::empty_for_profile(outcome, profile);
+            result.truncated = truncated;
+            result.cleanup_confirmed = cleanup;
+            result.recovery_hold = hold;
+            observation_phase(&WorkspaceObservation::ProcessFinished { result })
+        };
+        for (outcome, phase) in [
+            (Outcome::Cancelled, P::Cancelled),
+            (Outcome::OutcomeUnknown, P::Unconfirmed),
+            (Outcome::Running, P::Yielded),
+            (Outcome::Exited(2), P::Failed),
+        ] {
+            assert_eq!(
+                project(outcome, Profile::SandboxedExecCommandV1, false, true, false),
+                phase
+            );
+        }
+        assert_eq!(
+            project(
+                Outcome::Exited(0),
+                Profile::SandboxedExecCommandV1,
+                true,
+                true,
+                false
+            ),
+            P::Completed
+        );
+        assert_eq!(
+            project(Outcome::Exited(0), Profile::GitStatusV1, true, true, false),
+            P::Failed
+        );
+        assert_eq!(
+            project(Outcome::Exited(0), Profile::GitStatusV1, false, false, true),
+            P::Unconfirmed
+        );
     }
 }
