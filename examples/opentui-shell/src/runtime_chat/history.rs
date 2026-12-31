@@ -446,11 +446,14 @@ impl HistoryWindow {
 
     pub(super) fn reconcile_anchor(&mut self, transcript: &ScrollBox) {
         if let Some((row, relative_y)) = self.anchor.take() {
-            let displacement = row.rect().screen_y - transcript.rect().screen_y
-                + transcript.scroll_position().1
-                - relative_y;
+            // Keep the same widget at the same visible row after layout.
+            // Native clamping or a pending end request may already have
+            // changed the offset; the old content coordinate cannot recover
+            // the viewport anchor after a front tile has been evicted.
+            let displacement = row.rect().screen_y - transcript.rect().screen_y - relative_y;
             if displacement.abs() >= 1.0 {
-                transcript.scroll_by(0.0, displacement);
+                let (x, y) = transcript.scroll_position();
+                transcript.scroll_to(x, (y + displacement).max(0.0));
             }
         }
     }
@@ -485,7 +488,7 @@ impl HistoryWindow {
         older: bool,
     ) -> bool {
         if self.anchor.is_some() {
-            return false;
+            return true;
         }
         let tasks = session.list_tasks();
         let tail_page = Page {
@@ -510,8 +513,7 @@ impl HistoryWindow {
                     && rect.screen_y + f64::from(rect.height) > transcript.rect().screen_y
             })
             .map(|row| {
-                let relative = row.rect().screen_y - transcript.rect().screen_y
-                    + transcript.scroll_position().1;
+                let relative = row.rect().screen_y - transcript.rect().screen_y;
                 (row, relative)
             });
         if self.tiles.is_empty() {
@@ -688,6 +690,12 @@ impl HistoryWindow {
     }
 }
 
+pub(super) enum ArchiveScroll {
+    Unchanged,
+    LayoutPending,
+    RevealLive,
+}
+
 /// Separate surface only while browsing during a worker invocation. The
 /// snapshot contains committed data, not a worker lock or execution authority.
 /// Active output widgets stay mounted in their original transcript.
@@ -772,16 +780,17 @@ impl ActiveArchive {
         self.window.reconcile_anchor(archive);
     }
 
-    // Returns false only at the newest committed seam, to reveal the live surface.
+    // Report whether the caller should wait for the new layout rather than
+    // queue a relative scroll against the previous content extent.
     pub(super) fn scroll(
         &mut self,
         app: &App,
         archive: &ScrollBox,
         live: &HistoryWindow,
         older: bool,
-    ) -> bool {
+    ) -> ArchiveScroll {
         if self.align_bottom || self.window.anchor.is_some() {
-            return true;
+            return ArchiveScroll::LayoutPending;
         }
         let end = self.window.boundary;
         if !older
@@ -794,17 +803,24 @@ impl ActiveArchive {
             let remaining = f64::from(archive.content_view().rect().height - archive.rect().height)
                 .max(0.0)
                 - archive.scroll_position().1;
-            return remaining > 1.0;
+            return if remaining > 1.0 {
+                ArchiveScroll::Unchanged
+            } else {
+                ArchiveScroll::RevealLive
+            };
         }
-        self.window.extend_view(
+        if self.window.extend_view(
             app,
             archive,
             &mut self.calls,
             &self.view,
             Some(&live.details),
             older,
-        );
-        true
+        ) {
+            ArchiveScroll::LayoutPending
+        } else {
+            ArchiveScroll::Unchanged
+        }
     }
 }
 
@@ -813,6 +829,70 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use rejentt::task_lifecycle::TurnActivitySummary;
+
+    #[test]
+    fn forward_eviction_keeps_visible_anchor_despite_native_end_request() {
+        // Reproduce the native seam failure with actual variable-height
+        // layout: discard a prefix, append a taller tile, and let a request
+        // targeting the old end settle against the new range.
+        let app = TestApp::new(80, 16);
+        let scroll = ScrollBox::new(&app)
+            .axes(false, true)
+            .sticky(false)
+            .height(6);
+        app.root().child(&scroll);
+        for index in 0..18 {
+            scroll.add(
+                &Text::new(&app, format!("saved-row-{index:02}"))
+                    .height(if index % 2 == 0 { 1 } else { 3 })
+                    .shrink(0.0),
+            );
+        }
+        app.render();
+        scroll.scroll_to_bottom();
+        app.render();
+        let old_offset = scroll.scroll_position().1;
+        let rows = scroll.children();
+        let anchor = rows
+            .iter()
+            .find(|row| {
+                let rect = row.rect();
+                rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > scroll.rect().screen_y
+            })
+            .expect("visible anchor")
+            .clone();
+        let relative = anchor.rect().screen_y - scroll.rect().screen_y;
+        let mut history = HistoryWindow {
+            anchor: Some((anchor.clone(), relative)),
+            ..HistoryWindow::default()
+        };
+        for row in rows.iter().take(6) {
+            row.detach();
+        }
+        for index in 18..28 {
+            scroll.add(
+                &Text::new(&app, format!("saved-row-{index:02}"))
+                    .height(if index % 2 == 0 { 3 } else { 2 })
+                    .shrink(0.0),
+            );
+        }
+        scroll.scroll_by(0.0, 6.0);
+        app.render();
+        assert!(
+            scroll.scroll_position().1 > old_offset,
+            "fixture must encounter a native end jump"
+        );
+        history.reconcile_anchor(&scroll);
+        app.render();
+        assert!(
+            (anchor.rect().screen_y - scroll.rect().screen_y - relative).abs() < 1.0,
+            "existing visible row must retain its position after front eviction"
+        );
+        assert!(
+            scroll.scroll_position().1 < old_offset,
+            "evicted laid-out height must be compensated"
+        );
+    }
 
     #[test]
     fn active_archive_rejects_foreign_or_restored_epoch() {

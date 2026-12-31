@@ -4,7 +4,7 @@
 
 mod history;
 mod live_rows;
-use history::{ActiveArchive, HistoryWindow};
+use history::{ActiveArchive, ArchiveScroll, HistoryWindow};
 use live_rows::LiveRows;
 
 use crate::motion::title::{TitleMode, TitleStatus};
@@ -1037,9 +1037,10 @@ impl Chat {
             if key.matches("pageup") || key.matches("pagedown") {
                 let mut chat = keys.borrow_mut();
                 let older = key.matches("pageup");
-                let was_archive = chat.shell.archive_selected.get();
-                chat.prefetch_history(cx.app(), older);
-                if was_archive == chat.shell.archive_selected.get() && !chat.live_top_pending {
+                // Do not queue navigation against the previous scroll range
+                // while mounting/evicting a tile. In OpenTUI a request that
+                // reaches that old range's end means follow the *new* end.
+                if !chat.prefetch_history(cx.app(), older) {
                     let transcript = chat.shell.visible_transcript();
                     let rows = (f64::from(transcript.rect().height) - 1.0).max(1.0);
                     transcript.scroll_by(0.0, if older { -rows } else { rows });
@@ -1303,34 +1304,40 @@ impl Chat {
             .return_to_tail(&self.shell.transcript, &mut self.tool_calls);
     }
 
-    fn prefetch_history(&mut self, app: &App, older: bool) {
+    // Returns true if the key was consumed by a layout/surface change.
+    fn prefetch_history(&mut self, app: &App, older: bool) -> bool {
         if self.menu.is_open() || self.approval.is_some() || self.live_top_pending {
-            return;
+            return self.live_top_pending;
         }
         let transcript = self.shell.visible_transcript();
         let y = transcript.scroll_position().1;
         let height = f64::from(transcript.rect().height).max(1.0);
         let bottom = (f64::from(transcript.content_view().rect().height) - height).max(0.0);
         if (older && y > height) || (!older && bottom - y > height) {
-            return;
+            return false;
         }
         if self.shell.archive_selected.get() {
             if let Some(archive) = self.archive.as_mut() {
-                if !archive.scroll(app, &self.shell.archive, &self.history, older) {
-                    // Disable bottom-follow before the hidden viewport is
-                    // revealed. Its stale range is not the live seam.
-                    self.shell.transcript.sticky(false);
-                    self.live_top_pending = true;
-                    self.shell.show_archive(false);
-                    self.shell.archive.clear();
-                    archive.hide();
-                    if self.running.is_none() {
-                        self.archive = None;
+                match archive.scroll(app, &self.shell.archive, &self.history, older) {
+                    ArchiveScroll::Unchanged => return false,
+                    ArchiveScroll::LayoutPending => return true,
+                    ArchiveScroll::RevealLive => {
+                        // Disable bottom-follow before the hidden viewport is
+                        // revealed. Its stale range is not the live seam.
+                        self.shell.transcript.sticky(false);
+                        self.live_top_pending = true;
+                        self.shell.show_archive(false);
+                        self.shell.archive.clear();
+                        archive.hide();
+                        if self.running.is_none() {
+                            self.archive = None;
+                        }
+                        self.shell.transcript.scroll_to(0.0, 0.0);
+                        return true;
                     }
-                    self.shell.transcript.scroll_to(0.0, 0.0);
                 }
             }
-            return;
+            return false;
         }
         if self.running.is_some() {
             if older
@@ -1341,8 +1348,9 @@ impl Chat {
                     .is_some_and(|archive| archive.open(app, &self.shell.archive, &self.history))
             {
                 self.shell.show_archive(true);
+                return true;
             }
-            return;
+            return false;
         }
         if let Some(session) = self
             .host
@@ -1350,7 +1358,7 @@ impl Chat {
             .as_ref()
             .and_then(|chat| chat.try_lock().ok())
         {
-            self.history.extend(
+            return self.history.extend(
                 app,
                 transcript,
                 &mut self.tool_calls,
@@ -1358,6 +1366,7 @@ impl Chat {
                 older,
             );
         }
+        false
     }
 
     fn navigate_history(&mut self, app: &App, older: bool) -> bool {
