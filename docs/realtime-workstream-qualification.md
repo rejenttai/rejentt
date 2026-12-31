@@ -42,3 +42,29 @@ producer sends 1,153 ordered records, including a final outcome. The status
 must settle without replacing that page. End must reveal the latest reply
 tail and the rolling-window notice. No provider is contacted by this case;
 run it separately with `--case follow`.
+
+## Native submission cadence (Unix PTY)
+
+Run the paced benchmark on the installed companion next to the CLI. For
+example, compare identical builds of the base and candidate on the same host:
+
+```sh
+python3 scripts/measure-workstream-frames.py /path/to/rejentt-tui --seconds 60 --hz 30
+```
+
+This drives the read-only native viewer through the production event parser,
+using a private pipe of public synthetic events. It times the first visible
+heading, a two-second idle window, and a paced stream through verified final
+settlement and restoration of the terminal. The probe emulates a terminal
+that supports synchronized output, and counts completed DEC 2026 submission
+pairs (not bytes, input events, timer ticks, or PTY reads). One read can
+contain more than one frame or only part of one. Unsupported or malformed
+framing leaves the frame fields null. Reported intervals are observed at the
+PTY reader; scheduler delay and batched reads affect them. The foreground
+may coalesce updates. This does not measure monitor refresh, dropped physical
+frames, provider speed, or the latency of an individual model token. Process
+tree CPU/RSS measurements use Linux /proc when available, exclude the driver
+and sample active RSS once per second. Run several trials with equivalent
+load, terminal dimensions, toolchain/build flags and sample count. No secrets
+or model network traffic are required. Run the other cases above for actual
+owner-session lifecycle and full interactive coverage.
