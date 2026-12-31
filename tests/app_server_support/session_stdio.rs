@@ -149,9 +149,12 @@ impl Drop for Server {
     }
 }
 
-struct Ollama {
-    workspace: tempfile::TempDir,
-    config: tempfile::TempDir,
+// The two installed transports share the built-in local Ollama port.
+pub(super) static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) struct Ollama {
+    pub(super) workspace: tempfile::TempDir,
+    pub(super) config: tempfile::TempDir,
     listener: TcpListener,
 }
 
@@ -170,7 +173,7 @@ fn private(path: &Path, dir: bool) {
 }
 
 impl Ollama {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let workspace = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 11434)).expect(
@@ -192,6 +195,14 @@ impl Ollama {
             config,
             listener,
         }
+    }
+
+    #[cfg(feature = "app-server-websocket")]
+    pub(super) fn assert_no_pending_provider_request(&self) {
+        assert!(
+            matches!(self.listener.accept(), Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "unexpected new request after recovery or denied admission"
+        );
     }
 
     fn accept(&self) -> (TcpStream, Value) {
@@ -248,14 +259,14 @@ impl Ollama {
         connection.flush().unwrap();
     }
 
-    fn action(connection: TcpStream, name: &str, arguments: Value) {
+    pub(super) fn action(connection: TcpStream, name: &str, arguments: Value) {
         Self::response(
             connection,
             json!({"message":{"role":"assistant","tool_calls":[{"function":{"name":name,"arguments":arguments}}]},"done":true,"done_reason":"stop"}),
         );
     }
 
-    fn accept_action(&self, expected_goal: &str) -> (TcpStream, Value) {
+    pub(super) fn accept_action(&self, expected_goal: &str) -> (TcpStream, Value) {
         loop {
             let (connection, request) = self.accept();
             if request["messages"].as_array().unwrap().iter().any(|m| {
@@ -409,6 +420,7 @@ fn await_tool_progress(server: &mut Server, thread: &Value, epoch: &Value, invoc
 #[test]
 #[cfg(unix)]
 fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions() {
+    let _fixture_lock = FIXTURE_LOCK.lock().unwrap();
     let mut fixture = Ollama::new();
     let file = fixture.workspace.path().join("fixture.txt");
     std::fs::write(&file, "fixture-file-private-marker").unwrap();

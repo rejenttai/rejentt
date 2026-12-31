@@ -50,6 +50,33 @@ pub struct ChatBackgroundProcess {
     pub interaction_allowed: bool,
 }
 
+/// Safe terminal evidence projected from the existing trusted process
+/// result. Never carries output, diagnostic text, command or session input.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ChatBackgroundSettlement {
+    pub run_id: String,
+    pub profile: crate::ProcessExecutionProfile,
+    pub outcome: crate::ProcessOutcome,
+    pub cleanup_confirmed: bool,
+    pub recovery_hold: bool,
+    pub retained_output_bytes: usize,
+    pub truncated: bool,
+}
+
+impl From<crate::ProcessResult> for ChatBackgroundSettlement {
+    fn from(result: crate::ProcessResult) -> Self {
+        Self {
+            run_id: result.run_id.to_string(),
+            profile: result.profile,
+            outcome: result.outcome,
+            cleanup_confirmed: result.cleanup_confirmed,
+            recovery_hold: result.recovery_hold,
+            retained_output_bytes: result.output_bytes,
+            truncated: result.truncated,
+        }
+    }
+}
+
 pub struct ChatSession {
     session: TaskSession,
     // The live trusted capture owns native presentation admission. Checkpoint
@@ -272,6 +299,36 @@ impl ChatSession {
         self.session
             .close_retained_background(process_id)
             .map_err(io::Error::other)
+    }
+
+    /// Close from a quiescent trusted host, persist verified settlement
+    /// before acknowledging it, and return metadata without raw output.
+    /// On failure, retain available evidence for the controller to collect.
+    pub fn close_background_processes_metadata(
+        &mut self,
+        process_id: Option<i32>,
+    ) -> io::Result<Vec<ChatBackgroundSettlement>> {
+        if !self.background_settlements.is_empty() {
+            return Err(io::Error::other(
+                "collect retained background cleanup evidence before another transition",
+            ));
+        }
+        let results = self.close_background_processes(process_id)?;
+        self.background_settlements.extend(results);
+        self.save()?;
+        if self.background_cleanup_pending() {
+            return Err(io::Error::other(ChatProcessCleanupPending));
+        }
+        Ok(self.take_background_settlement_metadata())
+    }
+
+    /// Take only safe metadata from implicit transition or shutdown cleanup.
+    /// A caller cannot infer confirmed cleanup from an empty vector.
+    pub fn take_background_settlement_metadata(&mut self) -> Vec<ChatBackgroundSettlement> {
+        self.take_background_settlements()
+            .into_iter()
+            .map(ChatBackgroundSettlement::from)
+            .collect()
     }
 
     /// Trusted host shutdown or panic recovery. Settle both retained earlier
@@ -1696,6 +1753,66 @@ mod tests {
         assert!(chat.background_processes().unwrap().is_empty());
         assert!(!workspace.path().join("lease-late.txt").exists());
         assert!(!chat.background_cleanup_pending());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_metadata_close_records_actual_terminal_cleanup_before_resume() {
+        use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+        let workspace = TempDir::with_prefix("rejentt-background-metadata-workspace-");
+        let state = TempDir::with_prefix("rejentt-background-metadata-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let thread = chat.thread_id();
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+        chat.prepare_background_policy(policy.clone(), true)
+            .unwrap();
+        let (task, turn) = chat.begin_submission("Metadata cleanup fixture").unwrap();
+        let session = chat.session_mut();
+        session.set_task_execution_policy(task, policy).unwrap();
+        let request = crate::tools::process::HostProcessRequest::new_shell(
+            "printf private-output-marker; sleep 3; printf late > late.txt".into(),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .with_yield_time_ms(100);
+        let started = session.run_exec_command(task, turn, &request).unwrap();
+        assert_eq!(started.outcome, crate::ProcessOutcome::Running);
+        let process = started.session_id.unwrap();
+        assert!(chat
+            .close_background_processes_metadata(Some(process))
+            .is_err());
+        assert!(chat
+            .session()
+            .retain_completed_turn_processes(task, turn)
+            .unwrap());
+        finish(&mut chat, task, turn);
+        chat.save().unwrap();
+        assert!(process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+
+        let results = chat
+            .close_background_processes_metadata(Some(process))
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        let result = &results[0];
+        assert_eq!(result.run_id, started.run_id.to_string());
+        assert_eq!(result.outcome, crate::ProcessOutcome::Cancelled);
+        assert!(result.cleanup_confirmed && !result.recovery_hold);
+        assert!(result.retained_output_bytes > 0);
+        assert!(!serde_json::to_string(result)
+            .unwrap()
+            .contains("private-output-marker"));
+        assert!(!workspace.path().join("late.txt").exists());
+        assert!(!process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
+        assert!(!chat.background_cleanup_pending());
+        assert!(chat.background_processes().unwrap().is_empty());
+        assert!(chat.take_background_settlement_metadata().is_empty());
+        drop(chat);
+        let reopened = ChatSession::resume_at(thread, workspace.path(), &directory).unwrap();
+        assert!(reopened.background_processes().unwrap().is_empty());
+        assert!(!reopened.background_cleanup_pending());
     }
 
     #[cfg(unix)]

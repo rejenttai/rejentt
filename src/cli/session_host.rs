@@ -1332,7 +1332,9 @@ fn run_chat_session_access_internal<'approval>(
 /// A trusted, local App Server host may observe public answer and owner-tool
 /// events from a retained chat. A negotiated presentation channel does not
 /// grant Full Access; enable it only with the same one-use proof required
-/// by native chat. Background execution remains disabled here.
+/// by native chat. Background retention is available only to a trusted host
+/// that implements explicit lifetime, transition and teardown controls; it
+/// never expands sandbox or process policy.
 #[cfg(feature = "app-server")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_chat_session_owner_presentation_events<'approval>(
@@ -1345,6 +1347,7 @@ pub fn run_chat_session_owner_presentation_events<'approval>(
     approval: Option<&'approval mut TuiActionApproval<'approval>>,
     authorization: Option<TuiFullAccessAuthorization>,
     owner_presentation: bool,
+    allow_background: bool,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<ChatMessageTurn> {
     verify_presentation_capture(workspace, chat)?;
@@ -1382,9 +1385,40 @@ pub fn run_chat_session_owner_presentation_events<'approval>(
         owner_presentation,
         None,
         false,
-        false,
+        owner_background_requested(access, allow_background),
         false,
     )
+}
+
+#[cfg(feature = "app-server")]
+fn owner_background_requested(access: TuiTurnAccess, allow_background: bool) -> bool {
+    allow_background
+        && access.mode == TuiWorkMode::Build
+        && matches!(
+            access.effective_sandbox(),
+            TuiSandboxScope::Workspace | TuiSandboxScope::DangerFullAccess
+        )
+}
+
+#[cfg(all(test, feature = "app-server"))]
+#[test]
+fn owner_background_opt_in_cannot_expand_host_access() {
+    let mut access = TuiWorkModeState::default();
+    assert!(!owner_background_requested(access.snapshot(), true));
+    access.select(TuiWorkMode::Build, true).unwrap();
+    assert!(!owner_background_requested(access.snapshot(), false));
+    assert!(owner_background_requested(access.snapshot(), true));
+    access
+        .select_build_sandbox(TuiSandboxScope::ExternalSandbox)
+        .unwrap();
+    assert!(!owner_background_requested(access.snapshot(), true));
+    access
+        .select_build_sandbox(TuiSandboxScope::DangerFullAccess)
+        .unwrap();
+    // Only after separate Full Access proof has already been consumed.
+    assert!(owner_background_requested(access.snapshot(), true));
+    access.select(TuiWorkMode::Plan, true).unwrap();
+    assert!(!owner_background_requested(access.snapshot(), true));
 }
 
 #[cfg(any(feature = "interactive-host", feature = "app-server"))]
@@ -2305,6 +2339,7 @@ mod tests {
                 None,
                 proof,
                 enabled,
+                false,
                 &mut reject_event,
             )
             .err()

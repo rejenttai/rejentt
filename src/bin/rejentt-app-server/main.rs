@@ -14,6 +14,16 @@ fn main() -> ExitCode {
 pub fn entry() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
+        #[cfg(feature = "app-server-websocket")]
+        if args.first().is_some_and(|arg| arg == "--websocket") {
+            return match session::serve_websocket(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!("App Server local WebSocket service failed");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         return if args.first().is_some_and(|arg| arg == "--stdio") {
             match session::serve(&args[1..]) {
                 Ok(()) => ExitCode::SUCCESS,

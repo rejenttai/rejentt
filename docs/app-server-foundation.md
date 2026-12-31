@@ -1,7 +1,7 @@
 # Local App Server owner session
 
 The optional Rust binary now supports an explicitly launched, persistent local
-owner session over inherited stdin/stdout. It has no listener, server daemon,
+owner session over inherited stdin/stdout. This default build has no listener, server daemon,
 new executor or shell of its own. It passes turns to the same retained
 `ChatSession`, Core, Runtime, Brain, Harness and Tools as the native frontend.
 
@@ -125,16 +125,59 @@ checkpoint. Thread reads/history require an idle attached writer, so they
 cannot race live mutation. One live worker may stream interleaved underlying
 tool/approval/progress events through the correlated envelope.
 
-No remote/WebSocket server is provided. A durable reconnectable multi-client
-service needs an authenticated local socket or separately authenticated
-transport, host-issued actor binding/revocation, per-connection capability
-and output scope, and a connection-independent supervised runtime lifetime.
-Do not simply expose these owner pipes over HTTP or WebSocket. Background
-process ownership across a disconnected App Server is not enabled: the
-existing background API requires explicit lifetime/close controls and
-per-process cleanup evidence. A follow-up can expose those shared controls
-after actual native background and shutdown qualification; no duplicate
-runtime or permissive fallback is needed.
+## Optional authenticated local WebSocket
+
+Build with `cargo build --locked --no-default-features --features app-server-websocket --bin rejentt-app-server`.
+The optional feature adds an RFC 6455 transport to the same binary and session
+controller. It does not start a daemon, enable networking on the ordinary CLI
+or change a tool’s sandbox/network authority. There is no public bind,
+browser Origin support, reverse-proxy deployment or network discovery.
+
+A **trusted local launcher** spawns `rejentt-app-server --websocket --port 0`
+with the same workspace, provider, model and permission arguments as stdio.
+Pass private inherited pipes as stdin and stdout, never a terminal, log,
+shared FIFO, proxy or user-visible console. The launcher is responsible for
+choosing and retaining exclusive control of both endpoints (on Windows,
+including their ACLs). The first stdout line contains the loopback URL, owner
+actor ID and ephemeral owner token. Send that token as `Authorization: Bearer`
+on the upgrade, never in URLs, logs or protocol initialization. The listener
+uses IPv4 loopback only; `--port` is optional and defaults to a host-assigned
+port. Each upgrade must use the exact advertised Host and root path with no
+Origin; text frames only. This protocol is for local native clients, not an
+HTTP API. The bootstrap pipe is a host lifetime handle: EOF or input revokes
+admission and triggers cleanup, regardless of network clients.
+
+After upgrade, send the normal JSON-RPC `initialize` as one WebSocket text
+message. Request `rejentt.supervised-local-session.v1` for the methods below.
+Every connection independently negotiates capabilities. Negotiation is not
+authorization: the server checks a host-issued actor's current grant during
+dispatch, replay and delivery.
+
+| Methods | Scope and lifetime |
+| --- | --- |
+| `client/grant`, `client/revoke` | Owner issues or revokes a viewer/controller credential for one retained thread. Delegate credentials expire after eight hours. No delegated credential can issue another, grant approval, or increase host permission. |
+| `thread/attach`, `thread/detach` | Reattach to the retained in-process session, or explicitly detach the originating peer before closing its socket. A detached turn remains attributable to its actor and revocable. Unexpected originating disconnect cancels an attached turn. |
+| `turn/start`, `turn/interrupt` | Owner or scoped controller; one live invocation per thread. A controller can request ordinary tool effects under the launcher's immutable authority, not just view status. Delegate execution never owns a retained process. |
+| `background/list`, `background/close` | Owner only, idle attached thread. Inventory and terminal settlements use host process IDs and output-free metadata. Omit `process_id` to close the retained set; distinguish actual cleanup confirmation from errors or an outstanding hold. |
+| `server/shutdown` | Owner only. Cancel supervised workers and close retained processes; a request acknowledgement is not cleanup confirmation. The launcher must check actual process exit status. |
+
+A viewer receives scoped metadata only. Tool output, answer/summary text,
+approval intent and tool details are not delegated. Only a negotiated owner
+connection receives a pending approval, which is denied if its designated
+recipient disconnects. Live replay is bounded per retained thread and epoch;
+history cursors are scoped to an attachment. A slow peer is disconnected
+instead of allowing unbounded buffers. The service bounds connections
+(including pending handshakes), actors and retained threads. Closing a thread
+releases its writer lock and revokes its scoped credentials.
+
+Background support is explicit and owner-only, using the existing Runtime
+process table, retention policy and cleanup evidence. Closing the WebSocket is
+not the same as closing the launching host's service. Restarting the service
+invalidates credentials and transient epochs. A new owner can resume durable
+checkpoint metadata; it cannot adopt an unproven process or replay a tool
+effect. A lost host with unresolved process ownership remains a recovery hold;
+neither restart nor ordinary cleanup claims arbitrary descendants were
+reaped after a host crash. The stdio transport still cancels on disconnect.
 
 Reference, not copied protocol: [Codex App Server transport at pinned
 revision](https://github.com/openai/codex/blob/68d847b07bcc38a7ca8cbf623f74bb0abefcf962/codex-rs/app-server-transport/src/transport/stdio.rs),

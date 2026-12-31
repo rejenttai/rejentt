@@ -184,3 +184,7 @@ fn transient_presentation_is_not_available_to_unnegotiated_stdio_clients() {
 #[cfg(unix)]
 #[path = "app_server_support/session_stdio.rs"]
 mod session_stdio;
+
+#[cfg(all(unix, feature = "app-server-websocket"))]
+#[path = "app_server_support/websocket_sessions.rs"]
+mod websocket_sessions;

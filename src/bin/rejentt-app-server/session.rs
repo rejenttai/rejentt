@@ -1,8 +1,16 @@
 //! Local owner-authorized JSON-RPC. Transport capabilities describe delivery,
 //! never authentication or permission. Only a locally spawned process with a
 //! trusted workspace, model route and immutable policy can enter this mode.
+#[cfg(feature = "app-server-websocket")]
+mod authority;
 mod rpc;
+#[cfg(feature = "app-server-websocket")]
+mod supervisor;
+#[cfg(feature = "app-server-websocket")]
+mod websocket;
 mod worker;
+#[cfg(feature = "app-server-websocket")]
+pub(super) use supervisor::serve as serve_websocket;
 
 use rejentt::cli::{
     self, ChatSession, LocalReadWorkspace, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
@@ -36,6 +44,7 @@ const PAGE_BYTES: usize = 128 * 1024;
 const PAGE_COUNT: usize = 64;
 type ParamsResult = Result<Value, rpc::Fault>;
 
+#[derive(Clone)]
 struct Host {
     workspace: LocalReadWorkspace,
     route: SessionModelRoute,
@@ -188,12 +197,17 @@ impl Replay {
 /// enter the shared Runtime. The flag is never reset on this connection.
 #[derive(Clone, Default)]
 struct Connection {
+    host_closed: Option<Arc<AtomicBool>>,
     closed: Arc<AtomicBool>,
     active: Arc<Mutex<Option<rejentt::cli::LocalReadCancellation>>>,
 }
 impl Connection {
     fn live(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
+            && self
+                .host_closed
+                .as_ref()
+                .is_none_or(|closed| !closed.load(Ordering::Acquire))
     }
     fn install(&self, cancellation: rejentt::cli::LocalReadCancellation) {
         let mut active = self
@@ -211,12 +225,26 @@ impl Connection {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
     }
+    // Complete an explicit detach only while this origin still owns the
+    // cancellation binding. Ordinary settlement may use unconditional clear.
+    #[cfg(feature = "app-server-websocket")]
+    fn detach_if_live(&self) -> bool {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.live() {
+            return false;
+        }
+        active.take();
+        true
+    }
     fn revoke(&self) {
-        self.closed.store(true, Ordering::Release);
         let active = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.closed.store(true, Ordering::Release);
         if let Some(cancellation) = active.as_ref() {
             cancellation.request()
         }
@@ -226,7 +254,9 @@ enum Incoming {
     Request(rpc::Request),
     Invalid(rpc::Fault),
     Closed,
-    Worker(worker::Observation),
+    Worker(Uuid, worker::Observation),
+    #[cfg(feature = "app-server-websocket")]
+    Peer(supervisor::PeerMessage),
 }
 
 struct Session {
@@ -236,6 +266,7 @@ struct Session {
     live_events: bool,
     approval: bool,
     history: bool,
+    background: bool,
     history_cursors: VecDeque<(Uuid, Uuid, rejentt::streaming::TaskHistoryCursor)>,
     thread_id: Option<Uuid>,
     chat: Option<ChatSession>,
@@ -251,6 +282,7 @@ impl Session {
             live_events: false,
             approval: false,
             history: false,
+            background: false,
             history_cursors: VecDeque::new(),
             thread_id: None,
             chat: None,
@@ -285,6 +317,7 @@ impl Session {
         request: rpc::Command,
         input: &mpsc::SyncSender<Incoming>,
         connection: &Connection,
+        origin: Option<&Connection>,
     ) -> ParamsResult {
         if !connection.live() {
             return Err(rpc::Fault::State("connection_closed"));
@@ -425,28 +458,7 @@ impl Session {
                     .chat
                     .as_ref()
                     .ok_or(rpc::Fault::State("thread_not_attached"))?;
-                let after = match p.cursor {
-                    Some(cursor) => Some(
-                        self.history_cursors
-                            .iter()
-                            .find(|(key, task, _)| *key == cursor && *task == p.task_id)
-                            .map(|(_, _, position)| *position)
-                            .ok_or(rpc::Fault::State("cursor_expired"))?,
-                    ),
-                    None => None,
-                };
-                let (events, progress) = rpc::read_history(chat, p.task_id, after, p.limit)?;
-                let token = Uuid::new_v4();
-                if self.history_cursors.len() >= 64 {
-                    self.history_cursors.pop_front();
-                }
-                self.history_cursors
-                    .push_back((token, p.task_id, progress.acknowledged));
-                Ok(
-                    json!({"events":events,"cursor":token,"has_more":progress.has_more,
-                    "lifecycle_position":progress.acknowledged.lifecycle_position(),
-                    "activity_position":progress.acknowledged.activity_position()}),
-                )
+                rpc::history_page(chat, &mut self.history_cursors, p)
             }
             C::ThreadList(p) => {
                 self.idle()?;
@@ -505,6 +517,9 @@ impl Session {
                 // Register the cancellation path before spawning any worker.
                 // EOF racing this admission cannot leave unbound work.
                 connection.install(control.clone());
+                if let Some(origin) = origin {
+                    origin.install(control.clone());
+                }
                 let active = worker::start(
                     &self.host,
                     chat,
@@ -515,6 +530,7 @@ impl Session {
                         cancellation: control,
                         authorization,
                         connection: connection.clone(),
+                        allow_background: self.background,
                     },
                     input.clone(),
                 );
@@ -545,9 +561,17 @@ impl Session {
                 if !connection.live() {
                     return Err(rpc::Fault::State("connection_closed"));
                 }
-                active.respond(p.approval_id, p.approve)?;
+                active.respond(p.approval_id, p.approve, None)?;
                 Ok(json!({"accepted":true}))
             }
+            #[cfg(feature = "app-server-websocket")]
+            C::ThreadAttach(_)
+            | C::ThreadDetach(_)
+            | C::ClientGrant(_)
+            | C::ClientRevoke(_)
+            | C::ServerShutdown
+            | C::BackgroundList(_)
+            | C::BackgroundClose(_) => Err(rpc::Fault::Unknown),
             C::EventRead(p) => {
                 if !self.live_events {
                     return Err(rpc::Fault::State("capability_not_negotiated"));
@@ -560,32 +584,30 @@ impl Session {
     fn observe(
         &mut self,
         message: worker::Observation,
-        out: &mpsc::SyncSender<Value>,
         connection: &Connection,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Value>> {
         let Some(active) = self.active.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(thread) = self.thread_id else {
             return Err(io::Error::other("lost thread"));
         };
         let id = active.id;
-        match message {
-            worker::Observation::Event(event) => {
-                if self.live_events {
-                    let value = self.replay.push(thread, id, *event)?;
-                    send(out, rpc::notification("event", value))?;
-                }
+        Ok(match message {
+            worker::Observation::Event(event) if self.live_events => {
+                let value = self.replay.push(thread, id, *event)?;
+                Some(rpc::notification("event", value))
             }
+            worker::Observation::Event(_) => None,
             worker::Observation::Approval(p) => {
                 if !self.approval || active.cancelled() || std::time::Instant::now() >= p.deadline {
-                    let _ = p.answer.try_send(false);
-                    return Ok(());
+                    p.deny();
+                    return Ok(None);
                 }
                 let value = json!({"thread_id":thread,"invocation_id":id,"approval_id":p.id,
                     "task_id":p.task_id,"turn_id":p.turn_id,"intent":p.intent});
                 active.approval = Some(p);
-                send(out, rpc::notification("approval/request", value))?;
+                Some(rpc::notification("approval/request", value))
             }
             worker::Observation::Settled { chat, settlement } => {
                 self.chat = Some(*chat);
@@ -596,13 +618,12 @@ impl Session {
                 active.cancel_approval();
                 active.join()?;
                 connection.clear();
-                send(
-                    out,
-                    rpc::notification("turn/settled", settlement.message(thread, id)),
-                )?;
+                Some(rpc::notification(
+                    "turn/settled",
+                    settlement.message(thread, id),
+                ))
             }
-        }
-        Ok(())
+        })
     }
     fn close(&mut self) -> io::Result<()> {
         if let Some(mut active) = self.active.take() {
@@ -699,7 +720,7 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
             session.close()?;
         }
         if !connected {
-            if let Incoming::Worker(worker::Observation::Settled { chat, .. }) = msg {
+            if let Incoming::Worker(_, worker::Observation::Settled { chat, .. }) = msg {
                 if let Some(mut active) = session.active.take() {
                     active.join()?
                 }
@@ -719,10 +740,24 @@ pub(super) fn serve(args: &[OsString]) -> io::Result<()> {
             Incoming::Request(req) => {
                 let result = req
                     .command
-                    .and_then(|command| session.request(command, &input, &connection));
+                    .and_then(|command| session.request(command, &input, &connection, None));
                 send(&out, rpc::reply(req.id, result))
             }
-            Incoming::Worker(message) => session.observe(message, &out, &connection),
+            Incoming::Worker(thread, message) => {
+                if session.thread_id != Some(thread) {
+                    Err(io::Error::other("worker thread mismatch"))
+                } else {
+                    session.observe(message, &connection).and_then(|value| {
+                        if let Some(value) = value {
+                            send(&out, value)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+            }
+            #[cfg(feature = "app-server-websocket")]
+            Incoming::Peer(_) => Err(io::Error::other("unexpected peer on stdio")),
         };
         if result.is_err() {
             connection.revoke();
