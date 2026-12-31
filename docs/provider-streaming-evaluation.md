@@ -46,6 +46,10 @@ contribute to final decision or session accounting, even on success; a
 cancelled stream does not invent a final count. The UI labels remaining
 capacity as estimated only where both a provider-reported total and a
 host-declared window exist; no byte or token-rate extrapolation is used.
+Only the owner-observed native workstream receives interim samples; opting
+into final usage snapshots in a metadata client does not add a new event
+to its stream. A new decision or terminal failure restores the most recent
+settled display rather than leaving stale counters marked as current.
 
 ## Frontend public summaries
 
