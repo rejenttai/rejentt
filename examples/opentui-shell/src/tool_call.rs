@@ -58,7 +58,7 @@ pub(crate) fn settlement_activity_kinds(
 impl ToolCall {
     pub(crate) fn activity(
         app: &App,
-        transcript: &ScrollBox,
+        transcript: &impl Container,
         kind: TaskActivityKind,
     ) -> Option<Self> {
         let (name, outcome) = match kind {
@@ -90,7 +90,7 @@ impl ToolCall {
     /// argument, path, command line, duration, or raw result that was not saved.
     pub(crate) fn retained_activity(
         app: &App,
-        transcript: &ScrollBox,
+        transcript: &impl Container,
         summary: TurnActivitySummary,
     ) -> Option<Self> {
         let (name, outcome, detail) = match summary {
@@ -101,12 +101,12 @@ impl ToolCall {
                 if succeeded {
                     "Process · succeeded"
                 } else {
-                    "Process · failed"
+                    "Process · outcome unconfirmed"
                 },
                 if succeeded {
                     Outcome::Complete
                 } else {
-                    Outcome::Failed
+                    Outcome::Unknown
                 },
                 format!("Retained output: {output_bytes} bytes"),
             ),
@@ -118,12 +118,12 @@ impl ToolCall {
                 if passed {
                     "Cargo test · passed"
                 } else {
-                    "Cargo test · failed"
+                    "Cargo test · did not pass"
                 },
                 if passed {
                     Outcome::Complete
                 } else {
-                    Outcome::Failed
+                    Outcome::Notice
                 },
                 format!(
                     "Filter: {}\nRetry any filter: {}",
@@ -142,12 +142,12 @@ impl ToolCall {
                 if succeeded {
                     "Read-only command · succeeded"
                 } else {
-                    "Read-only command · failed"
+                    "Read-only command · outcome unconfirmed"
                 },
                 if succeeded {
                     Outcome::Complete
                 } else {
-                    Outcome::Failed
+                    Outcome::Unknown
                 },
                 format!("Retained output: {output_bytes} bytes"),
             ),
@@ -212,8 +212,8 @@ impl ToolCall {
         Some(Self::mount(app, transcript, name, outcome, detail))
     }
 
-    pub(crate) fn process(app: &App, transcript: &ScrollBox, summary: ProcessSummary) -> Self {
-        let (status, tone) = process_outcome(summary.outcome);
+    pub(crate) fn process(app: &App, transcript: &impl Container, summary: ProcessSummary) -> Self {
+        let (status, tone) = process_outcome(summary);
         let mut lines = vec![
             format!("Profile: {}", profile_name(summary.profile)),
             format!("Result: {status}"),
@@ -243,7 +243,7 @@ impl ToolCall {
 
     fn mount(
         app: &App,
-        transcript: &ScrollBox,
+        transcript: &impl Container,
         name: &str,
         outcome: Outcome,
         detail: String,
@@ -331,8 +331,8 @@ fn failed_action_label(action: TurnActivityAction) -> &'static str {
     }
 }
 
-fn process_outcome(outcome: ProcessOutcome) -> (String, Outcome) {
-    match outcome {
+fn process_outcome(summary: ProcessSummary) -> (String, Outcome) {
+    let (mut status, outcome) = match summary.outcome {
         ProcessOutcome::Exited(0) => ("exited with code 0".into(), Outcome::Complete),
         ProcessOutcome::Exited(code) => (format!("exited with code {code}"), Outcome::Failed),
         ProcessOutcome::Signaled(signal) => {
@@ -356,7 +356,40 @@ fn process_outcome(outcome: ProcessOutcome) -> (String, Outcome) {
         ProcessOutcome::OutputLimitExceeded => ("output limit exceeded".into(), Outcome::Failed),
         ProcessOutcome::OutcomeUnknown => ("outcome unknown".into(), Outcome::Unknown),
         ProcessOutcome::Running => ("still running".into(), Outcome::Notice),
+    };
+    if matches!(summary.outcome, ProcessOutcome::Exited(0)) && !process_succeeded(summary) {
+        if summary.truncated
+            && !matches!(
+                summary.profile,
+                ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                    | ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                    | ProcessExecutionProfile::SandboxedExecCommandV1
+            )
+        {
+            status.push_str(" · output truncated");
+        }
+        if !summary.cleanup_confirmed {
+            status.push_str(" · cleanup unconfirmed");
+        }
+        if summary.recovery_hold {
+            status.push_str(" · recovery hold active");
+        }
+        return (status, Outcome::Unknown);
     }
+    (status, outcome)
+}
+
+fn process_succeeded(summary: ProcessSummary) -> bool {
+    summary.outcome == ProcessOutcome::Exited(0)
+        && (!summary.truncated
+            || matches!(
+                summary.profile,
+                ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                    | ProcessExecutionProfile::ExternalSandboxExecCommandV1
+                    | ProcessExecutionProfile::SandboxedExecCommandV1
+            ))
+        && summary.cleanup_confirmed
+        && !summary.recovery_hold
 }
 
 fn profile_name(profile: ProcessExecutionProfile) -> &'static str {
@@ -391,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_process_summary_keeps_authoritative_failure_and_output_count() {
+    fn restored_process_summary_does_not_infer_a_failure_from_a_false_success_flag() {
         let app = TestApp::new(60, 16);
         let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
         let mut call = ToolCall::retained_activity(
@@ -404,10 +437,48 @@ mod tests {
         )
         .unwrap();
         let collapsed = app.render().text();
-        assert!(collapsed.contains("Process · failed"), "{collapsed}");
+        assert!(
+            collapsed.contains("? Process · outcome unconfirmed"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains("Process · failed"), "{collapsed}");
         assert!(call.toggle_details());
         let expanded = app.render().text();
         assert!(expanded.contains("Retained output: 37 bytes"), "{expanded}");
+    }
+
+    #[test]
+    fn restored_read_only_and_cargo_summaries_keep_false_states_truthful() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        ToolCall::retained_activity(
+            &app,
+            &shell.transcript,
+            TurnActivitySummary::OfflineReadOnlyExecFinished {
+                succeeded: false,
+                output_bytes: 0,
+            },
+        )
+        .unwrap();
+        ToolCall::retained_activity(
+            &app,
+            &shell.transcript,
+            TurnActivitySummary::OfflineCargoTestFinished {
+                filter_hash: None,
+                passed: false,
+                retry_any_filter: false,
+            },
+        )
+        .unwrap();
+
+        let frame = app.render().text();
+        assert!(
+            frame.contains("? Read-only command · outcome unconfirmed"),
+            "{frame}"
+        );
+        assert!(frame.contains("• Cargo test · did not pass"), "{frame}");
+        assert!(!frame.contains("Read-only command · failed"), "{frame}");
+        assert!(!frame.contains("Cargo test · failed"), "{frame}");
     }
 
     #[test]
@@ -436,6 +507,34 @@ mod tests {
         assert!(expanded.contains("exited with code 0"));
         assert!(expanded.contains("Retained output: 12 bytes"));
         assert!(expanded.contains("Cleanup: confirmed"));
+    }
+
+    #[test]
+    fn zero_exit_with_unconfirmed_cleanup_is_not_presented_as_success() {
+        let app = TestApp::new(80, 20);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let mut call = ToolCall::process(
+            &app,
+            &shell.transcript,
+            ProcessSummary {
+                profile: ProcessExecutionProfile::OfflineReadOnlyExecV1,
+                outcome: ProcessOutcome::Exited(0),
+                cleanup_confirmed: false,
+                recovery_hold: false,
+                retained_output_bytes: 12,
+                truncated: false,
+            },
+        );
+        let collapsed = app.render().text();
+        assert!(collapsed.contains("? Process"), "{collapsed}");
+        assert!(!collapsed.contains("✓ Process"), "{collapsed}");
+        assert!(call.toggle_details());
+        let expanded = app.render().text();
+        assert!(
+            expanded.contains("exited with code 0 · cleanup unconfirmed"),
+            "{expanded}"
+        );
+        assert!(expanded.contains("Cleanup: unconfirmed"), "{expanded}");
     }
 
     #[test]

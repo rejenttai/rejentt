@@ -96,7 +96,7 @@ impl Host {
 
 enum Update {
     Event(StreamEnvelope, Instant),
-    Finished(io::Result<TuiMessageTurn>),
+    Finished(io::Result<TuiTurnResult>),
     Approval {
         task_id: String,
         turn_id: String,
@@ -104,6 +104,11 @@ enum Update {
         expires_at: Instant,
         response: SyncSender<bool>,
     },
+}
+
+struct TuiTurnResult {
+    turn: TuiMessageTurn,
+    save_failed: bool,
 }
 
 struct Running {
@@ -118,10 +123,11 @@ struct Running {
     started: Option<Instant>,
     elapsed_success: Option<Duration>,
     assistant: Option<AssistantMessage>,
+    activity_slot: Option<View>,
     assistant_visible: bool,
     assistant_blocked: bool,
     assistant_decision: Option<u64>,
-    pending_finish: Option<io::Result<TuiMessageTurn>>,
+    pending_finish: Option<io::Result<TuiTurnResult>>,
 }
 
 #[derive(Default)]
@@ -321,7 +327,7 @@ impl Projection {
 
 fn mount_presentations(
     app: &App,
-    transcript: &ScrollBox,
+    transcript: &impl Container,
     projection: &mut Projection,
 ) -> Vec<crate::tool_call::ToolCall> {
     let (activities, processes) = projection.take_presentations();
@@ -339,6 +345,12 @@ fn mount_presentations(
         ));
     }
     calls
+}
+
+fn mount_activity_slot(app: &App, transcript: &ScrollBox) -> View {
+    let slot = View::new(app).column().min_width(0).shrink(0.0);
+    transcript.add(&slot);
+    slot
 }
 
 fn retain_tool_details(
@@ -917,8 +929,17 @@ impl Chat {
             return Ok((0, true));
         }
         let settled = active.close_background_processes(None)?;
+        let cleanup_pending = cleanup_pending_after_close(
+            settled
+                .iter()
+                .map(|result| (result.cleanup_confirmed, result.recovery_hold)),
+            active.background_cleanup_pending(),
+        );
         active.save()?;
-        Ok((settled.len(), false))
+        Ok((
+            settled.len(),
+            cleanup_pending || active.background_cleanup_pending(),
+        ))
     }
 
     fn clear_transcript(&mut self) {
@@ -1418,7 +1439,10 @@ impl Chat {
                                     .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
                             },
                         )
-                        .map(|turn| turn.turn)
+                        .map(|turn| TuiTurnResult {
+                            turn: turn.turn,
+                            save_failed: turn.save_error.is_some(),
+                        })
                     });
                 let _ = tx.send(Update::Finished(result));
             });
@@ -1453,6 +1477,7 @@ impl Chat {
             submitted: Some(goal),
             projection: Projection::default(),
             assistant: None,
+            activity_slot: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
@@ -1519,11 +1544,12 @@ impl Chat {
                             if let Some(mut prior) = running.assistant.take() {
                                 let _ = prior.interrupt();
                             }
-                            let calls = mount_presentations(
-                                app,
-                                &self.shell.transcript,
-                                &mut running.projection,
-                            );
+                            let calls = running
+                                .activity_slot
+                                .as_ref()
+                                .map_or_else(Vec::new, |slot| {
+                                    mount_presentations(app, slot, &mut running.projection)
+                                });
                             if !calls.is_empty() {
                                 retain_tool_details(&mut self.tool_calls, calls);
                                 set_idle_footer(
@@ -1549,6 +1575,8 @@ impl Chat {
                             running.assistant_visible = false;
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
+                            running.activity_slot =
+                                Some(mount_activity_slot(app, &self.shell.transcript));
                             running.submitted.take();
                             self.host.follow_ups.acknowledge_start();
                             let follow_up = self.host.follow_ups.preview();
@@ -1631,14 +1659,12 @@ impl Chat {
                         StreamEvent::TaskOutcome {
                             turn_id, outcome, ..
                         } => {
-                            retain_tool_details(
-                                &mut self.tool_calls,
-                                mount_presentations(
-                                    app,
-                                    &self.shell.transcript,
-                                    &mut running.projection,
-                                ),
-                            );
+                            if let Some(slot) = running.activity_slot.as_ref() {
+                                retain_tool_details(
+                                    &mut self.tool_calls,
+                                    mount_presentations(app, slot, &mut running.projection),
+                                );
+                            }
                             if outcome == TaskInvocationOutcome::Succeeded
                                 && running.projection.turn.as_ref() == Some(&turn_id)
                             {
@@ -1730,7 +1756,7 @@ impl Chat {
         }
     }
 
-    fn finish(&mut self, app: &App, result: Option<io::Result<TuiMessageTurn>>) {
+    fn finish(&mut self, app: &App, result: Option<io::Result<TuiTurnResult>>) {
         if self.approval.is_some() {
             self.close_menu(app);
         }
@@ -1755,7 +1781,10 @@ impl Chat {
         drop(running.rx);
         let joined = running.worker.join().is_ok();
         self.refresh_sessions(app);
-        let reported_turn = result.as_ref().and_then(|result| result.as_ref().ok());
+        let reported_turn = result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|result| &result.turn);
         let delivery_incomplete =
             reported_turn.is_some_and(|turn| turn.event_delivery_error.is_some());
         // The budget reservation belongs to an admitted task. A missing UI
@@ -1787,11 +1816,15 @@ impl Chat {
                     .and_then(io::Error::get_ref)
                     .is_some_and(|error| error.is::<ChatProcessCleanupPending>())
             });
+        let save_failed = result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(|result| result.save_failed);
         if let (true, Some(Ok(result))) = (joined, result) {
-            let outcome = terminal_outcome(&projection, &result);
-            match (outcome, result.exit_code) {
+            let outcome = terminal_outcome(&projection, &result.turn);
+            match (outcome, result.turn.exit_code) {
                 (Some(TaskInvocationOutcome::Succeeded), 0) => {
-                    if let Some(reply) = result.final_message.filter(|reply| {
+                    if let Some(reply) = result.turn.final_message.filter(|reply| {
                         reply_matches(&projection, reply, delivery_incomplete)
                             && !reply.text.trim().is_empty()
                     }) {
@@ -1900,6 +1933,13 @@ impl Chat {
             }
         }
         let mut summary = label.to_owned();
+        if save_failed {
+            if summary.is_empty() {
+                summary.push_str("Completed · chat history save failed");
+            } else {
+                summary.push_str(" · chat history save failed");
+            }
+        }
         if delivery_incomplete {
             if !summary.is_empty() {
                 summary.push_str(" · ");
@@ -1941,6 +1981,30 @@ impl Chat {
                 }
             }
         }
+    }
+}
+
+fn cleanup_pending_after_close(
+    settled: impl IntoIterator<Item = (bool, bool)>,
+    core_marker_pending: bool,
+) -> bool {
+    core_marker_pending
+        || settled
+            .into_iter()
+            .any(|(cleanup_confirmed, recovery_hold)| !cleanup_confirmed || recovery_hold)
+}
+
+#[cfg(test)]
+mod cleanup_pending_after_close_tests {
+    use super::cleanup_pending_after_close;
+
+    #[test]
+    fn close_reports_unconfirmed_cleanup_from_results_or_core_marker() {
+        assert!(!cleanup_pending_after_close([], false));
+        assert!(!cleanup_pending_after_close([(true, false)], false));
+        assert!(cleanup_pending_after_close([(false, false)], false));
+        assert!(cleanup_pending_after_close([(true, true)], false));
+        assert!(cleanup_pending_after_close([], true));
     }
 }
 
@@ -2390,6 +2454,7 @@ mod tests {
             started: None,
             elapsed_success: None,
             assistant: None,
+            activity_slot: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
@@ -2487,10 +2552,13 @@ mod tests {
         let mut chat = chat.borrow_mut();
         for result in [
             None,
-            Some(Ok(TuiMessageTurn {
-                exit_code: 1,
-                final_message: None,
-                event_delivery_error: Some(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Some(Ok(TuiTurnResult {
+                turn: TuiMessageTurn {
+                    exit_code: 1,
+                    final_message: None,
+                    event_delivery_error: Some(io::Error::from(io::ErrorKind::BrokenPipe)),
+                },
+                save_failed: false,
             })),
         ] {
             idle_worker(&app, &mut chat);
@@ -2500,6 +2568,52 @@ mod tests {
             assert_eq!(chat.invocations, 1);
             assert!(chat.shell.draft.text().is_empty());
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn successful_reply_reports_when_chat_history_save_failed() {
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+
+        let reply = rejentt::cli::TuiFinalMessage {
+            session_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            task_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            turn_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            text: "The request completed successfully.".into(),
+            truncated: false,
+        };
+        let task = reply.task_id.to_string();
+        let turn = reply.turn_id.to_string();
+        let running = chat.running.as_mut().unwrap();
+        running.submitted = Some("show the saved outcome".into());
+        running.projection.task = Some(task);
+        running.projection.turn = Some(turn.clone());
+        running.projection.terminal = Some((turn, TaskInvocationOutcome::Succeeded));
+        chat.invocations = 1;
+
+        chat.finish(
+            &app,
+            Some(Ok(TuiTurnResult {
+                turn: TuiMessageTurn {
+                    exit_code: 0,
+                    final_message: Some(reply),
+                    event_delivery_error: None,
+                },
+                save_failed: true,
+            })),
+        );
+
+        let frame = app.render().text();
+        assert!(
+            frame.contains("The request completed successfully."),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Completed · chat history save failed"),
+            "{frame}"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2768,6 +2882,51 @@ mod tests {
             outcome: TaskInvocationOutcome::Cancelled,
         }));
         assert!(!p.accept(&delta("turn", 1, "late")));
+    }
+
+    #[test]
+    fn streamed_reply_keeps_authoritative_activity_before_the_answer() {
+        use rejentt::task_lifecycle::TaskActivityKind;
+
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let prompt = crate::RejenttDark::submitted_prompt(&app, "Inspect the workspace", None);
+        shell.transcript.add(&prompt);
+
+        let mut projection = Projection::default();
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        let activity_slot = mount_activity_slot(&app, &shell.transcript);
+        assert!(projection.accept(&StreamEvent::TaskActivityRecorded {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            activity_position: 1,
+            kind: TaskActivityKind::FileRead,
+            tool_call_id: None,
+        }));
+
+        let mut answer = AssistantMessage::mount(&app, &shell.transcript, MAX_REPLY_BYTES);
+        answer.append("The workspace contains one file.").unwrap();
+        answer.paint_tick().unwrap();
+        assert!(projection.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Succeeded,
+        }));
+
+        let mut retained = VecDeque::new();
+        retain_tool_details(
+            &mut retained,
+            mount_presentations(&app, &activity_slot, &mut projection),
+        );
+        let frame = app.render().text();
+        let activity_position = frame.find("File read").expect("rendered activity row");
+        let answer_position = frame
+            .find("The workspace")
+            .expect("rendered streamed answer");
+        assert!(activity_position < answer_position, "{frame}");
     }
 
     #[test]
@@ -3126,7 +3285,7 @@ mod tests {
             },
         );
         chat.drain(&app);
-        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         let frame = app.render().text();
         assert!(frame.contains("Observation context compacted"), "{frame}");
         assert!(!frame.contains("File read"), "{frame}");
@@ -3235,7 +3394,7 @@ mod tests {
             },
         );
         chat.drain(&app);
-        assert_eq!(chat.shell.transcript.children().len(), baseline + 3);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         let frame = app.render();
         assert_eq!(
             frame.text().matches("? Read-only command").count(),
@@ -3412,7 +3571,7 @@ mod tests {
             },
         );
         chat.drain(&app);
-        assert_eq!(chat.shell.transcript.children().len(), baseline + 2);
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         assert_eq!(chat.tool_calls.len(), 2);
         assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
         drop(chat);
@@ -3505,10 +3664,7 @@ mod tests {
         for _ in 0..=settlement_count {
             chat.drain(&app);
         }
-        assert_eq!(
-            chat.shell.transcript.children().len(),
-            baseline + settlement_count
-        );
+        assert_eq!(chat.shell.transcript.children().len(), baseline + 1);
         assert_eq!(chat.tool_calls.len(), MAX_RETAINED_TOOL_DETAILS);
         assert!(chat.tool_calls.iter().all(|call| call.has_details()));
         assert!(chat.shell.footer.text().contains("Ctrl+Shift+D details"));
@@ -3678,6 +3834,7 @@ mod tests {
             projection: Projection::default(),
             pending_finish: None,
             assistant: None,
+            activity_slot: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
