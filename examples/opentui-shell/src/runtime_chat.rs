@@ -853,9 +853,19 @@ impl Chat {
                 if let Ok(mut chat) = state.try_borrow_mut() {
                     let transcript = chat.shell.transcript.clone();
                     chat.history.reconcile_anchor(&transcript);
-                    if chat.live_top_pending && !chat.shell.archive_selected.get() {
+                    if chat.live_top_pending
+                        && !chat.shell.archive_selected.get()
+                        && transcript.is_visible()
+                        && transcript.rect().height > 0.0
+                        && transcript.content_view().rect().height > 0.0
+                    {
+                        // A hidden native ScrollBox can report a zero scroll
+                        // range. OpenTUI treats that as bottom-following even
+                        // after scroll_to(0). Restore the seam only after a
+                        // visible layout, with sticky disabled until the real
+                        // top position has been applied.
+                        transcript.scroll_to(0.0, 0.0).sticky(true);
                         chat.live_top_pending = false;
-                        transcript.scroll_to(0.0, 0.0);
                     }
                     if chat.shell.archive_selected.get() {
                         let archive = chat.shell.archive.clone();
@@ -1027,10 +1037,13 @@ impl Chat {
             if key.matches("pageup") || key.matches("pagedown") {
                 let mut chat = keys.borrow_mut();
                 let older = key.matches("pageup");
+                let was_archive = chat.shell.archive_selected.get();
                 chat.prefetch_history(cx.app(), older);
-                let transcript = chat.shell.visible_transcript();
-                let rows = (f64::from(transcript.rect().height) - 1.0).max(1.0);
-                transcript.scroll_by(0.0, if older { -rows } else { rows });
+                if was_archive == chat.shell.archive_selected.get() && !chat.live_top_pending {
+                    let transcript = chat.shell.visible_transcript();
+                    let rows = (f64::from(transcript.rect().height) - 1.0).max(1.0);
+                    transcript.scroll_by(0.0, if older { -rows } else { rows });
+                }
                 cx.prevent_default();
                 cx.stop_propagation();
             } else if (key.matches("ctrl+pageup") || key.matches("ctrl+pagedown"))
@@ -1278,7 +1291,10 @@ impl Chat {
         self.shell.show_archive(false);
         self.shell.archive.clear();
         self.archive = None;
-        self.live_top_pending = false;
+        if self.live_top_pending {
+            self.shell.transcript.sticky(true);
+            self.live_top_pending = false;
+        }
     }
 
     fn return_to_tail(&mut self) {
@@ -1288,7 +1304,7 @@ impl Chat {
     }
 
     fn prefetch_history(&mut self, app: &App, older: bool) {
-        if self.menu.is_open() || self.approval.is_some() {
+        if self.menu.is_open() || self.approval.is_some() || self.live_top_pending {
             return;
         }
         let transcript = self.shell.visible_transcript();
@@ -1301,13 +1317,16 @@ impl Chat {
         if self.shell.archive_selected.get() {
             if let Some(archive) = self.archive.as_mut() {
                 if !archive.scroll(app, &self.shell.archive, &self.history, older) {
+                    // Disable bottom-follow before the hidden viewport is
+                    // revealed. Its stale range is not the live seam.
+                    self.shell.transcript.sticky(false);
+                    self.live_top_pending = true;
                     self.shell.show_archive(false);
                     self.shell.archive.clear();
                     archive.hide();
                     if self.running.is_none() {
                         self.archive = None;
                     }
-                    self.live_top_pending = true;
                     self.shell.transcript.scroll_to(0.0, 0.0);
                 }
             }
