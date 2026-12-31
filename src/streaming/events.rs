@@ -342,6 +342,10 @@ pub enum TaskInvocationOutcome {
     Cancelled,
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[cfg(test)]
 mod usage_tests {
     use super::*;
@@ -385,8 +389,4 @@ mod usage_tests {
             None
         );
     }
-}
-
-fn is_zero(value: &u32) -> bool {
-    *value == 0
 }
