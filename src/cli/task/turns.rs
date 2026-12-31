@@ -51,6 +51,7 @@ pub(super) struct TaskTurnOptions<'a> {
     pub(super) model_usage_jsonl: bool,
     pub(super) usage_route: Option<(&'static str, &'a str)>,
     pub(super) frontend_progress: bool,
+    pub(super) usage_snapshots: bool,
     pub(super) frontend_answers: bool,
 }
 
@@ -97,6 +98,7 @@ pub(super) fn run_task_turns(
         model_usage_jsonl,
         usage_route,
         frontend_progress,
+        usage_snapshots,
         frontend_answers,
     } = options;
     let TaskTurnSources {
@@ -150,6 +152,18 @@ pub(super) fn run_task_turns(
     }
     // The initial TurnStarted delivery is the admission fence. No semantic
     // request is dispatched until the runtime has crossed it successfully.
+    // Resolve declared capacity on the retained route once; it is not a measured usage value.
+    let declared_window = pending_chat_context
+        .as_ref()
+        .and_then(|p| p.context.report.context_window);
+    let mut history_summarized = false;
+    let track_usage = usage_snapshots || usage_route.is_some();
+    let session_identity = session.id();
+    let (mut previous_usage, untracked_prior_turns) = if track_usage {
+        session.decision_usage()
+    } else {
+        Default::default()
+    };
     let mut active_context = None;
     let mut semantic_compacted = false;
     let mut pre_turn_cancelled = false;
@@ -167,6 +181,7 @@ pub(super) fn run_task_turns(
             task_cancellation,
         ) {
             Ok((projected, compacted)) => {
+                history_summarized = pending.context.report.semantic_compacted_exchanges > 0;
                 semantic_compacted = compacted;
                 active_context = Some(ActiveContext::new(pending.context.budget));
                 if source.supports_final_token_usage() {
@@ -188,6 +203,7 @@ pub(super) fn run_task_turns(
         None
     };
     loop {
+        let mut turn_usage = crate::core::usage::DecisionUsage::default();
         let mut displayed_observations = 0;
         let mut preceding_turns = Vec::new();
         let (result, stop_reason, reconcile_after_run, iteration_actions) = if verified {
@@ -384,11 +400,13 @@ pub(super) fn run_task_turns(
                             } else if let (true, TaskDecisionSource::Single { source, .. }) =
                                 (frontend_answers && frontend_progress, &mut *decision_source)
                             {
-                                let mut answer_remaining = super::ANSWER_LIMIT;
-                                let mut summary_remaining = super::ANSWER_LIMIT;
+                                let mut answer_remaining =
+                                    crate::streaming::MAX_FRONTEND_RESULT_BYTES;
+                                let mut summary_remaining =
+                                    crate::streaming::MAX_FRONTEND_RESULT_BYTES;
                                 source.choose_frontend_action(
                                     decision_goal,
-                                    observations,
+                                    model_observations,
                                     project_guidance,
                                     cancellation,
                                     &mut |delta| {
@@ -414,14 +432,25 @@ pub(super) fn run_task_turns(
                                         {
                                             return;
                                         }
-                                        let mut clean =
-                                            super::answer_chars(&delta).take(*remaining).peekable();
+                                        let mut clean = super::answer_chars(&delta).peekable();
                                         // Keep even escaped JSON below the typed frame limit.
                                         while clean.peek().is_some()
                                             && !task_cancellation_requested(cancellation)
                                         {
-                                            let text: String = clean.by_ref().take(1024).collect();
-                                            *remaining -= text.chars().count();
+                                            let mut text = String::new();
+                                            for _ in 0..crate::streaming::MAX_FRONTEND_DELTA_CHARS {
+                                                let Some(&ch) = clean.peek() else { break };
+                                                if ch.len_utf8() > *remaining {
+                                                    *remaining = 0;
+                                                    break;
+                                                }
+                                                text.push(ch);
+                                                *remaining -= ch.len_utf8();
+                                                clean.next();
+                                            }
+                                            if text.is_empty() {
+                                                break;
+                                            }
                                             let event =
                                                 if let Some((item_index, part_index)) = summary {
                                                     StreamEvent::PublicReasoningSummaryDelta {
@@ -465,7 +494,8 @@ pub(super) fn run_task_turns(
                             let final_usage_route = usage_route.filter(|_| {
                                 matches!(decision_source, TaskDecisionSource::Single { .. })
                             });
-                            let usage = if active_context.is_some()
+                            let usage = if track_usage
+                                || active_context.is_some()
                                 || (!cancelled && model_usage_jsonl)
                                 || final_usage_route.is_some()
                             {
@@ -505,6 +535,47 @@ pub(super) fn run_task_turns(
                                     **damaged |= started || frontend_progress;
                                     if delivery_error.is_none() {
                                         **delivery_error = Some(cause);
+                                    }
+                                }
+                            }
+                            if track_usage {
+                                // A final fallback attempt is not the cost of all attempted routes.
+                                let counts = usage
+                                    .filter(|_| {
+                                        matches!(decision_source, TaskDecisionSource::Single { .. })
+                                    })
+                                    .unwrap_or_default();
+                                let last = crate::core::usage::ReportedTokens {
+                                    input: counts.prompt_tokens,
+                                    output: counts.completion_tokens,
+                                    total: counts.total_tokens,
+                                };
+                                turn_usage.observe(last);
+                                if usage_snapshots
+                                    && output_error.is_none()
+                                    && !**damaged
+                                    && usage_turn_announced
+                                {
+                                    let mut aggregate = previous_usage;
+                                    aggregate.include(turn_usage);
+                                    let event = StreamEvent::TaskUsageSnapshot {
+                                        session_id: session_identity.to_string(),
+                                        task_id: task_id.to_string(),
+                                        turn_id: turn_id.to_string(),
+                                        decision: decisions as u64,
+                                        last,
+                                        turn: turn_usage,
+                                        session: aggregate,
+                                        untracked_prior_turns,
+                                        context: crate::core::usage::RequestContextUsage::new(
+                                            last.input,
+                                            declared_window,
+                                            history_summarized || semantic.is_some(),
+                                        ),
+                                    };
+                                    if let Err(cause) = write_stream_event(writers, seq, event) {
+                                        **damaged = true;
+                                        delivery_error.get_or_insert(cause);
                                     }
                                 }
                             }
@@ -669,24 +740,23 @@ pub(super) fn run_task_turns(
                             if preview.as_ref().is_none_or(|(key, _)| *key != invocation) {
                                 preview = Some((invocation, Default::default()));
                             }
-                            let Some((text, truncated)) = preview
-                                .as_mut()
-                                .and_then(|(_, preview)| preview.push(chunk.stream, chunk.bytes))
-                            else {
-                                return;
-                            };
-                            let event = StreamEvent::TaskToolOutput {
-                                session_id: owner_session.to_string(),
-                                task_id: task_id.to_string(),
-                                turn_id: turn_id.to_string(),
-                                invocation_id: invocation.to_string(),
-                                run_id: chunk.run_id.to_string(),
-                                output_sequence: chunk.sequence,
-                                stream: chunk.stream,
-                                text,
-                                truncated,
-                            };
-                            if let Err(error) = write_stream_event(writers, seq, event) {
+                            let preview = &mut preview.as_mut().expect("initialized invocation").1;
+                            let sent = preview.frames(chunk.stream, chunk.bytes, |part, text| {
+                                let event = StreamEvent::TaskToolOutput {
+                                    session_id: owner_session.to_string(),
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    invocation_id: invocation.to_string(),
+                                    run_id: chunk.run_id.to_string(),
+                                    output_sequence: chunk.sequence,
+                                    output_part: part,
+                                    stream: chunk.stream,
+                                    text,
+                                    truncated: false,
+                                };
+                                write_stream_event(writers, seq, event)
+                            });
+                            if let Err(error) = sent {
                                 **damaged = true;
                                 delivery_error.get_or_insert(error);
                             }
@@ -705,8 +775,11 @@ pub(super) fn run_task_turns(
                             if **damaged {
                                 return;
                             }
-                            let event = observation.to_event(owner_tool_output);
-                            if let Err(error) = write_stream_event(writers, seq, event) {
+                            if let Err(error) = observation
+                                .emit_events(owner_tool_output, |event| {
+                                    write_stream_event(writers, seq, event)
+                                })
+                            {
                                 **damaged = true;
                                 delivery_error.get_or_insert(error);
                             }
@@ -730,6 +803,10 @@ pub(super) fn run_task_turns(
             let iteration_actions = result.actions_taken();
             (result, stop_reason, true, iteration_actions)
         };
+        if track_usage && turn_usage.decisions != 0 {
+            session.settle_decision_usage(task_id, turn_id, turn_usage);
+            previous_usage.include(turn_usage);
+        }
         actions_taken += iteration_actions;
 
         if reconcile_after_run {
@@ -904,7 +981,7 @@ pub(super) fn run_task_turns(
                 // Only the combined opt-in needs each continued turn's
                 // start. Preserve the original startup-only event otherwise.
                 if task_start_event
-                    && (usage_route.is_some() || frontend_progress)
+                    && (usage_route.is_some() || usage_snapshots)
                     && !usage_stream_damaged
                 {
                     let start = StreamEvent::TurnStarted {
@@ -1397,6 +1474,7 @@ mod text_stream_tests {
                     model_usage_jsonl: false,
                     usage_route: None,
                     frontend_progress: true,
+                    usage_snapshots: true,
                     frontend_answers: false,
                 },
                 TaskTurnSources {
@@ -1699,6 +1777,7 @@ mod text_stream_tests {
                     model_usage_jsonl: outputs.model_usage_jsonl,
                     usage_route: outputs.usage_route,
                     frontend_progress: outputs.frontend_progress,
+                    usage_snapshots: outputs.frontend_progress,
                     frontend_answers: outputs.frontend_progress,
                 },
                 TaskTurnSources {
@@ -1794,7 +1873,7 @@ mod text_stream_tests {
     #[test]
     fn frontend_progress_has_correlated_boundaries_even_without_usage() {
         let mut stdout = Vec::new();
-        let (run, _, task_id, _) = drive_text_source_to_outputs(
+        let (run, session, task_id, workspace) = drive_text_source_to_outputs(
             continuing_usage_probe(),
             false,
             None,
@@ -1818,6 +1897,7 @@ mod text_stream_tests {
         let mut active = None;
         let mut phases = Vec::new();
         let mut sequence = 0;
+        let mut snapshots = Vec::new();
         while let Some(frame) = reader.next_event().unwrap() {
             sequence += 1;
             assert_eq!(frame.sequence, sequence);
@@ -1839,10 +1919,51 @@ mod text_stream_tests {
                     assert_eq!(active.as_ref(), Some(&turn_id));
                     phases.push((decision, phase));
                 }
+                StreamEvent::TaskUsageSnapshot {
+                    session_id,
+                    task_id: task,
+                    turn_id,
+                    decision,
+                    last,
+                    turn,
+                    session: aggregate,
+                    untracked_prior_turns,
+                    context,
+                } => {
+                    assert_eq!(session_id, session.id().to_string());
+                    assert_eq!(task, task_id.to_string());
+                    assert_eq!(active.as_ref(), Some(&turn_id));
+                    assert_eq!(untracked_prior_turns, 0);
+                    assert_eq!(context.reported_input_tokens, last.input);
+                    assert_eq!(context.estimated_remaining_tokens, None);
+                    snapshots.push((decision, last, turn, aggregate));
+                }
                 _ => {}
             }
         }
         assert_eq!(active, Some(run.turn_id.to_string()));
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!((snapshots[0].0, snapshots[0].1.input), (1, Some(7)));
+        assert_eq!((snapshots[1].0, snapshots[1].1.output), (2, Some(0)));
+        assert_eq!(snapshots[1].2.decisions, 1);
+        assert_eq!(snapshots[1].2.reported.output, Some(0));
+        assert_eq!(snapshots[1].3.decisions, 2);
+        assert_eq!(snapshots[1].3.reported, Default::default());
+        assert_eq!(session.decision_usage(), (snapshots[1].3, 0));
+        let root = crate::tools::capture_workspace_root_at(workspace.path()).unwrap();
+        let mut bytes = Vec::new();
+        session.export_chat_checkpoint(&mut bytes).unwrap();
+        let resumed = TaskSession::restore_chat_checkpoint(bytes.as_slice(), &root).unwrap();
+        assert_eq!(resumed.decision_usage(), session.decision_usage());
+        let legacy = session.export_checkpoint().unwrap();
+        let restored = TaskSession::restore_chat_checkpoint(legacy.as_slice(), &root).unwrap();
+        assert_eq!(restored.decision_usage(), (Default::default(), 2));
+        let mut injected: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        injected["tasks"][0]["turns"][0]["decision_usage"] =
+            serde_json::to_value(snapshots[0].2).unwrap();
+        let injected = serde_json::to_vec(&injected).unwrap();
+        assert!(TaskSession::restore_chat_checkpoint(injected.as_slice(), &root).is_err());
+        assert!(TaskSession::restore_checkpoint_in_workspace(&injected, workspace.path()).is_err());
         assert_eq!(
             phases,
             vec![
@@ -2417,6 +2538,7 @@ mod text_stream_tests {
                     history_start: None,
                     model_usage_jsonl: false,
                     frontend_progress: false,
+                    usage_snapshots: false,
                     frontend_answers: false,
                     usage_route: None,
                 },

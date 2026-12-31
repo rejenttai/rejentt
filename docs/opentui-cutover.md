@@ -78,3 +78,45 @@ Explicit CLI commands also remain available in the bundle; redirected input
 does not start the TUI. Saved checkpoints and per-user settings are not
 owned by the renderer and do not require a migration when switching
 between terminal and headless commands.
+
+### Long workspace chats
+
+The native workspace chat keeps a recent window of transcript widgets rather
+than refusing further submissions after a fixed number of turns. When the
+history hint appears, use **Ctrl+Page Up** and **Ctrl+Page Down** while idle to
+browse older or newer pages. Ordinary scrolling stays within the mounted
+page. Returning to the live page restores its original widgets and scroll
+position; starting a submission returns to the live page without resubmitting
+anything from history. Menu and approval input retain priority.
+
+Pages draw prompts, canonical replies, retained activity summaries and
+terminal states from the workspace-validated session. Their working size
+adapts to the viewport; one larger authorized reply may occupy its own page.
+Paging is presentation-only: it does not change stored results, the host's
+capture/retention limits, authorization, or which details the host saved.
+
+The authorized local observer receives sanitized process output incrementally.
+A transport frame is bounded; its size is not a lifetime output limit. Long
+captured process results, verified patch hunks and extension results can span
+multiple owner-only frames before the single authoritative settlement.
+Read/list operations remain metadata-only. Promotion to a saved checkpoint,
+replay of raw tool bytes, and fetching arbitrary paths are not implied:
+restoration still exposes only what the host retained for that session.
+
+Within the same live owner session, paging the transcript does not by itself
+discard authorized tool detail. The private in-memory cache matches dispatch
+UUIDs to Core task/turn activity records. Reopening a retained item restores
+its output page. This cache is bounded by both total bytes and entry count;
+when it expires, or after changing sessions/restarting, only the retained
+metadata remains. It stores neither reasoning text nor execution handles.
+
+
+Private diagnostics and unsaved live-only details are not reconstructed.
+
+For a turn with many tool or summary rows, **Alt+Up/Down** or the row
+navigator browses older/newer activity; settlement still updates the original
+invocation, even off screen. **Ctrl+Shift+D** expands available details;
+**Alt+Left/Right** or the detail navigator pages within the open output.
+The visible page never grants access to additional private output. Elapsed
+values prefixed by `~` advance from an observed active host event, then stop
+at yield, cancellation, disconnect or actual terminal settlement.

@@ -624,6 +624,24 @@ impl OllamaDecisionSource {
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, project_guidance, cancellation, None)
+    }
+
+    pub(in crate::brain) fn choose_observed(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        mut on_result: Option<&mut dyn FnMut(super::providers::FrontendDelta)>,
+    ) -> Result<DecisionSelection, ModelError> {
+        self.last_token_usage = None;
+        if task_cancellation_requested(cancellation) {
+            return Ok(DecisionSelection {
+                action: WorkspaceAction::Cancel,
+                tool_call_id: None,
+            });
+        }
         if self.remaining_decisions == 0 {
             return Err(ModelError::DecisionBudgetExhausted);
         }
@@ -719,6 +737,21 @@ impl OllamaDecisionSource {
                     usage =
                         ollama_token_usage(chunk.get("prompt_eval_count"), chunk.get("eval_count"));
                     completed = true;
+                }
+                if !done && !task_cancellation_requested(cancellation) && on_result.is_some() {
+                    if let Some(call) = tool_calls.first() {
+                        if let Some(delta) = super::providers::provisional_completion(
+                            call.pointer("/function/name")
+                                .and_then(serde_json::Value::as_str),
+                            call.pointer("/function/arguments"),
+                            call.get("id"),
+                            &advertised_tools,
+                        ) {
+                            if let Some(deliver) = on_result.take() {
+                                deliver(delta);
+                            }
+                        }
+                    }
                 }
                 Ok(())
             };

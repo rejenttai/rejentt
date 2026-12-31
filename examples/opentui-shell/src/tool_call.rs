@@ -4,10 +4,13 @@
 //! diagnostics. This component renders only its typed operation, outcome and
 //! bounded counts; it never reconstructs details from assistant text.
 
+mod details;
+pub(crate) use details::ArchivedDetail;
 use opentui::prelude::*;
 use rejentt::streaming::TaskActivityKind;
 use rejentt::task_lifecycle::{TurnActivityAction, TurnActivitySummary};
 use rejentt::{ProcessExecutionProfile, ProcessOutcome};
+use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
@@ -17,10 +20,14 @@ pub(super) enum Outcome {
     Unknown,
 }
 
+type PageActivity = Rc<dyn Fn(&App, bool) -> bool>;
+
 pub(crate) struct ToolCall {
+    row: View,
+    origin: opentui::widget::WeakWidget,
     header: Text,
-    detail_slot: View,
-    details: Option<Text>,
+    details: Rc<RefCell<details::Detail>>,
+    activity_navigation: Option<PageActivity>,
 }
 
 #[derive(Clone, Copy)]
@@ -253,20 +260,14 @@ impl ToolCall {
             .truncate(true)
             .shrink(0.0);
         let detail_slot = View::new(app).column().shrink(0.0).visible(false);
-        let body = detail_slot.clone();
+        let details = details::Detail::new(app, &detail_slot, detail);
+        let activated = details.clone();
         header.on_click(move |cx, _| {
-            if !body.children().is_empty() {
+            let mut details = activated.borrow_mut();
+            details.fit_viewport(cx.app().size());
+            if details.toggle() {
                 cx.stop_propagation();
-                body.visible(!body.is_visible());
             }
-        });
-        let details = (!detail.is_empty()).then(|| {
-            let details = Text::new(app, detail)
-                .fg(app.theme().muted)
-                .wrap(WrapMode::Word)
-                .shrink(0.0);
-            detail_slot.add(&details);
-            details
         });
         let row = View::new(app)
             .column()
@@ -277,12 +278,39 @@ impl ToolCall {
         crate::transcript_layout::align_message(app, &row);
         transcript.add(&row);
         Self {
+            row,
+            origin: transcript.downgrade(),
             header,
-            detail_slot,
             details,
+            activity_navigation: None,
         }
     }
 
+    pub(super) fn row_view(&self) -> View {
+        self.row.clone()
+    }
+
+    pub(super) fn bind_activity_navigation(&mut self, page: PageActivity) {
+        self.activity_navigation = Some(page);
+    }
+    pub(crate) fn has_activity_navigation(&self) -> bool {
+        self.activity_navigation.is_some()
+    }
+    pub(crate) fn page_activity(&self, app: &App, forward: bool) -> bool {
+        self.activity_navigation
+            .as_ref()
+            .is_some_and(|page| page(app, forward))
+    }
+    pub(crate) fn belongs_to(&self, transcript: &ScrollBox) -> bool {
+        let mut parent = self.origin.upgrade();
+        while let Some(node) = parent {
+            if node.is(transcript) {
+                return true;
+            }
+            parent = node.parent();
+        }
+        false
+    }
     fn header_spans(app: &App, name: &str, outcome: Outcome) -> Vec<Span<'static>> {
         let (marker, color) = match outcome {
             Outcome::Complete => ("✓", app.theme().success),
@@ -300,39 +328,101 @@ impl ToolCall {
         self.header.set_text(Self::header_spans(app, label, tone));
     }
 
-    pub(super) fn set_body(&mut self, app: &App, body: &str) {
-        if body.is_empty() {
-            self.prune_details();
-        } else if let Some(widget) = &self.details {
-            widget.set_text(body.to_owned());
-        } else {
-            let widget = Text::new(app, body.to_owned())
-                .fg(app.theme().muted)
-                .wrap(WrapMode::Word)
-                .shrink(0.0);
-            self.detail_slot.add(&widget);
-            self.details = Some(widget);
+    pub(super) fn set_body(&mut self, _app: &App, body: &str) {
+        self.details.borrow_mut().replace(body.to_owned())
+    }
+    pub(super) fn append_body(&self, text: &str) {
+        self.details.borrow_mut().append(text);
+    }
+    pub(super) fn prepend_body(&self, text: &str) {
+        self.details.borrow_mut().prepend(text);
+    }
+    pub(super) fn body_len(&self) -> usize {
+        self.details.borrow().len()
+    }
+    // The logical owner of a cached row is not enough for keyboard
+    // interaction: it may be detached while another activity page is shown.
+    fn mounted_in(&self, transcript: &ScrollBox) -> bool {
+        if !self.row.is_shown() || !transcript.is_shown() {
+            return false;
         }
+        let mut parent = self.row.parent();
+        while let Some(node) = parent {
+            if node.is(transcript) {
+                return true;
+            }
+            parent = node.parent();
+        }
+        false
+    }
+
+    fn visible_in(&self, transcript: &ScrollBox) -> bool {
+        if !self.mounted_in(transcript) {
+            return false;
+        }
+        let row = self.row.rect();
+        let viewport = transcript.rect();
+        // Before the next native layout, a newly attached row has no
+        // rectangle yet. Its ancestry is already authoritative.
+        if row.width == 0.0 && row.height == 0.0 {
+            return true;
+        }
+        row.width > 0.0
+            && row.height > 0.0
+            && row.screen_x < viewport.screen_x + f64::from(viewport.width)
+            && viewport.screen_x < row.screen_x + f64::from(row.width)
+            && row.screen_y < viewport.screen_y + f64::from(viewport.height)
+            && viewport.screen_y < row.screen_y + f64::from(row.height)
+    }
+
+    pub(super) fn page_visible_details(
+        &self,
+        app: &App,
+        transcript: &ScrollBox,
+        forward: bool,
+    ) -> bool {
+        if !self.visible_in(transcript) {
+            return false;
+        }
+        let mut details = self.details.borrow_mut();
+        details.fit_viewport(app.size());
+        details.page(forward)
+    }
+
+    pub(crate) fn toggle_visible_details(&mut self, app: &App, transcript: &ScrollBox) -> bool {
+        // The collective expand/collapse shortcut applies to the whole
+        // mounted page, even when part of it lies below the scroll viewport.
+        if !self.mounted_in(transcript) {
+            return false;
+        }
+        let mut details = self.details.borrow_mut();
+        details.fit_viewport(app.size());
+        details.toggle()
+    }
+
+    #[cfg(test)]
+    pub(super) fn page_details(&self, forward: bool) -> bool {
+        self.details.borrow_mut().page(forward)
     }
 
     pub(crate) fn has_details(&self) -> bool {
-        self.details.is_some()
+        !self.details.borrow().is_empty()
     }
-
+    #[cfg(test)]
     pub(crate) fn toggle_details(&mut self) -> bool {
-        if self.details.is_none() {
-            return false;
-        }
-        self.detail_slot.visible(!self.detail_slot.is_visible());
-        true
+        self.details.borrow_mut().toggle()
     }
-
-    /// Keep the compact transcript row while releasing its expandable body.
+    pub(super) fn archive_detail(&self) -> Option<Rc<ArchivedDetail>> {
+        let saved = self.details.borrow_mut().snapshot()?;
+        saved.subscribe(&self.details);
+        Some(saved)
+    }
+    pub(super) fn link_detail(&self, detail: &Rc<ArchivedDetail>) {
+        self.details.borrow_mut().link(detail);
+        detail.subscribe(&self.details);
+    }
     pub(crate) fn prune_details(&mut self) {
-        if self.details.take().is_some() {
-            self.detail_slot.clear();
-            self.detail_slot.visible(false);
-        }
+        self.details.borrow_mut().prune();
     }
 }
 
@@ -423,6 +513,44 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use std::path::Path;
+
+    #[test]
+    fn keyboard_detail_navigation_ignores_detached_and_refits_resized_rows() {
+        let app = TestApp::new(60, 24);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let slot = View::new(&app).column().shrink(0.0);
+        shell.transcript.add(&slot);
+        let source = "0123456789".repeat(1000);
+        let mut visible =
+            ToolCall::mount(&app, &slot, "visible", Outcome::Complete, source.clone());
+        let mut detached = ToolCall::mount(&app, &slot, "detached", Outcome::Complete, source);
+        // No frame has assigned geometry yet. Mounted rows accept the
+        // normal detail shortcut immediately, while detached rows do not.
+        assert!(visible.toggle_visible_details(&app, &shell.transcript));
+        assert!(visible.toggle_visible_details(&app, &shell.transcript));
+        assert!(detached.toggle_details());
+        detached.row_view().detach();
+        assert!(!detached.toggle_visible_details(&app, &shell.transcript));
+        assert!(!detached.page_visible_details(&app, &shell.transcript, true));
+        app.render();
+        assert!(detached.belongs_to(&shell.transcript));
+        assert!(!detached.toggle_visible_details(&app, &shell.transcript));
+        assert!(!detached.page_visible_details(&app, &shell.transcript, true));
+        assert_eq!(detached.details.borrow().page_bounds().0, 0);
+        assert!(visible.toggle_visible_details(&app, &shell.transcript));
+        assert_eq!(visible.details.borrow().page_bounds(), (0, 60 * 24));
+        app.resize(80, 30);
+        app.render();
+        shell.transcript.scroll_to(0.0, 0.0);
+        app.render();
+        assert!(visible.page_visible_details(&app, &shell.transcript, true));
+        assert_eq!(
+            visible.details.borrow().page_bounds(),
+            (80 * 30, 2 * 80 * 30)
+        );
+        assert!(visible.page_visible_details(&app, &shell.transcript, false));
+        assert_eq!(visible.details.borrow().page_bounds(), (0, 80 * 30));
+    }
 
     #[test]
     fn activity_frames_show_only_authoritative_safe_summary_fields() {
@@ -565,9 +693,8 @@ mod tests {
                 truncated: false,
             },
         );
-        assert_eq!(call.detail_slot.children().len(), 1);
+        assert!(call.has_details());
         call.prune_details();
-        assert!(call.detail_slot.children().is_empty());
         assert!(!call.has_details());
         assert!(!call.toggle_details());
         let frame = app.render().text();

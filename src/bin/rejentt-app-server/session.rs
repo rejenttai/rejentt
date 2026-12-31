@@ -36,6 +36,7 @@ const SESSION_CAP: &str = "rejentt.session-rpc.v1";
 const EVENT_CAP: &str = "rejentt.live-events.v1";
 const APPROVAL_CAP: &str = "rejentt.approval.v1";
 const HISTORY_CAP: &str = rejentt::frontend::TASK_HISTORY_CAPABILITY;
+const RESULT_CAP: &str = "rejentt.turn-result-pages.v1";
 const MAX_REQUEST: usize = 64 * 1024;
 const MAILBOX: usize = 64;
 const REPLAY_BYTES: usize = 1024 * 1024;
@@ -266,6 +267,7 @@ struct Session {
     live_events: bool,
     approval: bool,
     history: bool,
+    result_pages: bool,
     background: bool,
     history_cursors: VecDeque<(Uuid, Uuid, rejentt::streaming::TaskHistoryCursor)>,
     thread_id: Option<Uuid>,
@@ -282,6 +284,7 @@ impl Session {
             live_events: false,
             approval: false,
             history: false,
+            result_pages: false,
             background: false,
             history_cursors: VecDeque::new(),
             thread_id: None,
@@ -330,7 +333,13 @@ impl Session {
             if p.version != 1 {
                 return Err(rpc::Fault::State("unsupported_version"));
             }
-            let allowed = [SESSION_CAP, EVENT_CAP, APPROVAL_CAP, HISTORY_CAP];
+            let allowed = [
+                SESSION_CAP,
+                EVENT_CAP,
+                APPROVAL_CAP,
+                HISTORY_CAP,
+                RESULT_CAP,
+            ];
             if p.required_capabilities
                 .iter()
                 .any(|n| !allowed.contains(&n.as_str()))
@@ -348,10 +357,12 @@ impl Session {
             self.live_events = self.session_rpc && has(EVENT_CAP);
             self.approval = self.session_rpc && has(APPROVAL_CAP);
             self.history = self.session_rpc && has(HISTORY_CAP);
+            self.result_pages = self.session_rpc && has(RESULT_CAP);
             if p.required_capabilities.iter().any(|name| {
                 (name == EVENT_CAP && !self.live_events)
                     || (name == APPROVAL_CAP && !self.approval)
                     || (name == HISTORY_CAP && !self.history)
+                    || (name == RESULT_CAP && !self.result_pages)
             }) {
                 return Err(rpc::Fault::State("unsupported_required_capability"));
             }
@@ -363,6 +374,7 @@ impl Session {
                     self.live_events,
                     self.approval,
                     self.history,
+                    self.result_pages,
                 ])
                 .filter_map(|(cap, on)| on.then_some(cap))
                 .collect();
@@ -447,6 +459,18 @@ impl Session {
                     .as_ref()
                     .ok_or(rpc::Fault::State("thread_not_attached"))?;
                 rpc::read_thread(chat, p.after)
+            }
+            C::TurnResult(p) => {
+                if !self.result_pages {
+                    return Err(rpc::Fault::State("capability_not_negotiated"));
+                }
+                self.check_thread(p.thread_id)?;
+                self.idle()?;
+                let chat = self
+                    .chat
+                    .as_ref()
+                    .ok_or(rpc::Fault::State("thread_not_attached"))?;
+                rpc::read_result(chat, p)
             }
             C::ThreadHistory(p) => {
                 if !self.history {

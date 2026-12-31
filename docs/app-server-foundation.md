@@ -72,6 +72,7 @@ grant execution.
 | `thread/read` | `thread_id`, optional `after` | Idle thread checkpoint page by task creation order; bounded user goal and canonical final answer, latest turn identity/state, no raw tool output |
 | `thread/history` | `thread_id`, `task_id`, `limit` (1–32), optional opaque `cursor` | Existing metadata-only TaskSession history projection, acknowledged lifecycle/activity positions and `has_more`; requires history capability |
 | `turn/start` | `thread_id`, `text` | Invocation UUID for one accepted worker; actual task/turn admission follows the shared event contract |
+| `turn/result` | `thread_id`, `task_id`, `turn_id`, optional `after`, `limit_bytes` | Owner-only canonical successful final answer page for the idle attached session; requires `rejentt.turn-result-pages.v1` |
 | `turn/interrupt` | `thread_id`, `invocation_id` | Cancellation requested, not cancellation confirmed |
 | `approval/response` | `thread_id`, `invocation_id`, `approval_id`, `approve` | One matching pending action decision; no persistent grant |
 | `event/read` | `thread_id`, `epoch`, `after`, `limit` (1–64) | Bounded transient presentation replay; requires live-events capability |
@@ -99,7 +100,18 @@ the connection denies the outstanding prompt.
 or categorical host fault, whether a task was bound/admitted, whether the
 checkpoint was saved, its event-delivery status, the existing terminal
 outcome envelope (when observed) and canonical final message (when
-available). A successful RPC acceptance is never evidence of a successful
+available). The inline message is a bounded preview, marked `truncated` when
+clipped. An attached owner can read a larger answer from its canonical
+TaskSession outcome using `turn/result`, including after resuming a saved
+thread. Use the same thread/task/final-turn IDs, start at offset zero, and pass
+the returned `next` unchanged until it is null. Offsets reference UTF-8
+source bytes, not the length of displayed text: terminal controls are omitted.
+A page reads at most 65,024 source bytes; clients can request a smaller
+budget of at least four bytes. Only final answers from succeeded tasks are
+eligible, not intermediate outcomes, private reasoning or raw tool output.
+Viewer/controller grants do not receive this capability.
+
+A successful RPC acceptance is never evidence of a successful
 tool effect or completed turn.
 
 ## Retention, disconnect and reattachment

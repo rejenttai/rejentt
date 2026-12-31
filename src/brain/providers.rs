@@ -9,11 +9,10 @@ use super::{
     build_anthropic_request_with_extensions, build_gemini_request_with_extensions,
     build_responses_request_with_extensions, consume_decision_budget, enable_responses_streaming,
     encode_model_request, gemini_generate_content_endpoint, hosted_model_agent,
-    parse_anthropic_response_with_metadata, parse_gemini_response_with_metadata, post_hosted,
-    post_hosted_sse_with_headers_cancellation, post_hosted_with_headers, post_profile_with_bearer,
-    post_responses_text_stream, tool_definitions, validate_endpoint, validate_model_name,
-    validate_model_name_for_provider, AdvertisedToolNames, ModelError, OllamaDecisionSource,
-    SYSTEM_INSTRUCTIONS,
+    parse_gemini_response_with_metadata, post_hosted, post_hosted_sse_with_headers_cancellation,
+    post_hosted_with_headers, post_profile_with_bearer, post_responses_text_stream,
+    tool_definitions, validate_endpoint, validate_model_name, validate_model_name_for_provider,
+    AdvertisedToolNames, ModelError, OllamaDecisionSource, SYSTEM_INSTRUCTIONS,
 };
 use crate::contracts::goal_turn::{
     task_cancellation_requested, BoundedDecisionSource, DecisionSelection, WorkspaceAction,
@@ -204,6 +203,25 @@ pub(crate) enum FrontendDelta {
     },
 }
 
+/// Project only the public result of a validated, advertised structured
+/// completion. This is provisional; only a normally terminated response can
+/// select an action. Never inspect content, thoughts, or a tool's output.
+pub(in crate::brain) fn provisional_completion(
+    name: Option<&str>,
+    args: Option<&Value>,
+    id: Option<&Value>,
+    advertised: &AdvertisedToolNames,
+) -> Option<FrontendDelta> {
+    if name != Some("complete_task") || !advertised.contains("complete_task") {
+        return None;
+    }
+    super::action::parse_tool_call_id(id, None).ok()?;
+    match action_from_call("complete_task", args?, advertised).ok()? {
+        WorkspaceAction::Complete { result } => Some(FrontendDelta::Answer(result)),
+        _ => None,
+    }
+}
+
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
     fn chat_connection(&self, _thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
@@ -307,6 +325,17 @@ impl ProviderDecisionSource for OllamaDecisionSource {
         self.summarize_chat_cancellable(prompt, kind, cancellation)
     }
 
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(FrontendDelta),
+    ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, guidance, cancellation, Some(on_result))
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.has_builtin_endpoint()
     }
@@ -321,6 +350,31 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 }
 
 impl ProviderDecisionSource for GeminiDecisionSource {
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(FrontendDelta),
+    ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(
+            goal,
+            observations,
+            guidance,
+            cancellation,
+            stream_flag_enabled(std::env::var_os("REJENTT_GEMINI_STREAM").as_deref()),
+            Some(on_result),
+        )
+    }
+
+    fn supports_final_token_usage(&self) -> bool {
+        true
+    }
+    fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
+        self.last_usage.take()
+    }
+
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(self.core.chat_connection_tag(thread, &[]))
     }
@@ -402,6 +456,13 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 }
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
+    fn supports_final_token_usage(&self) -> bool {
+        true
+    }
+    fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
+        self.last_usage.take()
+    }
+
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(
             self.core

@@ -368,14 +368,20 @@ does not show raw tool output or act on events. A running task transition can
 show `Task running` before any activity, while a terminal transition by itself
 shows `Awaiting task outcome`. The outcome is shown only if it is received.
 For example, `Outcome: paused` reports that the CLI saved a pause; it
-does not resume the task. EOF without an outcome leaves it unknown. The viewer handles one invocation, at most 1,024 events
-of 16 KiB each and up to 4 KiB of reply text plus one fixed activity label
-per eligible event. If a reply fragment would exceed that limit, the live
-viewer keeps the whole prefix already displayed, omits that fragment and any
-later text, and inserts one `[More text omitted]` line. Validated
-activity and outcome events still appear. Recorded captures still reject
-over-limit replies; malformed or oversized frames stop the view without
-showing raw input. Escape exits the viewer
+does not resume the task. EOF without an outcome leaves it unknown. The live viewer follows one invocation without a lifetime event-count or
+total reply-size cutoff. Each frame is limited to 16 KiB and passes the
+same sequence, task ownership, control-character and outcome checks. After a
+full batch the viewer can drain more queued frames on the next UI turn,
+with per-turn time and record limits. An empty pipe returns to its idle
+poll cadence; EOF stops polling. It keeps a rolling 16 KiB display window of authorized text and fixed labels.
+When the window rolls, its heading signals that earlier content is no longer
+available here; a partial Markdown item is shown literally, not folded as
+a complete diff. Scrolling away from the tail retains one bounded reading
+page while the pipe and outcome continue updating. End returns to the live
+tail. This observational window is not an archive and makes no promises
+about unrecorded data. Recorded file imports retain their existing stricter
+file, event and reply budgets. Malformed or oversized frames stop the view
+without showing raw input. Escape exits the viewer
 without sending a task command. If the task should continue after the viewer
 closes, do not give the viewer the producer's only output reader: a broken
 pipe can interrupt CLI output delivery and prevent a subsequent turn. Keep

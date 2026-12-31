@@ -88,6 +88,7 @@ fn parse_command(method: &str, params: &RawValue) -> Result<Command, Fault> {
         "thread/read" => Command::ThreadRead(decode(params)?),
         "thread/history" => Command::ThreadHistory(decode(params)?),
         "thread/list" => Command::ThreadList(decode(params)?),
+        "turn/result" => Command::TurnResult(decode(params)?),
         "turn/start" => Command::TurnStart(decode(params)?),
         "turn/interrupt" => Command::Interrupt(decode(params)?),
         "approval/response" => Command::Approval(decode(params)?),
@@ -153,6 +154,16 @@ pub(super) struct List {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ResultPage {
+    pub thread_id: Uuid,
+    pub task_id: Uuid,
+    pub turn_id: Uuid,
+    #[serde(default)]
+    pub after: usize,
+    pub limit_bytes: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Start {
     pub thread_id: Uuid,
     pub text: String,
@@ -209,6 +220,7 @@ pub(super) enum Command {
     ThreadHistory(History),
     ThreadList(List),
     TurnStart(Start),
+    TurnResult(ResultPage),
     Interrupt(Invocation),
     Approval(Approval),
     EventRead(EventRead),
@@ -228,14 +240,74 @@ pub(super) enum Command {
     BackgroundClose(Background),
 }
 
+// A sanitized byte takes at most two JSON string bytes (quote, backslash or LF).
+// Reserve space for identities, flags and the RPC envelope inside the page budget.
+const RESULT_PAGE_INPUT: usize = (super::PAGE_BYTES - 1024) / 2;
+
+fn visible(ch: &char) -> bool {
+    *ch == '\n'
+        || (!ch.is_control()
+            && !matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
+}
+
 fn excerpt(text: &str) -> Value {
     let mut clean = String::new();
     let mut truncated = false;
-    for ch in text.chars().filter(|ch|*ch=='\n'||(!ch.is_control()&&!matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))){
-        if clean.len()+ch.len_utf8()>4096{truncated=true;break}
+    for ch in text.chars().filter(visible) {
+        if clean.len() + ch.len_utf8() > 4096 {
+            truncated = true;
+            break;
+        }
         clean.push(ch);
     }
     json!({"text":clean,"truncated":truncated})
+}
+
+/// The offset advances over source bytes, including stripped controls. Work
+/// and allocation per call are bounded even for an all-control answer; only
+/// indices on UTF-8 character boundaries can be acknowledged.
+fn result_window(
+    source: &str,
+    after: usize,
+    limit: usize,
+) -> Result<(String, Option<usize>), Fault> {
+    if !(4..=RESULT_PAGE_INPUT).contains(&limit) {
+        return Err(Fault::Invalid);
+    }
+    let remaining = source.get(after..).ok_or(Fault::Invalid)?;
+    let end = remaining.floor_char_boundary(limit.min(remaining.len()));
+    let text = remaining[..end].chars().filter(visible).collect();
+    Ok((text, (end < remaining.len()).then_some(after + end)))
+}
+
+pub(super) fn settlement_excerpt(text: &str) -> (String, bool) {
+    // Fixed, valid first page; the original result remains in TaskSession.
+    let end = text.floor_char_boundary(RESULT_PAGE_INPUT.min(text.len()));
+    (
+        text[..end].chars().filter(visible).collect(),
+        end != text.len(),
+    )
+}
+
+pub(super) fn read_result(chat: &ChatSession, p: ResultPage) -> super::ParamsResult {
+    // Match the Runtime's final-answer eligibility: not every successful
+    // intermediate turn represents a final, user-facing response.
+    let unavailable = || Fault::State("result_unavailable");
+    let turn = chat
+        .session()
+        .get_task(p.task_id)
+        .filter(|task| task.state() == rejentt::task_lifecycle::TaskState::Succeeded)
+        .and_then(|task| task.turns().last())
+        .filter(|turn| turn.id() == p.turn_id)
+        .ok_or_else(unavailable)?;
+    let Some(TurnOutcome::Success { result }) = turn.outcome() else {
+        return Err(unavailable());
+    };
+    let (text, next) = result_window(result, p.after, p.limit_bytes.unwrap_or(RESULT_PAGE_INPUT))?;
+    Ok(
+        json!({"thread_id":p.thread_id,"task_id":p.task_id,"turn_id":p.turn_id,
+        "text":text,"next":next}),
+    )
 }
 
 /// Same in-process metadata-only projection and acknowledgement positions
@@ -355,6 +427,25 @@ pub(super) fn read_thread(chat: &ChatSession, after: u64) -> super::ParamsResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn result_page_advances_across_hidden_controls_and_utf8_boundaries() {
+        let source = "\u{202e}\u{202e}🦀end";
+        let first = result_window(source, 0, 4).ok().unwrap();
+        assert_eq!(first, (String::new(), Some(3)));
+        let second = result_window(source, 3, 4).ok().unwrap();
+        assert_eq!(second, (String::new(), Some(6)));
+        assert_eq!(
+            result_window(source, 6, 5).ok(),
+            Some(("🦀e".into(), Some(11)))
+        );
+        assert_eq!(result_window(source, 11, 4).ok(), Some(("nd".into(), None)));
+        assert!(matches!(result_window(source, 7, 4), Err(Fault::Invalid)));
+        assert!(matches!(
+            result_window(source, usize::MAX, 4),
+            Err(Fault::Invalid)
+        ));
+    }
+
     #[test]
     fn duplicate_authority_and_request_fields_are_rejected() {
         let repeated_id = br#"{"jsonrpc":"2.0","id":1,"id":2,"method":"thread/start"}"#;

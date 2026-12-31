@@ -57,9 +57,25 @@ pub enum StreamEvent {
         invocation_id: String,
         run_id: String,
         output_sequence: u64,
+        /// Stable sub-frame index when one native chunk expands during safe JSON encoding.
+        /// Older single-frame events decode as part zero.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        output_part: u32,
         stream: ProcessOutputStream,
         text: String,
         truncated: bool,
+    },
+    /// Ephemeral owner-only piece of an actual captured settlement. Never replayed.
+    TaskToolDetailPart {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        invocation_id: String,
+        run_id: Option<String>,
+        field: super::ToolDetailField,
+        part: u32,
+        last: bool,
+        text: String,
     },
     ItemStarted {
         item_id: String,
@@ -146,6 +162,19 @@ pub enum StreamEvent {
         cached_prompt_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_completion_tokens: Option<u64>,
+    },
+    /// Host-scoped decision usage. Missing provider reports are unknown, not zero.
+    /// Session counters cover model decisions, not auxiliary calls (e.g. titles).
+    TaskUsageSnapshot {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        last: crate::core::usage::ReportedTokens,
+        turn: crate::core::usage::DecisionUsage,
+        session: crate::core::usage::DecisionUsage,
+        untracked_prior_turns: usize,
+        context: crate::core::usage::RequestContextUsage,
     },
     /// Final, metadata-only outcome of a task invocation. A saved pause is not task success.
     TaskOutcome {
@@ -311,6 +340,10 @@ pub enum TaskInvocationOutcome {
     Succeeded,
     Failed,
     Cancelled,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]

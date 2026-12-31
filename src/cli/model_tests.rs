@@ -79,6 +79,79 @@ fn tool_response(name: &str, arguments: Value) -> String {
     .to_string()
 }
 
+#[test]
+fn opt_in_headless_cli_uses_numeric_owner_snapshot_without_raw_provider_or_tool_frames() {
+    let workspace = TempDir::new();
+    let mut body: Value = serde_json::from_str(&tool_response(
+        "complete_task",
+        json!({"result":"finished"}),
+    ))
+    .unwrap();
+    body["done"] = json!(true);
+    body["prompt_eval_count"] = json!(17);
+    body["eval_count"] = json!(0);
+    let (endpoint, server) = mock_server(vec![MockResponse {
+        status: 200,
+        body: body.to_string(),
+    }]);
+    let args = [
+        "--json",
+        "--workspace",
+        workspace.path().to_str().unwrap(),
+        "--goal",
+        "one decision",
+        "--no-config",
+        "--provider",
+        "ollama",
+        "--model",
+        "mock-model",
+        "--max-actions",
+        "1",
+        "--task-usage-snapshots",
+    ]
+    .map(OsString::from);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code =
+        run_task_with_endpoint(&args, &mut Cursor::new([]), &mut out, &mut err, endpoint).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(server.join().unwrap().len(), 1);
+    let mut reader = crate::streaming::JsonlEventReader::new(
+        out.as_slice(),
+        std::num::NonZeroUsize::new(16384).unwrap(),
+    );
+    let mut reports = 0;
+    while let Some(frame) = reader.next_event().unwrap() {
+        match frame.event {
+            crate::streaming::StreamEvent::TaskUsageSnapshot {
+                decision,
+                last,
+                turn,
+                session,
+                context,
+                ..
+            } => {
+                assert_eq!(decision, 1);
+                assert_eq!(
+                    (last.input, last.output, last.total),
+                    (Some(17), Some(0), None)
+                );
+                assert_eq!(turn.reported, last);
+                assert_eq!(session, turn);
+                assert_eq!(context.reported_input_tokens, Some(17));
+                assert_eq!(context.estimated_remaining_tokens, None);
+                reports += 1;
+            }
+            crate::streaming::StreamEvent::TaskModelUsageFinal { .. }
+            | crate::streaming::StreamEvent::TaskPhaseChanged { .. } => {
+                panic!("numeric-only opt-in must not add unrelated frames")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(reports, 1);
+}
+
 fn mock_server(responses: Vec<MockResponse>) -> (SocketAddr, JoinHandle<Vec<Vec<u8>>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local mock");
     let address = listener.local_addr().expect("read mock address");

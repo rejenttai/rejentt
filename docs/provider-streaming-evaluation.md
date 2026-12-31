@@ -46,10 +46,48 @@ summary option leaves normal requests unchanged. Explicit public summaries
 returned by an eligible route can still be displayed without this option.
 Other adapter protocols do not project any reasoning content. Hidden thought,
 reasoning text, opaque data and signatures are not fallback summaries.
+On the opt-in native Gemini SSE and Ollama NDJSON paths, a complete,
+advertised structured answer can arrive before its terminal record. The owner
+workstream projects that answer once as provisional text (not simulated
+token-by-token output). It never forwards free text, thought blocks, opaque
+signatures, arbitrary tool arguments or tool output in its place. The original
+validator still determines the outcome: a later cancellation, truncation or
+invalid finish does not become a successful answer.
+
+The negotiated owner workstream emits a numeric `task_usage_snapshot` per
+model decision, keyed by session, task, turn and decision. Runtime tracks each
+reported field separately; a missing count or arithmetic overflow makes that
+aggregate unavailable, not zero. Input and output are not combined into an
+invented provider total. Tracked prior turns survive private chat restore;
+older or portable checkpoints without accounting are marked incomplete.
+Latest request input is provider-reported. Remaining context, when present, is
+an **estimate** from declared capacity minus that input, not a billing total or
+a live measurement of subsequent output. Compaction indicates the request was
+actually projected with a summary. No prompt, provider text or credentials
+are included in this record.
+
 Token usage and host progress remain distinct events. Loopback tests exercise
 these protocol paths; they do not establish live account availability.
 See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning/)
 and [Codex Responses SSE decoding](https://github.com/openai/codex/blob/68d847b/codex-rs/codex-api/src/sse/responses.rs).
+
+## Presentation capabilities are independent
+
+| Provider or host evidence | Owner workstream behavior |
+| --- | --- |
+| Verified incremental public answer field | The adapter can send answer fragments; the Runtime still settles the decision. |
+| Complete structured answer before finish (native Gemini/Ollama) | One provisional answer, not token deltas or a success signal. |
+| Authorized, typed Responses summary | A separately identified public summary. Private thoughts and opaque signatures are never substituted. |
+| Numeric usage on a completed decision | Only reported fields are counted, even when the route cannot produce incremental answers. |
+| Unknown wire capability or missing usage | Normal supported final-result behavior; no fabricated progress or counters. |
+
+The compatible streaming gates for Groq, DeepSeek and NVIDIA NIM belong to
+the verified provider route/model/opt-in combinations, not the TUI. A model
+name alone does not authorize a previously unverified wire variant. The same
+owner snapshot is available to the opt-in headless CLI and negotiated App
+Server owner stream. Delegated viewers/controllers do not receive it in live
+events or metadata history. Portable v3 checkpoints cannot introduce
+provider-reported usage.
 
 ## Provider findings
 

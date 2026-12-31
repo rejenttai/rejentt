@@ -169,6 +169,35 @@ struct ProcessGrantSpec {
 }
 
 impl TaskSession {
+    /// Returns totals for instrumented model decisions and the number of older
+    /// turns whose coverage is unknown. Pending turns have incurred no decisions.
+    pub fn decision_usage(&self) -> (crate::core::usage::DecisionUsage, usize) {
+        let mut usage = crate::core::usage::DecisionUsage::default();
+        let mut unknown = 0;
+        for turn in self.tasks.iter().flat_map(|t| t.turns()) {
+            if let Some(record) = turn.decision_usage() {
+                usage.include(record);
+            } else if !matches!(turn.state(), TurnState::Pending | TurnState::Running) {
+                unknown += 1;
+            }
+        }
+        (usage, unknown)
+    }
+
+    pub(crate) fn settle_decision_usage(
+        &mut self,
+        task: Uuid,
+        turn: Uuid,
+        usage: crate::core::usage::DecisionUsage,
+    ) {
+        if let Some(turn) = self
+            .get_task_mut(task)
+            .and_then(|t| t.turns.iter_mut().find(|t| t.id() == turn))
+        {
+            turn.decision_usage = Some(usage);
+        }
+    }
+
     /// Creates an empty task session.
     pub fn new() -> Self {
         Self {

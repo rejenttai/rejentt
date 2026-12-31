@@ -38,6 +38,7 @@ impl TryFrom<&str> for GeminiModelName {
 pub struct GeminiDecisionSource {
     pub(super) core: HostedSourceCore,
     stream_endpoint: Option<String>,
+    pub(super) last_usage: Option<ModelTokenUsage>,
 }
 
 impl GeminiDecisionSource {
@@ -154,6 +155,7 @@ impl GeminiDecisionSource {
     ) -> Self {
         Self {
             stream_endpoint: None,
+            last_usage: None,
             core: HostedSourceCore::new(
                 model,
                 api_key,
@@ -172,6 +174,26 @@ impl GeminiDecisionSource {
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         streaming: bool,
     ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(
+            goal,
+            observations,
+            project_guidance,
+            cancellation,
+            streaming,
+            None,
+        )
+    }
+
+    pub(super) fn choose_observed(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        streaming: bool,
+        mut on_result: Option<&mut dyn FnMut(FrontendDelta)>,
+    ) -> Result<DecisionSelection, ModelError> {
+        self.last_usage = None;
         if task_cancellation_requested(cancellation) {
             return Ok(DecisionSelection {
                 action: WorkspaceAction::Cancel,
@@ -198,7 +220,24 @@ impl GeminiDecisionSource {
                 &[],
                 &request,
                 cancellation,
-                |frame| assembled.push(frame),
+                |frame| {
+                    assembled.push(frame)?;
+                    if !task_cancellation_requested(cancellation) && on_result.is_some() {
+                        if let Some(call) = assembled.provisional_public_call() {
+                            if let Some(delta) = super::provisional_completion(
+                                call.get("name").and_then(Value::as_str),
+                                call.get("args"),
+                                call.get("id"),
+                                &advertised_tools,
+                            ) {
+                                if let Some(deliver) = on_result.take() {
+                                    deliver(delta);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
             )?;
             if task_cancellation_requested(cancellation) {
                 return Ok(DecisionSelection {
@@ -206,10 +245,13 @@ impl GeminiDecisionSource {
                     tool_call_id: None,
                 });
             }
-            return super::parse_gemini_response_with_metadata(
+            let usage = assembled.usage;
+            let selection = super::parse_gemini_response_with_metadata(
                 &assembled.finish()?,
                 &advertised_tools,
-            );
+            )?;
+            self.last_usage = usage;
+            return Ok(selection);
         }
         let response = super::post_hosted(
             &self.core.agent,
@@ -219,7 +261,12 @@ impl GeminiDecisionSource {
             None,
             &request,
         )?;
-        super::parse_gemini_response_with_metadata(&response, &advertised_tools)
+        let (selection, usage) = crate::brain::parse_gemini::parse_gemini_decision_with_usage(
+            &response,
+            &advertised_tools,
+        )?;
+        self.last_usage = usage;
+        Ok(selection)
     }
 
     #[cfg(test)]

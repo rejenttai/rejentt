@@ -39,6 +39,7 @@ pub(super) struct TaskArguments {
     pub(super) cursor_errors_json: bool,
     pub(super) model_usage_jsonl: bool,
     pub(super) task_model_usage_events: bool,
+    pub(super) task_usage_snapshots: bool,
     pub(super) repository_context_json: Option<PathBuf>,
     pub(super) observation_context_budget_bytes: Option<usize>,
     pub(super) verified: bool,
@@ -89,11 +90,8 @@ fn bounded_usage_model(provider: ModelProvider, model: &str) -> bool {
 
 fn final_usage_provider(provider: Option<&ProviderSelection>) -> Option<ModelProvider> {
     match provider {
-        Some(ProviderSelection::BuiltIn(
-            provider @ (ModelProvider::Ollama
-            | ModelProvider::OpenAi
-            | ModelProvider::OpenAiCompatible(_)),
-        )) => Some(*provider),
+        // The selected adapter, not this parser, verifies reporting support.
+        Some(ProviderSelection::BuiltIn(provider)) => Some(*provider),
         _ => None,
     }
 }
@@ -128,6 +126,7 @@ pub(super) fn parse_task_arguments(
     let mut cursor_errors_json = false;
     let mut model_usage_jsonl = false;
     let mut task_model_usage_events = false;
+    let mut task_usage_snapshots = false;
     let mut repository_context_json = None;
     let mut observation_context_budget_bytes = None;
     let mut verified = false;
@@ -441,6 +440,14 @@ pub(super) fn parse_task_arguments(
                 }
                 activity_jsonl = true;
             }
+            "--task-usage-snapshots" => {
+                if task_usage_snapshots {
+                    return Err(Cow::Borrowed(
+                        "--task-usage-snapshots may be provided only once",
+                    ));
+                }
+                task_usage_snapshots = true;
+            }
             "--task-model-usage-events" => {
                 if task_model_usage_events {
                     return Err(Cow::Borrowed(
@@ -546,6 +553,11 @@ pub(super) fn parse_task_arguments(
     if task_start_event && !json {
         return Err(Cow::Borrowed("--task-start-event requires --json"));
     }
+    if task_usage_snapshots && (!json || verified) {
+        return Err(Cow::Borrowed(
+            "--task-usage-snapshots needs --json and a non-verified decision route",
+        ));
+    }
     if task_model_usage_events {
         if verified {
             return Err(Cow::Borrowed(
@@ -560,7 +572,7 @@ pub(super) fn parse_task_arguments(
             .is_some_and(|(provider, model)| bounded_usage_model(provider, model));
         if !eligible {
             return Err(Cow::Borrowed(
-                "--task-model-usage-events requires an explicit built-in Ollama, OpenAI Responses or OpenAI-compatible --provider and model ID",
+                "--task-model-usage-events requires an explicit built-in --provider and bounded model ID",
             ));
         }
     }
@@ -611,6 +623,7 @@ pub(super) fn parse_task_arguments(
         cursor_errors_json,
         model_usage_jsonl,
         task_model_usage_events,
+        task_usage_snapshots,
         repository_context_json,
         observation_context_budget_bytes,
         verified,
@@ -736,7 +749,9 @@ mod usage_tests {
         for (provider, model, eligible) in [
             ("ollama", "qwen3:8b", true),
             ("groq", "model", true),
-            ("anthropic", "model", false),
+            ("anthropic", "model", true),
+            ("gemini", "model", true),
+            ("xai", "model", true),
             ("cloudflare", "@cf/meta/model", true),
             ("groq", "/tmp/fixture", false),
         ] {
@@ -793,7 +808,7 @@ mod usage_tests {
             "--model",
             "test-model",
         ])
-        .is_err());
+        .is_ok());
         for provider in ["cloudflare", "cloudflare-ai-gateway"] {
             let model = "@cf/meta/llama-3.1-8b-instruct";
             let arguments = parse(&[
@@ -836,14 +851,6 @@ mod usage_tests {
                 "model",
             ],
             vec!["--json", "--task-model-usage-events", "--model", "model"],
-            vec![
-                "--json",
-                "--task-model-usage-events",
-                "--provider",
-                "anthropic",
-                "--model",
-                "model",
-            ],
             vec![
                 "--json",
                 "--task-model-usage-events",

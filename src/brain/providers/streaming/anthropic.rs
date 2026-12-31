@@ -27,6 +27,8 @@ pub(crate) struct AnthropicFinalActions {
     completed: bool,
     failed: bool,
     tool_use_stop: bool,
+    seen_usage_start: bool,
+    pub(in crate::brain::providers) usage: crate::brain::ModelTokenUsage,
 }
 
 impl AnthropicFinalActions {
@@ -42,6 +44,8 @@ impl AnthropicFinalActions {
             completed: false,
             failed: false,
             tool_use_stop: false,
+            seen_usage_start: false,
+            usage: Default::default(),
         }
     }
 
@@ -121,6 +125,16 @@ impl AnthropicFinalActions {
         }
 
         match frame.event.as_deref() {
+            Some("message_start") => {
+                if !self.seen_usage_start && self.seen_blocks.is_empty() && !self.tool_use_stop {
+                    self.usage = crate::brain::parse_anthropic::anthropic_input_usage(
+                        &event["message"]["usage"],
+                    );
+                } else {
+                    self.usage = Default::default();
+                }
+                self.seen_usage_start = true;
+            }
             Some("content_block_start") => {
                 let index = usize::try_from(
                     event["index"]
@@ -230,6 +244,9 @@ impl AnthropicFinalActions {
                     return Err(Self::invalid_tool_call());
                 }
                 self.tool_use_stop = true;
+                // The terminal delta is cumulative; the message_start output
+                // count is preliminary and must never be added to this one.
+                self.usage.completion_tokens = event["usage"]["output_tokens"].as_u64();
             }
             Some("message_stop") => {
                 if !self.tool_use_stop || self.blocks.len() != 1 || self.completed_blocks.len() != 1

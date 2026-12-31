@@ -55,8 +55,7 @@ impl ResponsesDecisionSource {
     }
 
     pub(super) fn supports_builtin_final_usage(&self) -> bool {
-        self.provider == ResponsesProvider::OpenAi
-            && self.core.endpoint == ResponsesProvider::OpenAi.endpoint()
+        self.core.endpoint == self.provider.endpoint()
     }
 
     pub(super) fn enable_reported_usage(&mut self) {
@@ -170,7 +169,7 @@ impl ResponsesDecisionSource {
             super::streaming::ResponsesFinalActions::new(1, MAX_STREAMED_TOOL_ARGUMENT_BYTES);
         let mut final_calls = None;
         let mut final_usage = None;
-        let collect_usage = self.final_usage_enabled && provider == ModelProvider::OpenAi;
+        let collect_usage = self.final_usage_enabled;
         let mut transport_done = false;
         super::post_hosted_sse_with_headers_cancellation(
             &self.core.agent,

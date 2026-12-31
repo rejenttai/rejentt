@@ -148,14 +148,24 @@ a transient preview. A yielded run is not a success; an interrupted presentation
 alone does not prove cancellation, process exit or cleanup. Git inspections that
 require all-or-nothing output do not reveal speculative partial results.
 
-The native transcript updates entries in place. Ctrl+Shift+D toggles the bounded
-details, including provider-designated public summaries where offered. Structured
-patch observations may show bounded before/after excerpts; omitted data is not
-reconstructed into a complete diff. Output is untrusted display data, never an
+The native transcript updates entries in place. Ctrl+Shift+D toggles the
+available details, including provider-designated public summaries where offered.
+Native pipe chunks retain their source sequence across transport parts; settlement
+can supply paged, verified patch hunks, captured output, and extension results.
+These are host observations, not a read-back of arbitrary workspace files.
+A capture limit, a missing part, an expired detail and an unsuccessful tool
+are different conditions; none is repaired by inferring missing text. Output is untrusted display data, never an
 instruction or an execution result inferred from answer text. The retained
 checkpoint includes typed activity and optional invocation correlation, not pipe
 contents, patch excerpts, reasoning summaries or approval grants. Restored
-sessions show only what was retained. For summary eligibility and tests see the
+sessions show only what was retained. The Runtime caller can inspect the
+bounded original typed results in `GoalTurnResult::observations()` while it owns
+that result. Supervised process polling retains its existing owner, output
+and cleanup rules; a terminal read is not a durable raw-output archive.
+Canonical successful assistant answers remain under the TaskSession result
+contract; the negotiated App Server owner can page them by exact task and
+turn identity. The durable metadata replay is not a raw detail API.
+For summary eligibility and tests see the
 [provider streaming contract](provider-streaming-evaluation.md).
 
 The design follows the active/committed transcript distinction in

@@ -213,7 +213,10 @@ where
             "--task-model-usage-events requires a provider that reports final token usage",
         );
     }
-    if let Some(source) = model_source.as_mut().filter(|_| usage_route.is_some()) {
+    if let Some(source) = model_source.as_mut().filter(|source| {
+        usage_route.is_some()
+            || (resolved.arguments.task_usage_snapshots && source.supports_final_token_usage())
+    }) {
         source.enable_final_token_usage();
     }
     let ResolvedTaskOptions {
@@ -228,6 +231,7 @@ where
                 stream_text_jsonl: _,
                 json,
                 task_start_event,
+                task_usage_snapshots,
                 task_outcome_events,
                 task_history_events,
                 task_history_after,
@@ -637,6 +641,7 @@ User request:
             history_start,
             model_usage_jsonl,
             frontend_progress: host.frontend_usage,
+            usage_snapshots: task_usage_snapshots || host.frontend_usage,
             frontend_answers: host.frontend_answers,
             usage_route: usage_route
                 .as_ref()

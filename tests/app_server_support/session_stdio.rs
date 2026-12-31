@@ -420,6 +420,7 @@ fn await_tool_progress(server: &mut Server, thread: &Value, epoch: &Value, invoc
 #[test]
 #[cfg(unix)]
 fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions() {
+    const RESULT: &str = "rejentt.turn-result-pages.v1";
     let _fixture_lock = FIXTURE_LOCK.lock().unwrap();
     let mut fixture = Ollama::new();
     let file = fixture.workspace.path().join("fixture.txt");
@@ -533,7 +534,7 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
     owner.close();
 
     eprintln!("stdio fixture phase: resume");
-    let mut minimal = launch(&fixture, "read", &[HISTORY]);
+    let mut minimal = launch(&fixture, "read", &[HISTORY, RESULT]);
     let resumed = result(minimal.reply(req(2, "thread/resume", json!({"thread_id":thread}))));
     assert_eq!(resumed["thread_id"], thread);
     assert_ne!(resumed["epoch"], epoch);
@@ -544,8 +545,25 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
         "retained read, denial, interruption missing: {history}"
     );
     let task_id = tasks[0]["task_id"].clone();
+    let page = result(minimal.reply(req(38, "turn/result",
+        json!({"thread_id":thread, "task_id":task_id, "turn_id":tasks[0]["turn_id"],"limit_bytes":5})
+    )));
+    assert_eq!(page["text"], "stdio");
+    assert_eq!(page["next"], 5);
+    let remainder = result(minimal.reply(req(
+        39,
+        "turn/result",
+        json!({"thread_id":thread,"task_id":task_id,"turn_id":tasks[0]["turn_id"],"after":5}),
+    )));
+    assert_eq!(remainder["text"], " native fixture completed");
+    assert!(remainder["next"].is_null());
     let other_task = tasks[1]["task_id"].clone();
     assert_ne!(task_id, other_task);
+    assert_error(minimal.reply(req(
+        37,
+        "turn/result",
+        json!({"thread_id":thread,"task_id":other_task,"turn_id":tasks[1]["turn_id"]}),
+    )));
     let first = result(minimal.reply(req(
         40,
         "thread/history",

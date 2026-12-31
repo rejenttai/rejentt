@@ -21,6 +21,32 @@ pub(crate) fn parse_anthropic_response_with_metadata(
     response: &[u8],
     advertised_tools: &AdvertisedToolNames,
 ) -> Result<DecisionSelection, ModelError> {
+    parse_anthropic_decision_with_usage(response, advertised_tools).map(|(selection, _)| selection)
+}
+
+// Messages API input_tokens excludes cache creation and reads. Never use its
+// raw value as exact context occupancy when either component is unknown.
+pub(in crate::brain) fn anthropic_input_usage(value: &Value) -> ModelTokenUsage {
+    let cached = value.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let creation = value
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64);
+    let uncached = value.get("input_tokens").and_then(Value::as_u64);
+    let prompt_tokens = uncached
+        .zip(cached)
+        .zip(creation)
+        .and_then(|((a, b), c)| a.checked_add(b)?.checked_add(c));
+    ModelTokenUsage {
+        prompt_tokens,
+        cached_prompt_tokens: cached,
+        ..Default::default()
+    }
+}
+
+pub(in crate::brain) fn parse_anthropic_decision_with_usage(
+    response: &[u8],
+    advertised_tools: &AdvertisedToolNames,
+) -> Result<(DecisionSelection, Option<ModelTokenUsage>), ModelError> {
     let provider = ModelProvider::Anthropic;
     let response: Value =
         serde_json::from_slice(response).map_err(|_| ModelError::ProviderInvalidJson(provider))?;
@@ -81,8 +107,13 @@ pub(crate) fn parse_anthropic_response_with_metadata(
         ))?;
     let tool_call_id = parse_tool_call_id(call.get("id"), Some(provider))?;
     let action = action_from_provider_call(provider, name, arguments, advertised_tools)?;
-    Ok(DecisionSelection {
-        action,
-        tool_call_id,
-    })
+    let mut usage = anthropic_input_usage(&response["usage"]);
+    usage.completion_tokens = response["usage"]["output_tokens"].as_u64();
+    Ok((
+        DecisionSelection {
+            action,
+            tool_call_id,
+        },
+        (usage != ModelTokenUsage::default()).then_some(usage),
+    ))
 }

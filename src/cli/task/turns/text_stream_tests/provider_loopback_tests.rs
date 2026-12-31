@@ -1850,3 +1850,105 @@ fn frontend_responses_buffered_summary_requires_valid_completion() {
             .contains("private-marker"));
     }
 }
+
+#[test]
+fn structured_complete_results_preview_before_final_or_truncated_transport_only_once() {
+    if std::env::var_os("REJENTT_TEST_STRUCTURED_PREVIEW").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env("REJENTT_TEST_STRUCTURED_PREVIEW", "1")
+            .env("REJENTT_GEMINI_STREAM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    for gemini in [false, true] {
+        for success in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (observed, seen) = mpsc::sync_channel(1);
+            let server = thread::spawn(move || {
+                let mut socket = accept(&listener);
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(WAIT)).unwrap();
+                socket.set_write_timeout(Some(WAIT)).unwrap();
+                let _request = read_request(&mut socket);
+                let text = "สวัสดี";
+                let (before, after, mime) = if gemini {
+                    let interim = json!({"candidates":[{"content":{"role":"model","parts":[
+                        {"thought":true,"text":"private-preamble"},{"functionCall":{"id":"call-fixture","name":"complete_task","args":{"result":text}},"thoughtSignature":"private-signature"}]}}]});
+                    let final_event = json!({"candidates":[{"finishReason": if success {"STOP"} else {"MAX_TOKENS"}}]});
+                    (
+                        format!("data: {interim}\n\n"),
+                        format!("data: {final_event}\n\n"),
+                        "text/event-stream",
+                    )
+                } else {
+                    let interim = json!({"done":false,"message":{"role":"assistant","content":"private-preamble","thinking":"private-signature","tool_calls":[{"id":"call-fixture","function":{"name":"complete_task","arguments":{"result":text}}}]}});
+                    let final_event = json!({"done":true,"done_reason": if success {"stop"} else {"length"},"message":{"role":"assistant"}});
+                    (
+                        format!("{interim}\n"),
+                        format!("{final_event}\n"),
+                        "application/x-ndjson",
+                    )
+                };
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}",before.len()+after.len()).unwrap();
+                seen.recv_timeout(WAIT)
+                    .expect("frontend must see the whole public argument before final completion");
+                socket.write_all(after.as_bytes()).unwrap();
+            });
+            let source = if gemini {
+                ModelDecisionSource::from_source_for_test(
+                    AdapterId::GEMINI,
+                    crate::brain::GeminiDecisionSource::with_stream_endpoint_for_test(
+                        format!("http://{address}/unused"),
+                        format!("http://{address}/stream"),
+                    ),
+                )
+            } else {
+                ModelDecisionSource::from_source_for_test(
+                    AdapterId::OLLAMA,
+                    OllamaDecisionSource::with_streaming_endpoint("fixture-model", 1, address),
+                )
+            };
+            let mut out = FrontendTranscript {
+                bytes: vec![],
+                observed: Some(observed),
+            };
+            let (run, _, _, _) = drive_text_source_to_outputs(
+                source,
+                false,
+                None,
+                false,
+                true,
+                TestTaskOutput {
+                    stdout: &mut out,
+                    stderr: &mut Vec::new(),
+                    frontend_progress: true,
+                    usage_route: None,
+                    model_usage_jsonl: false,
+                    task_start_event: true,
+                    cancellation: None,
+                },
+            );
+            server.join().unwrap();
+            let outcome = run.unwrap();
+            assert_eq!(
+                matches!(outcome.turn_results.last().unwrap().outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result == "สวัสดี"),
+                success
+            );
+            let wire = String::from_utf8(out.bytes).unwrap();
+            assert_eq!(wire.matches("assistant_text_delta").count(), 1);
+            for hidden in ["private-preamble", "private-signature", "call-fixture"] {
+                assert!(!wire.contains(hidden));
+            }
+        }
+    }
+}

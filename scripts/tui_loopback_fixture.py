@@ -21,6 +21,7 @@ class OllamaFixture(HTTPServer):
         expected_messages=None,
         timing_events=None,
         before_reply=None,
+        after_stream_item=None,
         validate_task_request=None,
     ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
@@ -34,6 +35,7 @@ class OllamaFixture(HTTPServer):
         self.request_rejection = None
         self.timing_events = timing_events
         self.before_reply = before_reply
+        self.after_stream_item = after_stream_item
         self.validate_task_request = validate_task_request
         self.cancel_before_reply = None
 
@@ -108,7 +110,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                 self.path != "/api/chat"
                 or self.headers.get("Authorization") is not None
                 or request["model"] != "fixture-model"
-                or request["stream"] is not False
+                or not isinstance(request.get("stream"), bool)
             ):
                 raise ValueError("unexpected local fixture request")
             stage = "literal goal"
@@ -129,6 +131,8 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                 and "short chat title" in (item.get("content") or "")
                 for item in request.get("messages", ())
             )
+            if request["stream"] is not (not metadata and self.server.after_stream_item is not None):
+                raise ValueError("unexpected negotiated streaming mode")
             if metadata:
                 reply = None
             else:
@@ -180,6 +184,28 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         if self.server.terminal_usage is not None:
             prompt, output = self.server.terminal_usage
             response.update(done=True, prompt_eval_count=prompt, eval_count=output)
+        if not metadata and self.server.after_stream_item is not None:
+            # Split two real protocol records at a host-controlled barrier. The
+            # test must observe a provisional result while final usage/settlement
+            # is still withheld; sleeping after a complete HTTP response cannot
+            # prove this.
+            item = {"message": response["message"], "done": False}
+            final = {"message": {"role": "assistant", "content": ""}, "done": True,
+                     "done_reason": "stop"}
+            if self.server.terminal_usage is not None:
+                final["prompt_eval_count"], final["eval_count"] = self.server.terminal_usage
+            frames = [(json.dumps(x) + "\n").encode() for x in (item, final)]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(sum(map(len, frames))))
+            self.end_headers()
+            self.wfile.write(frames[0])
+            self.wfile.flush()
+            self.server.after_stream_item()
+            self.wfile.write(frames[1])
+            self.wfile.flush()
+            self.server.request_count += 1
+            return
         body = json.dumps(response).encode()
         if not metadata and self.server.before_reply is not None:
             self.server.before_reply(self.server.request_count)

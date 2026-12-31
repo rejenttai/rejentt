@@ -1,169 +1,132 @@
-//! Bounded incremental text preview owned by one authorized tool invocation.
-//! Incomplete UTF-8 bytes never cross pipe or tool boundaries. The actual
-//! process result is independent and replaces, rather than appends to, this view.
-use super::printable;
+//! Transient, terminal-safe process output for the authorized local observer.
+//! Bound each JSON frame, not the lifetime of the invocation. Only an incomplete
+//! scalar per pipe is retained between callbacks; no output is archived here.
+use super::framing::TextFrame;
 use rejentt_sandbox::ProcessOutputStream;
-
-// Keep enough room for a complete correlated JSON envelope in the bounded
-// native frame sink. Count JSON string escaping in addition to the source
-// bytes rather than allowing 8 KiB of quotes to expand to 16 KiB.
-const MAX_PREVIEW_BYTES: usize = 8192;
 
 #[derive(Default)]
 pub(crate) struct ToolOutputPreview {
-    // Unicode scalars use at most four UTF-8 bytes. Only incomplete tails are saved.
     stdout_tail: Vec<u8>,
     stderr_tail: Vec<u8>,
-    bytes_read: usize,
-    encoded_bytes_emitted: usize,
-    closed: bool,
 }
 
 impl ToolOutputPreview {
-    /// Returns only new text. A true flag is the single truncation notification;
-    /// downstream must not treat this as process failure or cancel its observer.
-    pub(crate) fn push(
+    /// A part number is local to one native output sequence. Empty/incomplete
+    /// UTF-8 does not create synthetic output. Sink failure stops immediately.
+    pub(crate) fn frames<E>(
         &mut self,
         stream: ProcessOutputStream,
         bytes: &[u8],
-    ) -> Option<(String, bool)> {
-        if self.closed || bytes.is_empty() {
-            return None;
-        }
-        let take = bytes.len().min(MAX_PREVIEW_BYTES - self.bytes_read);
-        self.bytes_read += take;
-        let mut clipped = take < bytes.len();
-        let mut input = std::mem::take(self.tail(stream));
-        input.extend_from_slice(&bytes[..take]);
-        let mut rest = input.as_slice();
-        let mut text = String::new();
-        while !rest.is_empty() {
-            let (prefix, error) = match std::str::from_utf8(rest) {
-                Ok(valid) => (valid, None),
-                Err(error) => (
-                    std::str::from_utf8(&rest[..error.valid_up_to()])
-                        .expect("validated UTF-8 prefix"),
-                    Some(error),
-                ),
-            };
-            for ch in prefix.chars() {
-                if !self.emit(printable(ch), &mut text) {
-                    clipped = true;
-                    break;
-                }
-            }
-            if self.closed {
-                break;
-            }
-            let Some(error) = error else {
-                break;
-            };
-            rest = &rest[error.valid_up_to()..];
-            match error.error_len() {
-                Some(n) => {
-                    if !self.emit('�', &mut text) {
-                        clipped = true;
-                        break;
-                    }
-                    rest = &rest[n..];
-                }
-                None => {
-                    if !clipped {
-                        self.tail(stream).extend_from_slice(rest);
-                    }
-                    break;
-                }
-            }
-        }
-        if clipped {
-            self.close();
-        }
-        (!text.is_empty() || clipped).then_some((text, clipped))
-    }
-
-    fn tail(&mut self, stream: ProcessOutputStream) -> &mut Vec<u8> {
-        match stream {
+        mut send: impl FnMut(u32, String) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let tail = match stream {
             ProcessOutputStream::Stdout => &mut self.stdout_tail,
             ProcessOutputStream::Stderr => &mut self.stderr_tail,
-        }
-    }
-
-    fn close(&mut self) {
-        self.closed = true;
-        self.stdout_tail.clear();
-        self.stderr_tail.clear();
-    }
-
-    fn emit(&mut self, ch: char, text: &mut String) -> bool {
-        // printable() ensures the only permitted control character is LF.
-        // serde_json escapes LF, quote, and backslash using two bytes; all
-        // other characters use their ordinary UTF-8 width.
-        let encoded_bytes = match ch {
-            '"' | '\\' | '\n' => 2,
-            _ => ch.len_utf8(),
         };
-        if encoded_bytes > MAX_PREVIEW_BYTES - self.encoded_bytes_emitted {
-            self.close();
-            return false;
+        if bytes.is_empty() {
+            return Ok(());
         }
-        text.push(ch);
-        self.encoded_bytes_emitted += encoded_bytes;
-        true
+        let mut frame = TextFrame::default();
+        let mut deliver = |part, _last, text| send(part, text);
+        let mut emit = |ch| frame.push(ch, &mut deliver);
+        // Native observers already enforce one bounded raw chunk per callback.
+        // Borrow it directly except when a prior split scalar needs joining.
+        let mut joined = Vec::new();
+        let mut rest = if tail.is_empty() {
+            bytes
+        } else {
+            joined.reserve(tail.len() + bytes.len());
+            joined.append(tail);
+            joined.extend_from_slice(bytes);
+            &joined
+        };
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        emit(ch)?;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    let (valid, suffix) = rest.split_at(error.valid_up_to());
+                    for ch in std::str::from_utf8(valid)
+                        .expect("validated UTF-8 prefix")
+                        .chars()
+                    {
+                        emit(ch)?;
+                    }
+                    if let Some(n) = error.error_len() {
+                        emit('�')?;
+                        rest = &suffix[n..];
+                    } else {
+                        tail.extend_from_slice(suffix);
+                        break;
+                    }
+                }
+            }
+        }
+        frame.finish(&mut deliver)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::framing::TEXT_BUDGET as FRAME_TEXT_BUDGET;
     use super::*;
     use ProcessOutputStream::{Stderr, Stdout};
+
+    fn frames(p: &mut ToolOutputPreview, stream: ProcessOutputStream, bytes: &[u8]) -> Vec<String> {
+        let mut frames = Vec::new();
+        p.frames(stream, bytes, |part, text| {
+            assert_eq!(part as usize, frames.len());
+            assert!(serde_json::to_vec(&text).unwrap().len() <= FRAME_TEXT_BUDGET + 2);
+            frames.push(text);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        frames
+    }
 
     #[test]
     fn interleaved_utf8_is_assembled_only_within_its_own_stream() {
         let mut p = ToolOutputPreview::default();
         let cat = "😺".as_bytes();
-        assert_eq!(p.push(Stdout, &cat[..1]), None);
-        assert_eq!(p.push(Stderr, &[0xe0, 0xb8]), None);
-        assert_eq!(p.push(Stdout, &cat[1..3]), None);
-        assert_eq!(p.push(Stderr, &[0x81]), Some(("ก".into(), false)));
-        assert_eq!(p.push(Stdout, &cat[3..]), Some(("😺".into(), false)));
-        assert_eq!(
-            p.push(Stdout, b"\x1b\t\r\xff\n"),
-            Some(("� ��\n".into(), false))
-        );
-        assert_eq!(p.push(Stderr, &[0xe2]), None);
-        // Pending stderr suffix does not affect stdout; settlement drops any
-        // incomplete tail rather than fabricating additional output.
-        assert_eq!(p.push(Stdout, b"done"), Some(("done".into(), false)));
+        assert!(frames(&mut p, Stdout, &cat[..1]).is_empty());
+        assert!(frames(&mut p, Stderr, &[0xe0, 0xb8]).is_empty());
+        assert!(frames(&mut p, Stdout, &cat[1..3]).is_empty());
+        assert_eq!(frames(&mut p, Stderr, &[0x81]), ["ก"]);
+        assert_eq!(frames(&mut p, Stdout, &cat[3..]), ["😺"]);
+        assert_eq!(frames(&mut p, Stdout, b"\x1b\t\r\xff\n"), ["� ��\n"]);
+        assert!(frames(&mut p, Stderr, &[0xe2]).is_empty());
+        assert_eq!(frames(&mut p, Stdout, b"done"), ["done"]);
     }
 
     #[test]
-    fn budget_is_combined_for_input_and_sanitized_output_and_clips_once() {
+    fn multiple_native_chunks_preserve_text_after_escaped_and_expanded_frames() {
         let mut p = ToolOutputPreview::default();
-        let ascii = vec![b'x'; MAX_PREVIEW_BYTES - 2];
-        assert_eq!(p.push(Stdout, &ascii).unwrap().0.len(), ascii.len());
-        assert_eq!(p.push(Stderr, b"abc"), Some(("ab".into(), true)));
-        assert_eq!(p.push(Stdout, b"rest"), None);
-        let mut p = ToolOutputPreview::default();
-        assert_eq!(p.push(Stdout, &ascii).unwrap().0.len(), ascii.len());
-        // ESC expands to three bytes; a replacement must not split its scalar.
-        assert_eq!(p.push(Stderr, b"\x1b"), Some((String::new(), true)));
-        assert_eq!(p.push(Stderr, b"rest"), None);
+        let input = vec![b'"'; FRAME_TEXT_BUDGET];
+        assert_eq!(frames(&mut p, Stdout, &input).concat().as_bytes(), input);
+        let input = vec![0xff; FRAME_TEXT_BUDGET];
+        assert_eq!(
+            frames(&mut p, Stderr, &input).concat(),
+            "�".repeat(input.len())
+        );
+        assert_eq!(
+            frames(&mut p, Stdout, b"authorized-tail"),
+            ["authorized-tail"]
+        );
     }
 
     #[test]
-    fn json_escape_cost_shares_one_budget_across_chunks() {
+    fn broken_delivery_does_not_emit_more_frames_or_cancel_process() {
         let mut p = ToolOutputPreview::default();
-        let escaped = "\n\\\"".repeat(1000);
-        let first = p.push(Stdout, escaped.as_bytes()).unwrap();
-        assert!(!first.1);
-        let second = p.push(Stderr, &vec![b'"'; 2000]).unwrap();
-        assert!(second.1);
-        assert_eq!(
-            serde_json::to_string(&first.0).unwrap().len()
-                + serde_json::to_string(&second.0).unwrap().len()
-                - 4,
-            MAX_PREVIEW_BYTES
-        );
-        assert_eq!(p.push(Stdout, b"x"), None);
+        let mut calls = 0;
+        let result = p.frames(Stdout, &vec![b'"'; FRAME_TEXT_BUDGET], |_, _| {
+            calls += 1;
+            Err::<(), _>("delivery failed")
+        });
+        assert_eq!(result, Err("delivery failed"));
+        assert_eq!(calls, 1);
     }
 }
