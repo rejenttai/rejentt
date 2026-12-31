@@ -78,10 +78,18 @@ jobs:
             echo "::error::release-profile performance measurement requires full_platforms."
             exit 1
           fi
-          if [[ "$MEASURE_WORKSTREAM_PERFORMANCE" == true && "$FULL_PLATFORMS" != true ]]; then
-            echo "::error::workstream performance measurement requires full_platforms."
-            exit 1
-          fi
+          # Optional input is absent outside workflow_dispatch, including
+          # the standalone planner contract fixtures.
+          case "${MEASURE_WORKSTREAM_PERFORMANCE:-false}" in
+            false) ;;
+            true)
+              if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$FULL_PLATFORMS" != true ]]; then
+                echo "::error::workstream performance measurement requires manual full_platforms."
+                exit 1
+              fi
+              ;;
+            *) echo "::error::Invalid workstream performance selection."; exit 1 ;;
+          esac
           arguments=(--event "$GITHUB_EVENT_NAME" --macos-paused "$MACOS_CI_PAUSED" --validate-contract)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             arguments+=(--base "$BASE_SHA" --head "$HEAD_SHA")
