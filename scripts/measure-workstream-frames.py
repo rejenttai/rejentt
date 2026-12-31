@@ -124,11 +124,15 @@ def run(binary, seconds, hz):
                         if u:
                             rss.append(u[1])
                 done = until(fd, c, b"Outcome: succeeded", deadline)
+                # A PTY read may end between the settlement marker and the
+                # closing synchronized-update delimiter of its enclosing frame.
+                while c.open and CLOCK() < deadline:
+                    read(fd, c, min(.05, deadline - CLOCK()))
                 end = cpu_rss()
-                elapsed = done - active
+                elapsed = max(done, c.frames[-1] if c.frames else done) - active
                 frames = c.frames.copy()
                 intervals = sorted(1000 * (b - a) for a, b in zip(frames, frames[1:]))
-                valid = bool(frames) and not c.unbalanced
+                valid = bool(frames) and not (c.unbalanced or c.open)
                 os.write(fd, b"\x1b")
                 until(fd, c, b"\x1b[?1049l", CLOCK() + 8)
             return {"public_events": count, "settled": True, "startup_ms": round((ready-before)*1000, 2),
