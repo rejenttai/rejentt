@@ -94,6 +94,7 @@ def run(binary, seconds, hz):
                 active = CLOCK()
                 c.frames.clear()
                 deadline = active + seconds + 30
+                max_writer_lag = 0.0
                 for n in range(1, count + 2):
                     scheduled = active + (n - 1) / hz
                     while CLOCK() < scheduled:
@@ -115,6 +116,8 @@ def run(binary, seconds, hz):
                             break
                         except BlockingIOError:
                             read(fd, c, .005)
+                    submitted = CLOCK()
+                    max_writer_lag = max(max_writer_lag, submitted - scheduled)
                     read(fd, c, 0)
                     if n % hz == 0:
                         u = cpu_rss()
@@ -130,6 +133,10 @@ def run(binary, seconds, hz):
                 until(fd, c, b"\x1b[?1049l", CLOCK() + 8)
             return {"public_events": count, "settled": True, "startup_ms": round((ready-before)*1000, 2),
                     "workload_ms": round(elapsed*1000, 2), "input_hz": hz,
+                    "max_writer_schedule_lag_ms": round(max_writer_lag*1000, 2),
+                    "settlement_to_visible_ms": round((done-submitted)*1000, 2),
+                    "idle_tree_rss_kib": active_begin[1] if active_begin else None,
+                    "end_tree_rss_kib": end[1] if end else None,
                     "submitted_frames": len(frames) if valid else None,
                     "submitted_fps": round(len(frames)/elapsed, 2) if valid else None,
                     "p50_frame_interval_ms": round(median(intervals), 2) if valid and intervals else None,
