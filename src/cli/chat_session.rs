@@ -1688,7 +1688,7 @@ mod tests {
                 .set_task_execution_policy(task, policy.clone())
                 .unwrap();
             let request = crate::tools::process::HostProcessRequest::new_shell(
-                format!("sleep 2; printf late > {filename}"),
+                format!("sleep 1; printf '\\377\\376'; sleep 2; printf late > {filename}"),
                 None,
                 Some("/bin/sh".into()),
                 Some(false),
@@ -1708,6 +1708,9 @@ mod tests {
         finish(&mut chat, first, first_turn);
         chat.save().unwrap();
         assert_eq!(chat.background_processes().unwrap().len(), 1);
+        // Let the retained process write invalid UTF-8 into its raw output
+        // buffer after the initial snapshot has been returned.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
         let mut other_chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
         assert!(other_chat
             .begin_submission("Must not bypass retained process")
@@ -1722,21 +1725,24 @@ mod tests {
         assert_eq!(earlier.len(), 1);
         assert!(earlier[0].cleanup_confirmed);
         assert_eq!(earlier[0].outcome, crate::ProcessOutcome::Cancelled);
-        assert!(matches!(
-            chat.session()
-                .get_task(first)
-                .unwrap()
-                .get_turn(first_turn)
-                .unwrap()
-                .activity_history()
-                .last(),
+        let settlement = chat
+            .session()
+            .get_task(first)
+            .unwrap()
+            .get_turn(first_turn)
+            .unwrap()
+            .activity_history()
+            .last()
+            .copied();
+        assert_eq!(
+            settlement,
             Some(
                 crate::task_lifecycle::TurnActivitySummary::ProcessFinished {
                     succeeded: false,
-                    ..
+                    output_bytes: 2,
                 }
             )
-        ));
+        );
         assert_eq!(
             chat.session().get_task(first).unwrap().state(),
             TaskState::Succeeded
@@ -1770,6 +1776,7 @@ mod tests {
             Some(
                 crate::task_lifecycle::TurnActivitySummary::ProcessFinished {
                     succeeded: false,
+                    output_bytes: 2,
                     ..
                 }
             )

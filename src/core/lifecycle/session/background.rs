@@ -144,7 +144,7 @@ impl TaskSession {
                 .ok_or("background origin turn missing")?;
             let activity = TurnActivitySummary::ProcessFinished {
                 succeeded: result.succeeded(),
-                output_bytes: result.stdout.len().saturating_add(result.stderr.len()),
+                output_bytes: result.output_bytes,
             };
             self.get_task_mut(owner.task_id)
                 .ok_or("background origin task missing")?

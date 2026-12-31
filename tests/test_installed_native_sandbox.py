@@ -162,6 +162,21 @@ class NativeWrapperTimingTest(unittest.TestCase):
         self.assertEqual([name for name, _ in events],
                          ["accepted_dispatch", "post_entry"])
 
+    def test_literal_goal_requires_a_user_message_even_in_escaped_history(self):
+        goal = "first line\nsecond line"
+        escaped = json.dumps(goal, ensure_ascii=False)[1:-1]
+
+        def send(messages):
+            with SMOKE.OllamaFixture([("exec_command", {})], literal_goal=goal) as model:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(self.request, model, messages)
+                    model.handle_request()
+                    response = future.result(timeout=5)
+                return response[0], model.request_count
+
+        self.assertEqual(send([{"role": "system", "content": escaped}]), (400, 0))
+        self.assertEqual(send([{"role": "user", "content": escaped}]), (200, 1))
+
     def test_pair_order_warmups_and_raw_summary_remain_intact(self):
         def measure(cli, mode, bundled, codex, reference_first, timing_details):
             index = timing_details["pair_index"]

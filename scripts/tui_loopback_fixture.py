@@ -121,6 +121,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                     goal_form in (item.get("content") or "")
                     for goal_form in literal_goal_forms
                     for item in request.get("messages", ())
+                    if item.get("role") == "user"
                 ):
                     raise ValueError("unexpected literal goal")
             metadata = any(

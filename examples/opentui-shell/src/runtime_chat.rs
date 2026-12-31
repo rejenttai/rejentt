@@ -124,6 +124,7 @@ struct Running {
     elapsed_success: Option<Duration>,
     assistant: Option<AssistantMessage>,
     activity_slot: Option<View>,
+    activity_slot_index: Option<usize>,
     assistant_visible: bool,
     assistant_blocked: bool,
     assistant_decision: Option<u64>,
@@ -146,6 +147,19 @@ struct Projection {
 }
 
 impl Projection {
+    fn has_pending_presentations(&self) -> bool {
+        !self.process_settlements.is_empty()
+            || self.activity_events.iter().any(|kind| {
+                !matches!(
+                    kind,
+                    rejentt::task_lifecycle::TaskActivityKind::Completed
+                        | rejentt::task_lifecycle::TaskActivityKind::ExtensionCompleted
+                        | rejentt::task_lifecycle::TaskActivityKind::Continued
+                        | rejentt::task_lifecycle::TaskActivityKind::Cancelled
+                )
+            })
+    }
+
     fn accept(&mut self, event: &StreamEvent) -> bool {
         if self.terminal.is_some() {
             return false;
@@ -347,10 +361,26 @@ fn mount_presentations(
     calls
 }
 
-fn mount_activity_slot(app: &App, transcript: &ScrollBox) -> View {
+fn mount_activity_slot(app: &App, transcript: &ScrollBox, index: usize) -> View {
     let slot = View::new(app).column().min_width(0).shrink(0.0);
-    transcript.add(&slot);
+    transcript.insert(index, &slot);
     slot
+}
+
+fn ensure_activity_slot(
+    app: &App,
+    transcript: &ScrollBox,
+    slot: &mut Option<View>,
+    slot_index: Option<usize>,
+    projection: &Projection,
+) {
+    if slot.is_none() && projection.has_pending_presentations() {
+        *slot = Some(mount_activity_slot(
+            app,
+            transcript,
+            slot_index.unwrap_or_else(|| transcript.children().len()),
+        ));
+    }
 }
 
 fn retain_tool_details(
@@ -1460,6 +1490,7 @@ impl Chat {
             projection: Projection::default(),
             assistant: None,
             activity_slot: None,
+            activity_slot_index: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
@@ -1549,6 +1580,13 @@ impl Chat {
                     if !running.projection.accept(&envelope.event) {
                         continue;
                     }
+                    ensure_activity_slot(
+                        app,
+                        &self.shell.transcript,
+                        &mut running.activity_slot,
+                        running.activity_slot_index,
+                        &running.projection,
+                    );
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
                             if let Some(mut prior) = running.assistant.take() {
@@ -1557,8 +1595,9 @@ impl Chat {
                             running.assistant_visible = false;
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
-                            running.activity_slot =
-                                Some(mount_activity_slot(app, &self.shell.transcript));
+                            running.activity_slot = None;
+                            running.activity_slot_index =
+                                Some(self.shell.transcript.children().len());
                             running.submitted.take();
                             self.host.follow_ups.acknowledge_start();
                             let follow_up = self.host.follow_ups.preview();
@@ -2483,6 +2522,7 @@ mod tests {
             elapsed_success: None,
             assistant: None,
             activity_slot: None,
+            activity_slot_index: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
@@ -2913,7 +2953,7 @@ mod tests {
     }
 
     #[test]
-    fn streamed_reply_keeps_authoritative_activity_before_the_answer() {
+    fn late_activity_is_inserted_before_the_streamed_answer() {
         use rejentt::task_lifecycle::TaskActivityKind;
 
         let app = TestApp::new(80, 24);
@@ -2926,7 +2966,24 @@ mod tests {
             task_id: "task".into(),
             turn_id: "turn".into(),
         }));
-        let activity_slot = mount_activity_slot(&app, &shell.transcript);
+        let activity_slot_index = Some(shell.transcript.children().len());
+        let mut activity_slot = None;
+        assert!(projection.accept(&StreamEvent::TaskPhaseChanged {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 1,
+            phase: TaskPhase::SelectingAction,
+        }));
+        let answer_text = "The workspace contains one file.";
+        assert!(projection.accept(&StreamEvent::AssistantTextDelta {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 1,
+            text: answer_text.into(),
+        }));
+        let mut answer = AssistantMessage::mount(&app, &shell.transcript, MAX_REPLY_BYTES);
+        answer.append(answer_text).unwrap();
+        answer.paint_tick().unwrap();
         assert!(projection.accept(&StreamEvent::TaskActivityRecorded {
             task_id: "task".into(),
             turn_id: "turn".into(),
@@ -2934,10 +2991,13 @@ mod tests {
             kind: TaskActivityKind::FileRead,
             tool_call_id: None,
         }));
-
-        let mut answer = AssistantMessage::mount(&app, &shell.transcript, MAX_REPLY_BYTES);
-        answer.append("The workspace contains one file.").unwrap();
-        answer.paint_tick().unwrap();
+        ensure_activity_slot(
+            &app,
+            &shell.transcript,
+            &mut activity_slot,
+            activity_slot_index,
+            &projection,
+        );
         assert!(projection.accept(&StreamEvent::TaskOutcome {
             task_id: "task".into(),
             turn_id: "turn".into(),
@@ -2947,7 +3007,13 @@ mod tests {
         let mut retained = VecDeque::new();
         retain_tool_details(
             &mut retained,
-            mount_presentations(&app, &activity_slot, &mut projection),
+            mount_presentations(
+                &app,
+                activity_slot
+                    .as_ref()
+                    .expect("activity slot mounted on first event"),
+                &mut projection,
+            ),
         );
         let frame = app.render().text();
         let activity_position = frame.find("File read").expect("rendered activity row");
@@ -2955,6 +3021,34 @@ mod tests {
             .find("The workspace")
             .expect("rendered streamed answer");
         assert!(activity_position < answer_position, "{frame}");
+    }
+
+    #[test]
+    fn continued_turns_without_activity_do_not_accumulate_transcript_slots() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let baseline = shell.transcript.children().len();
+        let mut projection = Projection::default();
+        let mut activity_slot = None;
+
+        for index in 0..128 {
+            assert!(projection.accept(&StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: format!("turn-{index}"),
+            }));
+            let slot_index = Some(shell.transcript.children().len());
+            ensure_activity_slot(
+                &app,
+                &shell.transcript,
+                &mut activity_slot,
+                slot_index,
+                &projection,
+            );
+        }
+
+        assert!(activity_slot.is_none());
+        assert_eq!(shell.transcript.children().len(), baseline);
+        assert!(!app.render().text().contains("Process"));
     }
 
     #[test]
@@ -3863,6 +3957,7 @@ mod tests {
             pending_finish: None,
             assistant: None,
             activity_slot: None,
+            activity_slot_index: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
