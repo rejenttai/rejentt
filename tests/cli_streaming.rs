@@ -255,26 +255,28 @@ fn frontend_reader_observes_real_cli_events_before_the_next_turn_completes() {
 
     let workspace = TempDir::new();
     fs::write(workspace.path().join("sample.txt"), "SYNTHETIC_ONLY").unwrap();
+    // The child uses the isolated settings directory throughout the task.
+    let mut task_command = command(
+        workspace.path(),
+        &[
+            "task",
+            "--no-config",
+            "--json",
+            "--task-outcome-events",
+            "--task-history-events",
+            "--goal",
+            "event stream fixture",
+            "--max-actions",
+            "3",
+        ],
+    );
     let mut child = Reap(
-        command(
-            workspace.path(),
-            &[
-                "task",
-                "--no-config",
-                "--json",
-                "--task-outcome-events",
-                "--task-history-events",
-                "--goal",
-                "event stream fixture",
-                "--max-actions",
-                "3",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap(),
+        task_command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
     );
     let stdout = child.0.stdout.take().unwrap();
     let (send, receive) = sync_channel(1);
