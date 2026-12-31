@@ -4,7 +4,7 @@
 
 mod history;
 mod live_rows;
-use history::HistoryWindow;
+use history::{ActiveArchive, HistoryWindow};
 use live_rows::LiveRows;
 
 use crate::motion::title::{TitleMode, TitleStatus};
@@ -26,7 +26,7 @@ use rejentt::cli::{
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
-use rejentt::task_lifecycle::{Task, TaskSession, TaskState, TurnOutcome, TurnState};
+use rejentt::task_lifecycle::{TaskSession, TaskState, TurnOutcome, TurnState};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -709,6 +709,8 @@ pub(crate) struct Chat {
     timer: Option<TimerId>,
     title: TitleStatus,
     history: HistoryWindow,
+    archive: Option<ActiveArchive>,
+    live_top_pending: bool,
     last_unstarted_prompt: Option<View>,
     tool_calls: VecDeque<crate::tool_call::ToolCall>,
     home: Option<HomeScreen>,
@@ -784,6 +786,8 @@ impl Chat {
             timer: None,
             title: TitleStatus::new(app),
             history: HistoryWindow::default(),
+            archive: None,
+            live_top_pending: false,
             last_unstarted_prompt: None,
             tool_calls: VecDeque::new(),
             home,
@@ -849,23 +853,39 @@ impl Chat {
                 if let Ok(mut chat) = state.try_borrow_mut() {
                     let transcript = chat.shell.transcript.clone();
                     chat.history.reconcile_anchor(&transcript);
+                    if chat.live_top_pending && !chat.shell.archive_selected.get() {
+                        chat.live_top_pending = false;
+                        transcript.scroll_to(0.0, 0.0);
+                    }
+                    if chat.shell.archive_selected.get() {
+                        let archive = chat.shell.archive.clone();
+                        if let Some(active) = chat.archive.as_mut() {
+                            active.reconcile(&archive);
+                        }
+                    }
                 }
             }
         });
-        let weak = Rc::downgrade(&state);
-        state.borrow().shell.transcript.on_mouse(move |cx, event| {
-            use opentui::input::MouseEventKind;
-            let older = match event.kind {
-                MouseEventKind::ScrollUp => true,
-                MouseEventKind::ScrollDown => false,
-                _ => return,
-            };
-            if let Some(state) = weak.upgrade() {
-                if let Ok(mut chat) = state.try_borrow_mut() {
-                    chat.prefetch_history(cx.app(), older);
+        let surfaces = {
+            let chat = state.borrow();
+            [chat.shell.transcript.clone(), chat.shell.archive.clone()]
+        };
+        for surface in surfaces {
+            let weak = Rc::downgrade(&state);
+            surface.on_mouse(move |cx, event| {
+                use opentui::input::MouseEventKind;
+                let older = match event.kind {
+                    MouseEventKind::ScrollUp => true,
+                    MouseEventKind::ScrollDown => false,
+                    _ => return,
+                };
+                if let Some(state) = weak.upgrade() {
+                    if let Ok(mut chat) = state.try_borrow_mut() {
+                        chat.prefetch_history(cx.app(), older);
+                    }
                 }
-            }
-        });
+            });
+        }
         let edits = Rc::downgrade(&state);
         draft.on_change(move |cx, text| {
             if let Some(state) = edits.upgrade() {
@@ -1008,7 +1028,7 @@ impl Chat {
                 let mut chat = keys.borrow_mut();
                 let older = key.matches("pageup");
                 chat.prefetch_history(cx.app(), older);
-                let transcript = &chat.shell.transcript;
+                let transcript = chat.shell.visible_transcript();
                 let rows = (f64::from(transcript.rect().height) - 1.0).max(1.0);
                 transcript.scroll_by(0.0, if older { -rows } else { rows });
                 cx.prevent_default();
@@ -1039,15 +1059,23 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
-                let transcript = chat.shell.transcript.clone();
-                if let Some(running) = &mut chat.running {
-                    running
-                        .projection
-                        .live
-                        .toggle_visible_details(cx.app(), &transcript);
-                }
-                for call in &mut chat.tool_calls {
-                    call.toggle_visible_details(cx.app(), &transcript);
+                let transcript = chat.shell.visible_transcript().clone();
+                if chat.shell.archive_selected.get() {
+                    if let Some(archive) = chat.archive.as_mut() {
+                        for call in &mut archive.calls {
+                            call.toggle_visible_details(cx.app(), &transcript);
+                        }
+                    }
+                } else {
+                    if let Some(running) = &mut chat.running {
+                        running
+                            .projection
+                            .live
+                            .toggle_visible_details(cx.app(), &transcript);
+                    }
+                    for call in &mut chat.tool_calls {
+                        call.toggle_visible_details(cx.app(), &transcript);
+                    }
                 }
                 chat.idle_footer();
                 chat.shell.resize(cx.app().size().0, cx.app().size().1);
@@ -1246,20 +1274,55 @@ impl Chat {
         ))
     }
 
+    fn close_archive(&mut self) {
+        self.shell.show_archive(false);
+        self.shell.archive.clear();
+        self.archive = None;
+        self.live_top_pending = false;
+    }
+
     fn return_to_tail(&mut self) {
+        self.close_archive();
         self.history
             .return_to_tail(&self.shell.transcript, &mut self.tool_calls);
     }
 
     fn prefetch_history(&mut self, app: &App, older: bool) {
-        if self.running.is_some() || self.menu.is_open() || self.approval.is_some() {
+        if self.menu.is_open() || self.approval.is_some() {
             return;
         }
-        let transcript = &self.shell.transcript;
+        let transcript = self.shell.visible_transcript();
         let y = transcript.scroll_position().1;
         let height = f64::from(transcript.rect().height).max(1.0);
         let bottom = (f64::from(transcript.content_view().rect().height) - height).max(0.0);
         if (older && y > height) || (!older && bottom - y > height) {
+            return;
+        }
+        if self.shell.archive_selected.get() {
+            if let Some(archive) = self.archive.as_mut() {
+                if !archive.scroll(app, &self.shell.archive, &self.history, older) {
+                    self.shell.show_archive(false);
+                    self.shell.archive.clear();
+                    archive.hide();
+                    if self.running.is_none() {
+                        self.archive = None;
+                    }
+                    self.live_top_pending = true;
+                    self.shell.transcript.scroll_to(0.0, 0.0);
+                }
+            }
+            return;
+        }
+        if self.running.is_some() {
+            if older
+                && y <= 1.0
+                && self
+                    .archive
+                    .as_mut()
+                    .is_some_and(|archive| archive.open(app, &self.shell.archive, &self.history))
+            {
+                self.shell.show_archive(true);
+            }
             return;
         }
         if let Some(session) = self
@@ -1279,11 +1342,15 @@ impl Chat {
     }
 
     fn navigate_history(&mut self, app: &App, older: bool) -> bool {
-        // The worker owns ChatSession for the duration of an invocation. Never
-        // block the UI or read an uncommitted snapshot; native scrolling in
-        // the current window remains available during execution.
-        if self.running.is_some() {
-            return false;
+        if self.running.is_some() || self.shell.archive_selected.get() {
+            let transcript = self.shell.visible_transcript().clone();
+            if older {
+                transcript.scroll_to(0.0, 0.0);
+            } else {
+                transcript.scroll_to_bottom();
+            }
+            self.prefetch_history(app, older);
+            return true;
         }
         let changed = self
             .host
@@ -1306,6 +1373,7 @@ impl Chat {
     }
 
     fn clear_transcript(&mut self) {
+        self.close_archive();
         if let Some(home) = self.home.take() {
             home.dismiss();
         }
@@ -1318,6 +1386,7 @@ impl Chat {
     }
 
     fn reset_session_authority(&mut self) {
+        self.close_archive();
         self.history.revoke_details();
         self.full_access_session.revoke();
         if self.mode.build_permission() == TuiWorkspacePermission::FullAccess {
@@ -1431,6 +1500,12 @@ impl Chat {
     }
 
     fn has_tool_details(&self) -> bool {
+        if self.shell.archive_selected.get() {
+            return self
+                .archive
+                .as_ref()
+                .is_some_and(|a| a.calls.iter().any(crate::tool_call::ToolCall::has_details));
+        }
         self.tool_calls
             .iter()
             .any(crate::tool_call::ToolCall::has_details)
@@ -1446,7 +1521,7 @@ impl Chat {
             &self.host,
             self.shown_reasoning,
             self.has_tool_details(),
-            self.running.is_none() && self.history.has_older(),
+            self.history.has_older(),
         );
     }
 
@@ -1728,8 +1803,11 @@ impl Chat {
                 }
             },
         };
-        let session_id = match worker_chat.try_lock() {
-            Ok(session) => session.session().id().to_string(),
+        let (session_id, committed_view) = match worker_chat.try_lock() {
+            Ok(session) => (
+                session.session().id().to_string(),
+                session.session().committed_history_view(),
+            ),
             Err(_) => {
                 chat.notice(app, "Chat session is unavailable");
                 return false;
@@ -1811,6 +1889,7 @@ impl Chat {
         };
         chat.host.active_chat = Some(worker_chat);
         chat.return_to_tail();
+        chat.archive = Some(ActiveArchive::new(committed_view));
         let time = chat.shell.message_clock.capture(app);
         let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
@@ -2278,6 +2357,7 @@ impl Chat {
                     })
             });
         if connection_changed {
+            self.close_archive();
             self.history.revoke_details();
         }
         let cleanup_pending = joined
@@ -2412,9 +2492,17 @@ impl Chat {
             {
                 self.history
                     .settle(app, &self.shell.transcript, prompt_id, session.session());
+                if self.shell.archive_selected.get() {
+                    if let Some(archive) = self.archive.as_mut() {
+                        archive.settle(session.session().committed_history_view(), &self.history);
+                    }
+                }
                 self.tool_calls
                     .retain(|call| call.belongs_to(&self.shell.transcript));
             }
+        }
+        if !self.shell.archive_selected.get() {
+            self.archive = None;
         }
         self.idle_footer();
         let mut summary = label.to_owned();
@@ -2926,6 +3014,85 @@ mod tests {
         let tail = app.render().text();
         assert!(tail.contains("answer-71"), "{tail}");
         assert!(chat.borrow().history.tile_count() <= 3);
+        assert_eq!(chat.borrow().shell.draft.text(), "unfinished draft");
+
+        // The normal host worker exclusively owns ChatSession. A delayed
+        // invocation must not block archive reads or reparent live widgets.
+        let (release, blocked) = mpsc::channel::<()>();
+        let (ready, acquired) = mpsc::channel::<()>();
+        let live_prompt = crate::RejenttDark::submitted_prompt(&app, "delayed live prompt", None);
+        {
+            let mut chat = chat.borrow_mut();
+            chat.return_to_tail();
+            let active = chat.host.active_chat.clone().unwrap();
+            let committed = active.lock().unwrap().session().committed_history_view();
+            chat.archive = Some(ActiveArchive::new(committed));
+            idle_worker(&app, &mut chat);
+            chat.shell.transcript.add(&live_prompt);
+            let running = chat.running.as_mut().unwrap();
+            running.prompt = live_prompt.clone();
+            running.worker = thread::spawn(move || {
+                let _guard = active.lock().unwrap();
+                ready.send(()).unwrap();
+                let _ = blocked.recv_timeout(Duration::from_secs(30));
+            });
+        }
+        acquired.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..160 {
+            app.press("pageup");
+            app.render();
+        }
+        let oldest = app.render().text();
+        assert!(oldest.contains("history-message-00"), "{oldest}");
+        assert!(chat.borrow().shell.archive_selected.get());
+        assert!(chat
+            .borrow()
+            .shell
+            .transcript
+            .children()
+            .iter()
+            .any(|row| row.id() == live_prompt.id()));
+        assert!(chat
+            .borrow()
+            .host
+            .active_chat
+            .as_ref()
+            .unwrap()
+            .try_lock()
+            .is_err());
+        let live_tail = Text::new(&app, "live-output-while-archived");
+        chat.borrow().shell.transcript.add(&live_tail);
+        app.resize(80, 22);
+        assert!(!app.render().text().contains("live-output-while-archived"));
+        release.send(()).unwrap();
+        chat.borrow_mut().finish(&app, None);
+        assert!(chat.borrow().shell.archive_selected.get());
+        assert!(app.render().text().contains("history-message-00"));
+        let mut visited = [false; 72];
+        for _ in 0..180 {
+            // Collect frames before and after the native layout correction.
+            // Every settled answer must be reachable across the archive/live seam.
+            for frame in [app.render().text(), {
+                app.press("pagedown");
+                app.render().text()
+            }] {
+                for (i, seen) in visited.iter_mut().enumerate() {
+                    *seen |= frame.contains(&format!("answer-{i:02}"));
+                }
+            }
+        }
+        assert!(
+            visited.iter().all(|seen| *seen),
+            "history seam skipped answers: {:?}",
+            visited
+                .iter()
+                .enumerate()
+                .filter_map(|(i, seen)| (!seen).then_some(i))
+                .collect::<Vec<_>>()
+        );
+        let latest = app.render().text();
+        assert!(!chat.borrow().shell.archive_selected.get());
+        assert!(latest.contains("live-output-while-archived"), "{latest}");
         assert_eq!(chat.borrow().shell.draft.text(), "unfinished draft");
     }
 

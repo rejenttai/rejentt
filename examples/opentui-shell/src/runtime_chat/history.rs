@@ -4,7 +4,7 @@
 mod detail_cache;
 use super::*;
 use detail_cache::DetailCache;
-use rejentt::task_lifecycle::{Turn, TurnActivitySummary};
+use rejentt::task_lifecycle::{TaskHistoryRecord, TaskHistoryView, Turn, TurnActivitySummary};
 
 // A boundary immediately before a record. Part 0 is a task prompt, parts
 // 1..=activity_count are observations, and the last part is the outcome.
@@ -20,7 +20,7 @@ impl Cursor {
         turn.map_or(1, |turn| turn.activity_history().len() + 1)
     }
 
-    fn previous(self, tasks: &[Task]) -> Option<Self> {
+    fn previous(self, tasks: &[TaskHistoryRecord]) -> Option<Self> {
         let Self(task, turn, part) = self;
         if part > 1 || (part == 1 && turn == 0) {
             return Some(Self(task, turn, part - 1));
@@ -41,7 +41,7 @@ impl Cursor {
         ))
     }
 
-    fn next(self, tasks: &[Task]) -> Self {
+    fn next(self, tasks: &[TaskHistoryRecord]) -> Self {
         let Self(task, turn, part) = self;
         let turns = tasks[task].turns();
         if part < Self::last_part(turns.get(turn)) {
@@ -53,7 +53,7 @@ impl Cursor {
         }
     }
 
-    fn bytes(self, tasks: &[Task]) -> usize {
+    fn bytes(self, tasks: &[TaskHistoryRecord]) -> usize {
         let Self(index, turn, part) = self;
         let task = &tasks[index];
         if part == 0 {
@@ -97,7 +97,7 @@ struct Page {
 
 impl Page {
     fn from_edge(
-        tasks: &[Task],
+        tasks: &[TaskHistoryRecord],
         edge: Cursor,
         limit: Cursor,
         backwards: bool,
@@ -139,7 +139,7 @@ impl Page {
         app: &App,
         transcript: &ScrollBox,
         calls: &mut VecDeque<crate::tool_call::ToolCall>,
-        session: &TaskSession,
+        session: &TaskHistoryView,
         cache: &DetailCache,
     ) {
         let tasks = session.list_tasks();
@@ -299,6 +299,7 @@ impl HistoryWindow {
         calls: &mut VecDeque<crate::tool_call::ToolCall>,
         session: &TaskSession,
     ) -> Self {
+        let session = session.committed_history_view();
         let tasks = session.list_tasks();
         // The host replaces the single pending placeholder task in place
         // during first submission. It is not a historical user turn.
@@ -318,7 +319,7 @@ impl HistoryWindow {
             Budget::for_screen(app.size()),
         );
         let details = DetailCache::default();
-        page.render(app, transcript, calls, session, &details);
+        page.render(app, transcript, calls, &session, &details);
         let mut bytes = 0;
         let mut pos = page.start;
         while pos < end {
@@ -356,7 +357,8 @@ impl HistoryWindow {
         if rows.is_empty() {
             return;
         }
-        let tasks = session.list_tasks();
+        let view = session.committed_history_view();
+        let tasks = view.list_tasks();
         let end = Cursor::at_task(tasks.len());
         let begin = self.groups.back().map_or(self.boundary, |group| group.end);
         let mut pos = begin;
@@ -445,6 +447,25 @@ impl HistoryWindow {
         session: &TaskSession,
         older: bool,
     ) -> bool {
+        self.extend_view(
+            app,
+            transcript,
+            calls,
+            &session.committed_history_view(),
+            None,
+            older,
+        )
+    }
+
+    fn extend_view(
+        &mut self,
+        app: &App,
+        transcript: &ScrollBox,
+        calls: &mut VecDeque<crate::tool_call::ToolCall>,
+        session: &TaskHistoryView,
+        shared_details: Option<&DetailCache>,
+        older: bool,
+    ) -> bool {
         if self.anchor.is_some() {
             return false;
         }
@@ -462,10 +483,19 @@ impl HistoryWindow {
         if (older && edge == Cursor::default()) || (!older && edge >= tail_page.end) {
             return false;
         }
-        let anchor = transcript.children().into_iter().find(|r| {
-            let rect = r.rect();
-            rect.height > 0.0 && rect.screen_y + f64::from(rect.height) > transcript.rect().screen_y
-        });
+        let anchor = transcript
+            .children()
+            .into_iter()
+            .find(|r| {
+                let rect = r.rect();
+                rect.height > 0.0
+                    && rect.screen_y + f64::from(rect.height) > transcript.rect().screen_y
+            })
+            .map(|row| {
+                let relative = row.rect().screen_y - transcript.rect().screen_y
+                    + transcript.scroll_position().1;
+                (row, relative)
+            });
         if self.tiles.is_empty() {
             let rows = transcript.children();
             let live = self.parked.is_none();
@@ -505,7 +535,13 @@ impl HistoryWindow {
             let page = Page::from_edge(tasks, edge, limit, older, Budget::for_screen(app.size()));
             let existing = transcript.children().len();
             let mut detail = VecDeque::new();
-            page.render(app, transcript, &mut detail, session, &self.details);
+            page.render(
+                app,
+                transcript,
+                &mut detail,
+                session,
+                shared_details.unwrap_or(&self.details),
+            );
             if transcript.children().len() == existing {
                 add_history_note(app, transcript, "No displayable saved entries");
             }
@@ -537,11 +573,12 @@ impl HistoryWindow {
                 row.detach();
             }
         }
-        if let Some(row) = anchor {
-            let relative =
-                row.rect().screen_y - transcript.rect().screen_y + transcript.scroll_position().1;
-            self.anchor = Some((row, relative));
-        }
+        self.anchor = anchor.filter(|(row, _)| {
+            transcript
+                .children()
+                .iter()
+                .any(|item| item.id() == row.id())
+        });
         *calls = self
             .tiles
             .iter()
@@ -604,6 +641,7 @@ impl HistoryWindow {
         } else {
             self.boundary
         };
+        let session = session.committed_history_view();
         let tasks = session.list_tasks();
         let page = Page::from_edge(tasks, edge, limit, older, Budget::for_screen(app.size()));
         if self.parked.is_none() {
@@ -618,7 +656,7 @@ impl HistoryWindow {
         }
         transcript.clear();
         calls.clear();
-        page.render(app, transcript, calls, session, &self.details);
+        page.render(app, transcript, calls, &session, &self.details);
         if transcript.children().is_empty() {
             add_history_note(app, transcript, "No displayable entries on this page");
         }
@@ -628,6 +666,114 @@ impl HistoryWindow {
         } else {
             transcript.scroll_to(0.0, 0.0);
         }
+        true
+    }
+}
+
+/// Separate surface only while browsing during a worker invocation. The
+/// snapshot contains committed data, not a worker lock or execution authority.
+/// Active output widgets stay mounted in their original transcript.
+pub(super) struct ActiveArchive {
+    view: TaskHistoryView,
+    window: HistoryWindow,
+    pub(super) calls: VecDeque<crate::tool_call::ToolCall>,
+    align_bottom: bool,
+}
+impl ActiveArchive {
+    pub(super) fn new(view: TaskHistoryView) -> Self {
+        Self {
+            view,
+            window: HistoryWindow::default(),
+            calls: VecDeque::new(),
+            align_bottom: false,
+        }
+    }
+
+    pub(super) fn open(&mut self, app: &App, archive: &ScrollBox, live: &HistoryWindow) -> bool {
+        let end = Cursor::at_task(self.view.list_tasks().len());
+        if live.boundary == Cursor::default() || live.boundary > end {
+            return false;
+        }
+        archive.clear();
+        self.calls.clear();
+        self.window = HistoryWindow {
+            boundary: live.boundary,
+            ..HistoryWindow::default()
+        };
+        let page = Page::from_edge(
+            self.view.list_tasks(),
+            live.boundary,
+            Cursor::default(),
+            true,
+            Budget::for_screen(app.size()),
+        );
+        page.render(app, archive, &mut self.calls, &self.view, &live.details);
+        if archive.children().is_empty() {
+            add_history_note(app, archive, "No displayable saved entries");
+        }
+        self.window.tiles.push_back(Tile {
+            page,
+            rows: archive.children(),
+            calls: self.calls.clone(),
+            live: false,
+        });
+        self.align_bottom = true;
+        true
+    }
+
+    pub(super) fn settle(&mut self, view: TaskHistoryView, live: &HistoryWindow) {
+        if self.view.id() == view.id() && self.view.history_epoch() == view.history_epoch() {
+            self.view = view;
+            self.window.boundary = live.boundary;
+        }
+    }
+
+    pub(super) fn hide(&mut self) {
+        self.window = HistoryWindow::default();
+        self.calls.clear();
+        self.align_bottom = false;
+    }
+
+    pub(super) fn reconcile(&mut self, archive: &ScrollBox) {
+        if self.align_bottom {
+            self.align_bottom = false;
+            archive.scroll_to_bottom();
+        }
+        self.window.reconcile_anchor(archive);
+    }
+
+    // Returns false only at the newest committed seam, to reveal the live surface.
+    pub(super) fn scroll(
+        &mut self,
+        app: &App,
+        archive: &ScrollBox,
+        live: &HistoryWindow,
+        older: bool,
+    ) -> bool {
+        if self.align_bottom || self.window.anchor.is_some() {
+            return true;
+        }
+        let end = self.window.boundary;
+        if !older
+            && self
+                .window
+                .tiles
+                .back()
+                .is_some_and(|tile| tile.page.end == end)
+        {
+            let remaining = f64::from(archive.content_view().rect().height - archive.rect().height)
+                .max(0.0)
+                - archive.scroll_position().1;
+            return remaining > 1.0;
+        }
+        self.window.extend_view(
+            app,
+            archive,
+            &mut self.calls,
+            &self.view,
+            Some(&live.details),
+            older,
+        );
         true
     }
 }
@@ -660,7 +806,8 @@ mod tests {
             .cancel_turn_with_activity(id, second, &[TurnActivitySummary::DirectoryCreated; 99])
             .unwrap();
         session.create_task("pending");
-        let tasks = session.list_tasks();
+        let view = session.committed_history_view();
+        let tasks = view.list_tasks();
         let end = Cursor::at_task(tasks.len());
         let small = Budget {
             entries: 7,
