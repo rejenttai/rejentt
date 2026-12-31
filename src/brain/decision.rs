@@ -648,7 +648,12 @@ impl OllamaDecisionSource {
         let remaining = self.remaining_decisions;
         self.remaining_decisions -= 1;
 
-        let streaming = self.profile_endpoint.is_none() && self.streaming_enabled;
+        let streaming = self.profile_endpoint.is_none()
+            && if on_result.is_some() {
+                super::providers::frontend_native_stream("REJENTT_OLLAMA_STREAM")
+            } else {
+                self.streaming_enabled
+            };
         let request = if streaming {
             build_streaming_chat_request_with_extensions(
                 &self.model,

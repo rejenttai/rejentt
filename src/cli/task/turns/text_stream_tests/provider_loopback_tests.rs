@@ -1356,7 +1356,7 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_ANSWER_LOOPBACK", "1")
-            .env("REJENTT_ANTHROPIC_STREAM", "1")
+            .env_remove("REJENTT_ANTHROPIC_STREAM")
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
@@ -1578,7 +1578,7 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK", "1")
-            .env("REJENTT_RESPONSES_STREAM", "1")
+            .env_remove("REJENTT_RESPONSES_STREAM")
             .env("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL", "fixture-model")
             .output()
             .unwrap();
@@ -1744,7 +1744,7 @@ fn frontend_responses_buffered_summary_requires_valid_completion() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_BUFFERED_PUBLIC_SUMMARY", "1")
-            .env_remove("REJENTT_RESPONSES_STREAM")
+            .env("REJENTT_RESPONSES_STREAM", "0")
             .env_remove("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL")
             .output()
             .unwrap();
@@ -1857,7 +1857,7 @@ fn structured_complete_results_preview_before_final_or_truncated_transport_only_
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_STRUCTURED_PREVIEW", "1")
-            .env("REJENTT_GEMINI_STREAM", "1")
+            .env_remove("REJENTT_GEMINI_STREAM")
             .output()
             .unwrap();
         assert!(

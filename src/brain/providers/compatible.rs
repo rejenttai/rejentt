@@ -640,6 +640,7 @@ pub struct OpenAiCompatibleDecisionSource {
     provider: Option<OpenAiCompatibleProvider>,
     extra_headers: Vec<(String, String)>,
     native_streaming_enabled: bool,
+    frontend_streaming_enabled: bool,
     last_token_usage: Option<ModelTokenUsage>,
     repository_context: Option<Value>,
 }
@@ -758,6 +759,11 @@ impl OpenAiCompatibleDecisionSource {
             &[],
             &extra_headers,
         );
+        // Only host-configured built-ins with a dedicated decoder negotiate
+        // automatically. NVIDIA transport is part of its probe revision: a
+        // buffered probe must never authorize a streaming claim.
+        source.frontend_streaming_enabled = pinned_nvidia_transport.is_none()
+            && stream_flag.is_some_and(super::frontend_native_stream);
         source.native_streaming_enabled = native_streaming_enabled;
         Ok(source)
     }
@@ -773,6 +779,7 @@ impl OpenAiCompatibleDecisionSource {
             provider: None,
             extra_headers: Vec::new(),
             native_streaming_enabled: false,
+            frontend_streaming_enabled: false,
             last_token_usage: None,
             repository_context: None,
         }
@@ -880,6 +887,7 @@ impl OpenAiCompatibleDecisionSource {
             provider: Some(provider),
             extra_headers: extra_headers.to_vec(),
             native_streaming_enabled: false,
+            frontend_streaming_enabled: false,
             last_token_usage: None,
             repository_context: None,
         }
@@ -920,7 +928,7 @@ impl OpenAiCompatibleDecisionSource {
         }
         let remaining = self.core.consume_decision_budget()?;
         let stream_provider = self.provider.filter(|&provider| {
-            self.native_streaming_enabled
+            (self.native_streaming_enabled || (on_result.is_some() && self.frontend_streaming_enabled))
                 && provider_descriptor(ModelProvider::OpenAiCompatible(provider))
                     .native_decision_streaming_for_model(&self.core.model)
                     == Some(true)

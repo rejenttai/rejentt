@@ -26,6 +26,20 @@ Rejentt response parser supports it. Keep declared, verified, and observed
 capabilities distinct as required by the
 [provider architecture contract](provider-architecture-contract.md#p6-implementation-capability-resolution-and-runtime-evidence).
 
+## Subscribed frontend transport
+
+On built-in Responses, Anthropic, Gemini and Ollama routes, a subscribed
+frontend requests the adapter's native streaming transport without requiring
+an environment flag. A configured false or invalid stream flag disables it.
+Groq and DeepSeek negotiate the same way only where the selected route/model
+declares native decision streaming and has the matching wire decoder.
+Unobserved calls keep their prior transport. Custom profiles do not acquire
+native capabilities from a matching model name. NVIDIA retains its pinned
+transport because that selection is bound to the account/configuration probe
+revision. Generic successful decision probes and descriptive catalog metadata
+do not establish streaming support for arbitrary aliases. No automatic
+second inference is attempted after an invalid or interrupted stream.
+
 ## Frontend public summaries
 
 The frontend JSONL path on the built-in Responses adapter forwards only text
@@ -41,7 +55,7 @@ No model or account is assumed to support summary generation. An operator
 with a supported built-in OpenAI model/account can request
 `reasoning.summary=auto` for that model by setting
 `REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL` to the exact selected model ID.
-`REJENTT_RESPONSES_STREAM=1` separately enables SSE. An unset or nonmatching
+`REJENTT_RESPONSES_STREAM=1` can override SSE transport. An unset or nonmatching
 summary option leaves normal requests unchanged. Explicit public summaries
 returned by an eligible route can still be displayed without this option.
 Other adapter protocols do not project any reasoning content. Hidden thought,
