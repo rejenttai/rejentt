@@ -583,6 +583,7 @@ mod tests {
                     turn_id: second.to_string(),
                     activity_position: 1,
                     kind: TaskActivityKind::FileRead,
+                    invocation_id: None,
                     tool_call_id: None,
                 },
                 None,
@@ -635,6 +636,7 @@ mod tests {
             turn_id: Uuid::new_v4().to_string(),
             activity_position: 1,
             kind,
+            invocation_id: None,
             tool_call_id: Some("test-only-tool-identifier".into()),
         };
         for kind in [TaskActivityKind::FileRead, TaskActivityKind::FileRangeRead] {
@@ -673,6 +675,7 @@ mod tests {
             turn_id: turn.to_string(),
             activity_position,
             kind,
+            invocation_id: None,
             tool_call_id: Some("hidden-tool-id".into()),
         };
         let bytes = encode([
@@ -722,6 +725,7 @@ mod tests {
             turn_id: turn_id.to_owned(),
             activity_position: position,
             kind,
+            invocation_id: None,
             tool_call_id: None,
         };
         let bytes = encode([
@@ -763,6 +767,7 @@ mod tests {
             turn_id: turn.to_string(),
             activity_position: position,
             kind,
+            invocation_id: None,
             tool_call_id: Some("hidden-tool-id".into()),
         };
         let events = [
@@ -810,6 +815,7 @@ mod tests {
                 turn_id: turn.to_string(),
                 activity_position: sequence,
                 kind,
+                invocation_id: None,
                 tool_call_id: Some("hidden-change-tool-id".into()),
             },
         };
@@ -844,6 +850,7 @@ mod tests {
             turn_id: turn_id.clone(),
             activity_position: 1,
             kind: TaskActivityKind::BudgetExhausted,
+            invocation_id: None,
             tool_call_id: Some("hidden-budget-tool-id".into()),
         };
         let bytes = encode(vec![activity.clone()]);
@@ -884,6 +891,7 @@ mod tests {
             turn_id: turn.to_string(),
             activity_position: 1,
             kind,
+            invocation_id: None,
             tool_call_id: Some("hidden-directory-tool-id".into()),
         };
         let bytes = encode(vec![
@@ -934,6 +942,7 @@ mod tests {
                     turn_id: turn.to_string(),
                     activity_position: sequence,
                     kind,
+                    invocation_id: None,
                     tool_call_id: Some("hidden-search-tool-id".into()),
                 },
             })
@@ -960,6 +969,7 @@ mod tests {
                 turn_id: Uuid::new_v4().to_string(),
                 activity_position: 1,
                 kind: TaskActivityKind::OfflineCargoTestFinished,
+                invocation_id: None,
                 tool_call_id: Some("synthetic-id-not-for-display".into()),
             },
             outcome(task),
@@ -1001,6 +1011,7 @@ mod tests {
             turn_id: turn.clone(),
             activity_position,
             kind,
+            invocation_id: None,
             tool_call_id: Some("synthetic-process-id".into()),
         };
         let events = encode([
@@ -1048,6 +1059,7 @@ mod tests {
                 turn_id: Uuid::new_v4().to_string(),
                 activity_position: 1,
                 kind: TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
             delta(&"a".repeat(MAX_TEXT_BYTES)),
@@ -1081,6 +1093,7 @@ mod tests {
                 turn_id: Uuid::new_v4().to_string(),
                 activity_position: 1,
                 kind: TaskActivityKind::FileRead,
+                invocation_id: None,
                 tool_call_id: None,
             },
             outcome(task),

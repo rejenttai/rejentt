@@ -205,7 +205,8 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
     };
     let mut approval = super::super::ExtensionApprovalGate::new(&mut current_context, &mut prompt);
 
-    let result = run_goal_turn_with_budget_and_approved_extensions(
+    let mut events = Vec::new();
+    let result = run_observed_approved_extension_turn(
         &mut session,
         task_id,
         turn_id,
@@ -214,8 +215,52 @@ fn bounded_approved_turn_prompts_for_each_registered_effect() {
         &mut choose,
         &extensions,
         &mut approval,
+        &mut |event| events.push(event),
     )
     .expect("bounded extension turn");
+    use crate::streaming::{StreamEvent, ToolProgressPhase as P};
+    let mut seen = Vec::new();
+    let mut first = None;
+    for event in &events {
+        let StreamEvent::TaskToolProgress {
+            session_id,
+            task_id: task,
+            turn_id: turn,
+            invocation_id,
+            operation,
+            phase,
+            detail,
+            ..
+        } = event
+        else {
+            panic!("unexpected effect");
+        };
+        assert_eq!(session_id, &session.id().to_string());
+        assert_eq!(task, &task_id.to_string());
+        assert_eq!(turn, &turn_id.to_string());
+        assert_eq!(operation, "external_read");
+        assert!(detail.is_none());
+        assert_eq!(
+            first.get_or_insert_with(|| invocation_id.clone()),
+            invocation_id
+        );
+        seen.push(*phase);
+    }
+    assert_eq!(
+        seen,
+        [
+            P::Admitted,
+            P::AwaitingApproval,
+            P::Dispatched,
+            P::Completed
+        ]
+    );
+    assert!(session
+        .get_task(task_id)
+        .unwrap()
+        .activity_history()
+        .iter()
+        .any(|record| record.invocation_id().map(|id| id.to_string()).as_ref() == first.as_ref()));
     assert_eq!(result.stop_reason(), GoalTurnStopReason::Continued);
     assert_eq!(result.actions_taken(), 2);
     assert_eq!(prompt_calls.get(), 1);

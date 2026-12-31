@@ -194,6 +194,7 @@ fn task_history_page_projects_correlated_records_with_separate_positions_and_red
             turn_id: turn_id.to_string(),
             activity_position: 1,
             kind: TaskActivityKind::FileRead,
+            invocation_id: None,
             tool_call_id: None,
         }
     );
@@ -216,6 +217,7 @@ fn task_history_page_projects_correlated_records_with_separate_positions_and_red
             turn_id: turn_id.to_string(),
             activity_position: 2,
             kind: TaskActivityKind::ActionFailed,
+            invocation_id: None,
             tool_call_id: None,
         }
     );
@@ -253,6 +255,7 @@ fn task_history_projection_emits_only_the_matching_validated_call_ids() {
             turn_id: turn_id.to_string(),
             activity_position: 1,
             kind: TaskActivityKind::FileCreated,
+            invocation_id: None,
             tool_call_id: Some("call-create-file".to_owned()),
         }
     );
@@ -263,6 +266,7 @@ fn task_history_projection_emits_only_the_matching_validated_call_ids() {
             turn_id: turn_id.to_string(),
             activity_position: 2,
             kind: TaskActivityKind::Completed,
+            invocation_id: None,
             tool_call_id: Some("call-complete".to_owned()),
         }
     );

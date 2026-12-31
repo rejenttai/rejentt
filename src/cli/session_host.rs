@@ -1500,6 +1500,9 @@ fn run_chat_session_message_events_internal<'approval>(
             route,
             plan_mode,
             report_process_settlement: stream_answers || allow_background,
+            // Only the host-validated retained interactive chat owns output;
+            // background leases or metadata access alone never authorize payloads.
+            owner_tool_output: stream_answers,
             // Only hosts implementing explicit lifecycle controls opt in.
             allow_background,
             cancelled: &|| cancellation.requested(),

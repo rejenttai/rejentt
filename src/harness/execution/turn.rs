@@ -78,12 +78,13 @@ fn execute_with_extensions(
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
     progress: &mut dyn FnMut(crate::streaming::ToolProgressPhase),
+    output: Option<&mut dyn crate::ProcessOutputObserver>,
 ) -> Result<ActionExecution, GoalTurnError> {
     if let (super::WorkspaceAction::Extension { name, arguments }, Some(extensions)) =
         (action, extensions)
     {
         let result = if let Some(approval) = extension_approval {
-            super::dispatch_registered_extension_with_approval_for_turn(
+            super::dispatch::dispatch_observed_extension(
                 session,
                 task_id,
                 turn_id,
@@ -92,6 +93,7 @@ fn execute_with_extensions(
                 approval,
                 name,
                 arguments,
+                progress,
             )
             .map_err(extension_dispatch_error_to_goal_turn)?
         } else {
@@ -109,8 +111,14 @@ fn execute_with_extensions(
     let _process_interrupt_registration =
         if let Some(permission_gate) = permission_gate.as_deref_mut() {
             let native_build_approval = permission_gate.uses_workspace_build_approval(action);
-            let authorization = permission_gate
-                .authorize_for_dispatch(session, task_id, turn_id, action, extensions);
+            let authorization = permission_gate.authorize_for_dispatch_observed(
+                session,
+                task_id,
+                turn_id,
+                action,
+                extensions,
+                &mut || progress(crate::streaming::ToolProgressPhase::AwaitingApproval),
+            );
             if native_build_approval {
                 // The host prompt can wait after the loop's previous cancellation
                 // check. Honour an actual cancellation before dispatching a write.
@@ -140,8 +148,21 @@ fn execute_with_extensions(
         } else {
             None
         };
-    progress(crate::streaming::ToolProgressPhase::Dispatched);
+    if !matches!(action, super::WorkspaceAction::Extension { .. }) {
+        progress(crate::streaming::ToolProgressPhase::Dispatched);
+    }
     let owner_wait = permission_gate.and_then(ActionPermissionGate::owner_wait);
+    if let Some(output) = output {
+        return super::action::execute_action_with_revision_and_output(
+            session,
+            task_id,
+            turn_id,
+            action,
+            expected_revision,
+            owner_wait,
+            output,
+        );
+    }
     execute_action_with_revision(
         session,
         task_id,
@@ -268,6 +289,7 @@ fn run_goal_turn_with_extensions_and_approval<D: DecisionSource + ?Sized>(
         None,
         extension_approval,
         &mut |_| {},
+        None,
     )? {
         ActionExecution::Complete(result) => finish_turn(
             session,
@@ -462,6 +484,39 @@ pub fn run_goal_turn_with_budget_and_approved_extensions<D: BoundedDecisionSourc
     )
 }
 
+/// Observe registered, host-approved effects through the same execution contract.
+///
+/// The observer gets metadata only; registry arguments, output, and private
+/// diagnostics remain owned by the host. An admission is not permission to run.
+#[allow(clippy::too_many_arguments)]
+pub fn run_observed_approved_extension_turn<D: BoundedDecisionSource + ?Sized>(
+    session: &mut TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    goal: &str,
+    max_actions: usize,
+    decision_source: &mut D,
+    extensions: &TurnExtensions<'_>,
+    approval: &mut super::ExtensionApprovalGate<'_>,
+    emit: &mut dyn FnMut(crate::streaming::StreamEvent),
+) -> Result<GoalTurnResult, GoalTurnError> {
+    run_goal_turn_with_budget_and_gate(
+        session,
+        task_id,
+        turn_id,
+        goal,
+        max_actions,
+        decision_source,
+        Some(extensions),
+        None,
+        Some(approval),
+        Some(&mut observer::TurnObservers {
+            progress: &mut |item| emit(item.to_event(false)),
+            output: None,
+        }),
+    )
+}
+
 /// Runs a bounded turn with a host-owned permission gate immediately before dispatch.
 ///
 /// Existing turn APIs remain compatibility wrappers without a permission policy. Policy-aware
@@ -492,13 +547,32 @@ pub(crate) fn run_goal_turn_with_budget_and_permission_gate<D: BoundedDecisionSo
 /// Same authority and execution path as the ordinary bounded turn. The observer
 /// receives changes but cannot authorize effects, select tools, or replace results.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_observed_permission_turn<D: BoundedDecisionSource + ?Sized>(
-    session: &mut TaskSession, task_id: Uuid, turn_id: Uuid, goal: &str, max_actions: usize,
-    decision_source: &mut D, permission_gate: &mut ActionPermissionGate<'_>,
-    observer: &mut ToolDispatchObserver<'_>,
+pub(crate) fn run_observed_permission_turn<'obs, D: BoundedDecisionSource + ?Sized>(
+    session: &mut TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    goal: &str,
+    max_actions: usize,
+    decision_source: &mut D,
+    permission_gate: &mut ActionPermissionGate<'_>,
+    observer: &'obs mut ToolDispatchObserver<'obs>,
+    output: Option<&'obs mut observer::ToolOutputTap<'obs>>,
 ) -> Result<GoalTurnResult, GoalTurnError> {
-    run_goal_turn_with_budget_and_gate(session, task_id, turn_id, goal, max_actions,
-        decision_source, None, Some(permission_gate), None, Some(observer))
+    run_goal_turn_with_budget_and_gate(
+        session,
+        task_id,
+        turn_id,
+        goal,
+        max_actions,
+        decision_source,
+        None,
+        Some(permission_gate),
+        None,
+        Some(&mut observer::TurnObservers {
+            progress: observer,
+            output,
+        }),
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // Preserves the execution API while adding host-owned extensions and permission.

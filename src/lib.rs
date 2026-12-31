@@ -68,9 +68,9 @@ pub mod extensions {
         dispatch_registered_extension_with_arguments_for_turn,
         run_goal_turn_with_approved_extensions, run_goal_turn_with_budget_and_approved_extensions,
         run_goal_turn_with_budget_and_extensions, run_goal_turn_with_extensions,
-        CurrentExtensionContext, ExtensionApprovalGate, ExtensionApprovalPrompt,
-        ExtensionApprovalRequest, ExtensionDispatchError, RegisteredExtensionWithArguments,
-        TurnExtensions,
+        run_observed_approved_extension_turn, CurrentExtensionContext, ExtensionApprovalGate,
+        ExtensionApprovalPrompt, ExtensionApprovalRequest, ExtensionDispatchError,
+        RegisteredExtensionWithArguments, TurnExtensions,
     };
     pub use crate::tools::capability_policy::{
         CapabilityContext, CapabilityDenial, CapabilityGrant,

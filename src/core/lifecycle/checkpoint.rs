@@ -185,6 +185,8 @@ enum CheckpointTaskHistoryTransition {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointTaskActivityEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invocation_id: Option<String>,
     task_id: String,
     turn_id: String,
     sequence: u64,
@@ -998,6 +1000,7 @@ fn checkpoint_task(
             .activity_history
             .iter()
             .map(|event| CheckpointTaskActivityEvent {
+                invocation_id: event.invocation_id.map(|id| id.to_string()),
                 task_id: event.task_id.to_string(),
                 turn_id: event.turn_id.to_string(),
                 sequence: event.sequence,
@@ -1109,6 +1112,11 @@ impl CheckpointTask {
                     .transpose()
                     .map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
                 Ok(TaskActivityEvent {
+                    invocation_id: event
+                        .invocation_id
+                        .as_deref()
+                        .map(parse_checkpoint_id)
+                        .transpose()?,
                     task_id: parse_checkpoint_id(&event.task_id)?,
                     turn_id: parse_checkpoint_id(&event.turn_id)?,
                     sequence: event.sequence,

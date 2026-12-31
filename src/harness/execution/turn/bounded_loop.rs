@@ -11,10 +11,12 @@ fn append_action_activity(
     activity: &mut Vec<CorrelatedTurnActivity>,
     summaries: Vec<TurnActivitySummary>,
     tool_call_id: Option<crate::ToolCallId>,
+    invocation_id: Option<Uuid>,
 ) {
     let mut tool_call_id = tool_call_id;
     activity.extend(summaries.into_iter().map(|summary| CorrelatedTurnActivity {
         summary,
+        invocation_id,
         tool_call_id: tool_call_id.take(),
     }));
 }
@@ -30,7 +32,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
     extensions: Option<&TurnExtensions<'_>>,
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     mut extension_approval: Option<&mut ExtensionApprovalGate<'_>>,
-    mut observer: Option<&mut super::ToolDispatchObserver<'_>>,
+    mut observer: Option<&mut super::observer::TurnObservers<'_>>,
 ) -> Result<GoalTurnResult, GoalTurnError> {
     session
         .validate_running_turn(task_id, turn_id)
@@ -137,16 +139,63 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
         let expected_revision = decision_source.expected_file_revision(&action);
         use crate::contracts::goal_turn::{workspace_action_name, WorkspaceAction};
         use crate::streaming::ToolProgressPhase as Phase;
-        let observed_tool = observer.is_some() && !matches!(action, WorkspaceAction::Complete { .. }
-            | WorkspaceAction::Cancel | WorkspaceAction::Continue | WorkspaceAction::Unsupported { .. });
+        let observed_tool = observer.is_some()
+            && !matches!(
+                action,
+                WorkspaceAction::Complete { .. }
+                    | WorkspaceAction::Cancel
+                    | WorkspaceAction::Continue
+                    | WorkspaceAction::Unsupported { .. }
+            );
         let identity = observed_tool.then(|| (Uuid::new_v4(), std::time::Instant::now()));
         let session_id = session.id();
+        // Opaque provider-proposed names must not reach a metadata recipient.
+        // Only use a bounded name present in the host-owned registry.
+        let operation = match (&action, extensions) {
+            (WorkspaceAction::Extension { name, .. }, Some(ext))
+                if name.len() <= 128
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && ext
+                        .registry
+                        .iter()
+                        .any(|entry| entry.tool.descriptor.qualified_name() == *name) =>
+            {
+                name.as_str()
+            }
+            _ => workspace_action_name(&action),
+        };
+        let (mut progress, mut output) = match observer.as_deref_mut() {
+            Some(obs) => (Some(&mut *obs.progress), obs.output.as_deref_mut()),
+            None => (None, None),
+        };
+        let observe_output = output.is_some() && identity.is_some();
+        let mut output_tap = |run_id, sequence, stream, bytes: &[u8]| {
+            if let (Some((invocation, _)), Some(tap)) = (identity, output.as_deref_mut()) {
+                tap(
+                    invocation,
+                    crate::ProcessOutputChunk {
+                        run_id,
+                        sequence,
+                        stream,
+                        bytes,
+                    },
+                );
+            }
+            // Rendering never owns execution or cancellation.
+            std::ops::ControlFlow::Continue(())
+        };
         let mut observe = |phase, result| {
-            if let (Some((invocation, start)), Some(callback)) = (identity, observer.as_deref_mut()) {
+            if let (Some((invocation, start)), Some(callback)) = (identity, progress.as_deref_mut())
+            {
                 callback(super::ToolDispatchObservation {
-                    session: session_id, task: task_id, turn: turn_id, invocation,
-                    provider_call: tool_call_id.as_ref(), operation: workspace_action_name(&action),
-                    phase, elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    session: session_id,
+                    task: task_id,
+                    turn: turn_id,
+                    invocation,
+                    provider_call: tool_call_id.as_ref(),
+                    operation,
+                    phase,
+                    elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
                     result,
                 });
             }
@@ -162,10 +211,15 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             permission_gate.as_deref_mut(),
             extension_approval.as_deref_mut(),
             &mut |phase| observe(phase, None),
+            observe_output.then_some(&mut output_tap),
         );
         match &execution {
-            Ok(ActionExecution::Observation(obs)) => observe(super::observer::observation_phase(obs), Some(obs)),
-            Ok(ActionExecution::Failed { observation, .. }) => observe(Phase::Failed, Some(observation)),
+            Ok(ActionExecution::Observation(obs)) => {
+                observe(super::observer::observation_phase(obs), Some(obs))
+            }
+            Ok(ActionExecution::Failed { observation, .. }) => {
+                observe(Phase::Failed, Some(observation))
+            }
             Ok(ActionExecution::Cancel) => observe(Phase::Cancelled, None),
             Err(_) => observe(Phase::Failed, None),
             _ => {}
@@ -173,6 +227,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
         match execution? {
             ActionExecution::Complete(result) => {
                 activity.push(CorrelatedTurnActivity {
+                    invocation_id: None,
                     summary: TurnActivitySummary::Completed,
                     tool_call_id,
                 });
@@ -191,6 +246,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             }
             ActionExecution::Continue => {
                 activity.push(CorrelatedTurnActivity {
+                    invocation_id: None,
                     summary: TurnActivitySummary::Continued,
                     tool_call_id,
                 });
@@ -248,6 +304,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
                     &mut activity,
                     summarize_observation_activity(&observation),
                     tool_call_id,
+                    identity.map(|(id, _)| id),
                 );
                 observations.push(observation);
                 if session.task_cancellation_requested(task_id) {
@@ -267,6 +324,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
                     &mut activity,
                     summarize_observation_activity(&observation),
                     tool_call_id,
+                    identity.map(|(id, _)| id),
                 );
                 observations.push(observation);
                 if session.task_cancellation_requested(task_id) {

@@ -573,6 +573,7 @@ impl TaskHistoryEvent {
 /// Internal activity input that keeps provider correlation beside one summary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CorrelatedTurnActivity {
+    pub(crate) invocation_id: Option<Uuid>,
     pub(crate) summary: TurnActivitySummary,
     pub(crate) tool_call_id: Option<ToolCallId>,
 }
@@ -581,6 +582,7 @@ impl From<TurnActivitySummary> for CorrelatedTurnActivity {
     fn from(summary: TurnActivitySummary) -> Self {
         Self {
             summary,
+            invocation_id: None,
             tool_call_id: None,
         }
     }
@@ -589,6 +591,7 @@ impl From<TurnActivitySummary> for CorrelatedTurnActivity {
 /// An immutable metadata-only action summary in a task's activity history.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskActivityEvent {
+    pub(super) invocation_id: Option<Uuid>,
     pub(super) task_id: Uuid,
     pub(super) turn_id: Uuid,
     pub(super) sequence: u64,
@@ -597,6 +600,11 @@ pub struct TaskActivityEvent {
 }
 
 impl TaskActivityEvent {
+    /// The host dispatch that produced this record, when observed at execution time.
+    pub fn invocation_id(&self) -> Option<Uuid> {
+        self.invocation_id
+    }
+
     /// Returns the task that owns the summarized turn.
     pub fn task_id(&self) -> Uuid {
         self.task_id
@@ -1224,6 +1232,7 @@ impl Task {
                 sequence: self.activity_history.len() as u64 + 1,
                 summary: activity.summary,
                 tool_call_id: activity.tool_call_id.clone(),
+                invocation_id: activity.invocation_id,
             });
         }
     }

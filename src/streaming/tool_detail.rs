@@ -1,6 +1,9 @@
 //! Ephemeral detail for the authorized local observer of a tool, never a
 //! checkpoint, telemetry payload, permission, or source of runtime state.
 
+mod live_output;
+pub(crate) use live_output::ToolOutputPreview;
+
 use crate::agent_loop::{GoalTurnError, WorkspaceObservation};
 use crate::ProcessOutcome;
 use serde::{Deserialize, Serialize};
@@ -31,6 +34,16 @@ fn safe(ch: char) -> bool {
         '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
+fn printable(ch: char) -> char {
+    if safe(ch) {
+        ch
+    } else if ch == '\t' {
+        ' '
+    } else {
+        '�'
+    }
+}
+
 impl TryFrom<WireExcerpt> for Excerpt {
     type Error = &'static str;
     fn try_from(value: WireExcerpt) -> Result<Self, Self::Error> {
@@ -57,13 +70,7 @@ impl Excerpt {
     fn new(input: &str) -> Self {
         let mut text = String::new();
         for ch in input.chars() {
-            let printable = if safe(ch) {
-                ch
-            } else if ch == '\t' {
-                ' '
-            } else {
-                '�'
-            };
+            let printable = printable(ch);
             if text.len() + printable.len_utf8() > MAX_EXCERPT_BYTES {
                 return Self {
                     text,

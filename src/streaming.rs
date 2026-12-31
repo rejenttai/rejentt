@@ -44,6 +44,7 @@ pub use replay::{
     TaskHistoryReadError, MAX_HISTORY_PAGE_PER_LOG,
 };
 pub use sink::{write_activity_positions, JsonlSink, TextSink};
+pub(crate) use tool_detail::ToolOutputPreview;
 pub use tool_detail::ToolPresentationDetail;
 
 #[cfg(test)]

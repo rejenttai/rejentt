@@ -43,6 +43,23 @@ pub enum StreamEvent {
         phase: ToolProgressPhase,
         /// Time since observed host admission; never a predicted duration.
         elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        /// Only produced on a host-owned, output-authorized connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<super::ToolPresentationDetail>,
+    },
+    /// Transient output from an authorized process observer. Not replayed or checkpointed.
+    TaskToolOutput {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        invocation_id: String,
+        run_id: String,
+        output_sequence: u64,
+        stream: ProcessOutputStream,
+        text: String,
+        truncated: bool,
     },
     ItemStarted {
         item_id: String,
@@ -157,6 +174,8 @@ pub enum StreamEvent {
         turn_id: String,
         activity_position: u64,
         kind: TaskActivityKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },

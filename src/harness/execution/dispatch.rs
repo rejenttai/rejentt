@@ -111,6 +111,31 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
     name: &str,
     arguments: &Value,
 ) -> Result<T, ExtensionDispatchError> {
+    dispatch_observed_extension(
+        session,
+        task_id,
+        turn_id,
+        registry,
+        context,
+        approval,
+        name,
+        arguments,
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_observed_extension<T>(
+    session: &crate::task_lifecycle::TaskSession,
+    task_id: Uuid,
+    turn_id: Uuid,
+    registry: &[RegisteredExtensionWithArguments<'_, T>],
+    context: CapabilityContext,
+    approval: &mut ExtensionApprovalGate<'_>,
+    name: &str,
+    arguments: &Value,
+    progress: &mut dyn FnMut(crate::streaming::ToolProgressPhase),
+) -> Result<T, ExtensionDispatchError> {
     session
         .validate_running_turn(task_id, turn_id)
         .map_err(ExtensionDispatchError::Turn)?;
@@ -168,6 +193,7 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
         intent_digest,
     };
     let mut permit = OneShotApprovalPermit::issue(intent_digest, Instant::now())?;
+    progress(crate::streaming::ToolProgressPhase::AwaitingApproval);
     match (approval.prompt)(&request) {
         Ok(true) => {}
         Ok(false) => return Err(ExtensionDispatchError::ApprovalDenied),
@@ -202,6 +228,7 @@ pub fn dispatch_registered_extension_with_approval_for_turn<T>(
                 );
                 let final_digest = final_intent.digest()?;
                 permit.consume(final_digest, Instant::now())?;
+                progress(crate::streaming::ToolProgressPhase::Dispatched);
                 Ok((selected.execute)(arguments))
             },
         )
