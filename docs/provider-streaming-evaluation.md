@@ -318,8 +318,9 @@ tool support. Unverified in Rejentt.
 
 ## Recommendation and acceptance checks
 
-Add native streaming only as a provider-specific opt-in, retaining the current
-non-streaming request/parser as the ordinary path. “Fallback” should mean the
+New, unqualified routes retain their non-streaming request and parser. Native
+owner-observed routes use the verified capability policy above; other consumers
+retain their original transport selection. “Fallback” should mean the
 explicitly selected non-streaming mode (`stream: false`, or Gemini’s existing
 `generateContent` URL), not an automatic second request after a partial stream.
 A stream can fail after the provider has received and charged the request; an
