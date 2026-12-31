@@ -5,6 +5,7 @@
 //! bounded counts; it never reconstructs details from assistant text.
 
 mod details;
+pub(crate) use details::ArchivedDetail;
 use opentui::prelude::*;
 use rejentt::streaming::TaskActivityKind;
 use rejentt::task_lifecycle::{TurnActivityAction, TurnActivitySummary};
@@ -349,8 +350,17 @@ impl ToolCall {
     pub(crate) fn toggle_details(&mut self) -> bool {
         self.details.borrow_mut().toggle()
     }
+    pub(super) fn archive_detail(&self) -> Option<Rc<ArchivedDetail>> {
+        let saved = self.details.borrow_mut().snapshot()?;
+        saved.subscribe(&self.details);
+        Some(saved)
+    }
+    pub(super) fn link_detail(&self, detail: &Rc<ArchivedDetail>) {
+        self.details.borrow_mut().link(detail);
+        detail.subscribe(&self.details);
+    }
     pub(crate) fn prune_details(&mut self) {
-        self.details.borrow_mut().clear();
+        self.details.borrow_mut().prune();
     }
 }
 

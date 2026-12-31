@@ -471,7 +471,9 @@ fn mount_presentations(
     app: &App,
     transcript: &impl Container,
     projection: &mut Projection,
+    history: &mut HistoryWindow,
 ) -> Vec<crate::tool_call::ToolCall> {
+    history.remember(projection);
     let (activities, processes) = projection.take_presentations();
     let mut calls = projection.live.take_calls(app);
     for kind in activities {
@@ -1200,6 +1202,7 @@ impl Chat {
     }
 
     fn reset_session_authority(&mut self) {
+        self.history.revoke_details();
         self.full_access_session.revoke();
         if self.mode.build_permission() == TuiWorkspacePermission::FullAccess {
             let _ = self
@@ -1802,12 +1805,18 @@ impl Chat {
                             if let Some(mut prior) = running.assistant.take() {
                                 let _ = prior.interrupt();
                             }
-                            let calls = running
-                                .activity_slot
-                                .as_ref()
-                                .map_or_else(Vec::new, |slot| {
-                                    mount_presentations(app, slot, &mut running.projection)
-                                });
+                            let calls =
+                                running
+                                    .activity_slot
+                                    .as_ref()
+                                    .map_or_else(Vec::new, |slot| {
+                                        mount_presentations(
+                                            app,
+                                            slot,
+                                            &mut running.projection,
+                                            &mut self.history,
+                                        )
+                                    });
                             if !calls.is_empty() {
                                 retain_tool_details(app, &mut self.tool_calls, calls);
                                 set_idle_footer(
@@ -1974,7 +1983,12 @@ impl Chat {
                                 retain_tool_details(
                                     app,
                                     &mut self.tool_calls,
-                                    mount_presentations(app, slot, &mut running.projection),
+                                    mount_presentations(
+                                        app,
+                                        slot,
+                                        &mut running.projection,
+                                        &mut self.history,
+                                    ),
                                 );
                             }
                             if outcome == TaskInvocationOutcome::Succeeded
@@ -2109,6 +2123,7 @@ impl Chat {
         let mut projection = running.projection;
         // An interrupted owner stream does not imply a tool result. Preserve
         // the last observed state and retain details within the usual bound.
+        self.history.remember(&projection);
         retain_tool_details(app, &mut self.tool_calls, projection.live.take_calls(app));
         let prompt_id = running.prompt.id();
         let submitted = running.submitted;
@@ -2141,6 +2156,9 @@ impl Chat {
                         error.is::<rejentt::frontend::session_model::SessionConnectionChanged>()
                     })
             });
+        if connection_changed {
+            self.history.revoke_details();
+        }
         let cleanup_pending = joined
             && result.as_ref().is_some_and(|result| {
                 result
@@ -3275,6 +3293,7 @@ mod tests {
                     .as_ref()
                     .expect("activity slot mounted on first event"),
                 &mut projection,
+                &mut HistoryWindow::default(),
             ),
         );
         let frame = app.render().text();

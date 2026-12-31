@@ -666,8 +666,7 @@ impl TaskSession {
             if bytes.len() > MAX_TASK_SESSION_CHECKPOINT_BYTES {
                 return Err(io::Error::other(TaskSessionCheckpointError::TooLarge));
             }
-            let checkpoint: CheckpointSession = serde_json::from_slice(&bytes)
-                .map_err(|_| io::Error::other(TaskSessionCheckpointError::InvalidCheckpoint))?;
+            let checkpoint = decode_portable_checkpoint(&bytes).map_err(io::Error::other)?;
             return Self::restore_decoded_checkpoint_in_root(checkpoint, Some(workspace))
                 .map_err(io::Error::other);
         }
@@ -747,8 +746,8 @@ impl TaskSession {
             if bytes.len() > MAX_TASK_SESSION_CHECKPOINT_BYTES {
                 return Err(invalid_chat_record());
             }
-            let checkpoint: CheckpointSession =
-                serde_json::from_slice(&bytes).map_err(|_| invalid_chat_record())?;
+            let checkpoint =
+                decode_portable_checkpoint(&bytes).map_err(|_| invalid_chat_record())?;
             (checkpoint.session_id, checkpoint.version, checkpoint.tasks)
         };
         if Uuid::parse_str(&session_id).ok() != Some(expected_session)
@@ -800,9 +799,7 @@ impl TaskSession {
         if bytes.len() > MAX_TASK_SESSION_CHECKPOINT_BYTES {
             return Err(TaskSessionCheckpointError::TooLarge);
         }
-        let checkpoint: CheckpointSession = serde_json::from_slice(bytes)
-            .map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
-        Self::restore_decoded_checkpoint(checkpoint, workspace_path)
+        Self::restore_decoded_checkpoint(decode_portable_checkpoint(bytes)?, workspace_path)
     }
 
     fn restore_decoded_checkpoint(
@@ -963,6 +960,24 @@ fn read_chat_record<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&line)
         .map(Some)
         .map_err(|_| invalid_chat_record())
+}
+
+// Numeric usage belongs to private owner chat records, not portable v3
+// lifecycle checkpoints. Do not let an import assert provider-reported counts.
+fn decode_portable_checkpoint(
+    bytes: &[u8],
+) -> Result<CheckpointSession, TaskSessionCheckpointError> {
+    let checkpoint: CheckpointSession =
+        serde_json::from_slice(bytes).map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
+    if checkpoint
+        .tasks
+        .iter()
+        .flat_map(|t| &t.turns)
+        .any(|turn| turn.decision_usage.is_some())
+    {
+        return Err(TaskSessionCheckpointError::InvalidCheckpoint);
+    }
+    Ok(checkpoint)
 }
 
 fn checkpoint_task(

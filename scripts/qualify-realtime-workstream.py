@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import runpy
 from statistics import median
+import threading
 import sys
 import tempfile
 import termios
@@ -145,10 +146,97 @@ def check(binary, mode, turns, size, helpers):
             }
 
 
+def follow(binary, helpers):
+    """Continue past a finite capture's limits while a real reader is scrolled up."""
+    native_terminal, read_until = helpers
+    with tempfile.TemporaryDirectory(prefix="rejentt-live-window-") as tmp:
+        root = Path(tmp)
+        workspace, home = root / "workspace", root / "home"
+        workspace.mkdir(mode=0o700)
+        home.mkdir(mode=0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TERM": "xterm-256color",
+               "LANG": "C.UTF-8", "COLORTERM": "truecolor"}
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        release = threading.Event()
+        errors = []
+        count = 1152
+
+        def producer():
+            try:
+                with os.fdopen(write_fd, "wb", buffering=0) as out:
+                    for sequence in range(1, count + 1):
+                        # The first Home must pin this old page before more
+                        # data is written. No sleep/race against rendering.
+                        if sequence == 66 and not release.wait(12):
+                            raise TimeoutError("did not pin the first page")
+                        markers = {1: "VISIBLE-HISTORY-ANCHOR", 65: "PIN-THIS-SNAPSHOT",
+                                   count: "LATEST-LIVE-TAIL"}
+                        text = markers.get(sequence, f"line-{sequence:04} public note abcdefghijklmnop") + "\n"
+                        event = {"type": "text_delta", "item_id": "public", "text": text}
+                        out.write((json.dumps(dict(version=1, sequence=sequence, **event)) + "\n").encode())
+                    ident = "00000000-0000-4000-8000-000000000001"
+                    event = {"version": 1, "sequence": count + 1, "type": "task_outcome",
+                             "task_id": ident, "turn_id": ident, "outcome": "succeeded"}
+                    out.write((json.dumps(event) + "\n").encode())
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+
+        writer = None
+        try:
+            started = monotonic()
+            args = ["--take-terminal", "--follow-events-fd", str(read_fd)]
+            with native_terminal(str(binary.with_name("rejentt-tui")), args, str(workspace),
+                                 env, (read_fd,)) as fd:
+                # We own no other reader; process teardown unblocks a writer
+                # even if an assertion fails while its pipe is under pressure.
+                os.close(read_fd)
+                read_fd = None
+                read_until(fd, bytearray(), b"Live events (read-only)")
+                writer = threading.Thread(target=producer, daemon=True)
+                writer.start()
+                read_until(fd, bytearray(), b"PIN-THIS-SNAPSHOT")
+                os.write(fd, b"\x1b[H")
+                pinned = bytearray()
+                read_until(fd, pinned, b"Reading earlier content")
+                read_until(fd, pinned, b"VISIBLE-HISTORY-ANCHOR")
+                release.set()
+                settled = bytearray()
+                read_until(fd, settled, b"Outcome: succeeded", timeout=20)
+                assert b"LATEST-LIVE-TAIL" not in settled, "incoming data replaced the pinned page"
+                os.write(fd, b"\x1b[F")
+                live = bytearray()
+                read_until(fd, live, b"LATEST-LIVE-TAIL")
+                # OpenTUI may reuse cells shared by the old/new headings.
+                # Reconcile cursor-positioned patches, not contiguous ANSI bytes.
+                status_row = runpy.run_path(str(Path(__file__).with_name("smoke-tui-pty.py")))["StatusRow"]
+                heading = status_row(140, rows=(1,))
+                for segment in (pinned, settled, live):
+                    heading.feed(bytes(segment).replace("·".encode(), b"."))
+                heading.wait_for(fd, b"Earlier content outside window", row=1, contains=True)
+                os.write(fd, b"\x1b")
+                read_until(fd, bytearray(), b"\x1b[?1049l")
+            if errors:
+                raise RuntimeError("live producer failed: " + errors[0])
+        finally:
+            release.set()
+            if read_fd is not None:
+                os.close(read_fd)
+            if writer is None:
+                os.close(write_fd)
+            else:
+                writer.join(timeout=3)
+                if writer.is_alive():
+                    raise RuntimeError("live producer did not stop")
+        return {"case": "follow", "accepted_records": count + 1,
+                "tail_and_outcome_verified": True, "pinned_page_preserved": True,
+                "workload_ms": round((monotonic() - started) * 1000, 2)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="installed rejentt adjacent to its native TUI")
-    parser.add_argument("--case", choices=("all", "long", "large", "stream"), default="all")
+    parser.add_argument("--case", choices=("all", "long", "large", "stream", "follow"), default="all")
     parser.add_argument("--turns", type=int, default=40)
     parser.add_argument("--size", type=int, default=18 * 1024, help="bytes before large-result sentinel")
     args = parser.parse_args()
@@ -156,16 +244,18 @@ def main():
         parser.error("choose 1–128 turns and a 1–262144 byte fixture")
     module = runpy.run_path(str(Path(__file__).with_name("smoke-opentui-entrypoint.py")))
     helpers = module["native_terminal"], module["read_until"]
-    cases = ("long", "large", "stream") if args.case == "all" else (args.case,)
+    cases = ("long", "large", "stream", "follow") if args.case == "all" else (args.case,)
     results, passed = [], True
     for case in cases:
         try:
             with redirect_stdout(sys.stderr):
-                results.append(check(args.binary.resolve(strict=True), case, args.turns, args.size, helpers))
+                binary = args.binary.resolve(strict=True)
+                results.append(follow(binary, helpers) if case == "follow" else
+                               check(binary, case, args.turns, args.size, helpers))
         except (AssertionError, RuntimeError, OSError) as error:
             results.append({"case": case, "error": str(error)})
             passed = False
-    print(json.dumps({"fixture": "local-ollama-protocol", "tty": "140x44", "results": results}, indent=2))
+    print(json.dumps({"fixture": "isolated-native-workstream", "tty": "140x44", "results": results}, indent=2))
     return 0 if passed else 1
 
 

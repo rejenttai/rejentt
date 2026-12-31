@@ -71,6 +71,24 @@ these protocol paths; they do not establish live account availability.
 See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning/)
 and [Codex Responses SSE decoding](https://github.com/openai/codex/blob/68d847b/codex-rs/codex-api/src/sse/responses.rs).
 
+## Presentation capabilities are independent
+
+| Provider or host evidence | Owner workstream behavior |
+| --- | --- |
+| Verified incremental public answer field | The adapter can send answer fragments; the Runtime still settles the decision. |
+| Complete structured answer before finish (native Gemini/Ollama) | One provisional answer, not token deltas or a success signal. |
+| Authorized, typed Responses summary | A separately identified public summary. Private thoughts and opaque signatures are never substituted. |
+| Numeric usage on a completed decision | Only reported fields are counted, even when the route cannot produce incremental answers. |
+| Unknown wire capability or missing usage | Normal supported final-result behavior; no fabricated progress or counters. |
+
+The compatible streaming gates for Groq, DeepSeek and NVIDIA NIM belong to
+the verified provider route/model/opt-in combinations, not the TUI. A model
+name alone does not authorize a previously unverified wire variant. The same
+owner snapshot is available to the opt-in headless CLI and negotiated App
+Server owner stream. Delegated viewers/controllers do not receive it in live
+events or metadata history. Portable v3 checkpoints cannot introduce
+provider-reported usage.
+
 ## Provider findings
 
 ### `gemini`

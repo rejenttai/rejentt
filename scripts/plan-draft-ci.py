@@ -158,7 +158,7 @@ def _component(path: str) -> tuple[str, str | None] | None:
         "tests/test_ci_completion_signal.py",
     } or path.startswith(".github/"):
         return "ci", None
-    if path.startswith("scripts/build-opentui-") or path.startswith(
+    if path == "scripts/qualify-realtime-workstream.py" or path.startswith("scripts/build-opentui-") or path.startswith(
         ("scripts/opentui_", "scripts/smoke-tui-", "scripts/smoke-portable-bundle.py")
     ):
         return "tui", None

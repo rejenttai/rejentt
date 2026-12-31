@@ -431,6 +431,26 @@ impl LiveRows {
             .collect()
     }
 
+    // Snapshot only at final handoff of the invocation's row collection.
+    // Bound object lifetimes to the cache, not to detached native views.
+    pub(super) fn for_each_settled(&self, mut visit: impl FnMut(&str, &str, Outcome, &ToolCall)) {
+        let mut by_order = self.tool_index.iter().collect::<Vec<_>>();
+        by_order.sort_unstable_by_key(|(_, index)| **index);
+        for (id, index) in by_order {
+            if let Some(Row {
+                key: Key::Tool {
+                    operation, phase, ..
+                },
+                call,
+                ..
+            }) = self.rows.get(*index)
+            {
+                if rank(*phase) >= rank(Phase::Yielded) {
+                    visit(id, operation, label(*phase).1, call);
+                }
+            }
+        }
+    }
     pub(super) fn has_details(&self) -> bool {
         self.body_bytes != 0
     }

@@ -75,11 +75,12 @@ impl LiveEvents {
         Ok(previous != self.visible_revision())
     }
 
-    fn visible_revision(&self) -> (EventStatus, usize) {
-        // Timeline text only grows. Metadata still goes through the same
-        // validation, but it need not repaint when neither field changes.
+    fn visible_revision(&self) -> (EventStatus, u64, usize) {
+        // A roll may replace text with the same length. Metadata that changes
+        // no visible state still need not wake the renderer.
         (
             self.capture.live_status(self.reader.is_none()),
+            self.capture.evicted_bytes(),
             self.capture.display_text().map_or(0, str::len),
         )
     }
@@ -102,7 +103,11 @@ impl LiveEvents {
 
     pub fn presentation(&self) -> (&'static str, EventStatus, &str) {
         (
-            "Live events (read-only)",
+            if self.capture.evicted_bytes() == 0 {
+                "Live events (read-only)"
+            } else {
+                "Live events (read-only) · Earlier content outside window"
+            },
             self.capture.live_status(self.reader.is_none()),
             self.capture
                 .display_text()

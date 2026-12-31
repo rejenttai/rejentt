@@ -103,6 +103,14 @@ Read/list operations remain metadata-only. Promotion to a saved checkpoint,
 replay of raw tool bytes, and fetching arbitrary paths are not implied:
 restoration still exposes only what the host retained for that session.
 
+Within the same live owner session, paging the transcript does not by itself
+discard authorized tool detail. The private in-memory cache matches dispatch
+UUIDs to Core task/turn activity records. Reopening a retained item restores
+its output page. This cache is bounded by both total bytes and entry count;
+when it expires, or after changing sessions/restarting, only the retained
+metadata remains. It stores neither reasoning text nor execution handles.
+
+
 Private diagnostics and unsaved live-only details are not reconstructed.
 
 For a turn with many tool or summary rows, **Alt+Up/Down** or the row

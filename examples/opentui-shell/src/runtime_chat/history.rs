@@ -1,8 +1,10 @@
 //! Paged presentation of the retained, host-authorized session. Cursors index
 //! the existing Core slices: discovering a page does not flatten, clone or
 //! rescan the conversation. UI budgets never reject a turn or trim stored data.
+mod detail_cache;
 use super::*;
-use rejentt::task_lifecycle::Turn;
+use detail_cache::DetailCache;
+use rejentt::task_lifecycle::{Turn, TurnActivitySummary};
 
 // A boundary immediately before a record. Part 0 is a task prompt, parts
 // 1..=activity_count are observations, and the last part is the outcome.
@@ -137,8 +139,11 @@ impl Page {
         app: &App,
         transcript: &ScrollBox,
         calls: &mut VecDeque<crate::tool_call::ToolCall>,
-        tasks: &[Task],
+        session: &TaskSession,
+        cache: &DetailCache,
     ) {
+        let tasks = session.list_tasks();
+        let owner = session.id().to_string();
         let mut pos = self.start;
         while pos != self.end {
             let Cursor(index, turn, part) = pos;
@@ -154,12 +159,34 @@ impl Page {
                 }
             } else if let Some(turn) = task.turns().get(turn) {
                 if let Some(summary) = turn.activity_history().get(part - 1) {
-                    if let Some(call) =
-                        crate::tool_call::ToolCall::retained_activity(app, transcript, *summary)
-                    {
-                        if call.has_details() {
-                            calls.push_back(call);
-                        }
+                    let call = cache
+                        .mount(&owner, task, turn, part - 1, app, transcript)
+                        .or_else(|| match summary {
+                            TurnActivitySummary::ExtensionCompleted => {
+                                Some(crate::tool_call::ToolCall::mount(
+                                    app,
+                                    transcript,
+                                    "Extension completed",
+                                    crate::tool_call::Outcome::Complete,
+                                    "Live detail not retained for this view".into(),
+                                ))
+                            }
+                            _ => crate::tool_call::ToolCall::retained_activity(
+                                app, transcript, *summary,
+                            )
+                            .inspect(|call| {
+                                if matches!(
+                                    summary,
+                                    TurnActivitySummary::ProcessFinished { .. }
+                                        | TurnActivitySummary::OfflineReadOnlyExecFinished { .. }
+                                        | TurnActivitySummary::TextReplaced { .. }
+                                ) {
+                                    call.append_body("\nLive detail not retained for this view");
+                                }
+                            }),
+                        });
+                    if let Some(call) = call.filter(|c| c.has_details()) {
+                        calls.push_back(call);
                     }
                 } else {
                     match turn.outcome() {
@@ -233,11 +260,28 @@ pub(super) struct HistoryWindow {
     // End of archived records, exclusive. Everything after this cursor is
     // represented by live widgets rather than a synthesized history replay.
     boundary: Cursor,
+    details: DetailCache,
     groups: VecDeque<MountedGroup>,
     parked: Option<ParkedTail>,
 }
 
 impl HistoryWindow {
+    pub(super) fn remember(&mut self, projection: &Projection) {
+        if let (Some(owner), Some(task), Some(turn)) =
+            (&projection.session, &projection.task, &projection.turn)
+        {
+            projection
+                .live
+                .for_each_settled(|invocation, op, tone, call| {
+                    self.details
+                        .remember(owner, [task, turn, invocation], op, tone, call);
+                });
+        }
+    }
+    pub(super) fn revoke_details(&mut self) {
+        self.details = DetailCache::default();
+    }
+
     pub(super) fn restore(
         app: &App,
         transcript: &ScrollBox,
@@ -262,7 +306,8 @@ impl HistoryWindow {
             true,
             Budget::for_screen(app.size()),
         );
-        page.render(app, transcript, calls, tasks);
+        let details = DetailCache::default();
+        page.render(app, transcript, calls, session, &details);
         let mut bytes = 0;
         let mut pos = page.start;
         while pos < end {
@@ -271,6 +316,7 @@ impl HistoryWindow {
         }
         Self {
             boundary: page.start,
+            details,
             groups: [MountedGroup {
                 end,
                 rows: transcript.children(),
@@ -405,7 +451,7 @@ impl HistoryWindow {
         }
         transcript.clear();
         calls.clear();
-        page.render(app, transcript, calls, tasks);
+        page.render(app, transcript, calls, session, &self.details);
         if transcript.children().is_empty() {
             add_history_note(app, transcript, "No displayable entries on this page");
         }

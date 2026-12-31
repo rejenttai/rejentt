@@ -1958,6 +1958,12 @@ mod text_stream_tests {
         let legacy = session.export_checkpoint().unwrap();
         let restored = TaskSession::restore_chat_checkpoint(legacy.as_slice(), &root).unwrap();
         assert_eq!(restored.decision_usage(), (Default::default(), 2));
+        let mut injected: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        injected["tasks"][0]["turns"][0]["decision_usage"] =
+            serde_json::to_value(snapshots[0].2).unwrap();
+        let injected = serde_json::to_vec(&injected).unwrap();
+        assert!(TaskSession::restore_chat_checkpoint(injected.as_slice(), &root).is_err());
+        assert!(TaskSession::restore_checkpoint_in_workspace(&injected, workspace.path()).is_err());
         assert_eq!(
             phases,
             vec![

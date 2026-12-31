@@ -189,10 +189,6 @@ def qualify_rust(root, work, stage, host):
              built / "examples/tui_windows_key_probe.exe"], cwd=pair)
     else:
         run([sys.executable, "-u", root / "scripts/smoke-opentui-entrypoint.py", cli], cwd=pair, timeout=120)
-        if host == "Linux":
-            # Same installed pair: no second compile, no live credentials or model.
-            run([sys.executable, "-u", root / "scripts/qualify-realtime-workstream.py", cli],
-                cwd=pair, timeout=120)
         env["REJENTT_TEST_PAIRED_CLI"] = str(cli)
         run([*cargo, "test", *renderer, "--test", "checkpoint", "--", "--ignored"], cwd=root, env=env)
 

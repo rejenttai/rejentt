@@ -524,6 +524,7 @@ jobs:
           export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
           export REJENTT_CLIPPY_OPENTUI=1
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-debug-bundle" debug
+          python3 -B scripts/qualify-realtime-workstream.py "$RUNNER_TEMP/opentui-debug-bundle/rejentt"
       - name: Build release CLI, TUI and sandbox runner for Unix package smoke tests
         id: unix_release_bundle
         if: runner.os != 'Windows' && needs.plan-platforms.outputs.run_release == 'true'

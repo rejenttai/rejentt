@@ -20,6 +20,9 @@ use status::TokenReport;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 const MAX_EVENTS: u64 = 1024;
 const MAX_TEXT_BYTES: usize = 4096;
+// A live pipe is a window onto one invocation, not a finite capture. Keep
+// at most one maximum frame of visible text (labels and separators included).
+const LIVE_WINDOW_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub struct EventCapture {
@@ -33,7 +36,9 @@ pub struct EventCapture {
     active_usage_turn: Option<Uuid>,
     last_usage_decision: Option<u64>,
     reply_bytes: usize,
-    reply_truncated: bool,
+    // Only a complete surviving reply item can be interpreted as Markdown.
+    first_reply_is_partial: bool,
+    evicted_bytes: u64,
     after_activity: bool,
     last_text_item: Option<String>,
     reply_ranges: Vec<Range<usize>>,
@@ -133,7 +138,7 @@ impl EventCapture {
     }
 
     pub fn apply(&mut self, envelope: StreamEnvelope) -> io::Result<()> {
-        if envelope.sequence > MAX_EVENTS || self.outcome.is_some() {
+        if (!self.is_live && envelope.sequence > MAX_EVENTS) || self.outcome.is_some() {
             return Err(invalid("too many events or events after the outcome"));
         }
         match envelope.event {
@@ -156,20 +161,12 @@ impl EventCapture {
                 {
                     return Err(invalid("unsafe or oversized event capture text"));
                 }
-                if self.reply_truncated {
-                    return Ok(());
-                }
-                if reply_bytes > MAX_TEXT_BYTES {
-                    if !self.is_live {
+                if !self.is_live {
+                    if reply_bytes > MAX_TEXT_BYTES {
                         return Err(invalid("unsafe or oversized event capture text"));
                     }
-                    // Keep the whole rendered prefix and don't split a new
-                    // fragment. Still accept bounded activity and outcomes.
-                    self.append_label("[More text omitted]\n");
-                    self.reply_truncated = true;
-                    return Ok(());
+                    self.reply_bytes = reply_bytes;
                 }
-                self.reply_bytes = reply_bytes;
                 if separator && !self.after_activity {
                     self.text.push('\n');
                 }
@@ -186,7 +183,7 @@ impl EventCapture {
                     .extend(text.chars().map(|ch| if ch == '\t' { ' ' } else { ch }));
                 let end = self.text.len();
                 // One range per contiguous text item or visible boundary,
-                // never more ranges than the bounded input event count.
+                // bounded by the number of visible text bytes.
                 match self.reply_ranges.last_mut() {
                     Some(range) if continues_reply && range.end == start => range.end = end,
                     _ => self.reply_ranges.push(start..end),
@@ -350,7 +347,50 @@ impl EventCapture {
             // No raw tool, process, diagnostic or approval data is shown.
             _ => {}
         }
+        if self.is_live && self.text.len() > LIVE_WINDOW_BYTES {
+            self.compact_live_window();
+        }
         Ok(())
+    }
+
+    fn compact_live_window(&mut self) {
+        // Amortize shifting/rebasing: leave headroom for the next burst. Trim
+        // on a UTF-8 boundary and prefer a line boundary near the cut. Very
+        // long lines must still make progress without discarding the tail.
+        let target = self.text.len() - LIVE_WINDOW_BYTES * 3 / 4;
+        let mut cut = self.text.ceil_char_boundary(target);
+        if !self.text[..cut].ends_with('\n') {
+            let end = self
+                .text
+                .floor_char_boundary((cut + 256).min(self.text.len()));
+            if let Some(next) = self.text[cut..end].find('\n') {
+                cut += next + 1;
+            }
+        }
+        let gone = self.reply_ranges.partition_point(|r| r.end <= cut);
+        self.first_reply_is_partial = self
+            .reply_ranges
+            .get(gone)
+            .is_some_and(|r| r.start < cut || (gone == 0 && self.first_reply_is_partial));
+        self.reply_ranges.drain(..gone);
+        for r in &mut self.reply_ranges {
+            r.start = r.start.saturating_sub(cut);
+            r.end -= cut;
+        }
+        let tabs = self
+            .normalized_tab_offsets
+            .partition_point(|offset| *offset < cut);
+        self.normalized_tab_offsets.drain(..tabs);
+        for offset in &mut self.normalized_tab_offsets {
+            *offset -= cut;
+        }
+        self.text.drain(..cut);
+        self.evicted_bytes = self.evicted_bytes.saturating_add(cut as u64);
+    }
+
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    pub(super) fn evicted_bytes(&self) -> u64 {
+        self.evicted_bytes
     }
 
     fn append_label(&mut self, label: &str) {
@@ -362,7 +402,13 @@ impl EventCapture {
     }
 
     pub fn reply_ranges(&self) -> &[Range<usize>] {
-        &self.reply_ranges
+        if self.first_reply_is_partial {
+            // The opener of a literal/code fence may be outside the window.
+            // Show the remaining text literally until the next complete item.
+            &self.reply_ranges[1..]
+        } else {
+            &self.reply_ranges
+        }
     }
 
     pub fn live_reply_finished(&self, stream_ended: bool) -> bool {
@@ -1169,79 +1215,114 @@ mod tests {
     }
 
     #[test]
-    fn live_file_read_labels_do_not_consume_reply_budget() {
-        let events = encode([
-            StreamEvent::TaskActivityRecorded {
-                task_id: Uuid::new_v4().to_string(),
-                turn_id: Uuid::new_v4().to_string(),
-                activity_position: 1,
-                kind: TaskActivityKind::FileRead,
-                invocation_id: None,
-                tool_call_id: None,
-            },
-            delta(&"a".repeat(MAX_TEXT_BYTES)),
-            delta("b"),
-        ]);
-        let mut reader = JsonlEventReader::new(
-            events.as_slice(),
-            NonZeroUsize::new(MAX_CAPTURE_BYTES).unwrap(),
-        );
-        let mut live = EventCapture::live();
-        live.apply(reader.next_event().unwrap().unwrap()).unwrap();
-        live.apply(reader.next_event().unwrap().unwrap()).unwrap();
-        assert_eq!(live.display_text().unwrap().len(), MAX_TEXT_BYTES + 12);
-        live.apply(reader.next_event().unwrap().unwrap()).unwrap();
-        assert!(live
-            .display_text()
-            .unwrap()
-            .ends_with("\n[More text omitted]\n"));
-    }
-
-    #[test]
-    fn live_only_omits_excess_text_and_preserves_authoritative_outcome() {
+    fn live_rolls_text_and_metadata_together_without_losing_late_outcomes() {
         let task = Uuid::new_v4();
-        let portion = "a".repeat(MAX_TEXT_BYTES - 1);
-        let events = encode([
-            delta(&portion),
-            delta("é"),
-            delta("hidden"),
+        let id = task.to_string();
+        let mut live = EventCapture::live();
+        let mut sequence = 0;
+        let mut apply = |live: &mut EventCapture, event| {
+            sequence += 1;
+            live.apply(StreamEnvelope {
+                version: 1,
+                sequence,
+                event,
+            })
+        };
+        // Deliberately cross a frame-count threshold and multiple windows.
+        for i in 0..1500 {
+            apply(&mut live, delta(&format!("界{i:04}\tpublic line\n"))).unwrap();
+            assert!(live.text.len() <= LIVE_WINDOW_BYTES);
+        }
+        assert!(live.evicted_bytes() > 0);
+        assert!(!live.text.contains("界0000"));
+        assert!(live.text.ends_with("界1499 public line\n"));
+        assert!(live
+            .normalized_tab_offsets()
+            .iter()
+            .all(|&i| &live.text[i..i + 1] == " "));
+        assert!(
+            live.reply_ranges().is_empty(),
+            "never fold a cut reply as a new Markdown item"
+        );
+        apply(
+            &mut live,
             StreamEvent::TaskActivityRecorded {
-                task_id: task.to_string(),
-                turn_id: Uuid::new_v4().to_string(),
+                task_id: id.clone(),
+                turn_id: id.clone(),
                 activity_position: 1,
-                kind: TaskActivityKind::FileRead,
                 invocation_id: None,
                 tool_call_id: None,
+                kind: TaskActivityKind::FileRead,
             },
-            outcome(task),
-        ]);
-        assert!(EventCapture::decode(&events).is_err());
-        let mut reader = JsonlEventReader::new(
-            events.as_slice(),
-            NonZeroUsize::new(MAX_CAPTURE_BYTES).unwrap(),
-        );
-        let mut live = EventCapture::live();
-        while let Some(event) = reader.next_event().unwrap() {
-            live.apply(event).unwrap();
-        }
-        assert_eq!(
-            live.display_text().unwrap(),
-            format!("{portion}\n[More text omitted]\n[File read]\n")
-        );
+        )
+        .unwrap();
+        apply(
+            &mut live,
+            StreamEvent::TextDelta {
+                item_id: "next".into(),
+                text: "fresh item".into(),
+            },
+        )
+        .unwrap();
+        let ranges = live.reply_ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&live.text[ranges[0].clone()], "fresh item");
+        apply(&mut live, outcome(task)).unwrap();
         assert_eq!(live.live_status(false).label(32), "Outcome: succeeded");
+        assert!(apply(&mut live, delta("after outcome")).is_err());
     }
 
     #[test]
-    fn omitted_live_text_still_rejects_terminal_controls() {
-        let events = encode([delta(&"a".repeat(MAX_TEXT_BYTES + 1)), delta("\x1b")]);
-        let mut reader = JsonlEventReader::new(
-            events.as_slice(),
-            NonZeroUsize::new(MAX_CAPTURE_BYTES).unwrap(),
-        );
+    fn live_bounds_an_activity_only_timeline_and_keeps_latest_safe_label() {
+        let id = Uuid::new_v4().to_string();
         let mut live = EventCapture::live();
-        live.apply(reader.next_event().unwrap().unwrap()).unwrap();
-        assert!(live.apply(reader.next_event().unwrap().unwrap()).is_err());
-        assert_eq!(live.display_text(), Some("[More text omitted]\n"));
+        for sequence in 1..=2300 {
+            live.apply(StreamEnvelope {
+                version: 1,
+                sequence,
+                event: StreamEvent::TaskActivityRecorded {
+                    task_id: id.clone(),
+                    turn_id: id.clone(),
+                    activity_position: sequence,
+                    invocation_id: None,
+                    tool_call_id: Some("not-for-display".into()),
+                    kind: TaskActivityKind::FileRead,
+                },
+            })
+            .unwrap();
+        }
+        assert!(live.text.len() <= LIVE_WINDOW_BYTES && live.evicted_bytes() > 0);
+        assert!(live.text.lines().all(|line| line == "[File read]"));
+        assert!(live.reply_ranges().is_empty());
+        assert!(live.normalized_tab_offsets().is_empty());
+    }
+
+    #[test]
+    fn recorded_budgets_and_late_live_validation_remain_strict() {
+        let mut events: Vec<_> = (0..=MAX_EVENTS).map(|_| delta("")).collect();
+        assert!(EventCapture::decode(&encode(events.drain(..))).is_err());
+        assert!(EventCapture::decode(&encode([delta(&"x".repeat(MAX_TEXT_BYTES + 1))])).is_err());
+        let mut live = EventCapture::live();
+        for (i, text) in ["x".repeat(LIVE_WINDOW_BYTES), "é".repeat(200)]
+            .into_iter()
+            .enumerate()
+        {
+            live.apply(StreamEnvelope {
+                version: 1,
+                sequence: i as u64 + 1,
+                event: delta(&text),
+            })
+            .unwrap();
+        }
+        let before = live.text.clone();
+        assert!(live
+            .apply(StreamEnvelope {
+                version: 1,
+                sequence: 3,
+                event: delta("bad\x1b")
+            })
+            .is_err());
+        assert_eq!(live.text, before);
     }
 
     #[test]

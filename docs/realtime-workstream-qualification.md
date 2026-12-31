@@ -34,3 +34,11 @@ do not establish sustained-stream frame rate, Windows ConPTY behavior,
 remote-model speed, or correctness of arbitrary concurrent tools. Keep the
 existing render/golden, protocol-stream, native PTY, recovery and platform
 checks in the qualification set.
+
+
+The default also verifies a read-only live event pipe beyond the finite
+capture import limits. The native terminal pins an earlier page while a
+producer sends 1,153 ordered records, including a final outcome. The status
+must settle without replacing that page. End must reveal the latest reply
+tail and the rolling-window notice. No provider is contacted by this case;
+run it separately with `--case follow`.
