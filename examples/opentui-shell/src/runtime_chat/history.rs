@@ -721,11 +721,14 @@ impl ActiveArchive {
         true
     }
 
-    pub(super) fn settle(&mut self, view: TaskHistoryView, live: &HistoryWindow) {
-        if self.view.id() == view.id() && self.view.history_epoch() == view.history_epoch() {
-            self.view = view;
-            self.window.boundary = live.boundary;
+    pub(super) fn settle(&mut self, view: TaskHistoryView, live: &HistoryWindow) -> bool {
+        if self.view.id() != view.id() || self.view.history_epoch() != view.history_epoch() {
+            self.hide();
+            return false;
         }
+        self.view = view;
+        self.window.boundary = live.boundary;
+        true
     }
 
     pub(super) fn hide(&mut self) {
@@ -783,6 +786,23 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use rejentt::task_lifecycle::TurnActivitySummary;
+
+    #[test]
+    fn active_archive_rejects_foreign_or_restored_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = TaskSession::new_in_workspace(dir.path()).unwrap();
+        let mut archive = ActiveArchive::new(session.committed_history_view());
+        let live = HistoryWindow::default();
+        assert!(archive.settle(session.committed_history_view(), &live));
+        assert!(!archive.settle(TaskSession::new().committed_history_view(), &live));
+        let restored = TaskSession::restore_checkpoint_in_workspace(
+            &session.export_checkpoint().unwrap(),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(restored.id(), session.id());
+        assert!(!archive.settle(restored.committed_history_view(), &live));
+    }
 
     #[test]
     fn bidirectional_pages_visit_every_observation_without_scanning_previous_tasks() {

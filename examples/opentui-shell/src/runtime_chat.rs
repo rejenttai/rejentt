@@ -2483,23 +2483,28 @@ impl Chat {
                 }
             }
         }
-        if !rejected_before_start {
-            if let Some(session) = self
-                .host
-                .active_chat
-                .as_ref()
-                .and_then(|chat| chat.try_lock().ok())
-            {
+        let mut archive_valid = !self.shell.archive_selected.get();
+        if let Some(session) = self
+            .host
+            .active_chat
+            .as_ref()
+            .and_then(|chat| chat.try_lock().ok())
+        {
+            if !rejected_before_start {
                 self.history
                     .settle(app, &self.shell.transcript, prompt_id, session.session());
-                if self.shell.archive_selected.get() {
-                    if let Some(archive) = self.archive.as_mut() {
-                        archive.settle(session.session().committed_history_view(), &self.history);
-                    }
-                }
                 self.tool_calls
                     .retain(|call| call.belongs_to(&self.shell.transcript));
             }
+            if self.shell.archive_selected.get() {
+                archive_valid = self.archive.as_mut().is_some_and(|archive| {
+                    archive.settle(session.session().committed_history_view(), &self.history)
+                });
+            }
+        }
+        if !archive_valid {
+            self.close_archive();
+            self.history.revoke_details();
         }
         if !self.shell.archive_selected.get() {
             self.archive = None;

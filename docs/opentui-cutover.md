@@ -84,16 +84,22 @@ between terminal and headless commands.
 The native workspace chat keeps a recent window of transcript widgets rather
 than refusing further submissions after a fixed number of turns. When the
 history hint appears, ordinary **Page Up/Down** or wheel scrolling approaching
-a window edge loads the adjacent authorized transcript range while idle. Up to
-three adjacent ranges are mounted, preserving the visible widget anchor across
-range changes. **Ctrl+Page Up/Down** remains available to navigate by explicit
-pages. Returning to the live page restores its original widgets and scroll
-position; starting a submission returns to the live page without resubmitting
-anything from history. Menu and approval input retain priority. While a model
-invocation owns the mutable chat session, the native ScrollBox can scroll its
-mounted entries but does not block waiting for access to older records. This
-is a bounded rolling presentation window, not an unbounded widget tree or
-independently authorized background archive reader.
+a window edge loads the adjacent authorized transcript range. Up to three
+adjacent ranges are mounted in the rolling archive, preserving the visible
+widget anchor across range changes. **Ctrl+Page Up/Down** remains available to
+navigate by explicit pages. Menu and approval input retain priority. At
+admission the existing session provides a read-only view of its committed
+history backed by shared immutable records. While a model invocation owns the
+mutable session, scrolling past the live window reaches that view without
+waiting for the worker lock or reparenting active output widgets. Only one
+transcript surface is visible; the live surface continues receiving its own
+updates. Settlement refreshes the archive boundary for the same session and
+epoch without resetting the selected history position. The ordinary forward
+scroll seam returns to the first mounted live row; starting a submission
+returns to the live page without resubmitting anything from history. The
+archive view is discarded on owner/epoch mismatch, authority reset or session
+change. This is bounded rolling rendering, not an unbounded widget tree or a
+new history store.
 
 Pages draw prompts, canonical replies, retained activity summaries and
 terminal states from the workspace-validated session. Their working size
