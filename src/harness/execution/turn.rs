@@ -21,6 +21,8 @@ pub(crate) use self::permission::{
 #[path = "turn/bounded_loop.rs"]
 mod bounded_loop;
 use self::bounded_loop::run_goal_turn_with_budget_and_gate;
+mod observer;
+pub(crate) use observer::{ToolDispatchObservation, ToolDispatchObserver};
 
 fn process_result_summary(result: &crate::ProcessResult) -> String {
     match result.profile {
@@ -75,6 +77,7 @@ fn execute_with_extensions(
     expected_revision: Option<&str>,
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
+    progress: &mut dyn FnMut(crate::streaming::ToolProgressPhase),
 ) -> Result<ActionExecution, GoalTurnError> {
     if let (super::WorkspaceAction::Extension { name, arguments }, Some(extensions)) =
         (action, extensions)
@@ -137,6 +140,7 @@ fn execute_with_extensions(
         } else {
             None
         };
+    progress(crate::streaming::ToolProgressPhase::Dispatched);
     let owner_wait = permission_gate.and_then(ActionPermissionGate::owner_wait);
     execute_action_with_revision(
         session,
@@ -263,6 +267,7 @@ fn run_goal_turn_with_extensions_and_approval<D: DecisionSource + ?Sized>(
         None,
         None,
         extension_approval,
+        &mut |_| {},
     )? {
         ActionExecution::Complete(result) => finish_turn(
             session,
@@ -427,6 +432,7 @@ pub fn run_goal_turn_with_budget_and_extensions<D: BoundedDecisionSource + ?Size
         extensions,
         None,
         None,
+        None,
     )
 }
 
@@ -452,6 +458,7 @@ pub fn run_goal_turn_with_budget_and_approved_extensions<D: BoundedDecisionSourc
         Some(extensions),
         None,
         Some(approval),
+        None,
     )
 }
 
@@ -478,7 +485,20 @@ pub(crate) fn run_goal_turn_with_budget_and_permission_gate<D: BoundedDecisionSo
         None,
         Some(permission_gate),
         None,
+        None,
     )
+}
+
+/// Same authority and execution path as the ordinary bounded turn. The observer
+/// receives changes but cannot authorize effects, select tools, or replace results.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_observed_permission_turn<D: BoundedDecisionSource + ?Sized>(
+    session: &mut TaskSession, task_id: Uuid, turn_id: Uuid, goal: &str, max_actions: usize,
+    decision_source: &mut D, permission_gate: &mut ActionPermissionGate<'_>,
+    observer: &mut ToolDispatchObserver<'_>,
+) -> Result<GoalTurnResult, GoalTurnError> {
+    run_goal_turn_with_budget_and_gate(session, task_id, turn_id, goal, max_actions,
+        decision_source, None, Some(permission_gate), None, Some(observer))
 }
 
 #[allow(clippy::too_many_arguments)] // Preserves the execution API while adding host-owned extensions and permission.
@@ -503,6 +523,7 @@ pub(crate) fn run_goal_turn_with_budget_and_extensions_and_gate<
         decision_source,
         extensions,
         permission_gate,
+        None,
         None,
     )
 }

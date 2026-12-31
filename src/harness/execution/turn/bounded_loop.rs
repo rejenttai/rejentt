@@ -30,6 +30,7 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
     extensions: Option<&TurnExtensions<'_>>,
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     mut extension_approval: Option<&mut ExtensionApprovalGate<'_>>,
+    mut observer: Option<&mut super::ToolDispatchObserver<'_>>,
 ) -> Result<GoalTurnResult, GoalTurnError> {
     session
         .validate_running_turn(task_id, turn_id)
@@ -134,7 +135,24 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
         let action = selection.action;
         let tool_call_id = selection.tool_call_id;
         let expected_revision = decision_source.expected_file_revision(&action);
-        match execute_with_extensions(
+        use crate::contracts::goal_turn::{workspace_action_name, WorkspaceAction};
+        use crate::streaming::ToolProgressPhase as Phase;
+        let observed_tool = observer.is_some() && !matches!(action, WorkspaceAction::Complete { .. }
+            | WorkspaceAction::Cancel | WorkspaceAction::Continue | WorkspaceAction::Unsupported { .. });
+        let identity = observed_tool.then(|| (Uuid::new_v4(), std::time::Instant::now()));
+        let session_id = session.id();
+        let mut observe = |phase, result| {
+            if let (Some((invocation, start)), Some(callback)) = (identity, observer.as_deref_mut()) {
+                callback(super::ToolDispatchObservation {
+                    session: session_id, task: task_id, turn: turn_id, invocation,
+                    provider_call: tool_call_id.as_ref(), operation: workspace_action_name(&action),
+                    phase, elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    result,
+                });
+            }
+        };
+        observe(Phase::Admitted, None);
+        let execution = execute_with_extensions(
             session,
             task_id,
             turn_id,
@@ -143,7 +161,16 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             expected_revision.as_deref(),
             permission_gate.as_deref_mut(),
             extension_approval.as_deref_mut(),
-        )? {
+            &mut |phase| observe(phase, None),
+        );
+        match &execution {
+            Ok(ActionExecution::Observation(obs)) => observe(super::observer::observation_phase(obs), Some(obs)),
+            Ok(ActionExecution::Failed { observation, .. }) => observe(Phase::Failed, Some(observation)),
+            Ok(ActionExecution::Cancel) => observe(Phase::Cancelled, None),
+            Err(_) => observe(Phase::Failed, None),
+            _ => {}
+        }
+        match execution? {
             ActionExecution::Complete(result) => {
                 activity.push(CorrelatedTurnActivity {
                     summary: TurnActivitySummary::Completed,

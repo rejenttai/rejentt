@@ -11,6 +11,7 @@ mod provider;
 mod reader;
 mod replay;
 mod sink;
+mod tool_detail;
 
 pub use crate::brain::provider_streaming::{
     provider_text_delta, ArgumentsError, ResponsesArguments, ResponsesCallBatch,
@@ -25,7 +26,7 @@ pub use emitter::{
 pub(crate) use events::STREAM_ENVELOPE_VERSION;
 pub use events::{
     FinalModelUsage, ItemKind, ProcessOutputStream, StreamEnvelope, StreamEvent,
-    TaskInvocationOutcome, TaskLifecycleTransition, TaskPhase,
+    TaskInvocationOutcome, TaskLifecycleTransition, TaskPhase, ToolProgressPhase,
 };
 pub(crate) use projection::project_task_outcome;
 pub use projection::{
@@ -43,6 +44,7 @@ pub use replay::{
     TaskHistoryReadError, MAX_HISTORY_PAGE_PER_LOG,
 };
 pub use sink::{write_activity_positions, JsonlSink, TextSink};
+pub use tool_detail::ToolPresentationDetail;
 
 #[cfg(test)]
 mod tests;

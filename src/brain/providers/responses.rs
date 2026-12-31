@@ -1,5 +1,5 @@
 use super::*;
-use crate::brain::parse::{parse_responses_decision, responses_token_usage};
+use crate::brain::parse::{parse_responses_decision_value, responses_token_usage};
 
 /// Provider families that use the OpenAI Responses protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,7 +135,7 @@ impl ResponsesDecisionSource {
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         mut on_text: F,
-        mut on_result: Option<&mut dyn FnMut(String)>,
+        mut on_result: Option<&mut dyn FnMut(FrontendDelta)>,
     ) -> Result<DecisionSelection, ModelError>
     where
         F: FnMut(String) -> Result<(), ModelError>,
@@ -158,7 +158,7 @@ impl ResponsesDecisionSource {
             project_guidance,
             &self.core.extension_declarations,
         )?;
-        let request = super::enable_responses_streaming(&request)?;
+        let request = self.presentation_request(request, true, on_result.is_some())?;
         let advertised_tools = AdvertisedToolNames::from_request(&request)?;
         if task_cancellation_requested(cancellation) {
             return Ok(DecisionSelection {
@@ -208,8 +208,13 @@ impl ResponsesDecisionSource {
                 if advertised_tools.contains("complete_task") {
                     if let Some(deliver) = on_result.as_mut() {
                         if let Some(text) = assembly.observe_completion(&frame) {
-                            deliver(text);
+                            deliver(FrontendDelta::Answer(text));
                         }
+                    }
+                }
+                if let Some(deliver) = on_result.as_mut() {
+                    if let Some(summary) = super::streaming::public_summary_delta(&frame) {
+                        deliver(summary);
                     }
                 }
                 let text = super::streaming::provider_text_delta(&frame);
@@ -394,6 +399,55 @@ impl ResponsesDecisionSource {
                 |_| Ok(()),
             );
         }
+        self.choose_buffered(goal, observations, project_guidance, None, None)
+    }
+
+    fn presentation_request(
+        &self,
+        request: Vec<u8>,
+        stream: bool,
+        observed: bool,
+    ) -> Result<Vec<u8>, ModelError> {
+        // Summaries are not a universal Responses/model/account capability.
+        // Only an exact host opt-in requests them. Unconfigured routes keep
+        // their usual request; never retry a decision behind the user's back.
+        let request_summary = observed
+            && self.provider == ResponsesProvider::OpenAi
+            && std::env::var("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL")
+                .ok()
+                .as_deref()
+                == Some(self.core.model.as_str());
+        if !request_summary {
+            return if stream {
+                super::enable_responses_streaming(&request)
+            } else {
+                Ok(request)
+            };
+        }
+        let mut body: Value =
+            serde_json::from_slice(&request).map_err(|_| ModelError::RequestEncoding)?;
+        if stream {
+            body["stream"] = json!(true);
+        }
+        body["reasoning"]["summary"] = json!("auto");
+        encode_model_request(&body)
+    }
+
+    pub(super) fn choose_buffered(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        on_result: Option<&mut dyn FnMut(FrontendDelta)>,
+    ) -> Result<DecisionSelection, ModelError> {
+        self.last_token_usage = None;
+        if task_cancellation_requested(cancellation) {
+            return Ok(DecisionSelection {
+                action: WorkspaceAction::Cancel,
+                tool_call_id: None,
+            });
+        }
         let remaining = self.core.consume_decision_budget()?;
         let provider = self.provider.model_provider();
         let request = build_responses_request_with_extensions(
@@ -405,6 +459,7 @@ impl ResponsesDecisionSource {
             project_guidance,
             &self.core.extension_declarations,
         )?;
+        let request = self.presentation_request(request, false, on_result.is_some())?;
         let advertised_tools = AdvertisedToolNames::from_request(&request)?;
         let response = post_hosted(
             &self.core.agent,
@@ -414,7 +469,15 @@ impl ResponsesDecisionSource {
             None,
             &request,
         )?;
-        let (selection, usage) = parse_responses_decision(&response, provider, &advertised_tools)?;
+        let value: Value = serde_json::from_slice(&response)
+            .map_err(|_| ModelError::ProviderInvalidJson(provider))?;
+        let (selection, usage) =
+            parse_responses_decision_value(&value, provider, &advertised_tools)?;
+        if let Some(deliver) = on_result {
+            if !task_cancellation_requested(cancellation) {
+                super::streaming::visit_completed_public_summaries(&value, deliver);
+            }
+        }
         if self.final_usage_enabled {
             self.last_token_usage = usage;
         }

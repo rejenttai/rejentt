@@ -30,6 +30,20 @@ pub enum StreamEvent {
         decision: u64,
         phase: TaskPhase,
     },
+    /// Transient observation from the host dispatcher. Neither admission nor dispatch is
+    /// proof of a completed effect. The host identity is independent of provider call IDs.
+    TaskToolProgress {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        invocation_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        operation: String,
+        phase: ToolProgressPhase,
+        /// Time since observed host admission; never a predicted duration.
+        elapsed_ms: u64,
+    },
     ItemStarted {
         item_id: String,
         kind: ItemKind,
@@ -40,6 +54,16 @@ pub enum StreamEvent {
         task_id: String,
         turn_id: String,
         decision: u64,
+        text: String,
+    },
+    /// Display-only, provider-designated public summary. The numeric indices
+    /// are local to this decision, not tool IDs, authorization or answer text.
+    PublicReasoningSummaryDelta {
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        item_index: u64,
+        part_index: u64,
         text: String,
     },
     TextDelta {
@@ -207,6 +231,20 @@ impl StreamEvent {
             reasoning_completion_tokens: *reasoning_completion_tokens,
         })
     }
+}
+
+/// Host-observed progress of one tool invocation. A yielded process is not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolProgressPhase {
+    Admitted,
+    AwaitingApproval,
+    Dispatched,
+    Yielded,
+    Completed,
+    Failed,
+    Cancelled,
+    Unconfirmed,
 }
 
 /// Host-observed model decision boundaries. A selected action is only a
