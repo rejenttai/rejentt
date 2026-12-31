@@ -224,22 +224,21 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
     if live {
         let failure = error.clone();
         let mut ready = ready;
-        let timer = Rc::new(Cell::new(None));
-        let cancel = timer.clone();
-        timer.set(Some(app.set_interval(
+        schedule_poll(
+            &app,
             Duration::from_millis(40),
-            move |cx| {
-                let result = (|| -> io::Result<bool> {
+            Rc::new(RefCell::new(move |app: &App| {
+                let result = (|| -> io::Result<Option<Duration>> {
                     // Timers run outside rendering; acknowledge only after the
                     // renderer has completed its first event-loop frame.
-                    if cx.app().frame_number() > 0 {
+                    if app.frame_number() > 0 {
                         if let Some(mut output) = ready.take() {
                             output.write_all(b"R")?;
                         }
                     }
                     let mut source = state.borrow_mut();
                     let Source::Live(events) = &mut *source else {
-                        return Ok(true);
+                        return Ok(None);
                     };
                     if events.update()? {
                         let (heading, status, _) = events.presentation();
@@ -249,22 +248,20 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
                         }
                         set_status(&status_line, status, width.get());
                     }
-                    Ok(events.next_poll().is_none() && ready.is_none())
+                    Ok(events
+                        .next_poll_delay()
+                        .or_else(|| ready.as_ref().map(|_| Duration::from_millis(40))))
                 })();
                 match result {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        if let Some(id) = cancel.take() {
-                            cx.app().cancel_timer(id);
-                        }
-                    }
+                    Ok(delay) => delay,
                     Err(err) => {
                         *failure.borrow_mut() = Some(err);
-                        cx.app().quit();
+                        app.quit();
+                        None
                     }
                 }
-            },
-        )));
+            })),
+        );
     }
     app.run()?;
     if let Some(err) = error.borrow_mut().take() {
@@ -275,6 +272,33 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
         std::process::exit(130);
     }
     Ok(())
+}
+
+// Reuse the native interval while its cadence is unchanged. Catch-up uses
+// the native minimum interval (1 ms); OpenTUI skips expired interval ticks
+// and services input and redraws between finite bursts. Returning to an
+// empty pipe restores the ordinary interval and EOF cancels it completely.
+fn schedule_poll<F>(app: &App, delay: Duration, tick: Rc<RefCell<F>>)
+where
+    F: FnMut(&App) -> Option<Duration> + 'static,
+{
+    let timer = Rc::new(Cell::new(None));
+    let active = timer.clone();
+    timer.set(Some(app.set_interval(
+        delay.max(Duration::from_millis(1)),
+        move |cx| {
+            let next = tick.borrow_mut()(cx.app());
+            if next == Some(delay) {
+                return;
+            }
+            if let Some(id) = active.take() {
+                cx.app().cancel_timer(id);
+            }
+            if let Some(next) = next {
+                schedule_poll(cx.app(), next, Rc::clone(&tick));
+            }
+        },
+    )));
 }
 
 fn set_status(widget: &Text, status: EventStatus, width: u16) {

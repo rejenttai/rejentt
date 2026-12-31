@@ -862,16 +862,15 @@ impl Chat {
             if key.matches("alt+right") || key.matches("alt+left") {
                 let forward = key.matches("alt+right");
                 let chat = keys.borrow();
-                if chat
-                    .running
-                    .as_ref()
-                    .is_some_and(|r| r.projection.live.page_details(forward))
-                    || chat
-                        .tool_calls
-                        .iter()
-                        .rev()
-                        .any(|call| call.page_details(forward))
-                {
+                if chat.running.as_ref().is_some_and(|r| {
+                    r.projection.live.page_visible_details(
+                        cx.app(),
+                        &chat.shell.transcript,
+                        forward,
+                    )
+                }) || chat.tool_calls.iter().rev().any(|call| {
+                    call.page_visible_details(cx.app(), &chat.shell.transcript, forward)
+                }) {
                     cx.prevent_default();
                     cx.stop_propagation();
                     return;
@@ -954,11 +953,15 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
+                let transcript = chat.shell.transcript.clone();
                 if let Some(running) = &mut chat.running {
-                    running.projection.live.toggle();
+                    running
+                        .projection
+                        .live
+                        .toggle_visible_details(cx.app(), &transcript);
                 }
                 for call in &mut chat.tool_calls {
-                    call.toggle_details();
+                    call.toggle_visible_details(cx.app(), &transcript);
                 }
                 chat.idle_footer();
                 chat.shell.resize(cx.app().size().0, cx.app().size().1);

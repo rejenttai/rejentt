@@ -370,8 +370,10 @@ shows `Awaiting task outcome`. The outcome is shown only if it is received.
 For example, `Outcome: paused` reports that the CLI saved a pause; it
 does not resume the task. EOF without an outcome leaves it unknown. The live viewer follows one invocation without a lifetime event-count or
 total reply-size cutoff. Each frame is limited to 16 KiB and passes the
-same sequence, task ownership, control-character and outcome checks. It
-keeps a rolling 16 KiB display window of authorized text and fixed labels.
+same sequence, task ownership, control-character and outcome checks. After a
+full batch the viewer can drain more queued frames on the next UI turn,
+with per-turn time and record limits. An empty pipe returns to its idle
+poll cadence; EOF stops polling. It keeps a rolling 16 KiB display window of authorized text and fixed labels.
 When the window rolls, its heading signals that earlier content is no longer
 available here; a partial Markdown item is shown literally, not folded as
 a complete diff. Scrolling away from the tail retains one bounded reading

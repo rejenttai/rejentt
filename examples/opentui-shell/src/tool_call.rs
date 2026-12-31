@@ -340,6 +340,54 @@ impl ToolCall {
     pub(super) fn body_len(&self) -> usize {
         self.details.borrow().len()
     }
+    // Keyboard navigation follows the mounted, visible transcript page.
+    // A logical origin alone is insufficient: prior activity page rows retain
+    // their owner but are detached from the actual widget tree.
+    pub(crate) fn visible_in(&self, transcript: &ScrollBox) -> bool {
+        if !self.row.is_shown() || !transcript.is_shown() {
+            return false;
+        }
+        let mut parent = self.row.parent();
+        while let Some(node) = parent {
+            if node.is(transcript) {
+                let row = self.row.rect();
+                let viewport = transcript.rect();
+                return row.width > 0.0
+                    && row.height > 0.0
+                    && row.screen_x < viewport.screen_x + f64::from(viewport.width)
+                    && viewport.screen_x < row.screen_x + f64::from(row.width)
+                    && row.screen_y < viewport.screen_y + f64::from(viewport.height)
+                    && viewport.screen_y < row.screen_y + f64::from(row.height);
+            }
+            parent = node.parent();
+        }
+        false
+    }
+
+    pub(super) fn page_visible_details(
+        &self,
+        app: &App,
+        transcript: &ScrollBox,
+        forward: bool,
+    ) -> bool {
+        if !self.visible_in(transcript) {
+            return false;
+        }
+        let mut details = self.details.borrow_mut();
+        details.fit_viewport(app.size());
+        details.page(forward)
+    }
+
+    pub(crate) fn toggle_visible_details(&mut self, app: &App, transcript: &ScrollBox) -> bool {
+        if !self.visible_in(transcript) {
+            return false;
+        }
+        let mut details = self.details.borrow_mut();
+        details.fit_viewport(app.size());
+        details.toggle()
+    }
+
+    #[cfg(test)]
     pub(super) fn page_details(&self, forward: bool) -> bool {
         self.details.borrow_mut().page(forward)
     }
@@ -347,6 +395,7 @@ impl ToolCall {
     pub(crate) fn has_details(&self) -> bool {
         !self.details.borrow().is_empty()
     }
+    #[cfg(test)]
     pub(crate) fn toggle_details(&mut self) -> bool {
         self.details.borrow_mut().toggle()
     }
@@ -451,6 +500,38 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use std::path::Path;
+
+    #[test]
+    fn keyboard_detail_navigation_ignores_detached_and_refits_resized_rows() {
+        let app = TestApp::new(60, 24);
+        let shell = crate::Shell::mount(&app, Path::new("/workspace"), None);
+        let slot = View::new(&app).column().shrink(0.0);
+        shell.transcript.add(&slot);
+        let source = "0123456789".repeat(1000);
+        let mut visible =
+            ToolCall::mount(&app, &slot, "visible", Outcome::Complete, source.clone());
+        let mut detached = ToolCall::mount(&app, &slot, "detached", Outcome::Complete, source);
+        assert!(detached.toggle_details());
+        detached.row_view().detach();
+        app.render();
+        assert!(detached.belongs_to(&shell.transcript));
+        assert!(!detached.toggle_visible_details(&app, &shell.transcript));
+        assert!(!detached.page_visible_details(&app, &shell.transcript, true));
+        assert_eq!(detached.details.borrow().page_bounds().0, 0);
+        assert!(visible.toggle_visible_details(&app, &shell.transcript));
+        assert_eq!(visible.details.borrow().page_bounds(), (0, 60 * 24));
+        app.resize(80, 30);
+        app.render();
+        shell.transcript.scroll_to(0.0, 0.0);
+        app.render();
+        assert!(visible.page_visible_details(&app, &shell.transcript, true));
+        assert_eq!(
+            visible.details.borrow().page_bounds(),
+            (80 * 30, 2 * 80 * 30)
+        );
+        assert!(visible.page_visible_details(&app, &shell.transcript, false));
+        assert_eq!(visible.details.borrow().page_bounds(), (0, 80 * 30));
+    }
 
     #[test]
     fn activity_frames_show_only_authoritative_safe_summary_fields() {

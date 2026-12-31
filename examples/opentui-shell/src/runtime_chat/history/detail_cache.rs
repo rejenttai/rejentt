@@ -120,6 +120,16 @@ impl DetailCache {
         if record.task_id() != task.id() || record.turn_id() != turn.id() {
             return None;
         }
+        // Core can append multiple summaries for the same invocation. The
+        // generic Completed paired with ExtensionCompleted has no standalone
+        // row; the specialized Cargo test evidence must retain its own typed
+        // outcome rather than redisplaying the generic process detail.
+        if matches!(
+            record.summary(),
+            TurnActivitySummary::Completed | TurnActivitySummary::OfflineCargoTestFinished { .. }
+        ) {
+            return None;
+        }
         let invocation = record.invocation_id()?.to_string();
         let task = task_id;
         let turn = turn_id;
@@ -142,6 +152,16 @@ mod tests {
     // Give the fixture an ordinary Core-validated activity with an observed
     // dispatch UUID. Its checkpoint must carry metadata only, never output.
     fn saved(dir: &std::path::Path, invocation: &str) -> TaskSession {
+        saved_activities(
+            dir,
+            &[(TurnActivitySummary::ExtensionCompleted, invocation)],
+        )
+    }
+
+    fn saved_activities(
+        dir: &std::path::Path,
+        activities: &[(TurnActivitySummary, &str)],
+    ) -> TaskSession {
         let mut session = TaskSession::new_in_workspace(dir).unwrap();
         let task = session.create_task("run authorized extension");
         let id = task.id();
@@ -149,11 +169,21 @@ mod tests {
         let turn = task.create_turn().unwrap();
         task.transition_turn(turn, TurnState::Running).unwrap();
         session
-            .cancel_turn_with_activity(id, turn, &[TurnActivitySummary::ExtensionCompleted])
+            .cancel_turn_with_activity(
+                id,
+                turn,
+                &activities
+                    .iter()
+                    .map(|(summary, _)| *summary)
+                    .collect::<Vec<_>>(),
+            )
             .unwrap();
         let mut checkpoint: serde_json::Value =
             serde_json::from_slice(&session.export_checkpoint().unwrap()).unwrap();
-        checkpoint["tasks"][0]["activity_history"][0]["invocation_id"] = invocation.into();
+        for (index, (_, invocation)) in activities.iter().enumerate() {
+            checkpoint["tasks"][0]["activity_history"][index]["invocation_id"] =
+                (*invocation).into();
+        }
         TaskSession::restore_checkpoint_in_workspace(&serde_json::to_vec(&checkpoint).unwrap(), dir)
             .unwrap()
     }
@@ -280,6 +310,86 @@ mod tests {
             "{frame}"
         );
         assert!(!frame.contains("OWNER-ARCHIVE-TAIL"), "{frame}");
+    }
+
+    #[test]
+    fn native_history_pairs_restore_one_detail_and_keep_cargo_test_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let extension = "00000000-0000-4000-8000-000000000001";
+        let cargo = "00000000-0000-4000-8000-000000000002";
+        // Same correlated activity pairs emitted by Core for ExtensionCompleted
+        // and a successful process that produced no passing Cargo test evidence.
+        let session = saved_activities(
+            dir.path(),
+            &[
+                (TurnActivitySummary::Completed, extension),
+                (TurnActivitySummary::ExtensionCompleted, extension),
+                (
+                    TurnActivitySummary::ProcessFinished {
+                        succeeded: true,
+                        output_bytes: 10,
+                    },
+                    cargo,
+                ),
+                (
+                    TurnActivitySummary::OfflineCargoTestFinished {
+                        filter_hash: None,
+                        passed: false,
+                        retry_any_filter: false,
+                    },
+                    cargo,
+                ),
+            ],
+        );
+        let task = &session.list_tasks()[0];
+        let turn = &task.turns()[0];
+        let (owner, t, u) = (
+            session.id().to_string(),
+            task.id().to_string(),
+            turn.id().to_string(),
+        );
+        let app = TestApp::new(90, 60);
+        let shell = crate::Shell::mount(&app, dir.path(), None);
+        let mut cache = DetailCache::default();
+        for (id, label, body) in [
+            (extension, "Extension live", "EXTENSION-OWNER-OUTPUT"),
+            (cargo, "Process live", "PROCESS-OWNER-OUTPUT"),
+        ] {
+            let call = ToolCall::mount(
+                &app,
+                &shell.transcript,
+                label,
+                Outcome::Complete,
+                body.into(),
+            );
+            cache.remember(&owner, [&t, &u, id], label, Outcome::Complete, &call);
+        }
+        shell.transcript.clear();
+        let mut calls = VecDeque::new();
+        Page {
+            start: Cursor::default(),
+            end: Cursor::at_task(1),
+        }
+        .render(&app, &shell.transcript, &mut calls, &session, &cache);
+        assert_eq!(
+            calls.len(),
+            3,
+            "one extension, one process, one Cargo outcome"
+        );
+        for call in &mut calls {
+            assert!(call.toggle_details());
+        }
+        shell.transcript.scroll_to_bottom();
+        let frame = app.render().text();
+        assert_eq!(
+            frame.matches("EXTENSION-OWNER-OUTPUT").count(),
+            1,
+            "{frame}"
+        );
+        assert_eq!(frame.matches("PROCESS-OWNER-OUTPUT").count(), 1, "{frame}");
+        assert!(frame.contains("Cargo test · did not pass"), "{frame}");
+        assert!(frame.contains("Filter: full suite"), "{frame}");
+        assert!(frame.contains("Retry any filter: no"), "{frame}");
     }
 
     #[test]

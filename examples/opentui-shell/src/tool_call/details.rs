@@ -216,6 +216,10 @@ impl Detail {
         self.paint();
         true
     }
+    #[cfg(test)]
+    pub(super) fn page_bounds(&self) -> (usize, usize) {
+        (self.start(), self.end())
+    }
     pub fn fit_viewport(&mut self, size: (u16, u16)) {
         self.fit(size);
     }

@@ -455,6 +455,25 @@ impl LiveRows {
         self.body_bytes != 0
     }
 
+    pub(super) fn page_visible_details(
+        &self,
+        app: &App,
+        transcript: &ScrollBox,
+        forward: bool,
+    ) -> bool {
+        self.rows[self.visible_range()]
+            .iter()
+            .rev()
+            .any(|r| r.call.page_visible_details(app, transcript, forward))
+    }
+    pub(super) fn toggle_visible_details(&mut self, app: &App, transcript: &ScrollBox) {
+        let range = self.visible_range();
+        for row in &mut self.rows[range] {
+            row.call.toggle_visible_details(app, transcript);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn page_details(&self, forward: bool) -> bool {
         self.rows[self.visible_range()]
             .iter()
@@ -462,6 +481,7 @@ impl LiveRows {
             .any(|r| r.call.page_details(forward))
     }
 
+    #[cfg(test)]
     pub(super) fn toggle(&mut self) {
         let range = self.visible_range();
         for r in &mut self.rows[range] {
