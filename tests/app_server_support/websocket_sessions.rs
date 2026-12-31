@@ -212,6 +212,25 @@ fn installed_websocket_roles_reconnect_scoped_replay_and_disconnect() {
     assert_eq!(settled["final_message"], Value::Null);
     drop(held);
 
+    // Losing the origin cancels its invocation, not other peers' access to
+    // the retained checkpoint. A viewer still sees only its projection.
+    let snapshot = owner.result("thread/read", json!({"thread_id":thread}));
+    assert_eq!(snapshot["thread_id"], thread);
+    let tasks = snapshot["tasks"].as_array().unwrap();
+    assert!(!tasks.is_empty());
+    assert!(tasks
+        .iter()
+        .all(|task| task["task_id"].is_string() && task["goal"]["text"].is_string()));
+    let owner_task_id = tasks[0]["task_id"].clone();
+    let snapshot = viewer.result("thread/read", json!({"thread_id":thread}));
+    assert_eq!(snapshot["tasks"][0]["task_id"], owner_task_id);
+    assert_eq!(snapshot["thread_id"], thread);
+    assert!(snapshot["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|task| task.get("goal").is_none()));
+
     owner.result("client/revoke", json!({"actor_id":controller_actor}));
     assert_handshake_rejected(server.address, Some(&controller_token), None, "/");
     owner.result("client/revoke", json!({"actor_id":viewer_actor}));
@@ -317,6 +336,13 @@ fn installed_websocket_approval_owner_lifetime_and_revocation() {
         .path()
         .join("approval-actor-revoked.txt")
         .exists());
+    let snapshot = owner.result("thread/read", json!({"thread_id":thread}));
+    assert_eq!(snapshot["thread_id"], thread);
+    let tasks = snapshot["tasks"].as_array().unwrap();
+    assert!(!tasks.is_empty());
+    assert!(tasks
+        .iter()
+        .all(|task| task["task_id"].is_string() && task["goal"]["text"].is_string()));
     assert_handshake_rejected(server.address, Some(&token), None, "/");
     drop(controller);
     drop(owner);

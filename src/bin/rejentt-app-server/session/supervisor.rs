@@ -522,10 +522,12 @@ impl Service {
                     .sessions
                     .get_mut(&params.thread_id)
                     .ok_or(rpc::Fault::State("thread_not_attached"))?;
+                // Reading the retained checkpoint belongs to this attachment,
+                // independent of the previous invocation's cancellation.
                 let mut value = managed.session.request(
                     C::ThreadRead(params),
                     input,
-                    &managed.turn_connection,
+                    &peer_connection,
                     None,
                 )?;
                 if role != Role::Owner {
