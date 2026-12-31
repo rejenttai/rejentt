@@ -7,8 +7,8 @@ native-frame 86x28
  0:0
 03 |
  0:0
-04 |     • custom.extension · running · 4 ms at update
- 0:0 5:2 6:3 50:0
+04 |     • custom.extension · dispatched · 4 ms at update
+ 0:0 5:2 6:3 53:0
 05 |     stdout: building
  0:0 5:1 21:0
 06 |

@@ -39,7 +39,7 @@ fn label(phase: Phase) -> (&'static str, Outcome) {
     match phase {
         Phase::Admitted => ("admitted", Outcome::Notice),
         Phase::AwaitingApproval => ("awaiting approval", Outcome::Notice),
-        Phase::Dispatched => ("running", Outcome::Notice),
+        Phase::Dispatched => ("dispatched", Outcome::Notice),
         Phase::Yielded => ("yielded", Outcome::Notice),
         Phase::Completed => ("completed", Outcome::Complete),
         Phase::Failed => ("failed", Outcome::Failed),
@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(slot.children().len(), 2);
         let collapsed = app.render().text();
         assert!(
-            collapsed.contains("running · 4 ms at update")
+            collapsed.contains("dispatched · 4 ms at update")
                 && collapsed.contains("admitted · 0 ms at update")
         );
         assert!(!collapsed.contains("stdout"));
@@ -559,7 +559,7 @@ mod tests {
         rows.take_calls(&app);
         let frame = app.render().text();
         assert!(
-            frame.contains("final status unavailable") && !frame.contains("running ·"),
+            frame.contains("final status unavailable") && !frame.contains("dispatched ·"),
             "{frame}"
         );
     }
