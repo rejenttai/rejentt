@@ -37,6 +37,7 @@ struct Capabilities {
     approval: bool,
     history: bool,
     result_pages: bool,
+    activity_pages: bool,
     supervised: bool,
 }
 impl Capabilities {
@@ -57,6 +58,7 @@ impl Capabilities {
         let live = session && has(EVENT_CAP);
         let approval = session && has(APPROVAL_CAP) && role == Role::Owner;
         let history = session && has(HISTORY_CAP);
+        let activity_pages = session && role == Role::Owner && has(ACTIVITY_DETAIL_CAP);
         let result_pages = session && role == Role::Owner && has(RESULT_CAP);
         let supervised = session && has(SUPERVISED_CAP);
         let pairs = [
@@ -65,6 +67,7 @@ impl Capabilities {
             (APPROVAL_CAP, approval),
             (HISTORY_CAP, history),
             (RESULT_CAP, result_pages),
+            (ACTIVITY_DETAIL_CAP, activity_pages),
             (SUPERVISED_CAP, supervised),
         ];
         if p.required_capabilities.iter().any(|name| {
@@ -81,6 +84,7 @@ impl Capabilities {
             approval,
             history,
             result_pages,
+            activity_pages,
             supervised,
         };
         Ok(
@@ -119,6 +123,7 @@ impl Managed {
         session.approval = true;
         session.history = true;
         session.result_pages = true;
+        session.activity_pages = true;
         session.background = true;
         Self {
             session,
@@ -547,6 +552,17 @@ impl Service {
                     }
                 }
                 Ok(value)
+            }
+            C::ActivityDetail(p) => {
+                Self::require_owner(self.attached_scope(peer, p.thread_id)?)?;
+                if !caps.activity_pages {
+                    return Err(rpc::Fault::State("capability_not_negotiated"));
+                }
+                self.sessions
+                    .get_mut(&p.thread_id)
+                    .ok_or(rpc::Fault::State("thread_not_attached"))?
+                    .session
+                    .request(C::ActivityDetail(p), input, &peer_connection, None)
             }
             C::TurnResult(p) => {
                 // Check the live peer and binding before projecting any owner content.

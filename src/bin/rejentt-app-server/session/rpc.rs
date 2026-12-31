@@ -88,6 +88,7 @@ fn parse_command(method: &str, params: &RawValue) -> Result<Command, Fault> {
         "thread/read" => Command::ThreadRead(decode(params)?),
         "thread/history" => Command::ThreadHistory(decode(params)?),
         "thread/list" => Command::ThreadList(decode(params)?),
+        "task/activities" => Command::ActivityDetail(decode(params)?),
         "turn/result" => Command::TurnResult(decode(params)?),
         "turn/start" => Command::TurnStart(decode(params)?),
         "turn/interrupt" => Command::Interrupt(decode(params)?),
@@ -150,6 +151,15 @@ pub(super) struct History {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct List {
+    pub limit: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ActivityPage {
+    pub thread_id: Uuid,
+    pub task_id: Uuid,
+    #[serde(default)]
+    pub after: usize,
     pub limit: usize,
 }
 #[derive(Deserialize)]
@@ -221,6 +231,7 @@ pub(super) enum Command {
     ThreadList(List),
     TurnStart(Start),
     TurnResult(ResultPage),
+    ActivityDetail(ActivityPage),
     Interrupt(Invocation),
     Approval(Approval),
     EventRead(EventRead),
@@ -286,6 +297,39 @@ pub(super) fn settlement_excerpt(text: &str) -> (String, bool) {
     (
         text[..end].chars().filter(visible).collect(),
         end != text.len(),
+    )
+}
+
+/// Project only durable, owner-authorized settlement facts. No live detail,
+/// filter hash, path, error text, command, output, tool arguments or grants.
+pub(super) fn read_activity_page(chat: &ChatSession, p: ActivityPage) -> super::ParamsResult {
+    use rejentt::task_lifecycle::TurnActivitySummary as S;
+    if !(1..=32).contains(&p.limit) {
+        return Err(Fault::Invalid);
+    }
+    let task = chat
+        .session()
+        .get_task(p.task_id)
+        .ok_or(Fault::State("activity_unavailable"))?;
+    let records = task.activity_history();
+    let rows = records.get(p.after..).ok_or(Fault::Invalid)?.iter().take(p.limit).map(|event| {
+        let summary = event.summary();
+        let facts = match summary {
+            S::ProcessFinished { succeeded, output_bytes } | S::OfflineReadOnlyExecFinished { succeeded, output_bytes } => json!({"succeeded":succeeded, "output_bytes":output_bytes}),
+            S::OfflineCargoTestFinished { passed, .. } => json!({"passed":passed}),
+            S::FileRead { bytes_read } => json!({"bytes_read":bytes_read}),
+            S::FileRangeRead { start_line, end_line, bytes_returned } => json!({"start_line":start_line, "end_line":end_line, "bytes_returned":bytes_returned}),
+            S::FileCreated { bytes_written } | S::TextReplaced { bytes_written } => json!({"bytes_written":bytes_written}),
+            S::DirectoryListed { entry_count } => json!({"entry_count":entry_count}),
+            S::TextSearched { location_count } | S::TreeTextSearched { location_count } => json!({"location_count":location_count}),
+            S::BudgetExhausted { actions } => json!({"actions":actions}),
+            _ => json!({}),
+        };
+        json!({"turn_id":event.turn_id(),"position":event.sequence(),"invocation_id":event.invocation_id(),"tool_call_id":event.tool_call_id().map(|id|id.as_str()),"kind":summary.kind().as_str(),"facts":facts})
+    }).collect::<Vec<_>>();
+    let end = p.after + rows.len();
+    Ok(
+        json!({"thread_id":p.thread_id,"task_id":p.task_id,"entries":rows,"next":(end<records.len()).then_some(end)}),
     )
 }
 

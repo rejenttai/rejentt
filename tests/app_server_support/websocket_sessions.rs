@@ -57,9 +57,17 @@ fn installed_owner_reads_large_final_result_across_pages_and_reattachment() {
     let ids = json!({"thread_id":thread,"task_id":result["task_id"],"turn_id":result["turn_id"]});
     // Access to scoped metadata/control does not confer access to the answer.
     for token in [viewer_token, control_token] {
-        let mut peer = initialized(server.address, &token, &[RESULT]);
+        let mut peer = initialized(
+            server.address,
+            &token,
+            &[RESULT, "rejentt.retained-activity-pages.v1"],
+        );
         peer.result("thread/attach", json!({"thread_id":thread}));
         peer.reject("turn/result", ids.clone());
+        peer.reject(
+            "task/activities",
+            json!({"thread_id":thread,"task_id":result["task_id"],"limit":1}),
+        );
     }
     owner.result("thread/detach", json!({"thread_id":thread}));
     owner.reject("turn/result", ids.clone());

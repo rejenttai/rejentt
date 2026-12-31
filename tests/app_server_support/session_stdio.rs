@@ -534,7 +534,11 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
     owner.close();
 
     eprintln!("stdio fixture phase: resume");
-    let mut minimal = launch(&fixture, "read", &[HISTORY, RESULT]);
+    let mut minimal = launch(
+        &fixture,
+        "read",
+        &[HISTORY, RESULT, "rejentt.retained-activity-pages.v1"],
+    );
     let resumed = result(minimal.reply(req(2, "thread/resume", json!({"thread_id":thread}))));
     assert_eq!(resumed["thread_id"], thread);
     assert_ne!(resumed["epoch"], epoch);
@@ -545,6 +549,28 @@ fn installed_session_rpc_streams_replays_resumes_interrupts_and_owns_permissions
         "retained read, denial, interruption missing: {history}"
     );
     let task_id = tasks[0]["task_id"].clone();
+    // Cold restore is authorized by the new host, not by the previous epoch.
+    let query = json!({"thread_id":thread,"task_id":task_id,"limit":1});
+    let details = result(minimal.reply(req(94, "task/activities", query.clone())));
+    let rows = details["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "file_read");
+    assert_eq!(
+        rows[0]["facts"]["bytes_read"],
+        "fixture-file-private-marker".len()
+    );
+    assert!(!details.to_string().contains("fixture-file-private-marker"));
+    assert_eq!(details["next"], 1);
+    for (key, value) in [
+        ("thread_id", foreign.clone()),
+        ("task_id", foreign.clone()),
+        ("after", json!(u64::MAX)),
+        ("limit", json!(33)),
+    ] {
+        let mut invalid = query.clone();
+        invalid[key] = value;
+        assert_error(minimal.reply(req(95, "task/activities", invalid)));
+    }
     let page = result(minimal.reply(req(38, "turn/result",
         json!({"thread_id":thread, "task_id":task_id, "turn_id":tasks[0]["turn_id"],"limit_bytes":5})
     )));

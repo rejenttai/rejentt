@@ -72,6 +72,7 @@ grant execution.
 | `thread/read` | `thread_id`, optional `after` | Idle thread checkpoint page by task creation order; bounded user goal and canonical final answer, latest turn identity/state, no raw tool output |
 | `thread/history` | `thread_id`, `task_id`, `limit` (1–32), optional opaque `cursor` | Existing metadata-only TaskSession history projection, acknowledged lifecycle/activity positions and `has_more`; requires history capability |
 | `turn/start` | `thread_id`, `text` | Invocation UUID for one accepted worker; actual task/turn admission follows the shared event contract |
+| `task/activities` | `thread_id`, `task_id`, optional `after`, `limit` | Owner-only retained settlement metadata page; requires `rejentt.retained-activity-pages.v1` |
 | `turn/result` | `thread_id`, `task_id`, `turn_id`, optional `after`, `limit_bytes` | Owner-only canonical successful final answer page for the idle attached session; requires `rejentt.turn-result-pages.v1` |
 | `turn/interrupt` | `thread_id`, `invocation_id` | Cancellation requested, not cancellation confirmed |
 | `approval/response` | `thread_id`, `invocation_id`, `approval_id`, `approve` | One matching pending action decision; no persistent grant |
@@ -275,3 +276,22 @@ The example only launches the trusted, co-built probe next to Cargo's
 does not install the probe. Success requires one correlated initialize
 reply with no task capabilities, stdout EOF, and a successful child
 exit. It does not start a session, run a task, or open a network port.
+
+### Retained workstream details
+
+After an authorized resume, an owner can read `task/activities` for a task
+in the attached, idle thread. Negotiate `rejentt.session-rpc.v1` and
+`rejentt.retained-activity-pages.v1` on the new connection. Neither the old
+epoch nor a stored activity identity is a grant. Viewers and controllers
+cannot negotiate or invoke the owner read.
+
+The zero-based `after` offset indexes immutable recorded activities.
+Request 1–32 entries. Each entry carries its authoritative turn and position,
+optional invocation/tool-call identities, kind, and typed numeric/Boolean
+facts where retained (for example, process success and output-byte count).
+A null `next` ends the page sequence. Missing facts are unavailable, not zero.
+This projection uses the existing TaskSession checkpoint; it adds no store,
+background capture, or permission inheritance. Raw stdout, stderr, diffs,
+extension results, paths, diagnostics, and private reasoning are **not**
+archived or recovered by this method. Restoring a session does not reexecute
+a tool. Final answer pages remain a separate owner-authorized read.
