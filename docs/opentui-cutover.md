@@ -83,11 +83,17 @@ between terminal and headless commands.
 
 The native workspace chat keeps a recent window of transcript widgets rather
 than refusing further submissions after a fixed number of turns. When the
-history hint appears, use **Ctrl+Page Up** and **Ctrl+Page Down** while idle to
-browse older or newer pages. Ordinary scrolling stays within the mounted
-page. Returning to the live page restores its original widgets and scroll
+history hint appears, ordinary **Page Up/Down** or wheel scrolling approaching
+a window edge loads the adjacent authorized transcript range while idle. Up to
+three adjacent ranges are mounted, preserving the visible widget anchor across
+range changes. **Ctrl+Page Up/Down** remains available to navigate by explicit
+pages. Returning to the live page restores its original widgets and scroll
 position; starting a submission returns to the live page without resubmitting
-anything from history. Menu and approval input retain priority.
+anything from history. Menu and approval input retain priority. While a model
+invocation owns the mutable chat session, the native ScrollBox can scroll its
+mounted entries but does not block waiting for access to older records. This
+is a bounded rolling presentation window, not an unbounded widget tree or
+independently authorized background archive reader.
 
 Pages draw prompts, canonical replies, retained activity summaries and
 terminal states from the workspace-validated session. Their working size
@@ -109,6 +115,10 @@ UUIDs to Core task/turn activity records. Reopening a retained item restores
 its output page. This cache is bounded by both total bytes and entry count;
 when it expires, or after changing sessions/restarting, only the retained
 metadata remains. It stores neither reasoning text nor execution handles.
+A resumed App Server owner can negotiate `rejentt.retained-activity-pages.v1`
+and read bounded typed settlement facts through `task/activities`. An attached
+viewer/controller does not acquire this authority; raw output and private
+diagnostics remain live-only. See the [App Server contract](app-server-foundation.md).
 
 
 Private diagnostics and unsaved live-only details are not reconstructed.
