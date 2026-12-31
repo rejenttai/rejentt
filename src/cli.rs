@@ -41,6 +41,8 @@ pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
 mod session_host;
 #[cfg(feature = "interactive-host")]
 mod tui_reasoning;
+#[cfg(feature = "app-server")]
+pub use self::session_host::run_chat_session_owner_presentation_events;
 pub use self::session_host::{
     prepare_tui_full_access_authorization, run_chat_session_access_message_events,
     run_chat_session_background_message_events, run_chat_session_message_events,
@@ -153,6 +155,48 @@ pub fn configured_session_model_groups_for_current_user(
         Some(service) => service.session_model_groups(),
         None => Ok(Vec::new()),
     }
+}
+
+/// Bind the trusted local App Server startup model selection. Built-in routes
+/// use existing provider/model validation; custom routes require the exact
+/// configured profile and its host-issued binding, never a wire-supplied endpoint.
+#[cfg(feature = "app-server")]
+pub fn bind_app_server_model_route(
+    provider: String,
+    model: String,
+) -> io::Result<crate::frontend::session_model::SessionModelRoute> {
+    use crate::frontend::session_model::SessionModelRoute;
+    let connection_binding = if crate::brain::ModelProvider::parse(&provider).is_some() {
+        let route = SessionModelRoute {
+            provider,
+            model,
+            connection_binding: None,
+        };
+        // For built-ins this performs existing route validation without
+        // constructing a provider source or contacting it.
+        session_host::prepare_session_route_source(&route, false)?;
+        return Ok(route);
+    } else {
+        let groups = configured_session_model_groups_for_current_user()?;
+        let binding = groups
+            .into_iter()
+            .find(|group| {
+                group.provider_id == provider && group.models.iter().any(|entry| entry.id == model)
+            })
+            .and_then(|group| group.connection_binding)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a configured session profile and model",
+                )
+            })?;
+        Some(binding)
+    };
+    Ok(SessionModelRoute {
+        provider,
+        model,
+        connection_binding,
+    })
 }
 
 /// Read the same non-secret model preference as a fresh CLI task without

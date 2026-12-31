@@ -12,7 +12,7 @@ use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
 use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "interactive-host")]
+#[cfg(any(feature = "interactive-host", feature = "app-server"))]
 use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -52,6 +52,11 @@ pub struct ChatBackgroundProcess {
 
 pub struct ChatSession {
     session: TaskSession,
+    // The live trusted capture owns native presentation admission. Checkpoint
+    // restore duplicates workspace handles; it does not preserve Arc identity.
+    // This capability is never read from the checkpoint or selected by a model.
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
+    presentation_capture: Option<Arc<WorkspaceRoot>>,
     background_settlements: Vec<crate::ProcessResult>,
     // Only the live host that successfully wrote the workspace admission
     // marker may clear it, after verified process settlement and checkpoint.
@@ -103,14 +108,14 @@ impl ChatSession {
         Self::list_recent_at(&captured, &session_directory()?, limit)
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub(super) fn list_captured_workspace(
         workspace: &WorkspaceRoot,
     ) -> io::Result<ChatSessionList> {
         Self::list_at(workspace, &session_directory()?)
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub(super) fn list_recent_captured_workspace(
         workspace: &WorkspaceRoot,
         limit: usize,
@@ -118,17 +123,35 @@ impl ChatSession {
         Self::list_recent_at(workspace, &session_directory()?, limit)
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub(super) fn resume_captured_workspace(
         id: Uuid,
-        workspace: &WorkspaceRoot,
+        workspace: Arc<WorkspaceRoot>,
     ) -> io::Result<Self> {
-        Self::resume_with_captured_root(
+        let mut chat = Self::resume_with_captured_root(
             id,
-            workspace,
+            &workspace,
             &session_directory()?,
             &workspace_state_directory()?,
-        )
+        )?;
+        chat.presentation_capture = Some(workspace);
+        Ok(chat)
+    }
+
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
+    pub(super) fn matches_presentation_capture(&self, workspace: &WorkspaceRoot) -> bool {
+        let Some(first) = self.session.list_tasks().first() else {
+            return false;
+        };
+        let Ok(root) = self.session.task_workspace_root(first.id()) else {
+            return false;
+        };
+        let captured = self.presentation_capture.as_deref().unwrap_or(root);
+        std::ptr::eq(captured, workspace)
+            && root.path() == workspace.path()
+            && root
+                .identity()
+                .is_ok_and(|id| workspace.identity().is_ok_and(|expected| id == expected))
     }
 
     /// The public chat identifier is the existing Core session ID, not a task ID.
@@ -564,15 +587,17 @@ impl ChatSession {
         Self::create_with_session(session, directory)
     }
 
-    #[cfg(feature = "interactive-host")]
+    #[cfg(any(feature = "interactive-host", feature = "app-server"))]
     pub(super) fn from_captured_workspace(
         root: Arc<crate::tools::WorkspaceRoot>,
     ) -> io::Result<Self> {
-        Self::create_with_workspace_state(
-            TaskSession::with_workspace_root(root),
+        let mut chat = Self::create_with_workspace_state(
+            TaskSession::with_workspace_root(Arc::clone(&root)),
             &session_directory()?,
             &workspace_state_directory()?,
-        )
+        )?;
+        chat.presentation_capture = Some(root);
+        Ok(chat)
     }
 
     #[cfg(test)]
@@ -606,6 +631,8 @@ impl ChatSession {
         }
         let chat = Self {
             session,
+            #[cfg(any(feature = "interactive-host", feature = "app-server"))]
+            presentation_capture: None,
             background_settlements: Vec::new(),
             workspace_claimed: Cell::new(false),
             workspace_state: workspace_state.to_path_buf(),
@@ -667,6 +694,8 @@ impl ChatSession {
         }
         Ok(Self {
             session,
+            #[cfg(any(feature = "interactive-host", feature = "app-server"))]
+            presentation_capture: None,
             background_settlements: Vec::new(),
             workspace_claimed: Cell::new(false),
             workspace_state: workspace_state.to_path_buf(),

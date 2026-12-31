@@ -77,6 +77,7 @@ fn execute_with_extensions(
     expected_revision: Option<&str>,
     mut permission_gate: Option<&mut ActionPermissionGate<'_>>,
     extension_approval: Option<&mut super::ExtensionApprovalGate<'_>>,
+    observed_tool: bool,
     progress: &mut dyn FnMut(crate::streaming::ToolProgressPhase),
     output: Option<&mut dyn crate::ProcessOutputObserver>,
 ) -> Result<ActionExecution, GoalTurnError> {
@@ -111,15 +112,24 @@ fn execute_with_extensions(
     let _process_interrupt_registration =
         if let Some(permission_gate) = permission_gate.as_deref_mut() {
             let native_build_approval = permission_gate.uses_workspace_build_approval(action);
+            let mut prompted = false;
             let authorization = permission_gate.authorize_for_dispatch_observed(
                 session,
                 task_id,
                 turn_id,
                 action,
                 extensions,
-                &mut || progress(crate::streaming::ToolProgressPhase::AwaitingApproval),
+                &mut || {
+                    prompted = true;
+                    progress(crate::streaming::ToolProgressPhase::AwaitingApproval);
+                },
             );
-            if native_build_approval {
+            // An observed invocation that actually requested a host decision
+            // has already been admitted. Report a denied or interrupted prompt
+            // through the normal authoritative turn settlement, as for the
+            // original native Build prompt. Unobserved and nonprompt policy
+            // denials retain the existing error contract.
+            if native_build_approval || (observed_tool && prompted) {
                 // The host prompt can wait after the loop's previous cancellation
                 // check. Honour an actual cancellation before dispatching a write.
                 if session.task_cancellation_requested(task_id) {
@@ -288,6 +298,7 @@ fn run_goal_turn_with_extensions_and_approval<D: DecisionSource + ?Sized>(
         None,
         None,
         extension_approval,
+        false,
         &mut |_| {},
         None,
     )? {

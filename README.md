@@ -262,3 +262,5 @@ Third-party components and vendored data retain their own licenses. In particula
   <strong>Created by Bom Thatchakorn</strong><br>
   <a href="https://github.com/rejenttai">RejenttAI</a> · Origin: Thailand 🇹🇭
 </p>
+
+For the optional, explicitly built local App Server and owner-authorized stdio session, see [App Server foundation](docs/app-server-foundation.md). It is not a network listener or a bundled CLI dependency.

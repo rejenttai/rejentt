@@ -27,5 +27,4 @@ architecture. The table preserves earlier observations and requirements, not
 live PR status. A result marked pending is not verified acceptance evidence.
 See the [migration record](native-sandbox-migration.md) for the dated evidence
 and qualification checklist and the [delivery record](https://github.com/rejenttai/rejentt/pull/1023)
-for the latest exact-head evidence and checks. The App Server initialization
-probe does not expose task execution.
+for the latest exact-head evidence and checks. The no-argument App Server initialization probe does not expose task execution. The separately launched [local owner session](app-server-foundation.md) uses shared Runtime admission; this historical sandbox parity matrix does not qualify the newer transport.

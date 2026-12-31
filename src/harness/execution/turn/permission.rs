@@ -864,6 +864,7 @@ mod work_mode_tests {
             None,
             Some(&mut gate),
             None,
+            false,
             &mut |_| {},
             None,
         )
@@ -896,6 +897,7 @@ mod work_mode_tests {
             None,
             Some(&mut gate),
             None,
+            false,
             &mut |_| {},
             None,
         )
