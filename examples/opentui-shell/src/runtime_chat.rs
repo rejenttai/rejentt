@@ -150,6 +150,7 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     token_label: Option<String>,
+    settled_before_progress: Option<(Option<String>, Option<String>)>,
     details_advertised: bool,
     last_activity_position: u64,
     activity_events: Vec<rejentt::task_lifecycle::TaskActivityKind>,
@@ -162,6 +163,13 @@ impl Projection {
         self.terminal.is_none()
             && self.task.as_deref() == Some(task)
             && self.turn.as_deref() == Some(turn)
+    }
+
+    fn clear_usage_progress(&mut self) {
+        if let Some((label, usage)) = self.settled_before_progress.take() {
+            self.token_label = label;
+            self.usage = usage;
+        }
     }
 
     fn has_pending_presentations(&self) -> bool {
@@ -193,6 +201,7 @@ impl Projection {
                 self.turn = Some(turn_id.clone());
                 self.last_decision = None;
                 self.last_usage_snapshot = None;
+                self.settled_before_progress = None;
                 self.progress = None;
                 self.usage = None;
                 self.token_label = None;
@@ -218,6 +227,7 @@ impl Projection {
                 if *decision == 0 || self.progress.is_some_and(|previous| next <= previous) {
                     return false;
                 }
+                self.clear_usage_progress();
                 self.progress = Some(next);
                 true
             }
@@ -320,6 +330,7 @@ impl Projection {
                 turn_id,
                 outcome,
             } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
+                self.clear_usage_progress();
                 self.terminal = Some((turn_id.clone(), *outcome));
                 true
             }
@@ -347,6 +358,10 @@ impl Projection {
                 else {
                     return false;
                 };
+                if self.settled_before_progress.is_none() {
+                    self.settled_before_progress =
+                        Some((self.token_label.take(), self.usage.take()));
+                }
                 self.token_label = Some(format!("{label} · current decision"));
                 self.usage =
                     estimated_remaining_tokens.map(|n| format!("~{} left", compact_token_count(n)));
@@ -370,6 +385,7 @@ impl Projection {
                 {
                     return false;
                 }
+                self.clear_usage_progress();
                 self.last_usage_snapshot = Some(*decision);
                 // Header contains measured decision usage; it never infers a total from
                 // incomplete fields. Context remaining is explicitly an estimate.
@@ -433,6 +449,7 @@ impl Projection {
                 {
                     return false;
                 }
+                self.clear_usage_progress();
                 self.last_decision = Some(usage.decision);
                 self.token_label = provider_token_label(
                     usage.total_tokens,
@@ -2018,6 +2035,8 @@ impl Chat {
                             if running.cancellation.requested() {
                                 continue;
                             }
+                            self.shell
+                                .set_tokens(running.projection.token_label.as_deref());
                             // A subsequent decision is not a continuation of an
                             // earlier completion preview. Preserve its prefix as
                             // interrupted history, not as the canonical reply.
@@ -2090,6 +2109,8 @@ impl Chat {
                                     ),
                                 );
                             }
+                            self.shell
+                                .set_tokens(running.projection.token_label.as_deref());
                             if outcome == TaskInvocationOutcome::Succeeded
                                 && running.projection.turn.as_ref() == Some(&turn_id)
                             {
@@ -4470,6 +4491,24 @@ mod tests {
             p.usage.as_deref(),
             Some("Turn 9 · tracked 9 · Last input 7 · ~3 left · Compacted")
         );
+        let settled = (p.token_label.clone(), p.usage.clone());
+        for decision in [2, 3] {
+            assert!(p.accept(&StreamEvent::TaskPhaseChanged {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                decision,
+                phase: TaskPhase::SelectingAction,
+            }));
+            assert_eq!((&p.token_label, &p.usage), (&settled.0, &settled.1));
+            assert!(p.accept(&sample("owner", decision)));
+        }
+        assert!(p.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Failed,
+        }));
+        assert_eq!((p.token_label.clone(), p.usage.clone()), settled);
+        assert!(!p.accept(&sample("owner", 3)));
     }
 
     #[test]
