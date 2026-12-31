@@ -40,7 +40,8 @@ impl WorkingStatus {
         Self::with_motion(
             app,
             preferences::animations_enabled(),
-            preferences::terminal_has_truecolor(),
+            preferences::terminal_has_truecolor()
+                && !crate::appearance::ColorPolicy::is_monochrome(app),
         )
     }
 

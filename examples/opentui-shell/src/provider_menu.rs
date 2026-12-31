@@ -615,8 +615,14 @@ impl Browser {
             } else {
                 theme.foreground
             };
-            item.label.attributes(Attributes::NONE);
-            item.detail.attributes(Attributes::NONE);
+            // Preserve selection when the terminal opts out of highlight colors.
+            let attributes = if active && crate::appearance::ColorPolicy::is_monochrome(app) {
+                Attributes::INVERSE
+            } else {
+                Attributes::NONE
+            };
+            item.label.attributes(attributes);
+            item.detail.attributes(attributes);
             item.container.bg(background);
             item.label.fg(foreground).bg(background);
             item.detail
@@ -1015,7 +1021,7 @@ impl ProviderMenu {
             .absolute()
             .z_index(3000)
             .bg(theme.surface)
-            .border(BorderStyle::Rounded)
+            .border(crate::RejenttDark::BORDER)
             .border_color(theme.border)
             .min_height(0)
             .child(&header)

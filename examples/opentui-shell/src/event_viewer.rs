@@ -1,6 +1,5 @@
 //! OpenTUI view of a caller-owned event capture or pipe. No task is started.
 
-use crate::appearance::RejenttDark;
 use opentui::prelude::*;
 use rejentt::frontend::event_viewer::capture::{EventCapture, EventStatus};
 use std::cell::{Cell, RefCell};
@@ -108,7 +107,7 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
         _ => return Err(invalid().into()),
     };
     let live = matches!(source, Source::Live(_));
-    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
+    let app = crate::appearance::ColorPolicy::open()?;
     let (heading, status, content) = source.presentation();
     let title = Text::new(&app, heading).height(1).shrink(0.0);
     let status_line = Text::new(&app, "").height(1).shrink(0.0).truncate(true);

@@ -1,0 +1,41 @@
+native-frame 43x15
+00 | workspace
+ 0:0 1:1 10:0
+01 |     Earlier row 11
+ 0:0 5:2 19:0 41:3 42:0
+02 |     Earlier row 12
+ 0:0 5:2 19:0 41:3 42:0
+03 |     Earlier row 13
+ 0:0 5:2 19:0 41:3 42:0
+04 |     Earlier row 14
+ 0:0 5:2 19:0 41:3 42:0
+05 |     Earlier row 15
+ 0:0 5:2 19:0 41:3 42:0
+06 |
+ 0:0 41:3 42:0
+07 |     First part of a wrapped response:   █
+ 0:0 5:2 38:0 41:4 42:0
+08 |     東京, café, and more words. Last    █
+ 0:0 5:2 38:0 41:4 42:0 wide=[6, 8]
+09 |     accepted part.                      █
+ 0:0 5:2 19:0 41:4 42:0
+10 |     Interrupted · unconfirmed reply     █
+ 0:0 5:1 36:0 41:4 42:0
+11 | ╭───────────────────────────────────────╮
+ 0:0 1:5 42:0
+12 | │ ❯ Write next · 東京                   │
+ 0:0 1:5 2:0 3:2 22:0 41:5 42:0 wide=[19, 21]
+13 | ╰────────────────────────── Ask • Build ╯
+ 0:0 1:5 28:6 32:5 35:7 41:5 42:0
+14 | Draft only (not connected) · Ctrl+C exit
+ 0:0 1:1 30:8 36:9 41:0
+0 = ffffffff 141414ff 00
+1 = a6a6a6ff 141414ff 00
+2 = e6e6e6ff 141414ff 00
+3 = ffffffff 292929ff 00
+4 = 808080ff 292929ff 00
+5 = 505058ff 141414ff 00
+6 = 22c55eff 141414ff 00
+7 = ff7133ff 141414ff 01
+8 = c8c8c8ff 141414ff 01
+9 = 6c6c6cff 141414ff 00

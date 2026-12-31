@@ -324,6 +324,26 @@ def smoke_model_composer(binary, workspace, env):
     print("PASS: native OpenTUI multiline model submission, workspace write denial, cancellation and fresh submission")
 
 
+def smoke_monochrome(binary, workspace, env):
+    # Exercise the real installed entry point, not merely the theme resolver.
+    # Keep truecolor capability advertised: the explicit opt-out must win.
+    plain = {**env, "NO_COLOR": "1", "REJENTT_TUI_REDUCED_MOTION": "1"}
+    with native_terminal(binary, [], workspace, plain) as fd:
+        data = bytearray()
+        read_until(fd, data, b"Ctrl+P")
+        os.write(fd, b"plaindraft")
+        read_until(fd, data, b"plaindraft")
+        os.write(fd, b"\x03")
+        read_until(fd, data, b"\x1b[?1049l")
+        sgr = re.findall(rb"\x1b\[([0-9;:]*)m", data)
+        # Default colors (39/49), inverse, bold and reset are still valid.
+        for sequence in sgr:
+            fields = {int(n) for n in re.split(rb"[;:]", sequence) if n}
+            color = set(range(30, 39)) | set(range(40, 49)) | set(range(90, 98)) | set(range(100, 108))
+            assert fields.isdisjoint(color), f"NO_COLOR emitted a color SGR: {sequence!r}"
+    print("PASS: NO_COLOR kept terminal-default colors on a truecolor PTY")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as root:
@@ -355,6 +375,7 @@ def main():
             os.write(fd, b"\x03")
             read_until(fd, data, b"\x1b[?1049l")
             print("PTY: bare rejentt restored the alternate screen", flush=True)
+        smoke_monochrome(binary, workspace, env)
         smoke_viewers(binary, workspace, env)
         smoke_local_read(binary, workspace, env)
         smoke_companion(binary, workspace, env)

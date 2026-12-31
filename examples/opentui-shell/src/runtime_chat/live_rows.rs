@@ -236,7 +236,13 @@ impl LiveRows {
                     .iter()
                     .position(|r| matches!(&r.key, Key::Tool {id,..} if id == invocation_id));
                 let (status, tone) = label(*phase);
-                let title = format!("{operation} · {status} · {elapsed_ms} ms");
+                // Delivery/backpressure can lag behind the host. Report the
+                // observation's real elapsed time, not a speculative live clock.
+                let title = if rank(*phase) < 4 {
+                    format!("{operation} · {status} · {elapsed_ms} ms at update")
+                } else {
+                    format!("{operation} · {status} · {elapsed_ms} ms")
+                };
                 if let Some(i) = position {
                     let row = &mut self.rows[i];
                     let Key::Tool {
@@ -432,7 +438,10 @@ mod tests {
         }
         assert_eq!(slot.children().len(), 2);
         let collapsed = app.render().text();
-        assert!(collapsed.contains("running · 4 ms") && collapsed.contains("admitted · 0 ms"));
+        assert!(
+            collapsed.contains("running · 4 ms at update")
+                && collapsed.contains("admitted · 0 ms at update")
+        );
         assert!(!collapsed.contains("stdout"));
         p.live.toggle();
         let expanded = app.render().text();

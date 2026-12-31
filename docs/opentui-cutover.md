@@ -24,6 +24,23 @@ Keep the executables and notice files together. Follow the
 [disposable install instructions](local-cli-binary-smoke.md) to test a local
 archive rather than modifying an existing installation.
 
+## Terminal appearance
+
+The native companion keeps RejenttDark on color terminals. Set a nonempty
+`NO_COLOR` before starting it to use the terminal’s default foreground and
+background, including Markdown, overlays and tool activity. Monochrome
+command lists use reverse video to indicate the selected row. The composer
+also marks the selected text range with reverse video. OpenTUI 0.9.19 does
+not expose the same selection bounds on single-line search inputs or on
+selected transcript text: these selections still copy normally, but their
+color-only highlight is not visible in monochrome. `TERM=dumb`,
+`mono` and `monochrome` also opt out of colors. This does not make a
+non-interactive output stream a terminal.
+
+Set `REJENTT_TUI_REDUCED_MOTION=1` for a non-animated working indicator.
+Color and motion preferences are independent of permissions and never
+change which tasks may run. A viewport resize updates layout in place.
+
 ## Open the terminal
 
 - **Linux and macOS:** Run installed `rejentt` without arguments in an
