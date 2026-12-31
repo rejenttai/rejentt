@@ -30,7 +30,7 @@ required = ("submitted_frames", "submitted_fps", "active_tree_cpu_ms",
 print(json.dumps({"workstream_pair_lane": os.environ["LABEL"],
                   "trial": int(os.environ["TRIAL"]),
                   "revision": os.environ["REVISION"], "measurement": result}))
-if not result.get("settled") or any(result.get(k) is None for k in required) or not result["submitted_frames"]:
+if not result.get("settled") or not result.get("live_progress_verified") or any(result.get(k) is None for k in required) or not result["submitted_frames"]:
     raise SystemExit("native frame/resource measurements unavailable; pair NOT QUALIFIED")
 PYTHON
   done

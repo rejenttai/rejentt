@@ -59,7 +59,12 @@ settlement and restoration of the terminal. The probe emulates a terminal
 that supports synchronized output, and counts completed DEC 2026 submission
 pairs (not bytes, input events, timer ticks, or PTY reads). One read can
 contain more than one frame or only part of one. Unsupported or malformed
-framing leaves the frame fields null. Reported intervals are observed at the
+framing leaves the frame fields null. A synchronized settlement frame alone
+does not qualify: the probe reconstructs visible ASCII cells, including
+cursor-positioned updates, and requires fresh numbered public updates during
+both halves of the active interval before submitting the outcome. A stale
+repaint, terminal metadata, or post-outcome output cannot satisfy those
+checks. Reported intervals are observed at the
 PTY reader; scheduler delay and batched reads affect them. The foreground
 may coalesce updates. This does not measure monitor refresh, dropped physical
 frames, provider speed, or the latency of an individual model token. Process

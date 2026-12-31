@@ -22,10 +22,78 @@ from statistics import median
 
 SYNC = re.compile(rb"\x1b\[\?2026(?:h|l|\$p)")
 CLOCK = time.monotonic
+PUBLIC_UPDATE = re.compile(rb"Public event ([0-9]{5}): native frame qualification")
+
+
+class FrameScreen:
+    """Filter terminal OSC metadata before decoding visible ASCII cells."""
+
+    osc_end = re.compile(rb"\x07|\x1b\\")
+    def __init__(self, screen):
+        self.screen = screen
+        self.rows = screen.rows
+        self.pending = b""
+
+    def feed(self, data):
+        data = self.pending + data
+        self.pending = b""
+        while data:
+            marker = data.find(b"\x1b]")
+            if marker < 0:
+                # ESC may introduce an OSC split across PTY reads.
+                if data.endswith(b"\x1b"):
+                    self.pending = data[-1:]
+                    data = data[:-1]
+                self.screen.feed(data)
+                return
+            self.screen.feed(data[:marker])
+            end = self.osc_end.search(data, marker + 2)
+            if end is None:
+                self.pending = data[marker:]
+                if len(self.pending) > 4096:
+                    raise RuntimeError("unterminated terminal OSC metadata")
+                return
+            data = data[end.end():]
+
+
+class LiveProgress:
+    """Require new visible numbered updates in each half before outcome submission."""
+
+    def __init__(self, screen, start, seconds, count):
+        self.screen = screen
+        self.start = start
+        self.seconds = seconds
+        self.count = count
+        self.highest = 0
+        self.observed = [None, None]
+        self.active = True
+
+    def frame(self, now):
+        elapsed = now - self.start
+        if not self.active or not 0 <= elapsed < self.seconds:
+            return
+        number = max(
+            (int(m[1]) for row in self.screen.rows.values()
+             for m in PUBLIC_UPDATE.finditer(row)),
+            default=0,
+        )
+        if number <= self.highest or number > self.count:
+            return
+        self.highest = number
+        half = int(elapsed >= self.seconds / 2)
+        # A late repaint of an early update cannot establish progress.
+        if (number > self.count // 2) == bool(half):
+            self.observed[half] = number
+
+    @property
+    def verified(self):
+        return all(number is not None for number in self.observed)
 
 
 class Counter:
-    def __init__(self):
+    def __init__(self, screen=None):
+        self.screen = screen
+        self.progress = None
         self.tail = b""
         self.open = False
         self.frames = []
@@ -34,9 +102,15 @@ class Counter:
 
     def feed(self, buf, now, fd):
         whole = self.tail + buf
+        consumed = len(self.tail)
         for match in SYNC.finditer(whole):
             if match.end() <= len(self.tail):
                 continue
+            # Feed only the synchronized-frame payload into the existing ANSI
+            # screen decoder; terminal queries outside frames are not display.
+            if self.open and self.screen is not None:
+                self.screen.feed(whole[consumed:match.end()])
+            consumed = match.end()
             token = match[0]
             if token.endswith(b"p"):
                 os.write(fd, b"\x1b[?2026;2$y")
@@ -47,7 +121,11 @@ class Counter:
                 self.unbalanced |= not self.open
                 if self.open:
                     self.frames.append(now)
+                    if self.progress is not None:
+                        self.progress.frame(now)
                 self.open = False
+        if self.open and self.screen is not None:
+            self.screen.feed(whole[consumed:])
         self.tail = whole[-10:]
         self.pending.extend(buf)
         del self.pending[:-65536]
@@ -81,7 +159,9 @@ def run(binary, seconds, hz):
         try:
             os.set_blocking(infd, False)
             os.set_blocking(outfd, False)
-            c = Counter()
+            screen = FrameScreen(runpy.run_path(str(Path(__file__).with_name("smoke-tui-pty.py")))["StatusRow"](
+                140, rows=range(1, 45), track_box=True))
+            c = Counter(screen)
             before = CLOCK()
             with helpers["native_terminal"](str(binary), ["--take-terminal", "--follow-events-fd",
                                             str(infd)], tmp, env, (infd,)) as fd:
@@ -93,6 +173,7 @@ def run(binary, seconds, hz):
                 rss = [active_begin[1]] if active_begin else []
                 active = CLOCK()
                 c.frames.clear()
+                c.progress = LiveProgress(screen, active, seconds, count)
                 deadline = active + seconds + 30
                 max_writer_lag = 0.0
                 for n in range(1, count + 2):
@@ -103,6 +184,8 @@ def run(binary, seconds, hz):
                         ev = {"type": "text_delta", "item_id": "public",
                               "text": f"Public event {n:05}: native frame qualification\n"}
                     else:
+                        # The final outcome must never supply the live evidence.
+                        c.progress.active = False
                         ident = "00000000-0000-4000-8000-000000000001"
                         ev = {"type": "task_outcome", "task_id": ident,
                               "turn_id": ident, "outcome": "succeeded"}
@@ -135,7 +218,9 @@ def run(binary, seconds, hz):
                 valid = bool(frames) and not (c.unbalanced or c.open)
                 os.write(fd, b"\x1b")
                 until(fd, c, b"\x1b[?1049l", CLOCK() + 8)
-            return {"public_events": count, "settled": True, "startup_ms": round((ready-before)*1000, 2),
+            return {"public_events": count, "settled": True,
+                    "live_progress_verified": c.progress.verified,
+                    "pre_outcome_update_windows": c.progress.observed, "startup_ms": round((ready-before)*1000, 2),
                     "workload_ms": round(elapsed*1000, 2), "input_hz": hz,
                     "max_writer_schedule_lag_ms": round(max_writer_lag*1000, 2),
                     "settlement_to_visible_ms": round((done-submitted)*1000, 2),
@@ -162,3 +247,5 @@ if __name__ == "__main__":
     with redirect_stdout(sys.stderr):
         result = run(a.tui.resolve(strict=True), a.seconds, a.hz)
     print(json.dumps(result))
+    if not result["live_progress_verified"]:
+        raise SystemExit("visible live updates missing before settlement; NOT QUALIFIED")
