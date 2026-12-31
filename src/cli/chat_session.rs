@@ -1771,7 +1771,7 @@ mod tests {
         let session = chat.session_mut();
         session.set_task_execution_policy(task, policy).unwrap();
         let request = crate::tools::process::HostProcessRequest::new_shell(
-            "printf private-output-marker; sleep 3; printf late > late.txt".into(),
+            "while [ ! -f release-output ]; do sleep 0.02; done; printf private-output-marker; : > output-sent; sleep 10; printf late > late.txt".into(),
             None,
             Some("/bin/sh".into()),
             Some(false),
@@ -1792,6 +1792,18 @@ mod tests {
         chat.save().unwrap();
         assert!(process_lifetime_pending(&chat.process_lifetime_path()).unwrap());
 
+        // The first exec yield may legitimately drain output. Put the tested
+        // bytes after that yield, and observe the child's post-write marker
+        // before requesting cancellation; do not rely on scheduler timing.
+        std::fs::write(workspace.path().join("release-output"), b"go").unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !workspace.path().join("output-sent").is_file() {
+            assert!(
+                std::time::Instant::now() < until,
+                "background process did not emit its post-yield marker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let results = chat
             .close_background_processes_metadata(Some(process))
             .unwrap();
