@@ -78,3 +78,20 @@ Explicit CLI commands also remain available in the bundle; redirected input
 does not start the TUI. Saved checkpoints and per-user settings are not
 owned by the renderer and do not require a migration when switching
 between terminal and headless commands.
+
+### Long workspace chats
+
+The native workspace chat keeps a recent window of transcript widgets rather
+than refusing further submissions after a fixed number of turns. When the
+history hint appears, use **Ctrl+Page Up** and **Ctrl+Page Down** while idle to
+browse older or newer pages. Ordinary scrolling stays within the mounted
+page. Returning to the live page restores its original widgets and scroll
+position; starting a submission returns to the live page without resubmitting
+anything from history. Menu and approval input retain priority.
+
+Pages draw prompts, canonical replies, retained activity summaries and
+terminal states from the workspace-validated session. Their working size
+adapts to the viewport; one larger authorized reply may occupy its own page.
+Paging is presentation-only: it does not change stored results, the host's
+capture/retention limits, authorization, or which details the host saved.
+Private diagnostics and unsaved live-only details are not reconstructed.

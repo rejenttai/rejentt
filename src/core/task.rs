@@ -640,6 +640,7 @@ pub struct Turn {
     pub(super) outcome: Option<TurnOutcome>,
     pub(super) events: Vec<TurnEvent>,
     pub(super) activity_history: Vec<TurnActivitySummary>,
+    pub(super) decision_usage: Option<super::usage::DecisionUsage>,
 }
 
 impl Turn {
@@ -651,7 +652,13 @@ impl Turn {
             outcome: None,
             events: Vec::new(),
             activity_history: Vec::new(),
+            decision_usage: None,
         }
+    }
+
+    /// Numeric decision usage, or unknown for legacy/uninstrumented turns.
+    pub fn decision_usage(&self) -> Option<super::usage::DecisionUsage> {
+        self.decision_usage
     }
 
     /// Returns the stable turn identifier.

@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Drive a long conversation and a large result through the installed Unix TUI.
+
+Uses the same credential-free local Ollama fixture and terminal restoration
+checks as smoke-opentui-entrypoint.py. Never targets a user's model or chat.
+"""
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+from statistics import median
+import sys
+import tempfile
+from time import monotonic
+
+from tui_loopback_fixture import OllamaFixture
+
+
+def cpu_rss():
+    """Current app tree only, not the PTY supervisor, provider fixture or build."""
+    if not sys.platform.startswith("linux"):
+        return None
+    # Read a single /proc inventory. The supervisor is this harness's
+    # only direct child; fixture traffic is served synchronously in-process.
+    # Some CI kernels omit /proc/PID/task/TID/children entirely.
+    processes = {}
+    for root in Path("/proc").iterdir():
+        if not root.name.isdecimal():
+            continue
+        try:
+            stat = (root / "stat").read_text().rsplit(")", 1)[1].split()
+            processes[int(root.name)] = (int(stat[1]), int(stat[11]) + int(stat[12]),
+                                         int(stat[21]))
+        except (OSError, IndexError, ValueError):
+            continue
+    supervisors = [pid for pid, data in processes.items() if data[0] == os.getpid()]
+    if len(supervisors) != 1:
+        return None
+    todo = supervisors[:]
+    seen = set(todo)
+    ticks = rss = 0
+    while todo:
+        parent = todo.pop()
+        for pid, (ppid, cpu, resident) in processes.items():
+            if ppid == parent and pid not in seen:
+                ticks += cpu
+                rss += resident
+                seen.add(pid)
+                todo.append(pid)
+    if len(seen) <= 1 or rss <= 0:
+        return None
+    return (1000 * ticks / os.sysconf("SC_CLK_TCK"),
+            rss * os.sysconf("SC_PAGE_SIZE") // 1024)
+
+
+def marker(i):
+    # Distinct, compact marker; cannot appear in the user goal, old reply or model ID.
+    return f"settled-{hashlib.sha256(str(i).encode()).hexdigest()[:12]}"
+
+
+def check(binary, mode, turns, size, helpers):
+    native_terminal, read_until = helpers
+    count = turns if mode == "long" else 1
+    prefix = "native qualification line\n"
+    payload = (prefix * (1 + size // len(prefix)))[:size] + "\n" if mode == "large" else ""
+    replies = [("complete_task", {"result": payload + marker(i)}) for i in range(count)]
+    samples, rss, worst_latency = [], [], 0.0
+    # Bind first: if another service owns the port, do not connect the product.
+    with OllamaFixture(replies, port=11434, terminal_usage=(150, 12)) as provider:
+        with tempfile.TemporaryDirectory(prefix="rejentt-workstream-") as tmp:
+            root = Path(tmp)
+            workspace, home = root / "workspace", root / "home"
+            workspace.mkdir(mode=0o700)
+            home.mkdir(mode=0o700)
+            config = root / "fixture.toml"
+            config.write_text('provider = "ollama"\nmodel = "fixture-model"\n')
+            env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
+                   "XDG_CONFIG_HOME": str(home / ".config"), "REJENTT_CONFIG": str(config),
+                   "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+            # The fixture owns admission and runs in this process. Inherit its
+            # bound listener in the supervisor so child teardown cannot race a
+            # replacement service, matching the normal native smoke protocol.
+            start = monotonic()
+            with native_terminal(str(binary), [], str(workspace), env, (provider.fileno(),)) as fd:
+                data = bytearray()
+                read_until(fd, data, b"fixture-model")
+                startup_ms = (monotonic() - start) * 1000
+                first_usage = cpu_rss()
+                if first_usage:
+                    rss.append(first_usage[1])
+                started = monotonic()
+                for i in range(count):
+                    goal = f"Run qualification turn number {i + 1}."
+                    provider.literal_goal = goal
+                    data.clear()
+                    os.write(fd, goal.encode())
+                    read_until(fd, data, goal.encode())
+                    data.clear()
+                    begin = monotonic()
+                    os.write(fd, b"\r")
+                    try:
+                        provider.step(i + 1)
+                        read_until(fd, data, marker(i).encode())
+                    except (AssertionError, RuntimeError) as cause:
+                        raise RuntimeError(
+                            f"{mode}: public result tail not verified on turn {i + 1}; "
+                            f"{provider.request_count} task requests accepted"
+                        ) from cause
+                    elapsed = (monotonic() - begin) * 1000
+                    worst_latency = max(worst_latency, elapsed)
+                    samples.append(elapsed)
+                    usage = cpu_rss()
+                    if usage:
+                        rss.append(usage[1])
+                wall_ms = (monotonic() - started) * 1000
+                end_usage = cpu_rss()
+                if provider.request_count != count:
+                    raise AssertionError("provider request count differs from completed turns")
+                os.write(fd, b"\x03")
+                read_until(fd, bytearray(), b"\x1b[?1049l")
+            return {
+                "case": mode, "turns_verified": count,
+                "verified_tail_bytes": len(marker(count - 1).encode()),
+                "last_result_bytes": len((payload + marker(count - 1)).encode()),
+                "provider_requests": provider.request_count, "first_frame_ms": round(startup_ms, 2),
+                "workload_ms": round(wall_ms, 2), "median_submit_to_tail_ms": round(median(samples), 2),
+                "max_submit_to_tail_ms": round(worst_latency, 2),
+                "sampled_peak_tree_rss_kib": max(rss, default=None),
+                "tree_cpu_ms": round(end_usage[0] - first_usage[0], 2)
+                if end_usage and first_usage and end_usage[0] >= first_usage[0] else None,
+            }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="installed rejentt adjacent to its native TUI")
+    parser.add_argument("--case", choices=("all", "long", "large"), default="all")
+    parser.add_argument("--turns", type=int, default=40)
+    parser.add_argument("--size", type=int, default=18 * 1024, help="bytes before large-result sentinel")
+    args = parser.parse_args()
+    if not 1 <= args.turns <= 128 or not 1 <= args.size <= 256 * 1024:
+        parser.error("choose 1–128 turns and a 1–262144 byte fixture")
+    module = runpy.run_path(str(Path(__file__).with_name("smoke-opentui-entrypoint.py")))
+    helpers = module["native_terminal"], module["read_until"]
+    cases = ("long", "large") if args.case == "all" else (args.case,)
+    results, passed = [], True
+    for case in cases:
+        try:
+            with redirect_stdout(sys.stderr):
+                results.append(check(args.binary.resolve(strict=True), case, args.turns, args.size, helpers))
+        except (AssertionError, RuntimeError, OSError) as error:
+            results.append({"case": case, "error": str(error)})
+            passed = False
+    print(json.dumps({"fixture": "local-ollama-protocol", "tty": "140x44", "results": results}, indent=2))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

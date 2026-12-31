@@ -204,6 +204,8 @@ struct CheckpointTurn {
     outcome: Option<CheckpointTurnOutcome>,
     events: Vec<CheckpointTurnEvent>,
     activity_history: Vec<CheckpointActivitySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_usage: Option<crate::core::usage::DecisionUsage>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -595,13 +597,16 @@ impl TaskSession {
         let checkpoint = CheckpointSession {
             version: TASK_SESSION_CHECKPOINT_VERSION,
             session_id: self.id.to_string(),
-            tasks: self.checkpoint_tasks().collect::<Result<Vec<_>, _>>()?,
+            tasks: self
+                .checkpoint_tasks(false)
+                .collect::<Result<Vec<_>, _>>()?,
         };
         serialize_checkpoint(&checkpoint)
     }
 
     fn checkpoint_tasks(
         &self,
+        private_usage: bool,
     ) -> impl Iterator<Item = Result<CheckpointTask, TaskSessionCheckpointError>> + '_ {
         let mut workspace_path: Option<Vec<u8>> = None;
         let mut workspace_identity: Option<FileIdentity> = None;
@@ -626,7 +631,7 @@ impl TaskSession {
             }
             workspace_path.get_or_insert(task_workspace_path);
             workspace_identity.get_or_insert(task_workspace_identity);
-            checkpoint_task(task, task_workspace_identity)
+            checkpoint_task(task, task_workspace_identity, private_usage)
         })
     }
 
@@ -641,7 +646,7 @@ impl TaskSession {
             unresolved_process_lifetime: self.unresolved_retained_process_lifetime(),
         };
         write_chat_record(&mut writer, &header)?;
-        for task in self.checkpoint_tasks() {
+        for task in self.checkpoint_tasks(true) {
             write_chat_record(&mut writer, &task.map_err(io::Error::other)?)?;
         }
         Ok(())
@@ -963,6 +968,7 @@ fn read_chat_record<T: serde::de::DeserializeOwned>(
 fn checkpoint_task(
     task: &Task,
     workspace_identity: FileIdentity,
+    private_usage: bool,
 ) -> Result<CheckpointTask, TaskSessionCheckpointError> {
     validate_task_checkpoint(task)?;
     let workspace_root = task.workspace_root.as_ref().map_err(|_| {
@@ -1018,6 +1024,12 @@ fn checkpoint_task(
                 task_id: turn.task_id.to_string(),
                 state: turn.state.into(),
                 outcome: turn.outcome.as_ref().map(CheckpointTurnOutcome::from),
+                // Keep the schema of portable v3 checkpoints byte-compatible.
+                decision_usage: if private_usage {
+                    turn.decision_usage
+                } else {
+                    None
+                },
                 events: turn
                     .events
                     .iter()
@@ -1175,6 +1187,7 @@ impl CheckpointTurn {
             task_id,
             state: self.state.into(),
             outcome: self.outcome.map(TurnOutcome::from),
+            decision_usage: self.decision_usage,
             events,
             activity_history: self
                 .activity_history

@@ -46,6 +46,18 @@ summary option leaves normal requests unchanged. Explicit public summaries
 returned by an eligible route can still be displayed without this option.
 Other adapter protocols do not project any reasoning content. Hidden thought,
 reasoning text, opaque data and signatures are not fallback summaries.
+The negotiated owner workstream emits a numeric `task_usage_snapshot` per
+model decision, keyed by session, task, turn and decision. Runtime tracks each
+reported field separately; a missing count or arithmetic overflow makes that
+aggregate unavailable, not zero. Input and output are not combined into an
+invented provider total. Tracked prior turns survive private chat restore;
+older or portable checkpoints without accounting are marked incomplete.
+Latest request input is provider-reported. Remaining context, when present, is
+an **estimate** from declared capacity minus that input, not a billing total or
+a live measurement of subsequent output. Compaction indicates the request was
+actually projected with a summary. No prompt, provider text or credentials
+are included in this record.
+
 Token usage and host progress remain distinct events. Loopback tests exercise
 these protocol paths; they do not establish live account availability.
 See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning/)

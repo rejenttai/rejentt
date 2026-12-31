@@ -6,7 +6,7 @@ use std::{cell::RefCell, rc::Rc};
 
 pub(super) struct Detail {
     source: String,
-    start: usize,
+    page_index: usize,
     // UTF-8 byte target for one viewport-sized page; boundaries stay valid.
     budget: usize,
     view: View,
@@ -23,7 +23,7 @@ impl Detail {
         let next = Text::new(app, "Next ›").fg(app.theme().muted);
         let state = Rc::new(RefCell::new(Self {
             source,
-            start: 0,
+            page_index: 0,
             budget: Self::budget(size),
             text: Text::new(app, "")
                 .fg(app.theme().muted)
@@ -44,7 +44,9 @@ impl Detail {
             button.on_click(move |cx, _| {
                 if let Some(state) = weak.upgrade() {
                     cx.stop_propagation();
-                    state.borrow_mut().page(forward);
+                    let mut detail = state.borrow_mut();
+                    detail.fit(cx.app().size());
+                    detail.page(forward);
                 }
             });
         }
@@ -55,22 +57,39 @@ impl Detail {
             .saturating_mul(usize::from(h))
             .clamp(256, 32 * 1024)
     }
-    fn end(&self) -> usize {
-        let mut end = self
-            .source
-            .len()
-            .min(self.start.saturating_add(self.budget));
-        while !self.source.is_char_boundary(end) {
-            end -= 1;
+    // Identical viewport pages in either direction. Flooring successive *grid*
+    // boundaries, rather than adding to a previously rounded UTF-8 offset,
+    // avoids duplicated or missing scalars after backtracking.
+    fn boundary(&self, index: usize) -> usize {
+        let mut offset = index.saturating_mul(self.budget).min(self.source.len());
+        while !self.source.is_char_boundary(offset) {
+            offset -= 1;
         }
-        end
+        offset
+    }
+    fn start(&self) -> usize {
+        self.boundary(self.page_index)
+    }
+    fn end(&self) -> usize {
+        self.boundary(self.page_index.saturating_add(1))
+    }
+    fn fit(&mut self, size: (u16, u16)) {
+        let budget = Self::budget(size);
+        if self.budget != budget {
+            let anchor = self.start();
+            self.budget = budget;
+            self.page_index = anchor / budget;
+            if self.view.is_visible() {
+                self.paint();
+            }
+        }
     }
     fn paint(&self) {
         let end = self.end();
-        self.text.set_text(&self.source[self.start..end]);
-        let nav = self.start != 0 || end != self.source.len();
+        self.text.set_text(&self.source[self.start()..end]);
+        let nav = self.page_index != 0 || end != self.source.len();
         self.nav.visible(nav);
-        self.prev.visible(self.start != 0);
+        self.prev.visible(self.page_index != 0);
         self.next.visible(end != self.source.len());
     }
     pub fn page(&mut self, forward: bool) -> bool {
@@ -82,20 +101,18 @@ impl Detail {
             if end == self.source.len() {
                 return false;
             }
-            self.start = end;
+            self.page_index += 1;
         } else {
-            if self.start == 0 {
+            if self.page_index == 0 {
                 return false;
             }
-            // Move toward the previous start without skipping partial scalars.
-            let mut start = self.start.saturating_sub(self.budget);
-            while !self.source.is_char_boundary(start) {
-                start += 1;
-            }
-            self.start = start;
+            self.page_index -= 1;
         }
         self.paint();
         true
+    }
+    pub fn fit_viewport(&mut self, size: (u16, u16)) {
+        self.fit(size);
     }
     pub fn toggle(&mut self) -> bool {
         if self.source.is_empty() {
@@ -121,14 +138,14 @@ impl Detail {
     }
     pub fn clear(&mut self) {
         self.source = String::new();
-        self.start = 0;
+        self.page_index = 0;
         self.view.clear();
         self.view.visible(false);
         self.text.set_text("");
     }
     pub fn replace(&mut self, source: String) {
         self.source = source;
-        self.start = 0;
+        self.page_index = 0;
         if self.source.is_empty() {
             self.clear();
         } else if self.view.is_visible() {
@@ -145,7 +162,7 @@ impl Detail {
     }
     pub fn prepend(&mut self, prefix: &str) {
         self.source.insert_str(0, prefix);
-        self.start = 0;
+        self.page_index = 0;
         if self.view.is_visible() {
             self.paint();
         }
@@ -170,14 +187,24 @@ mod tests {
         let mut detail = detail.borrow_mut();
         assert!(detail.toggle());
         let mut observed = String::new();
+        let mut pages = Vec::new();
         loop {
-            observed.push_str(&detail.source[detail.start..detail.end()]);
+            pages.push((detail.start(), detail.end()));
+            observed.push_str(&detail.source[detail.start()..detail.end()]);
             if !detail.page(true) {
                 break;
             }
         }
         assert_eq!(observed, source);
-        assert!(detail.page(false));
+        while pages.pop().is_some_and(|_| !pages.is_empty()) {
+            assert!(detail.page(false));
+            assert_eq!(pages.last(), Some(&(detail.start(), detail.end())));
+        }
+        assert_eq!(detail.start(), 0);
+        assert!(detail.page(true));
+        let anchor = detail.start();
+        detail.fit((81, 23));
+        assert!((detail.start()..detail.end()).contains(&anchor));
         assert!(detail.toggle());
         assert!(view.children().is_empty());
     }

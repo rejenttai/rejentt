@@ -147,6 +147,19 @@ pub enum StreamEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_completion_tokens: Option<u64>,
     },
+    /// Host-scoped decision usage. Missing provider reports are unknown, not zero.
+    /// Session counters cover model decisions, not auxiliary calls (e.g. titles).
+    TaskUsageSnapshot {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        last: crate::core::usage::ReportedTokens,
+        turn: crate::core::usage::DecisionUsage,
+        session: crate::core::usage::DecisionUsage,
+        untracked_prior_turns: usize,
+        context: crate::core::usage::RequestContextUsage,
+    },
     /// Final, metadata-only outcome of a task invocation. A saved pause is not task success.
     TaskOutcome {
         task_id: String,

@@ -335,6 +335,7 @@ impl EventCapture {
             // or authoritative status to the read-only viewer. Still enforce
             // its single-task boundary, as for the other scoped records.
             StreamEvent::TaskToolProgress { task_id, .. }
+            | StreamEvent::TaskUsageSnapshot { task_id, .. }
             | StreamEvent::TaskToolOutput { task_id, .. }
             | StreamEvent::PublicReasoningSummaryDelta { task_id, .. }
             | StreamEvent::AssistantTextDelta { task_id, .. }

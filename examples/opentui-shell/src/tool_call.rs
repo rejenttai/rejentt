@@ -257,7 +257,9 @@ impl ToolCall {
         let details = details::Detail::new(app, &detail_slot, detail);
         let activated = details.clone();
         header.on_click(move |cx, _| {
-            if activated.borrow_mut().toggle() {
+            let mut details = activated.borrow_mut();
+            details.fit_viewport(cx.app().size());
+            if details.toggle() {
                 cx.stop_propagation();
             }
         });
@@ -270,6 +272,17 @@ impl ToolCall {
         crate::transcript_layout::align_message(app, &row);
         transcript.add(&row);
         Self { header, details }
+    }
+
+    pub(crate) fn belongs_to(&self, transcript: &ScrollBox) -> bool {
+        let mut parent = self.header.parent();
+        while let Some(node) = parent {
+            if node.is(transcript) {
+                return true;
+            }
+            parent = node.parent();
+        }
+        false
     }
 
     fn header_spans(app: &App, name: &str, outcome: Outcome) -> Vec<Span<'static>> {
@@ -304,6 +317,7 @@ impl ToolCall {
     pub(super) fn page_details(&self, forward: bool) -> bool {
         self.details.borrow_mut().page(forward)
     }
+
     pub(crate) fn has_details(&self) -> bool {
         !self.details.borrow().is_empty()
     }

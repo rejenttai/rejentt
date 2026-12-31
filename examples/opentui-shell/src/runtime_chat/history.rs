@@ -1,0 +1,539 @@
+//! Paged presentation of the retained, host-authorized session. Cursors index
+//! the existing Core slices: discovering a page does not flatten, clone or
+//! rescan the conversation. UI budgets never reject a turn or trim stored data.
+use super::*;
+use rejentt::task_lifecycle::Turn;
+
+// A boundary immediately before a record. Part 0 is a task prompt, parts
+// 1..=activity_count are observations, and the last part is the outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Cursor(usize, usize, usize);
+
+impl Cursor {
+    fn at_task(index: usize) -> Self {
+        Self(index, 0, 0)
+    }
+
+    fn last_part(turn: Option<&Turn>) -> usize {
+        turn.map_or(1, |turn| turn.activity_history().len() + 1)
+    }
+
+    fn previous(self, tasks: &[Task]) -> Option<Self> {
+        let Self(task, turn, part) = self;
+        if part > 1 || (part == 1 && turn == 0) {
+            return Some(Self(task, turn, part - 1));
+        }
+        if part == 1 {
+            return Some(Self(
+                task,
+                turn - 1,
+                Self::last_part(tasks[task].turns().get(turn - 1)),
+            ));
+        }
+        let task = task.checked_sub(1)?;
+        let turns = tasks[task].turns();
+        Some(Self(
+            task,
+            turns.len().saturating_sub(1),
+            Self::last_part(turns.last()),
+        ))
+    }
+
+    fn next(self, tasks: &[Task]) -> Self {
+        let Self(task, turn, part) = self;
+        let turns = tasks[task].turns();
+        if part < Self::last_part(turns.get(turn)) {
+            Self(task, turn, part + 1)
+        } else if turn + 1 < turns.len() {
+            Self(task, turn + 1, 1)
+        } else {
+            Self::at_task(task + 1)
+        }
+    }
+
+    fn bytes(self, tasks: &[Task]) -> usize {
+        let Self(index, turn, part) = self;
+        let task = &tasks[index];
+        if part == 0 {
+            return task.description().len();
+        }
+        match task.turns().get(turn) {
+            Some(t) if part == Self::last_part(Some(t)) => match t.outcome() {
+                Some(TurnOutcome::Success { result }) => result.len(),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    pub(super) entries: usize,
+    pub(super) bytes: usize,
+}
+
+impl Budget {
+    pub(super) fn for_screen((cols, rows): (u16, u16)) -> Self {
+        // Two viewports of overscan; cap the hot cache even if a host reports
+        // enormous geometry. Oversized individual authorized entries are shown
+        // intact on their own page, not silently dropped at a cache boundary.
+        Self {
+            entries: (usize::from(rows) * 2).clamp(12, 192),
+            bytes: (usize::from(cols) * usize::from(rows))
+                .saturating_mul(8)
+                .clamp(16 * 1024, 256 * 1024),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Page {
+    start: Cursor,
+    end: Cursor,
+}
+
+impl Page {
+    fn from_edge(
+        tasks: &[Task],
+        edge: Cursor,
+        limit: Cursor,
+        backwards: bool,
+        budget: Budget,
+    ) -> Self {
+        let mut cursor = edge;
+        let mut bytes = 0usize;
+        for n in 0..budget.entries {
+            if cursor == limit {
+                break;
+            }
+            let row = if backwards {
+                cursor.previous(tasks).expect("noninitial page edge")
+            } else {
+                cursor
+            };
+            let next_bytes = bytes.saturating_add(row.bytes(tasks));
+            if n != 0 && next_bytes > budget.bytes {
+                break;
+            }
+            bytes = next_bytes;
+            cursor = if backwards { row } else { row.next(tasks) };
+        }
+        if backwards {
+            Self {
+                start: cursor,
+                end: edge,
+            }
+        } else {
+            Self {
+                start: edge,
+                end: cursor,
+            }
+        }
+    }
+
+    fn render(
+        self,
+        app: &App,
+        transcript: &ScrollBox,
+        calls: &mut VecDeque<crate::tool_call::ToolCall>,
+        tasks: &[Task],
+    ) {
+        let mut pos = self.start;
+        while pos != self.end {
+            let Cursor(index, turn, part) = pos;
+            let task = &tasks[index];
+            if part == 0 {
+                let text = task.description();
+                // Check terminal safety on the complete authorized item; never
+                // expose a partial unsafe prompt, raw error, or private summary.
+                if text.chars().all(displayable_char) {
+                    transcript.add(&crate::RejenttDark::submitted_prompt(app, text, None));
+                } else {
+                    add_history_note(app, transcript, "Saved prompt has unsafe terminal text");
+                }
+            } else if let Some(turn) = task.turns().get(turn) {
+                if let Some(summary) = turn.activity_history().get(part - 1) {
+                    if let Some(call) =
+                        crate::tool_call::ToolCall::retained_activity(app, transcript, *summary)
+                    {
+                        if call.has_details() {
+                            calls.push_back(call);
+                        }
+                    }
+                } else {
+                    match turn.outcome() {
+                        Some(TurnOutcome::Success { result }) => {
+                            if !result.chars().all(displayable_char) {
+                                add_history_note(
+                                    app,
+                                    transcript,
+                                    "Saved reply has unsafe terminal text",
+                                );
+                            } else if AssistantMessage::mount(app, transcript, result.len())
+                                .complete(result)
+                                .is_err()
+                            {
+                                add_history_note(
+                                    app,
+                                    transcript,
+                                    "Saved reply could not be displayed",
+                                );
+                            }
+                        }
+                        Some(TurnOutcome::Failure { .. }) => {
+                            add_history_note(app, transcript, "Turn failed")
+                        }
+                        None => add_history_note(
+                            app,
+                            transcript,
+                            match turn.state() {
+                                TurnState::Pending => "Saved turn not started",
+                                TurnState::Running => "Saved turn was interrupted",
+                                TurnState::Cancelled => "Turn cancelled",
+                                TurnState::Failed => "Turn failed",
+                                TurnState::Succeeded => "Turn completed without a saved reply",
+                            },
+                        ),
+                    }
+                }
+            } else {
+                add_history_note(
+                    app,
+                    transcript,
+                    match task.state() {
+                        TaskState::Pending => "Saved task not started",
+                        TaskState::Running => "Saved task was interrupted",
+                        TaskState::Succeeded => "Task completed without a saved turn",
+                        TaskState::Failed => "Task failed",
+                        TaskState::Cancelled => "Task cancelled",
+                    },
+                );
+            }
+            pos = pos.next(tasks);
+        }
+    }
+}
+
+struct MountedGroup {
+    end: Cursor,
+    rows: Vec<AnyWidget>,
+    bytes: usize,
+}
+
+struct ParkedTail {
+    page: Page,
+    rows: Vec<AnyWidget>,
+    calls: VecDeque<crate::tool_call::ToolCall>,
+    position: (f64, f64),
+}
+
+#[derive(Default)]
+pub(super) struct HistoryWindow {
+    // End of archived records, exclusive. Everything after this cursor is
+    // represented by live widgets rather than a synthesized history replay.
+    boundary: Cursor,
+    groups: VecDeque<MountedGroup>,
+    parked: Option<ParkedTail>,
+}
+
+impl HistoryWindow {
+    pub(super) fn restore(
+        app: &App,
+        transcript: &ScrollBox,
+        calls: &mut VecDeque<crate::tool_call::ToolCall>,
+        session: &TaskSession,
+    ) -> Self {
+        let tasks = session.list_tasks();
+        // The host replaces the single pending placeholder task in place
+        // during first submission. It is not a historical user turn.
+        if tasks.is_empty()
+            || (tasks.len() == 1
+                && tasks[0].state() == TaskState::Pending
+                && tasks[0].turns().is_empty())
+        {
+            return Self::default();
+        }
+        let end = Cursor::at_task(tasks.len());
+        let page = Page::from_edge(
+            tasks,
+            end,
+            Cursor::default(),
+            true,
+            Budget::for_screen(app.size()),
+        );
+        page.render(app, transcript, calls, tasks);
+        let mut bytes = 0;
+        let mut pos = page.start;
+        while pos < end {
+            bytes += pos.bytes(tasks);
+            pos = pos.next(tasks);
+        }
+        Self {
+            boundary: page.start,
+            groups: [MountedGroup {
+                end,
+                rows: transcript.children(),
+                bytes,
+            }]
+            .into(),
+            parked: None,
+        }
+    }
+
+    // Called only after an invocation is settled. Keep complete recent live
+    // groups. Older widgets are released; canonical records remain reachable
+    // via the same host session. Never evict current/in-flight widgets.
+    pub(super) fn settle(
+        &mut self,
+        app: &App,
+        transcript: &ScrollBox,
+        prompt_id: u32,
+        session: &TaskSession,
+    ) {
+        let rows: Vec<_> = transcript
+            .children()
+            .into_iter()
+            .skip_while(|row| row.id() != prompt_id)
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let tasks = session.list_tasks();
+        let end = Cursor::at_task(tasks.len());
+        let begin = self.groups.back().map_or(self.boundary, |group| group.end);
+        let mut pos = begin;
+        let mut bytes = 0usize;
+        while pos < end {
+            bytes = bytes.saturating_add(pos.bytes(tasks));
+            pos = pos.next(tasks);
+        }
+        self.groups.push_back(MountedGroup { end, rows, bytes });
+        let budget = Budget::for_screen(app.size());
+        let mut nodes: usize = self.groups.iter().map(|g| g.rows.len()).sum();
+        let mut size: usize = self.groups.iter().map(|g| g.bytes).sum();
+        let position = transcript.scroll_position();
+        let max_scroll =
+            f64::from(transcript.content_view().rect().height - transcript.rect().height);
+        let was_following = position.1 + 1.0 >= max_scroll;
+        let mut removed_height = 0.0;
+        while self.groups.len() > 1 && (nodes > budget.entries || size > budget.bytes) {
+            let oldest = self.groups.pop_front().expect("nonempty window");
+            self.boundary = oldest.end;
+            nodes -= oldest.rows.len();
+            size -= oldest.bytes;
+            // Coordinates of adjacent rows include their margins and wrapping.
+            let start_y = oldest.rows.first().map(|row| row.rect().screen_y);
+            let next_y = self
+                .groups
+                .front()
+                .and_then(|g| g.rows.first())
+                .map(|row| row.rect().screen_y);
+            if let (Some(start), Some(next)) = (start_y, next_y) {
+                removed_height += (next - start).max(0.0);
+            }
+            for row in oldest.rows {
+                row.detach();
+            }
+        }
+        if !was_following && removed_height > 0.0 {
+            transcript.scroll_to(position.0, (position.1 - removed_height).max(0.0));
+        }
+    }
+
+    pub(super) fn has_older(&self) -> bool {
+        self.boundary != Cursor::default()
+    }
+
+    pub(super) fn return_to_tail(
+        &mut self,
+        transcript: &ScrollBox,
+        calls: &mut VecDeque<crate::tool_call::ToolCall>,
+    ) {
+        if let Some(tail) = self.parked.take() {
+            transcript.clear();
+            for row in tail.rows {
+                transcript.add(&row);
+            }
+            *calls = tail.calls;
+            transcript.scroll_to(tail.position.0, tail.position.1);
+        }
+    }
+
+    pub(super) fn navigate(
+        &mut self,
+        app: &App,
+        transcript: &ScrollBox,
+        calls: &mut VecDeque<crate::tool_call::ToolCall>,
+        session: &TaskSession,
+        older: bool,
+    ) -> bool {
+        let edge = match &self.parked {
+            Some(tail) => {
+                if older {
+                    tail.page.start
+                } else {
+                    tail.page.end
+                }
+            }
+            None if older => self.boundary,
+            None => return false,
+        };
+        if older && edge == Cursor::default() {
+            return false;
+        }
+        if !older && edge == self.boundary {
+            self.return_to_tail(transcript, calls);
+            return true;
+        }
+        let limit = if older {
+            Cursor::default()
+        } else {
+            self.boundary
+        };
+        let tasks = session.list_tasks();
+        let page = Page::from_edge(tasks, edge, limit, older, Budget::for_screen(app.size()));
+        if self.parked.is_none() {
+            self.parked = Some(ParkedTail {
+                page,
+                rows: transcript.children(),
+                calls: std::mem::take(calls),
+                position: transcript.scroll_position(),
+            });
+        } else if let Some(tail) = &mut self.parked {
+            tail.page = page;
+        }
+        transcript.clear();
+        calls.clear();
+        page.render(app, transcript, calls, tasks);
+        if transcript.children().is_empty() {
+            add_history_note(app, transcript, "No displayable entries on this page");
+        }
+        // Older page is adjacent at its bottom, newer page at its top.
+        if older {
+            transcript.scroll_to_bottom();
+        } else {
+            transcript.scroll_to(0.0, 0.0);
+        }
+        true
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use opentui::testing::TestApp;
+    use rejentt::task_lifecycle::TurnActivitySummary;
+
+    #[test]
+    fn bidirectional_pages_visit_every_observation_without_scanning_previous_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = TaskSession::new_in_workspace(dir.path()).unwrap();
+        let task = session.create_task("run");
+        task.transition(TaskState::Running).unwrap();
+        let turn = task.create_turn().unwrap();
+        task.transition_turn(turn, TurnState::Running).unwrap();
+        task.complete_turn(
+            turn,
+            TurnOutcome::Success {
+                result: "長".repeat(12_000),
+            },
+        )
+        .unwrap();
+        let second = task.create_turn().unwrap();
+        task.transition_turn(second, TurnState::Running).unwrap();
+        let id = task.id();
+        session
+            .cancel_turn_with_activity(id, second, &[TurnActivitySummary::DirectoryCreated; 99])
+            .unwrap();
+        session.create_task("pending");
+        let tasks = session.list_tasks();
+        let end = Cursor::at_task(tasks.len());
+        let small = Budget {
+            entries: 7,
+            bytes: 64,
+        };
+        let mut starts = vec![];
+        let mut cursor = Cursor::default();
+        let mut n = 0;
+        while cursor != end {
+            let page = Page::from_edge(tasks, cursor, end, false, small);
+            assert!(page.end > cursor);
+            while cursor != page.end {
+                starts.push(cursor);
+                let next = cursor.next(tasks);
+                assert_eq!(next.previous(tasks), Some(cursor));
+                n += 1;
+                cursor = next;
+            }
+        }
+        assert_eq!(n, 104); // 1 prompt + 2 outcomes + 99 activities + empty task prompt/status
+        let mut backwards = Vec::new();
+        while cursor != Cursor::default() {
+            let page = Page::from_edge(tasks, cursor, Cursor::default(), true, small);
+            while cursor != page.start {
+                cursor = cursor.previous(tasks).unwrap();
+                backwards.push(cursor);
+            }
+        }
+        backwards.reverse();
+        assert_eq!(starts, backwards);
+    }
+
+    #[test]
+    fn window_preserves_native_tail_and_can_reach_the_oldest_saved_reply() {
+        let app = TestApp::new(80, 16);
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::mount(&app, dir.path(), None);
+        let scroll = &shell.transcript;
+        let mut session = TaskSession::new_in_workspace(dir.path()).unwrap();
+        let mut calls = VecDeque::new();
+        let mut history = HistoryWindow::default();
+        for i in 0..80 {
+            let text = format!("prompt-{i:02}");
+            let reply = if i == 0 {
+                format!("{}\n\n**oldest-文**", "many lines here\n".repeat(2_000))
+            } else {
+                format!("reply-{i:02}")
+            };
+            let task = session.create_task(&text);
+            task.transition(TaskState::Running).unwrap();
+            let turn = task.create_turn().unwrap();
+            task.transition_turn(turn, TurnState::Running).unwrap();
+            task.complete_turn(
+                turn,
+                TurnOutcome::Success {
+                    result: reply.clone(),
+                },
+            )
+            .unwrap();
+            task.transition(TaskState::Succeeded).unwrap();
+            let prompt = crate::RejenttDark::submitted_prompt(&app, &text, None);
+            scroll.add(&prompt);
+            AssistantMessage::mount(&app, scroll, reply.len())
+                .complete(&reply)
+                .unwrap();
+            history.settle(&app, scroll, prompt.id(), &session);
+            assert!(scroll.children().len() <= Budget::for_screen(app.size()).entries);
+        }
+        scroll.scroll_to_bottom();
+        let tail_frame = app.render().text();
+        assert!(tail_frame.contains("reply-79"), "{tail_frame}");
+        let ids = scroll.children();
+        let scroll_pos = scroll.scroll_position();
+        let mut saw_oversize = false;
+        while history.navigate(&app, scroll, &mut calls, &session, true) {
+            let frame = app.render().text();
+            saw_oversize |= frame.contains("oldest-文");
+        }
+        assert!(saw_oversize, "32 KiB Markdown missing from all pages");
+        scroll.scroll_to(0.0, 0.0);
+        assert!(app.render().text().contains("prompt-00"));
+        while history.navigate(&app, scroll, &mut calls, &session, false) {
+            app.render();
+        }
+        assert_eq!(ids, scroll.children());
+        assert_eq!(scroll_pos, scroll.scroll_position());
+        assert_eq!(tail_frame, app.render().text());
+    }
+}
