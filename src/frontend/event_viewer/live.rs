@@ -102,11 +102,19 @@ impl LiveEvents {
         Ok(previous != self.visible_revision())
     }
 
-    fn visible_revision(&self) -> (EventStatus, u64, usize) {
+    fn visible_revision(&self) -> (EventStatus, (u64, usize)) {
         // A roll may replace text with the same length. Metadata that changes
         // no visible state still need not wake the renderer.
         (
             self.capture.live_status(self.reader.is_none()),
+            self.text_revision(),
+        )
+    }
+
+    /// Identifies visible body changes in this append-only rolling capture.
+    /// A full window can change content without changing its byte length.
+    pub fn text_revision(&self) -> (u64, usize) {
+        (
             self.capture.evicted_bytes(),
             self.capture.display_text().map_or(0, str::len),
         )

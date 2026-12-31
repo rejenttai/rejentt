@@ -240,13 +240,28 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
                     let Source::Live(events) = &mut *source else {
                         return Ok(None);
                     };
+                    let (old_heading, old_status, _) = events.presentation();
+                    let old_body = events.text_revision();
+                    let old_finished = events.reply_finished();
                     if events.update()? {
                         let (heading, status, _) = events.presentation();
                         if pinned.borrow().is_none() {
-                            text.set_text(Source::format_live(events, folded.get()));
-                            title.set_text(heading);
+                            // A usage or settlement-only event must not rebuild
+                            // and re-hash the entire unchanged reading window.
+                            // Completing a folded Markdown item can change its
+                            // presentation even when no new text arrived.
+                            if old_body != events.text_revision()
+                                || (folded.get() && old_finished != events.reply_finished())
+                            {
+                                text.set_text(Source::format_live(events, folded.get()));
+                            }
+                            if old_heading != heading {
+                                title.set_text(heading);
+                            }
                         }
-                        set_status(&status_line, status, width.get());
+                        if old_status != status {
+                            set_status(&status_line, status, width.get());
+                        }
                     }
                     Ok(events
                         .next_poll_delay()
