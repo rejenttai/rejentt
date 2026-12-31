@@ -204,6 +204,7 @@ impl ProviderProfileSource {
 
 /// Only public, typed provider presentation data crosses this observer.
 pub(crate) enum FrontendDelta {
+    Usage(ModelTokenUsage),
     Answer(String),
     PublicSummary {
         item_index: u64,
@@ -502,7 +503,7 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
                 guidance,
                 cancellation,
                 |_| Ok(()),
-                Some(&mut |text| on_result(FrontendDelta::Answer(text))),
+                Some(on_result),
             )
         } else {
             Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))

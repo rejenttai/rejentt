@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 pub(in crate::brain::providers) struct GeminiStream {
     function_call: Option<Value>,
     stopped: bool,
+    pub(in crate::brain::providers) current_usage: Option<crate::brain::ModelTokenUsage>,
     pub(in crate::brain::providers) usage: Option<crate::brain::ModelTokenUsage>,
 }
 
@@ -34,6 +35,9 @@ impl GeminiStream {
         let response: Value = serde_json::from_str(&frame.data)
             .map_err(|_| ModelError::ProviderInvalidJson(ModelProvider::Gemini))?;
         let object = gemini_response_object(&response)?;
+        self.current_usage = object
+            .get("usageMetadata")
+            .and_then(crate::brain::parse_gemini::gemini_usage);
         // Only terminal or post-terminal usage is a final cumulative report.
         // Earlier snapshots never become a measured final count.
         if self.stopped {

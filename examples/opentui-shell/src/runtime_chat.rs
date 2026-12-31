@@ -323,6 +323,33 @@ impl Projection {
                 self.terminal = Some((turn_id.clone(), *outcome));
                 true
             }
+            StreamEvent::TaskUsageProgress {
+                session_id,
+                task_id,
+                turn_id,
+                decision,
+                reported,
+                estimated_remaining_tokens,
+            } => {
+                if !self.in_turn(task_id, turn_id)
+                    || self.session.as_ref() != Some(session_id)
+                    || self.progress.is_none_or(|(active, _)| active != *decision)
+                    || self
+                        .last_usage_snapshot
+                        .is_some_and(|last| last >= *decision)
+                {
+                    return false;
+                }
+                let Some(label) =
+                    provider_token_count(reported.total, reported.input, reported.output)
+                else {
+                    return false;
+                };
+                self.token_label = Some(format!("{label} · current decision"));
+                self.usage =
+                    estimated_remaining_tokens.map(|n| format!("~{} left", compact_token_count(n)));
+                true
+            }
             StreamEvent::TaskUsageSnapshot {
                 session_id,
                 task_id,
@@ -558,6 +585,14 @@ fn provider_token_label(
     input: Option<u64>,
     output: Option<u64>,
 ) -> Option<String> {
+    provider_token_count(total, input, output).map(|count| format!("{count} · last decision"))
+}
+
+fn provider_token_count(
+    total: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+) -> Option<String> {
     let count = match (total, input, output) {
         (Some(total), _, _) => format!("{} tokens", compact_token_count(total)),
         (None, Some(input), Some(output)) => format!(
@@ -569,7 +604,7 @@ fn provider_token_label(
         (None, None, Some(output)) => format!("{} output tokens", compact_token_count(output)),
         (None, None, None) => return None,
     };
-    Some(format!("{count} · last decision"))
+    Some(count)
 }
 
 // Only fixed labels; an operation proposal is not a dispatched action.
@@ -2005,7 +2040,8 @@ impl Chat {
                             self.shell.status.stop(app);
                             self.shell.resize(app.size().0, app.size().1);
                         }
-                        StreamEvent::TaskUsageSnapshot { .. } => {
+                        StreamEvent::TaskUsageProgress { .. }
+                        | StreamEvent::TaskUsageSnapshot { .. } => {
                             self.shell
                                 .set_tokens(running.projection.token_label.as_deref());
                             if !running.cancellation.requested() {

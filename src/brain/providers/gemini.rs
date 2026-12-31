@@ -211,6 +211,7 @@ impl GeminiDecisionSource {
         )?;
         let advertised_tools = AdvertisedToolNames::from_request(&request)?;
         if let Some(endpoint) = self.stream_endpoint.as_deref().filter(|_| streaming) {
+            let mut answer_sent = false;
             let mut assembled = super::streaming::GeminiStream::default();
             super::post_hosted_sse_with_headers_cancellation(
                 &self.core.agent,
@@ -222,7 +223,17 @@ impl GeminiDecisionSource {
                 cancellation,
                 |frame| {
                     assembled.push(frame)?;
-                    if !task_cancellation_requested(cancellation) && on_result.is_some() {
+                    if !task_cancellation_requested(cancellation) {
+                        if let (Some(deliver), Some(usage)) =
+                            (on_result.as_mut(), assembled.current_usage)
+                        {
+                            deliver(FrontendDelta::Usage(usage));
+                        }
+                    }
+                    if !answer_sent
+                        && !task_cancellation_requested(cancellation)
+                        && on_result.is_some()
+                    {
                         if let Some(call) = assembled.provisional_public_call() {
                             if let Some(delta) = super::provisional_completion(
                                 call.get("name").and_then(Value::as_str),
@@ -230,7 +241,8 @@ impl GeminiDecisionSource {
                                 call.get("id"),
                                 &advertised_tools,
                             ) {
-                                if let Some(deliver) = on_result.take() {
+                                if let Some(deliver) = on_result.as_mut() {
+                                    answer_sent = true;
                                     deliver(delta);
                                 }
                             }

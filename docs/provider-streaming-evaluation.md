@@ -40,6 +40,13 @@ revision. Generic successful decision probes and descriptive catalog metadata
 do not establish streaming support for arbitrary aliases. No automatic
 second inference is attempted after an invalid or interrupted stream.
 
+Interim Anthropic usage (message start/delta) and Gemini usageMetadata are
+reported separately as transient current-decision counts. These samples never
+contribute to final decision or session accounting, even on success; a
+cancelled stream does not invent a final count. The UI labels remaining
+capacity as estimated only where both a provider-reported total and a
+host-declared window exist; no byte or token-rate extrapolation is used.
+
 ## Frontend public summaries
 
 The frontend JSONL path on the built-in Responses adapter forwards only text
