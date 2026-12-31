@@ -150,7 +150,9 @@ with the same workspace, provider, model and permission arguments as stdio.
 Pass private inherited pipes as stdin and stdout, never a terminal, log,
 shared FIFO, proxy or user-visible console. The launcher is responsible for
 choosing and retaining exclusive control of both endpoints (on Windows,
-including their ACLs). The first stdout line contains the loopback URL, owner
+including their ACLs). On macOS both handles must be anonymous pipes, not named
+FIFOs; their reported Unix mode is not an access policy. The first stdout
+line contains the loopback URL, owner
 actor ID and ephemeral owner token. Send that token as `Authorization: Bearer`
 on the upgrade, never in URLs, logs or protocol initialization. The listener
 uses IPv4 loopback only; `--port` is optional and defaults to a host-assigned

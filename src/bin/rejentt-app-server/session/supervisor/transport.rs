@@ -1,5 +1,10 @@
 //! Local host bootstrap, bounded peer pumps and orderly shutdown.
 use super::*;
+
+#[cfg(target_os = "macos")]
+#[path = "macos_pipe.rs"]
+mod macos_pipe;
+
 fn private_bootstrap_pipes() -> io::Result<()> {
     #[cfg(unix)]
     let ok = {
@@ -10,9 +15,14 @@ fn private_bootstrap_pipes() -> io::Result<()> {
         let is_pipe = |fd: std::os::fd::BorrowedFd<'_>| -> io::Result<bool> {
             let meta = std::fs::File::from(fd.try_clone_to_owned()?).metadata()?;
             // SAFETY: geteuid takes no pointers or mutable input.
-            Ok(meta.file_type().is_fifo()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & 0o077 == 0)
+            if !meta.file_type().is_fifo() || meta.uid() != unsafe { libc::geteuid() } {
+                return Ok(false);
+            }
+            #[cfg(target_os = "macos")]
+            let private = macos_pipe::is_anonymous_pipe(fd);
+            #[cfg(not(target_os = "macos"))]
+            let private = meta.mode() & 0o077 == 0;
+            Ok(private)
         };
         is_pipe(io::stdin().as_fd())? && is_pipe(io::stdout().as_fd())?
     };
