@@ -340,28 +340,39 @@ impl ToolCall {
     pub(super) fn body_len(&self) -> usize {
         self.details.borrow().len()
     }
-    // Keyboard navigation follows the mounted, visible transcript page.
-    // A logical origin alone is insufficient: prior activity page rows retain
-    // their owner but are detached from the actual widget tree.
-    pub(crate) fn visible_in(&self, transcript: &ScrollBox) -> bool {
+    // The logical owner of a cached row is not enough for keyboard
+    // interaction: it may be detached while another activity page is shown.
+    fn mounted_in(&self, transcript: &ScrollBox) -> bool {
         if !self.row.is_shown() || !transcript.is_shown() {
             return false;
         }
         let mut parent = self.row.parent();
         while let Some(node) = parent {
             if node.is(transcript) {
-                let row = self.row.rect();
-                let viewport = transcript.rect();
-                return row.width > 0.0
-                    && row.height > 0.0
-                    && row.screen_x < viewport.screen_x + f64::from(viewport.width)
-                    && viewport.screen_x < row.screen_x + f64::from(row.width)
-                    && row.screen_y < viewport.screen_y + f64::from(viewport.height)
-                    && viewport.screen_y < row.screen_y + f64::from(row.height);
+                return true;
             }
             parent = node.parent();
         }
         false
+    }
+
+    fn visible_in(&self, transcript: &ScrollBox) -> bool {
+        if !self.mounted_in(transcript) {
+            return false;
+        }
+        let row = self.row.rect();
+        let viewport = transcript.rect();
+        // Before the next native layout, a newly attached row has no
+        // rectangle yet. Its ancestry is already authoritative.
+        if row.width == 0.0 && row.height == 0.0 {
+            return true;
+        }
+        row.width > 0.0
+            && row.height > 0.0
+            && row.screen_x < viewport.screen_x + f64::from(viewport.width)
+            && viewport.screen_x < row.screen_x + f64::from(row.width)
+            && row.screen_y < viewport.screen_y + f64::from(viewport.height)
+            && viewport.screen_y < row.screen_y + f64::from(row.height)
     }
 
     pub(super) fn page_visible_details(
@@ -379,7 +390,9 @@ impl ToolCall {
     }
 
     pub(crate) fn toggle_visible_details(&mut self, app: &App, transcript: &ScrollBox) -> bool {
-        if !self.visible_in(transcript) {
+        // The collective expand/collapse shortcut applies to the whole
+        // mounted page, even when part of it lies below the scroll viewport.
+        if !self.mounted_in(transcript) {
             return false;
         }
         let mut details = self.details.borrow_mut();
@@ -511,8 +524,14 @@ mod tests {
         let mut visible =
             ToolCall::mount(&app, &slot, "visible", Outcome::Complete, source.clone());
         let mut detached = ToolCall::mount(&app, &slot, "detached", Outcome::Complete, source);
+        // No frame has assigned geometry yet. Mounted rows accept the
+        // normal detail shortcut immediately, while detached rows do not.
+        assert!(visible.toggle_visible_details(&app, &shell.transcript));
+        assert!(visible.toggle_visible_details(&app, &shell.transcript));
         assert!(detached.toggle_details());
         detached.row_view().detach();
+        assert!(!detached.toggle_visible_details(&app, &shell.transcript));
+        assert!(!detached.page_visible_details(&app, &shell.transcript, true));
         app.render();
         assert!(detached.belongs_to(&shell.transcript));
         assert!(!detached.toggle_visible_details(&app, &shell.transcript));
