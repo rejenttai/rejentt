@@ -5,7 +5,8 @@ use super::*;
 fn abrupt_owner_loss_preserves_checkpoint_not_credentials_or_live_authority() {
     let _lock = FIXTURE_LOCK.lock().unwrap();
     let fixture = Ollama::new();
-    let mut first = LocalServer::launch(&fixture, "read", &[]);
+    let mut first =
+        LocalServer::launch(fixture.workspace.path(), fixture.config.path(), "read", &[]);
     let mut old = initialized(first.address, &first.token, &[LIVE, HISTORY]);
     let created = old.result("thread/start", json!({}));
     let thread = &created["thread_id"];
@@ -46,7 +47,8 @@ fn abrupt_owner_loss_preserves_checkpoint_not_credentials_or_live_authority() {
     drop(held);
     drop(old);
 
-    let mut second = LocalServer::launch(&fixture, "read", &[]);
+    let mut second =
+        LocalServer::launch(fixture.workspace.path(), fixture.config.path(), "read", &[]);
     assert_handshake_rejected(second.address, Some(&first.token), None, "/");
     assert_handshake_rejected(second.address, Some(&old_viewer_token), None, "/");
     let mut fresh = initialized(second.address, &second.token, &[LIVE, HISTORY]);

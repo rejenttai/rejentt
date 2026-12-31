@@ -188,3 +188,10 @@ mod session_stdio;
 #[cfg(all(unix, feature = "app-server-websocket"))]
 #[path = "app_server_support/websocket_sessions.rs"]
 mod websocket_sessions;
+
+#[cfg(all(
+    feature = "app-server-websocket",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[path = "app_server_support/websocket_client.rs"]
+mod websocket_client;
