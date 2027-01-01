@@ -10,6 +10,10 @@ runner, toolchain, input, dependency and stable check identity. Both the
 existing `plan-draft-ci.py` planner and the evidence adapter validate this
 inventory. An unregistered workflow/job, missing input declaration, unresolved
 matrix check name, invalid dependency or cycle fails the planner contract.
+The contract also reads the Verify aggregate's explicit `needs` list and
+requires every registered Verify job to be represented there. Reusable impact
+jobs must use the shared evidence-check action, and manual Verify jobs must
+register their authorization input. Duplicate registry keys fail validation.
 
 For pull requests, Verify checks out the exact base/head merge. It reads both
 parents and the actual Git tree diff, including additions, deletions and both
@@ -126,8 +130,10 @@ receipts, the registry plan executes 15 jobs, reuses 7, and marks 2 dynamic host
 checks unaffected (37.5% fewer job executions for that fixture). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
-unknown-input fallback. This is a controlled local planning measurement, not a
-hosted CI timing or a measured runner-minute reduction.
+unknown-input fallback. Verify-gate tests also reject missing, extra, failed or
+unexpectedly skipped registered job results. This is a controlled local
+planning measurement, not a hosted CI timing or a measured runner-minute
+reduction.
 
 Exact-head GitHub Actions behavior across all automatic jobs, cross-platform
 artifact reuse, runner-minute reduction and independent review remain pending.

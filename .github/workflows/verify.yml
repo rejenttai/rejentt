@@ -46,6 +46,7 @@ jobs:
       run_tui: ${{ steps.plan.outputs.run_tui }}
       run_release: ${{ steps.plan.outputs.run_release }}
       unverified_platforms: ${{ steps.plan.outputs.unverified_platforms }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1160,6 +1161,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Require every registered Verify job result
+        env:
+          VERIFY_PLAN_JSON: ${{ needs.plan-platforms.outputs.plan }}
+          VERIFY_NEEDS_JSON: ${{ toJSON(needs) }}
+          VERIFY_EVENT: ${{ github.event_name }}
+          QUALIFY_MANAGED_CONNECT: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect && 'true' || 'false' }}
+        run: python3 -B scripts/check_verify_gate.py
       - name: Require all selected platform checks to pass
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}

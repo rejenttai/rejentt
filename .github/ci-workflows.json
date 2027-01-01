@@ -7,10 +7,8 @@
     ".github/actions/**",
     "scripts/ci_job_plan.py",
     "scripts/ci_evidence.py",
-    "scripts/plan-draft-ci.py"
-  ],
-  "non_verification_inputs": [
-    ".github/workflows/README.md"
+    "scripts/plan-draft-ci.py",
+    "scripts/check_verify_gate.py"
   ],
   "workflows": {
     "verify.yml": {
@@ -35,6 +33,7 @@
         },
         "qualify-managed-connect": {
           "selection": "manual",
+          "manual_input": "qualify_managed_connect",
           "inputs": [
             "src/**",
             "crates/**",
@@ -43,9 +42,7 @@
             "Cargo.lock",
             "scripts/**"
           ],
-          "depends_on": [
-            "plan-platforms"
-          ],
+          "depends_on": [],
           "inputs_from": [],
           "runner": "ubuntu-24.04",
           "toolchain": "rust-stable",
@@ -241,6 +238,7 @@
           "depends_on": [
             "plan-platforms",
             "verify-platforms",
+            "verify-tui-release",
             "verify-windows-native-mxc",
             "verify-scoped-network-native",
             "qualify-managed-connect"
@@ -801,6 +799,7 @@
     }
   },
   "non_verification_inputs": [
+    ".github/workflows/README.md",
     "README.md",
     "CONTRIBUTING.md",
     "DEVELOPMENT.md",

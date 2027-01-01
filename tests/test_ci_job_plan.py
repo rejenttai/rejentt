@@ -71,6 +71,74 @@ class WorkflowRegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unregistered/missing jobs"):
                 PLAN.load_registry(root)
 
+    def test_duplicate_registry_keys_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            registry = root / ".github/ci-workflows.json"
+            source = registry.read_text(encoding="utf-8")
+            registry.write_text(source.replace('"version": 2,', '"version": 2,\n  "version": 2,', 1))
+            with self.assertRaisesRegex(ValueError, "duplicate CI registry key"):
+                PLAN.load_registry(root)
+
+    def test_verify_registration_requires_aggregate_and_reusable_evidence_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/verify.yml"
+            original = workflow.read_text(encoding="utf-8")
+            workflow.write_text(
+                original.replace(
+                    "verify-tui-release, verify-windows-native-mxc",
+                    "verify-windows-native-mxc",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "workflow needs disagree"):
+                PLAN.load_registry(root)
+
+            workflow.write_text(
+                original.replace(
+                    "        uses: ./.github/actions/ci-evidence-check\n", "", 1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "lacks the shared evidence check"):
+                PLAN.load_registry(root)
+
+    def test_registered_verification_jobs_require_workflow_dependencies_and_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/coverage.yml"
+            original = workflow.read_text(encoding="utf-8")
+            workflow.write_text(original.replace(
+                "  coverage:\n", "  coverage:\n    needs: future-dependency\n", 1,
+            ), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "workflow needs disagree"):
+                PLAN.load_registry(root)
+
+            workflow.write_text(
+                original.replace(
+                    "jobs:\n", "jobs:\n  future-coverage:\n    runs-on: ubuntu-latest\n    steps: []\n", 1,
+                ), encoding="utf-8",
+            )
+            registry_path = root / ".github/ci-workflows.json"
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            registry["workflows"]["coverage.yml"]["jobs"]["future-coverage"] = {
+                "selection": "impact",
+                "inputs": ["src/**"],
+                "depends_on": [],
+                "inputs_from": [],
+                "runner": "ubuntu-latest",
+                "toolchain": "rust-stable",
+                "check_name": "future-coverage",
+            }
+            registry_path.write_text(json.dumps(registry), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "lacks the shared evidence check"):
+                PLAN.load_registry(root)
+
     def test_msrv_suites_are_independently_registered_with_one_required_gate(self):
         registry = PLAN.load_registry(ROOT)
         jobs = registry["workflows"]["msrv.yml"]["jobs"]

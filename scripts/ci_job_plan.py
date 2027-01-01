@@ -16,7 +16,8 @@ JOB_ENTRY_KEYS = {
     "selection", "inputs", "depends_on", "inputs_from", "runner", "toolchain", "check_name",
 }
 OPTIONAL_JOB_ENTRY_KEYS = {
-    "exclude_inputs", "max_age_hours", "matrix_lanes", "matrix_lane_inputs", "reusable",
+    "exclude_inputs", "manual_input", "max_age_hours", "matrix_lanes",
+    "matrix_lane_inputs", "reusable",
 }
 
 
@@ -42,6 +43,58 @@ def _workflow_job_ids(path: Path) -> set[str]:
     return jobs
 
 
+def _workflow_job_needs(path: Path, job_id: str) -> set[str]:
+    """Read a simple scalar or inline-list `needs` field without guessing YAML."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    in_job = False
+    found = None
+    for line in lines:
+        if line == f"  {job_id}:":
+            in_job = True
+            continue
+        if in_job and line.startswith("  ") and not line.startswith("   "):
+            break
+        if not in_job:
+            continue
+        match = re.fullmatch(r"    needs:\s*(.*?)\s*", line)
+        if match:
+            value = match.group(1)
+            if value.startswith("[") and value.endswith("]"):
+                values = [item.strip() for item in value[1:-1].split(",") if item.strip()]
+            elif re.fullmatch(r"[A-Za-z0-9_-]+", value):
+                values = [value]
+            else:
+                raise ValueError(f"unsupported dependency syntax in {Path(path).name}::{job_id}")
+            if len(values) != len(set(values)) or any(
+                not re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in values
+            ):
+                raise ValueError(f"invalid dependencies in {Path(path).name}::{job_id}")
+            if found is not None:
+                raise ValueError(f"duplicate needs field in {Path(path).name}::{job_id}")
+            found = set(values)
+    if not in_job:
+        raise ValueError(f"job dependency block is unreadable: {Path(path).name}::{job_id}")
+    return found or set()
+
+
+def _workflow_evidence_job_ids(path: Path) -> set[str]:
+    """Find job IDs that use the shared fail-closed evidence check action."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    found: set[str] = set()
+    for index, line in enumerate(lines):
+        if line.strip() != "uses: ./.github/actions/ci-evidence-check":
+            continue
+        for candidate in lines[index + 1:]:
+            if (candidate.startswith("      - name: ")
+                    or candidate.startswith("  ") and not candidate.startswith("    ")):
+                break
+            match = re.fullmatch(r"\s+job:\s*([A-Za-z0-9_-]+)\s*", candidate)
+            if match:
+                found.add(match.group(1))
+                break
+    return found
+
+
 def _safe_input_glob(pattern: object) -> bool:
     if not isinstance(pattern, str) or not pattern or pattern.startswith("/") or "\\" in pattern:
         return False
@@ -55,6 +108,15 @@ def _all_job_ids(workflows: dict) -> set[str]:
         for workflow_name, workflow in workflows.items()
         for job_id in workflow["jobs"]
     }
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate CI registry key: {key}")
+        result[key] = value
+    return result
 
 
 def _validate_dependency_graph(workflows: dict) -> None:
@@ -95,7 +157,11 @@ def load_registry(repo_root: Path) -> dict:
     """Validate complete workflow and job registration before any selection."""
     root = Path(repo_root)
     manifest_path = root / ".github/ci-workflows.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+    )
+    if set(manifest) != {"version", "shared_inputs", "non_verification_inputs", "workflows"}:
+        raise ValueError("CI registry has unknown or missing top-level contract fields")
     if manifest.get("version") != 2 or not isinstance(manifest.get("workflows"), dict):
         raise ValueError("invalid CI workflow/job registry")
     shared = manifest.get("shared_inputs")
@@ -156,6 +222,15 @@ def load_registry(repo_root: Path) -> dict:
                 raise ValueError(f"invalid excluded input declaration for {full_id}")
             if spec["selection"] not in {"always", "impact", "manual", "existing-trigger"}:
                 raise ValueError(f"invalid job selection for {full_id}")
+            if workflow_name == "verify.yml" and spec["selection"] == "manual" and (
+                not isinstance(spec.get("manual_input"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", spec["manual_input"])
+            ):
+                raise ValueError(f"manual Verify job must register its authorization input: {full_id}")
+            if workflow_name == "verify.yml" and spec["selection"] not in {
+                "always", "impact", "manual",
+            }:
+                raise ValueError(f"Verify job has no supported aggregate gate policy: {full_id}")
             if tier == "operational" and spec["selection"] != "existing-trigger":
                 raise ValueError(f"operational job may not be automatically selected: {full_id}")
             if tier == "explicit" and spec["selection"] not in {"manual", "existing-trigger"}:
@@ -208,8 +283,38 @@ def load_registry(repo_root: Path) -> dict:
                             raise ValueError(f"invalid {field} inputs for {full_id}[{key}]")
 
     _validate_dependency_graph(workflows)
+    evidence_jobs_by_workflow = {
+        workflow_name: _workflow_evidence_job_ids(workflow_directory / workflow_name)
+        for workflow_name in workflows
+    }
+    for workflow_name, workflow in workflows.items():
+        for job_id, spec in workflow["jobs"].items():
+            declared_needs = _workflow_job_needs(workflow_directory / workflow_name, job_id)
+            if declared_needs != set(spec["depends_on"]):
+                raise ValueError(
+                    f"workflow needs disagree with registered dependencies for "
+                    f"{workflow_name}::{job_id}: "
+                    f"missing={sorted(set(spec['depends_on']) - declared_needs)}, "
+                    f"unregistered={sorted(declared_needs - set(spec['depends_on']))}"
+                )
+            if (workflow["tier"] == "verification" and spec["selection"] == "impact"
+                    and spec.get("reusable", True) is not False
+                    and job_id not in evidence_jobs_by_workflow[workflow_name]):
+                raise ValueError(
+                    f"reusable verification job lacks the shared evidence check: "
+                    f"{workflow_name}::{job_id}"
+                )
     if workflows.get("verify.yml", {}).get("selection") != "platforms":
         raise ValueError("the existing Verify impact gate must remain registered")
+    verify_jobs = workflows["verify.yml"]["jobs"]
+    gate_needs = _workflow_job_needs(workflow_directory / "verify.yml", "verify")
+    expected_needs = set(verify_jobs) - {"verify"}
+    if gate_needs != expected_needs:
+        raise ValueError(
+            "Verify aggregate needs must cover every registered Verify job: "
+            f"missing={sorted(expected_needs - gate_needs)}, "
+            f"unknown={sorted(gate_needs - expected_needs)}"
+        )
     return manifest
 
 
@@ -447,6 +552,12 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
     jobs = _job_instances(registry)
 
     changed = set(changed_paths)
+    non_verification = registry.get("non_verification_inputs", [])
+    explicitly_unaffected = {
+        path for path in changed
+        if any(input_matches(pattern, path) for pattern in non_verification)
+    }
+    verification_changes = changed - explicitly_unaffected
     covered: set[str] = set()
     directly_affected: set[str] = set()
     for full_id, job in jobs.items():
@@ -456,7 +567,7 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
         specific = job["effective_inputs"]
         excluded = job["excluded_inputs"]
         matches = {
-            path for path in changed
+            path for path in verification_changes
             if (any(input_matches(pattern, path) for pattern in shared)
                 or (any(input_matches(pattern, path) for pattern in specific)
                     and not any(input_matches(pattern, path) for pattern in excluded)))
@@ -465,11 +576,6 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
         if matches and job["spec"]["selection"] in {"impact", "always"}:
             directly_affected.add(full_id)
 
-    non_verification = registry.get("non_verification_inputs", [])
-    explicitly_unaffected = {
-        path for path in changed
-        if any(input_matches(pattern, path) for pattern in non_verification)
-    }
     unknown_paths = changed - covered - explicitly_unaffected
     conservative = fallback or bool(unknown_paths)
     if conservative:
