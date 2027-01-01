@@ -14,7 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from unicodedata import combining, east_asian_width
 
 from tui_loopback_fixture import OllamaFixture
@@ -634,6 +634,30 @@ def exercise_approval_denial(c):
         raise AssertionError("Windows approval denial did not restore its terminal")
 
 
+def exercise_cancelled_process(c, started, completed):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"/mode\r")
+    c.output.expect(b"Search modes", allow_wrap=True)
+    c.write(b"\x1b[A\r")  # Select Build instead of the default Plan mode.
+    c.write(b"/permissions\r")
+    c.output.expect(b"Search permissions", allow_wrap=True)
+    c.write(b"\x1b[B")  # Move from the default Auto preference to Full Access.
+    c.output.expect(b"Full runs without a sandbox", allow_wrap=True)
+    c.write(b"\r")
+    c.write(b"Cancel Windows process fixture\r")
+    deadline = monotonic() + 8
+    while not started.exists() and monotonic() < deadline:
+        sleep(0.05)
+    if not started.exists():
+        raise AssertionError("Windows TUI did not start the explicitly authorized process")
+    c.write(b"\x1b")
+    c.output.expect(b"Cancelling", allow_wrap=True)
+    c.output.expect(b"Cancelled", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows process cancellation did not restore its terminal")
+
+
 def exit_with_escape(c):
     c.write(b"\x1b")
     if c.wait(5000) != 0:
@@ -687,7 +711,7 @@ def capture_thai_input(k, source, output, original):
         require(k.SetConsoleMode(source, original))
 
 
-def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=False, opentui_preview=False):
+def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=False, opentui_preview=False, default_entrypoint=False):
     # A process can be attached to ConPTY while inheriting the CI runner's
     # redirected standard streams. Open the attached console devices explicitly
     # for the TUI; keep its production is_terminal() checks intact.
@@ -715,7 +739,7 @@ def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=Fals
             if input_mode(kernel, handle) != expected:
                 raise AssertionError("ConPTY input mode differs from the requested baseline")
             result = subprocess.run(
-                [str(binary), "--take-terminal", *child_args],
+                [str(binary), *(() if default_entrypoint else ("--take-terminal",)), *child_args],
                 stdin=console_in,
                 stdout=console_out,
                 stderr=console_out,
@@ -739,7 +763,7 @@ def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=Fals
                 require(kernel.SetConsoleMode(handle, original))
 
 
-def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_control, opentui_preview):
+def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_control, opentui_preview, default_entrypoint):
     size = C.c_size_t()
     k.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
     if not size.value:
@@ -763,6 +787,8 @@ def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_contr
         launcher.append("--thai-console-control")
     if opentui_preview:
         launcher.append("--opentui-preview")
+    if default_entrypoint:
+        launcher.append("--default-entrypoint")
     command = C.create_unicode_buffer(subprocess.list2cmdline(launcher))
     require(k.CreateProcessW(sys.executable, command, None, None, False,
                              EXTENDED_STARTUPINFO_PRESENT, None, None,
@@ -799,7 +825,7 @@ def drain_pipe(k, handle, output, draining):
             output.chunks.put_nowait(OSError("ConPTY output queue overflow at EOF"))
 
 
-def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
+def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False, default_entrypoint=False):
     kernel = configure_kernel()
     output = Output(cols, rows, replay_screen=opentui_preview)
     draining = Event()
@@ -826,7 +852,7 @@ def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_e
             for copy in (con_in, con_out):
                 kernel.CloseHandle(copy)
                 copy.value = None
-            process = attach_process(kernel, binary, hpc, resources, child_args=child_args, no_echo=no_echo, thai_control=thai_control, opentui_preview=opentui_preview)
+            process = attach_process(kernel, binary, hpc, resources, child_args=child_args, no_echo=no_echo, thai_control=thai_control, opentui_preview=opentui_preview, default_entrypoint=default_entrypoint)
             console = Console(kernel, input_write, hpc, process, output)
             if thai_control:
                 print(f"Windows ConPTY control: {sys.getwindowsversion()}", flush=True)
@@ -864,6 +890,7 @@ def main():
     parser.add_argument("--keyboard-probe", type=Path)
     parser.add_argument("--opentui-preview", action="store_true", help="verify the isolated OpenTUI companion")
     parser.add_argument("--console-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--default-entrypoint", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--child-arg", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--no-echo", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--thai-console-control", action="store_true", help=argparse.SUPPRESS)
@@ -872,7 +899,7 @@ def main():
         parser.error("this test requires a native Windows runner")
     binary = args.binary.resolve(strict=True)
     if args.console_child:
-        raise SystemExit(run_console_child(binary, child_args=args.child_arg, no_echo=args.no_echo, thai_control=args.thai_console_control, opentui_preview=args.opentui_preview))
+        raise SystemExit(run_console_child(binary, child_args=args.child_arg, no_echo=args.no_echo, thai_control=args.thai_console_control, opentui_preview=args.opentui_preview, default_entrypoint=args.default_entrypoint))
     if args.keyboard_probe is not None:
         def check_keyboard_probe(c):
             c.output.expect(b"Windows keyboard records verified")
@@ -907,6 +934,8 @@ def main():
             if args.cli is not None:
                 run(args.cli.resolve(strict=True), exercise_session_chat,
                     child_args=("--chat", workspace), **native)
+                run(args.cli.resolve(strict=True), exercise_session_chat,
+                    default_entrypoint=True, **native)
     print("Windows ConPTY: installed interactive chat accepts Unicode, resize and Ctrl+C")
     if args.opentui_preview:
         with TemporaryDirectory(prefix="rejentt-tui-live-data-") as app_data, \
@@ -926,7 +955,7 @@ def main():
                 errors = []
                 def serve():
                     try:
-                        provider.step(2)
+                        provider.step(2, expected_metadata_requests=1)
                     except Exception as error:
                         errors.append(error)
                 worker = Thread(target=serve, daemon=True)
@@ -943,7 +972,7 @@ def main():
                 errors = []
                 def serve_approval():
                     try:
-                        provider.step(1)
+                        provider.step(1, expected_metadata_requests=1)
                     except Exception as error:
                         errors.append(error)
                 worker = Thread(target=serve_approval, daemon=True)
@@ -955,7 +984,7 @@ def main():
             streamed, release = Event(), Event()
             with OllamaFixture([("complete_task", {"result": "must not settle"})],
                                port=11434, expected_streaming=True) as provider:
-                provider.cancel_before_reply = lambda: None
+                provider.before_reply = lambda _: setattr(provider, "cancel_before_reply", lambda: None)
                 def hold_stream_item():
                     streamed.set()
                     release.wait(timeout=20)
@@ -963,7 +992,7 @@ def main():
                 errors = []
                 def serve_cancel():
                     try:
-                        provider.step(1)
+                        provider.step(1, expected_metadata_requests=1)
                     except Exception as error:
                         errors.append(error)
                 worker = Thread(target=serve_cancel, daemon=True)
@@ -976,9 +1005,46 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:
                     raise AssertionError(f"Windows cancellation fixture failed: {errors!r}")
+            process_started = Path(workspace) / "process.started"
+            process_completed = Path(workspace) / "process.completed"
+            process_command = (
+                f'echo started>"{process_started}" & ping -n 7 127.0.0.1 > nul '
+                f'& echo completed>"{process_completed}"'
+            )
+            with OllamaFixture(
+                [("exec_command", {"executable": "cmd.exe", "argv": ["/d", "/c", process_command]})],
+                port=11434,
+                expected_streaming=True,
+            ) as provider:
+                provider.before_reply = lambda _: setattr(provider, "cancel_before_reply", lambda: None)
+                streamed, release = Event(), Event()
+                provider.after_stream_item = lambda: (streamed.set(), release.wait(timeout=20))
+                errors = []
+
+                def serve_process():
+                    try:
+                        provider.step(1, expected_metadata_requests=1)
+                    except Exception as error:
+                        errors.append(error)
+
+                worker = Thread(target=serve_process, daemon=True)
+                worker.start()
+                try:
+                    run(binary, lambda c: exercise_cancelled_process(c, process_started, process_completed),
+                        child_args=("--chat", workspace), **native)
+                finally:
+                    release.set()
+                worker.join(timeout=15)
+                if worker.is_alive() or errors or not streamed.is_set():
+                    raise AssertionError(f"Windows process cancellation fixture failed: {errors!r}")
+            deadline = monotonic() + 8
+            while not process_completed.exists() and monotonic() < deadline:
+                sleep(0.05)
+            if process_completed.exists():
+                raise AssertionError("cancelled Windows process continued running after TUI exit")
             if document.read_text(encoding="utf-8") != "Windows native read fixture":
                 raise AssertionError("Windows read fixture changed")
-        print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval and cancelled in flight")
+        print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")
 
 
 if __name__ == "__main__":

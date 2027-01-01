@@ -636,6 +636,24 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    #[cfg(all(feature = "runtime-host", windows))]
+    if args.first().is_some_and(|arg| arg == "--take-terminal") {
+        let unavailable = match args.get(1).and_then(|mode| mode.to_str()) {
+            Some("--read-local") => Some(
+                "local read is available only on Linux and macOS; use rejentt-tui --take-terminal in a standalone terminal for the scripted preview (no model or workspace access)",
+            ),
+            Some("--view-events-fd") => {
+                Some("event capture view is available only on Linux and macOS")
+            }
+            Some("--follow-events-fd") => {
+                Some("live event view is available only on Linux and macOS")
+            }
+            _ => None,
+        };
+        if let Some(message) = unavailable {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, message).into());
+        }
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
