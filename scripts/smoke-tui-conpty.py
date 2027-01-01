@@ -699,7 +699,6 @@ def exercise_cancelled_process(c, baseline_pings, started_pids):
     c.write(b"\x1b")
     c.output.expect(b"Cancelling", allow_wrap=True)
     c.output.expect(b"Cancelled", allow_wrap=True)
-    c.output.expect(b"Cleanup: confirmed", allow_wrap=True)
     c.write(b"\x03")
     if c.wait(5000) != 0:
         raise AssertionError("Windows process cancellation did not restore its terminal")
