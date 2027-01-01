@@ -57,7 +57,7 @@ recorded prior results cannot replace current host admission assertions.
 
 | Workflow | Incremental behavior | Authorization and stable checks |
 | --- | --- | --- |
-| Verify | Registry-driven suite and native-job selection; each platform lane validates exact evidence before running product checks; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, all three platform evidence checks for non-doc code changes, and manual release qualification remain. |
+| Verify | Registry-driven core, TUI/release and native-job selection; each platform lane validates exact evidence before running product checks; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, all three platform evidence checks for non-doc code changes, and manual release qualification remain. |
 | MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
 | Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate requires both successful execution or validated reuse. |
 | OpenTUI and native resource qualification | Registered with exact matrix/input contracts. OpenTUI records each explicitly admitted lane. Native resource suites keep their reviewed workflow inputs and candidate checks. | Manual and narrowly scoped qualification triggers remain explicit; they are not made automatic by the inventory. |
@@ -74,7 +74,8 @@ verification.
 | Registered job | Current implementation |
 | --- | --- |
 | `verify.yml::plan-platforms` | Runs for each Verify event, checks the registry and exact PR merge diff, and emits matrix and native-selection outputs. |
-| `verify.yml::verify-platforms` (Linux, macOS, Windows) | Per-lane evidence check and receipt; compatible lane evidence can be reused. All declared platform source inputs invalidate their affected lanes. |
+| `verify.yml::verify-platforms` (Linux, macOS, Windows) | Core and native platform checks with per-lane evidence and receipts; compatible lane evidence can be reused. |
+| `verify.yml::verify-tui-release` (Linux, macOS, Windows) | Independent TUI and release/package job; waits for the core platform matrix so it can reuse the per-platform Cargo cache. Its lane evidence is independent and retryable. |
 | `verify.yml::verify-scoped-network-native` | Runs when its registered Linux/native inputs are affected; performs fresh host qualification and never reuses host evidence. |
 | `verify.yml::verify-windows-native-mxc` | Runs when registered Windows/native inputs are affected; preserves the existing exact WFP and cleanup assertions and always performs fresh host qualification. |
 | `verify.yml::qualify-managed-connect` | Explicit manual qualification remains outside automatic PR selection. |
@@ -93,12 +94,14 @@ verification.
 | `verify-runner-recovery.yml::recover` | Operational, authenticated single-retry policy; not reused as product verification evidence. |
 | `ci-completion-signal.yml::signal` | Operational completion reporting over exact registered check identities. |
 
-This checkpoint does not yet satisfy every acceptance item. MSRV
-has five independently evidenced suite lanes, but Verify platform lanes still
-group multiple suites inside one retryable job. Exact-head hosted behavior
-across all automatic workflows, a matched wall-time and runner-minute
-comparison, and independent exact-head review remain unverified. The PR stays
-Draft until those applicable requirements are closed.
+This checkpoint does not yet satisfy every acceptance item. MSRV has five
+independently evidenced suite lanes, and Verify now separates TUI/release from
+core platform qualification. Core Verify jobs still group multiple Rust and
+native suites, and their compiled outputs are not yet published as integrity
+bound artifacts for independent retry jobs. Exact-head hosted behavior across
+all automatic workflows, a matched wall-time and runner-minute comparison,
+and independent exact-head review remain unverified. The PR stays Draft until
+those applicable requirements are closed.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
 check identities. MSRV, Coverage, CodeQL and installation run automatically
@@ -118,9 +121,9 @@ uses a 24-hour limit. Runner-image or toolchain changes invalidate reuse.
 ## Verification status and measurement
 
 The local planner fixture `docs/third-party-licenses.md` uses a full-run
-baseline of 21 automatic verification job instances. With compatible prior
-receipts, the registry plan executes 12 jobs, reuses 7, and marks 2 dynamic host
-checks unaffected (42.9% fewer job executions for that fixture). The planner
+baseline of 24 automatic verification job instances. With compatible prior
+receipts, the registry plan executes 15 jobs, reuses 7, and marks 2 dynamic host
+checks unaffected (37.5% fewer job executions for that fixture). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. This is a controlled local planning measurement, not a

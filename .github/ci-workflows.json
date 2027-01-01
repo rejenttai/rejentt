@@ -245,6 +245,97 @@
           "runner": "ubuntu-latest",
           "toolchain": "python3+bash",
           "check_name": "verify"
+        },
+        "verify-tui-release": {
+          "selection": "impact",
+          "inputs": [
+            "src/**",
+            "crates/**",
+            "tests/**",
+            "examples/**",
+            "scripts/**",
+            "vendor/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "build.rs",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+            "clippy.toml",
+            "rust-toolchain",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "docs/third-party-licenses.md"
+          ],
+          "depends_on": [
+            "plan-platforms",
+            "verify-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12",
+          "check_name": "verify-tui-release ({matrix.os}, {matrix.run_catalog})",
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04",
+              "run_catalog": true
+            },
+            {
+              "os": "macos-15",
+              "run_catalog": false
+            },
+            {
+              "os": "windows-latest",
+              "run_catalog": false
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            },
+            "os=macos-15,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            }
+          }
         }
       }
     },
@@ -272,11 +363,21 @@
           "toolchain": "rust-1.94.1",
           "check_name": "MSRV suite ({matrix.suite})",
           "matrix_lanes": [
-            { "suite": "all-targets" },
-            { "suite": "app-server" },
-            { "suite": "opentui" },
-            { "suite": "sandbox" },
-            { "suite": "docs" }
+            {
+              "suite": "all-targets"
+            },
+            {
+              "suite": "app-server"
+            },
+            {
+              "suite": "opentui"
+            },
+            {
+              "suite": "sandbox"
+            },
+            {
+              "suite": "docs"
+            }
           ],
           "matrix_lane_inputs": {
             "suite=all-targets": {
@@ -351,7 +452,9 @@
             "scripts/ci_job_plan.py",
             "scripts/ci_evidence.py"
           ],
-          "depends_on": ["msrv-suites"],
+          "depends_on": [
+            "msrv-suites"
+          ],
           "inputs_from": [],
           "runner": "ubuntu-latest",
           "toolchain": "python3+bash",
@@ -460,8 +563,12 @@
           "check_name": "Audit suite ({matrix.suite})",
           "max_age_hours": 24,
           "matrix_lanes": [
-            { "suite": "root" },
-            { "suite": "opentui" }
+            {
+              "suite": "root"
+            },
+            {
+              "suite": "opentui"
+            }
           ],
           "matrix_lane_inputs": {
             "suite=root": {
@@ -484,7 +591,9 @@
             "scripts/ci_job_plan.py",
             "scripts/ci_evidence.py"
           ],
-          "depends_on": ["audit-suites"],
+          "depends_on": [
+            "audit-suites"
+          ],
           "inputs_from": [],
           "runner": "ubuntu-latest",
           "toolchain": "python3+bash",

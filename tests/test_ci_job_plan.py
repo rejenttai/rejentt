@@ -25,9 +25,18 @@ class WorkflowRegistryTests(unittest.TestCase):
         })
         verify_jobs = registry["workflows"]["verify.yml"]["jobs"]
         self.assertEqual(set(verify_jobs), {
-            "plan-platforms", "qualify-managed-connect", "verify-platforms",
+            "plan-platforms", "qualify-managed-connect", "verify-platforms", "verify-tui-release",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
         })
+
+    def test_tui_release_qualification_is_an_independent_platform_job(self):
+        registry = PLAN.load_registry(ROOT)
+        jobs = registry["workflows"]["verify.yml"]["jobs"]
+        self.assertEqual(jobs["verify-tui-release"]["depends_on"], ["plan-platforms", "verify-platforms"])
+        self.assertEqual(jobs["verify-tui-release"]["matrix_lanes"], jobs["verify-platforms"]["matrix_lanes"])
+        workflow = (ROOT / ".github/workflows/verify.yml").read_text(encoding="utf-8")
+        self.assertIn("job: verify-tui-release", workflow)
+        self.assertIn("TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}", workflow)
 
     def test_unregistered_future_job_blocks_the_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -256,8 +265,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (21, 12, 7, 2))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 42.9, places=1)
+                         (24, 15, 7, 2))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 37.5, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 

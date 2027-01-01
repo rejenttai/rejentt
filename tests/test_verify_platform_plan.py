@@ -56,6 +56,7 @@ class AggregateGateTests(unittest.TestCase):
         platform_matrix=None,
         connect_requested="false",
         connect="skipped",
+        tui_release=None,
         event="pull_request",
         draft="false",
     ):
@@ -64,6 +65,8 @@ class AggregateGateTests(unittest.TestCase):
             run_tui = "false" if scope == "docs" else "true"
         if run_release is None:
             run_release = "true" if scope in ("full", "linux-only", "windows-only", "macos-only", "app-server", "tui") else "false"
+        if tui_release is None:
+            tui_release = "success" if run_tui == "true" or run_release == "true" else "skipped"
         if unverified_platforms is None:
             unverified_platforms = (
                 '[]' if release_qualification == "true" or event != "pull_request"
@@ -117,6 +120,7 @@ class AggregateGateTests(unittest.TestCase):
                 "PLATFORM_MATRIX": platform_matrix,
                 "PLATFORMS_REQUIRED": platforms_required,
                 "PLATFORM_RESULT": platform,
+                "TUI_RELEASE_RESULT": tui_release,
                 "NATIVE_MXC_REQUIRED": native_required,
                 "NATIVE_WINDOWS_RESULT": native_windows,
                 "SCOPED_NETWORK_NATIVE_RESULT": scoped_network_native,
@@ -141,6 +145,17 @@ class AggregateGateTests(unittest.TestCase):
                 self.assertEqual(
                     self.gate(native_windows=state)[0] == 0, state == "success"
                 )
+
+    def test_selected_tui_and_release_job_must_succeed_exactly(self):
+        for state in ("failure", "cancelled", "skipped", "pending", ""):
+            with self.subTest(state=state):
+                self.assertNotEqual(self.gate(tui_release=state)[0], 0)
+        self.assertNotEqual(self.gate(scope="docs", tui_release="success")[0], 0)
+        self.assertEqual(self.gate(
+            scope="docs", tui_release="skipped", platform="skipped",
+            platforms_required="false", native_windows="skipped", native_required="false",
+            scoped_network_required="false", scoped_network_native="skipped",
+        )[0], 0)
 
     def test_documentation_only_plan_accepts_only_expected_skips(self):
         code, summary = self.gate(
@@ -348,6 +363,8 @@ class AggregateGateTests(unittest.TestCase):
             native_job,
         )
         self.assertIn("SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}", source)
+        self.assertIn("TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}", source)
+        self.assertIn("verify-tui-release", source.split("  verify:\n", 1)[1].split("    runs-on:", 1)[0])
 
     def test_scoped_network_native_linux_job_is_required_when_linux_is_selected(self):
         self.assertEqual(self.gate(scoped_network_native="success")[0], 0)

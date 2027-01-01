@@ -413,7 +413,10 @@ def build_plan(
                 lane_platforms = {
                     state["matrix"]["os"]
                     for job_id, state in job_plan["jobs"].items()
-                    if job_id.startswith("verify.yml::verify-platforms[")
+                    if job_id.startswith((
+                        "verify.yml::verify-platforms[",
+                        "verify.yml::verify-tui-release[",
+                    ))
                     and job_id in job_plan["affected_jobs"]
                 }
                 affected = set(job_plan["affected_jobs"])

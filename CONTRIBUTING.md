@@ -224,6 +224,8 @@ Source changes select the Verify suite and native jobs whose registered inputs
 match, plus their dependent checks. Each platform lane checks exact evidence on
 non-documentation changes; a changed lane executes its checks, while unchanged
 lanes reuse compatible evidence or execute when evidence is unavailable.
+Core platform qualification and TUI/release packaging use separate retryable
+matrix jobs, sharing the per-platform Cargo cache.
 Shared source, contracts and build inputs still reach every consumer.
 Documentation changes have no product-platform
 impact; license files, workflows, fixtures, dependency manifests, configuration

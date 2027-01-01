@@ -271,10 +271,6 @@ jobs:
       - name: Lint Linux sandbox crate with Clippy
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
-      - name: Build the headless CLI for the OpenTUI runtime smoke
-        id: tui_headless_cli_build
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
-        run: cargo build --locked --bin rejentt
       - name: Prepare Linux Bubblewrap test helpers
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         timeout-minutes: 10
@@ -531,9 +527,6 @@ jobs:
         env:
           REJENTT_EXTERNAL_SANDBOX_BWRAP: target/debug/rejentt-bwrap
         run: bash scripts/verify-external-sandbox-outer-boundary.sh
-      - name: Verify that TUI dependencies remain opt-in
-        if: steps.ci-evidence.outputs.action != 'reused'
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Smoke-test optional App Server handshake
         if: steps.ci-evidence.outputs.action != 'reused'
         shell: bash
@@ -542,6 +535,112 @@ jobs:
           cargo test --locked --no-default-features --features app-server-websocket --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
           cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
           cargo run --locked --no-default-features --features app-server --example app_server_probe
+      - name: Test Rust documentation examples
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
+        run: cargo test --doc --locked
+      - name: Verify pinned model catalog input
+        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
+        run: |
+          gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
+          cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
+      - name: Check offline model catalog
+        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
+        run: cargo run --locked --example generate_model_catalog -- --check
+      - name: Test offline model-routing evaluation helpers
+        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Test CI completion signals without network access
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
+        run: python3 -B tests/test_ci_completion_signal.py
+      - name: Check patch whitespace
+        if: steps.ci-evidence.outputs.action != 'reused'
+        shell: bash
+        run: |
+          # Preserve the pinned upstream license text verbatim, including its original spacing.
+          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
+            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
+          git show --check --format=oneline HEAD -- . \
+            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
+      - name: Record successful platform verification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-platforms
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report platform verification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Platform verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  verify-tui-release:
+    needs: [plan-platforms, verify-platforms]
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platforms_required == 'true' &&
+      (needs.plan-platforms.outputs.run_tui == 'true' || needs.plan-platforms.outputs.run_release == 'true')
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && 240 || 180 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+      - name: Validate reusable TUI and release evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-tui-release
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Record TUI and release verification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-tui-release
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Install Linux native build prerequisites
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Build the headless CLI for the OpenTUI runtime smoke
+        id: tui_headless_cli_build
+        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows' && needs.plan-platforms.outputs.run_tui == 'true')
+        run: cargo build --locked --bin rejentt
+      - name: Verify that TUI dependencies remain opt-in
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Test the renderer-independent interactive host
         id: tui_interactive_host
         if: steps.ci-evidence.outputs.action != 'reused' && (needs.plan-platforms.outputs.run_tui == 'true')
@@ -744,48 +843,6 @@ jobs:
           python3 -B scripts/smoke-installed-native-sandbox.py
           "${{ runner.temp }}/opentui-release-bundle/rejentt"
           --measure-rounds ${{ inputs.measure_performance && '30' || '0' }}
-      - name: Test Rust documentation examples
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
-        run: cargo test --doc --locked
-      - name: Verify pinned model catalog input
-        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
-        run: |
-          gzip -dc snapshots/models-dev/upstream-api.json.gz > "$RUNNER_TEMP/models-dev-api.json"
-          cargo run --locked --example generate_model_catalog -- --check-upstream "$RUNNER_TEMP/models-dev-api.json"
-      - name: Check offline model catalog
-        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
-        run: cargo run --locked --example generate_model_catalog -- --check
-      - name: Test offline model-routing evaluation helpers
-        if: steps.ci-evidence.outputs.action != 'reused' && (matrix.run_catalog)
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
-      - name: Test CI completion signals without network access
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
-        run: python3 -B tests/test_ci_completion_signal.py
-      - name: Check patch whitespace
-        if: steps.ci-evidence.outputs.action != 'reused'
-        shell: bash
-        run: |
-          # Preserve the pinned upstream license text verbatim, including its original spacing.
-          test "$(git hash-object crates/rejentt-bwrap/vendor/bubblewrap/COPYING)" = \
-            '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
-          git show --check --format=oneline HEAD -- . \
-            ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
-      - name: Record successful platform verification evidence
-        if: steps.ci-evidence.outputs.action == 'execute'
-        uses: ./.github/actions/ci-evidence-record
-        with:
-          kind: success
-          workflow: verify.yml
-          job: verify-platforms
-          matrix-json: ${{ toJSON(matrix) }}
-          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
-      - name: Report platform verification state
-        if: always()
-        env:
-          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
-          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
-        run: |
-          echo "Platform verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify selected TUI and release checks executed
         if: steps.ci-evidence.outputs.action != 'reused' && always()
         env:
@@ -809,6 +866,22 @@ jobs:
              "macos_release_package_smoke":"${{ steps.macos_release_package_smoke.outcome }}",
              "macos_installed_sandbox":"${{ steps.macos_installed_sandbox.outcome }}"}
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/check-ci-step-selection.py
+      - name: Record successful TUI and release verification evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-tui-release
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report TUI and release verification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "TUI and release verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
   verify-scoped-network-native:
     needs: plan-platforms
     if: >-
@@ -1083,7 +1156,7 @@ jobs:
     # Keep one exact required check identity on Draft and ready PRs.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
+    needs: [plan-platforms, verify-platforms, verify-tui-release, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1096,6 +1169,7 @@ jobs:
           PLATFORM_MATRIX: ${{ needs.plan-platforms.outputs.matrix }}
           PLATFORMS_REQUIRED: ${{ needs.plan-platforms.outputs.platforms_required }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
+          TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}
           SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}
           NATIVE_MXC_REQUIRED: ${{ needs.plan-platforms.outputs.native_mxc_required }}
           SCOPED_NETWORK_REQUIRED: ${{ needs.plan-platforms.outputs.scoped_network_required }}
@@ -1230,6 +1304,15 @@ jobs:
           fi
           if [ "$PLATFORMS_REQUIRED" = false ] && [ "$PLATFORM_RESULT" != skipped ]; then
             echo "::error::Unselected platform job had an unexpected result ($PLATFORM_RESULT)."
+            exit 1
+          fi
+          if [ "$RUN_TUI" = true ] || [ "$RUN_RELEASE" = true ]; then
+            if [ "$TUI_RELEASE_RESULT" != success ]; then
+              echo "::error::Required TUI/release checks did not pass ($TUI_RELEASE_RESULT)."
+              exit 1
+            fi
+          elif [ "$TUI_RELEASE_RESULT" != skipped ]; then
+            echo "::error::Unselected TUI/release job had an unexpected result ($TUI_RELEASE_RESULT)."
             exit 1
           fi
           if [ "$SCOPED_NETWORK_REQUIRED" = true ]; then
