@@ -423,7 +423,10 @@ def exercise_command_dialog(c):
     c.write(b"x")
     c.output.expect(b"no-such-command-zqx", allow_cursor_visibility=True)
     c.write(b"\x1b")
-    c.output.expect(b"Manual model required", allow_wrap=True)
+    # The model-readiness footer remains visible behind the modal, so it does
+    # not prove that Escape has finished closing it. Wait for the composer and
+    # its retained draft to be repainted before sending the next keystroke.
+    c.output.expect("❯ draft".encode("utf-8"), allow_cursor_visibility=True)
     c.write(b"Y")
     c.output.expect(b"draftY", allow_cursor_visibility=True)
     c.write("ก้".encode("utf-8"))

@@ -3215,6 +3215,51 @@ mod tests {
     }
 
     #[test]
+    fn escape_restores_composer_focus_with_home_screen_mounted() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let home = crate::home_screen::HomeScreen::mount(&app, &shell, None, &[], true, 0);
+        let owner = Rc::new(RefCell::new(None::<ProviderMenu>));
+        let weak_owner = Rc::downgrade(&owner);
+        menu.on_result(move |app, result| {
+            if result == DialogResult::Cancelled {
+                if let Some(owner) = weak_owner.upgrade() {
+                    if let Some(menu) = owner.borrow_mut().as_mut() {
+                        menu.close(app);
+                    }
+                }
+            }
+        });
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        *owner.borrow_mut() = Some(menu);
+        app.render();
+        assert!(owner
+            .borrow()
+            .as_ref()
+            .is_some_and(|menu| menu.input.is_focused()));
+
+        app.press("esc");
+        assert!(owner
+            .borrow()
+            .as_ref()
+            .is_some_and(|menu| !menu.is_open()));
+        assert!(shell.draft.is_focused());
+        app.type_text("Y");
+
+        assert_eq!(shell.draft.text(), "draftY");
+        assert!(shell.draft.is_focused());
+        assert!(app.render().text().contains("draftY"));
+        home.dismiss();
+    }
+
+    #[test]
     fn first_tab_after_open_keeps_focus_in_provider_menu_search_input() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
