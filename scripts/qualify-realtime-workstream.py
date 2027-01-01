@@ -6,6 +6,7 @@ checks as smoke-opentui-entrypoint.py. Never targets a user's model or chat.
 """
 import argparse
 from contextlib import redirect_stdout
+import errno
 import hashlib
 import json
 import os
@@ -65,18 +66,53 @@ def marker(i):
     return f"settled-{hashlib.sha256(str(i).encode()).hexdigest()[:12]}"
 
 
+def marker_text(marker):
+    return marker if isinstance(marker, str) else marker.decode("utf-8")
+
+
 def check(binary, mode, turns, size, helpers):
-    native_terminal, raw_read_until = helpers
+    native_terminal, _ = helpers
     screen = StatusScreen(140, 44)
 
     def read_until(fd, data, marker, timeout=12):
+        raw_marker = isinstance(marker, bytes) and marker.startswith(b"\x1b")
         start = len(data)
-        raw_read_until(fd, data, marker, timeout)
-        screen.feed(data[start:])
+        text = marker_text(marker)
+        after_revision = screen.revision
+
+        def reached():
+            if raw_marker:
+                return marker in data[start:]
+            return screen.find_fresh(text, after_revision, allow_wrap=True) is not None
+
+        deadline = monotonic() + timeout
+        while not reached() and monotonic() < deadline:
+            remaining = deadline - monotonic()
+            if not select.select([fd], [], [], remaining)[0]:
+                break
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
+            screen.feed(chunk)
+            if len(data) > 2 * 1024 * 1024:
+                raise RuntimeError("unexpected PTY output volume")
+        if not reached():
+            raise AssertionError(
+                f"missing visible {marker!r}; terminal rows={screen.text_tail()!r}"
+            )
 
     def visible(marker):
-        text = marker if isinstance(marker, str) else marker.decode("utf-8")
-        return any(text in screen.row_text(row) for row in range(1, screen.rows + 1))
+        text = marker_text(marker)
+        return any(
+            text in "".join(cell[0] for cell in line)
+            for line in screen.rendered_lines(allow_wrap=True)
+        )
 
     count = turns if mode in ("long", "scroll") else 1
     prefix = "native qualification line\n"
@@ -122,21 +158,22 @@ def check(binary, mode, turns, size, helpers):
                         if mode == "stream":
                             def observe_before_settlement():
                                 read_until(fd, data, marker(i).encode(), timeout=3)
-                                if b"Worked for" in data:
+                                if visible("Worked for"):
                                     raise RuntimeError("premature settlement")
                                 termios.tcsetwinsize(fd, (32, 90))
+                                screen.resize(90, 32)
                                 data.clear()
                             provider.after_stream_item = observe_before_settlement
                         provider.step(i + 1)
                         # Ordinary native turns can also display provisional output.
                         # Require authoritative settlement before the next submission.
                         read_until(fd, data, b"Worked for")
-                        if mode != "stream" and marker(i).encode() not in data:
+                        if not visible(marker(i)):
                             read_until(fd, data, marker(i).encode())
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "
-                            f"{provider.request_count} task requests accepted"
+                            f"{provider.request_count} task requests accepted: {cause}"
                         ) from cause
                     elapsed = (monotonic() - begin) * 1000
                     worst_latency = max(worst_latency, elapsed)
