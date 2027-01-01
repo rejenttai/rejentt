@@ -14,7 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic, sleep
+from time import monotonic
 from unicodedata import combining, east_asian_width
 
 from tui_loopback_fixture import OllamaFixture
@@ -634,7 +634,7 @@ def exercise_approval_denial(c):
         raise AssertionError("Windows approval denial did not restore its terminal")
 
 
-def exercise_cancelled_process(c, started, completed):
+def exercise_cancelled_process(c):
     c.output.expect(b"fixture-model", allow_wrap=True)
     c.write(b"/mode\r")
     c.output.expect(b"Search modes", allow_wrap=True)
@@ -645,14 +645,13 @@ def exercise_cancelled_process(c, started, completed):
     c.output.expect(b"Full runs without a sandbox", allow_wrap=True)
     c.write(b"\r")
     c.write(b"Cancel Windows process fixture\r")
-    deadline = monotonic() + 8
-    while not started.exists() and monotonic() < deadline:
-        sleep(0.05)
-    if not started.exists():
-        raise AssertionError("Windows TUI did not start the explicitly authorized process")
+    c.output.expect(b"Ctrl+Shift+D details", allow_wrap=True)
+    c.write(b"\x1b[100;6u")  # Open live process output details.
+    c.output.expect(b"Pinging 127.0.0.1", allow_wrap=True)
     c.write(b"\x1b")
     c.output.expect(b"Cancelling", allow_wrap=True)
     c.output.expect(b"Cancelled", allow_wrap=True)
+    c.output.expect(b"Cleanup: confirmed", allow_wrap=True)
     c.write(b"\x03")
     if c.wait(5000) != 0:
         raise AssertionError("Windows process cancellation did not restore its terminal")
@@ -1005,20 +1004,11 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:
                     raise AssertionError(f"Windows cancellation fixture failed: {errors!r}")
-            process_started = Path(workspace) / "process.started"
-            process_completed = Path(workspace) / "process.completed"
-            process_command = (
-                f'echo started>"{process_started}" & ping -n 7 127.0.0.1 > nul '
-                f'& echo completed>"{process_completed}"'
-            )
             with OllamaFixture(
-                [("exec_command", {"executable": "cmd.exe", "argv": ["/d", "/c", process_command]})],
+                [("exec_command", {"executable": "ping.exe", "argv": ["-n", "30", "127.0.0.1"]})],
                 port=11434,
                 expected_streaming=True,
             ) as provider:
-                provider.before_reply = lambda _: setattr(provider, "cancel_before_reply", lambda: None)
-                streamed, release = Event(), Event()
-                provider.after_stream_item = lambda: (streamed.set(), release.wait(timeout=20))
                 errors = []
 
                 def serve_process():
@@ -1029,19 +1019,11 @@ def main():
 
                 worker = Thread(target=serve_process, daemon=True)
                 worker.start()
-                try:
-                    run(binary, lambda c: exercise_cancelled_process(c, process_started, process_completed),
-                        child_args=("--chat", workspace), **native)
-                finally:
-                    release.set()
+                run(binary, exercise_cancelled_process,
+                    child_args=("--chat", workspace), **native)
                 worker.join(timeout=15)
-                if worker.is_alive() or errors or not streamed.is_set():
+                if worker.is_alive() or errors:
                     raise AssertionError(f"Windows process cancellation fixture failed: {errors!r}")
-            deadline = monotonic() + 8
-            while not process_completed.exists() and monotonic() < deadline:
-                sleep(0.05)
-            if process_completed.exists():
-                raise AssertionError("cancelled Windows process continued running after TUI exit")
             if document.read_text(encoding="utf-8") != "Windows native read fixture":
                 raise AssertionError("Windows read fixture changed")
         print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")

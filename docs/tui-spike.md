@@ -80,11 +80,14 @@ default. Do not reset all settings to switch one model. A custom endpoint
 requires a [trusted CLI profile](CLI_REFERENCE.md#trusted-provider-profiles);
 the native picker does not accept endpoint URLs or edit profiles.
 
-The pilot does not replace existing defaults, offer automatic routing, or enable write or
-process tools. Each submission is a separate task: the displayed transcript
-is not sent as conversation memory. The Windows preview has automated ConPTY
-coverage and remains separate from the shared native chat. The read-only event
-viewers and local-read pilot remain Unix-only modes.
+The pilot does not replace existing defaults or offer automatic routing. Each
+submission is a separate task: the displayed transcript is not sent as
+conversation memory. The shared chat uses native workspace reads where the
+platform supports them; Windows workspace file mutations remain unavailable.
+Process tools require selecting Build and the disclosed Full Access scope, which
+uses the existing host process authorization without Rejentt sandboxing. The
+Windows preview remains available alongside shared native chat. Read-only event
+viewers and the local-read pilot remain Unix-only modes.
 
 The isolated loopback composer fixture is a separate path in the Rust test
 binary. It is not an installed command and does not contact hosted providers.
@@ -570,7 +573,13 @@ python scripts/smoke-tui-conpty.py target/debug/rejentt-tui.exe
 ```
 
 The Windows fixture checks startup, streaming, Ctrl+C cancellation, resize,
-a second successful turn and exit after Escape. A fresh 32-column, 9-row
+a second successful turn and exit after Escape. It also checks the installed
+CLI's no-argument chat entry point, model selection, local workspace reads,
+saved-session restoration, approval denial and in-flight request cancellation.
+With the disclosed Full Access scope selected in the UI, a native process
+fixture starts a direct-argv command, cancels it through the shared chat, and
+checks the authoritative cleanup result in the expanded process details. A
+fresh 32-column, 9-row
 pseudoconsole checks that idle, running, success and cancellation remain visible
 at compact width before exiting. A separate compact session shrinks from nine
 rows to five and back, inserting text at the existing caret after each resize

@@ -385,14 +385,18 @@ def main():
         if args.check_workspace_unavailable:
             check_workspace_unavailable(cli, work)
         if args.windows_opentui_preview:
-            for option in (("--runtime-chat",), ("--take-terminal", "--chat", str(work)),
-                           ("--take-terminal", "--read-local", str(work))):
+            for option, expected in (
+                (("--runtime-chat",), "interactive terminal"),
+                (("--take-terminal", "--chat", str(work)), "interactive terminal"),
+                (("--take-terminal", "--read-local", str(work)),
+                 "local read is available only on Linux and macOS"),
+            ):
                 result = subprocess.run(
                     [str(tui), *option], cwd=work, stdin=subprocess.DEVNULL,
                     capture_output=True, timeout=10, check=False, text=True,
                 )
-                if result.returncode == 0 or result.stdout or "interactive terminal" not in result.stderr:
-                    raise RuntimeError(f"installed Windows companion did not require a terminal for {option[0]}")
+                if result.returncode == 0 or result.stdout or expected not in result.stderr:
+                    raise RuntimeError(f"installed Windows companion returned an unexpected diagnostic for {option[0]}")
             command = [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
                        "--opentui-preview", "--cli", str(cli)]
             if args.windows_keyboard_probe:
