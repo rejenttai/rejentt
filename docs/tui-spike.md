@@ -471,13 +471,13 @@ python3 scripts/smoke-tui-pty.py target/debug/rejentt-tui --cli-binary target/de
 
 ## Saved-task boundary
 
-The interactive fixture still does not save or resume tasks. To copy the
-session ID, task ID and recorded state of a single existing checkpoint, run
-the separate read-only mode from the checkpoint's original workspace on Linux
-or macOS:
+The scripted preview fixture does not save or resume tasks. The shared chat
+uses its own saved-session flow. To copy the session ID, task ID and recorded
+state of a single existing task checkpoint, run the separate read-only mode
+from the checkpoint's original workspace on Linux, macOS or Windows:
 
 ```sh
-cargo run --locked --features tui --bin rejentt-tui -- --inspect-checkpoint /path/to/checkpoint.json
+rejentt-tui --inspect-checkpoint FILE
 ```
 
 Do not combine this with `--take-terminal`. The command prints only the saved
@@ -494,7 +494,7 @@ is separate.
 ## Return to the CLI without the TUI
 
 The TUI is a separate opt-in binary, not a replacement for `rejentt`. To
-return to the regular CLI, exit the TUI with Escape and use the existing
+return to the regular CLI, use Ctrl+C in chat or Escape in a standalone viewer, then use the existing
 `rejentt` binary. For a source checkout, verify the renderer-free path without
 building the TUI:
 

@@ -111,13 +111,13 @@ in the guides above:
 | --- | --- |
 | Linux | `"$HOME/rejentt-local/bin/rejentt"` |
 | macOS | `"$HOME/rejentt-tests/local/bin/rejentt"` |
-| Windows PowerShell | `.\bin\rejentt.exe` |
+| Windows PowerShell | `& "$HOME\rejentt-local\bin\rejentt.exe"` |
 
 If the installed executable is already on your `PATH`, type `rejentt` from
 your workspace instead. Keep the executable and its `rejentt-tui` companion
 in the same directory. The default source build above is CLI-only.
 On native Windows x64, the installed CLI launches its sibling OpenTUI
-executable in the same console. `.\bin\rejentt-tui.exe --take-terminal`
+executable in the same console. `& "$HOME\rejentt-local\bin\rejentt-tui.exe" --take-terminal`
 continues to open the offline preview. Use an explicit CLI command for
 redirected or scripted runs.
 

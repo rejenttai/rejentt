@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the scripted TUI preview using Windows' native pseudoconsole APIs."""
+"""Exercise installed OpenTUI preview and chat using Windows' native pseudoconsole APIs."""
 
 import argparse
 import codecs
@@ -583,6 +583,57 @@ def exercise_live_chat(c):
         raise AssertionError("Windows streaming chat did not exit after Ctrl+C")
 
 
+def exercise_model_picker(c):
+    c.output.expect(b"Search models", allow_wrap=True)
+    c.write(b"\x1b")
+    c.output.expect(b"Workspace captured", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows model picker did not return to shared chat")
+
+
+def exercise_restored_chat(c):
+    c.output.expect(b"Recent sessions", allow_wrap=True)
+    c.write(b"/sessions\r")
+    c.output.expect(b"Search recent sessions", allow_wrap=True)
+    c.write(b"\r")
+    c.output.expect(b"Windows fixture succeeded", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows restored chat did not exit after Ctrl+C")
+
+
+def exercise_cancelled_chat(c, streamed, release):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"Cancel Windows fixture\r")
+    if not streamed.wait(timeout=8):
+        raise AssertionError("Windows provider did not send its provisional frame")
+    c.write(b"\x1b")
+    c.output.expect(b"Cancelling", allow_wrap=True)
+    release.set()
+    c.output.expect(b"Cancelled", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows cancelled chat did not restore its terminal")
+
+
+def exercise_approval_denial(c):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"/mode\r")
+    c.output.expect(b"Search modes", allow_wrap=True)
+    c.write(b"\x1b[A\r")  # The default Plan row is below Build.
+    c.write(b"/permissions\r")
+    c.output.expect(b"Search permissions", allow_wrap=True)
+    c.write(b"\x1b[A\r")  # Select Ask instead of the default Auto preference.
+    c.write(b"Request a file change\r")
+    c.output.expect(b"Approve workspace change?", allow_wrap=True)
+    c.write(b"\x1b")
+    c.output.expect(b"Failed", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows approval denial did not restore its terminal")
+
+
 def exit_with_escape(c):
     c.write(b"\x1b")
     if c.wait(5000) != 0:
@@ -852,12 +903,16 @@ def main():
         os.environ["LOCALAPPDATA"] = app_data
         with TemporaryDirectory(prefix="rejentt-tui-chat-workspace-") as workspace:
             run(binary, exercise_session_chat, child_args=("--chat", workspace), **native)
+            run(binary, exercise_model_picker, child_args=("--pick-model",), **native)
             if args.cli is not None:
                 run(args.cli.resolve(strict=True), exercise_session_chat,
                     child_args=("--chat", workspace), **native)
     print("Windows ConPTY: installed interactive chat accepts Unicode, resize and Ctrl+C")
     if args.opentui_preview:
-        with TemporaryDirectory(prefix="rejentt-tui-live-workspace-") as workspace:
+        with TemporaryDirectory(prefix="rejentt-tui-live-data-") as app_data, \
+             TemporaryDirectory(prefix="rejentt-tui-live-workspace-") as workspace:
+            for name in ("APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE"):
+                os.environ[name] = app_data
             config = Path(workspace) / "model-config.toml"
             document = Path(workspace) / "fixture.txt"
             config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
@@ -865,7 +920,9 @@ def main():
             os.environ["REJENTT_CONFIG"] = str(config)
             replies = [("read_file", {"path": document.name}),
                        ("complete_task", {"result": "Windows fixture succeeded"})]
-            with OllamaFixture(replies, port=11434, expected_streaming=True) as provider:
+            with OllamaFixture(replies, port=11434, expected_streaming=True,
+                               expected_messages=[("Windows native fixture",),
+                                                  ("Windows native read fixture",)]) as provider:
                 errors = []
                 def serve():
                     try:
@@ -878,9 +935,50 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors or provider.request_count != 2:
                     raise AssertionError(f"Windows streaming fixture failed: {errors!r}")
+            run(binary, exercise_restored_chat, child_args=("--chat", workspace), **native)
+            denied = Path(workspace) / "denied.txt"
+            with OllamaFixture([("create_file", {"path": denied.name,
+                                                 "contents": "must not be written"})],
+                               port=11434, expected_streaming=True) as provider:
+                errors = []
+                def serve_approval():
+                    try:
+                        provider.step(1)
+                    except Exception as error:
+                        errors.append(error)
+                worker = Thread(target=serve_approval, daemon=True)
+                worker.start()
+                run(binary, exercise_approval_denial, child_args=("--chat", workspace), **native)
+                worker.join(timeout=15)
+                if worker.is_alive() or errors or denied.exists():
+                    raise AssertionError(f"Windows approval denial failed: {errors!r}")
+            streamed, release = Event(), Event()
+            with OllamaFixture([("complete_task", {"result": "must not settle"})],
+                               port=11434, expected_streaming=True) as provider:
+                provider.cancel_before_reply = lambda: None
+                def hold_stream_item():
+                    streamed.set()
+                    release.wait(timeout=20)
+                provider.after_stream_item = hold_stream_item
+                errors = []
+                def serve_cancel():
+                    try:
+                        provider.step(1)
+                    except Exception as error:
+                        errors.append(error)
+                worker = Thread(target=serve_cancel, daemon=True)
+                worker.start()
+                try:
+                    run(binary, lambda c: exercise_cancelled_chat(c, streamed, release),
+                        child_args=("--chat", workspace), **native)
+                finally:
+                    release.set()
+                worker.join(timeout=15)
+                if worker.is_alive() or errors:
+                    raise AssertionError(f"Windows cancellation fixture failed: {errors!r}")
             if document.read_text(encoding="utf-8") != "Windows native read fixture":
                 raise AssertionError("Windows read fixture changed")
-        print("Windows ConPTY: installed chat streamed a provider read and completion")
+        print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval and cancelled in flight")
 
 
 if __name__ == "__main__":

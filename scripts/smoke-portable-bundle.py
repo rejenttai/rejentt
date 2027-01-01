@@ -243,7 +243,7 @@ def main():
     parser.add_argument("--opentui-notices", type=Path,
                         help="native OpenTUI notice directory from the pinned build")
     parser.add_argument("--windows-opentui-preview", action="store_true",
-                        help="run installed OpenTUI preview in native ConPTY")
+                        help="run installed OpenTUI preview and chat in native ConPTY")
     parser.add_argument("--windows-keyboard-probe", type=Path,
                         help="run the verified Win32 input decoder regression in ConPTY")
     args = parser.parse_args()
