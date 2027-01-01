@@ -27,6 +27,8 @@ WAIT_TIMEOUT = 258
 ENABLE_PROCESSED_INPUT = 0x1
 ENABLE_LINE_INPUT = 0x2
 ENABLE_ECHO_INPUT = 0x4
+LEFT_CTRL_PRESSED = 0x0008
+SHIFT_PRESSED = 0x0010
 THAI_OUTPUT_CONTROL = "host-probe:ก้:done"
 
 
@@ -100,6 +102,7 @@ def configure_kernel():
         "ReadFile": (flag, handle, ptr, dword, pd, ptr),
         "WriteFile": (flag, handle, ptr, dword, pd, ptr),
         "ReadConsoleInputW": (flag, handle, C.POINTER(InputRecord), dword, pd),
+        "WriteConsoleInputW": (flag, handle, C.POINTER(InputRecord), dword, pd),
         "WriteConsoleW": (flag, handle, W.LPCWSTR, dword, pd, ptr),
         "WaitForSingleObject": (dword, handle, dword),
         "GetExitCodeProcess": (flag, handle, pd),
@@ -392,7 +395,7 @@ class Output:
 
 
 class Console:
-    def __init__(self, kernel, input_handle, console, process, output):
+    def __init__(self, kernel, input_handle, console, process, output, detail_toggle_path=None):
         self.kernel = kernel
         self.input = input_handle
         self.handle = console
@@ -401,12 +404,19 @@ class Console:
         if not self.pid:
             raise C.WinError(C.get_last_error())
         self.output = output
+        self.detail_toggle_path = detail_toggle_path
 
     def write(self, data):
         n = W.DWORD()
         require(self.kernel.WriteFile(self.input, data, len(data), C.byref(n), None))
         if n.value != len(data):
             raise AssertionError("incomplete ConPTY input write")
+
+    def toggle_tool_details(self):
+        if self.detail_toggle_path is None:
+            raise AssertionError("native detail-key injection was not enabled for this ConPTY run")
+        with self.detail_toggle_path.open("xb") as request:
+            request.write(b"toggle")
 
     def resize(self, cols, rows):
         hresult(self.kernel.ResizePseudoConsole(self.handle, Coord(cols, rows)))
@@ -720,6 +730,9 @@ def exercise_cancelled_process(c, started_pids):
         sleep(0.05)
     if not started_pids:
         raise AssertionError("Windows TUI did not start the explicitly authorized ping process")
+    c.output.expect(b"Ctrl+Shift+D details", allow_wrap=True)
+    c.toggle_tool_details()
+    c.output.expect(b"TTL=", allow_wrap=True)
     c.write(b"\x1b")
     c.output.expect(b"Cancelling", allow_wrap=True)
     c.output.expect(b"Cancelled", allow_wrap=True)
@@ -753,6 +766,25 @@ def write_console(k, output, text):
         raise AssertionError("short Win32 host control write")
 
 
+def write_detail_toggle(k, source):
+    # ConPTY's legacy VT input cannot encode Shift+Ctrl+D. Inject the equivalent
+    # native console key event so the real Windows input decoder handles it.
+    state = LEFT_CTRL_PRESSED | SHIFT_PRESSED
+    records = (InputRecord * 2)()
+    for record, down in zip(records, (1, 0)):
+        record.kind = 1  # KEY_EVENT
+        record.key.down = down
+        record.key.repeat = 1
+        record.key.vk = ord("D")
+        record.key.scan = 0x20
+        record.key.char = ord("d") if down else 0
+        record.key.state = state
+    written = W.DWORD()
+    require(k.WriteConsoleInputW(source, records, len(records), C.byref(written)))
+    if written.value != len(records):
+        raise AssertionError("Win32 console did not accept the complete details shortcut")
+
+
 def capture_thai_input(k, source, output, original):
     # Match the console flags used during TUI input without invoking it.
     raw = original & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)
@@ -781,7 +813,8 @@ def capture_thai_input(k, source, output, original):
         require(k.SetConsoleMode(source, original))
 
 
-def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=False, opentui_preview=False, default_entrypoint=False):
+def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=False,
+                      opentui_preview=False, default_entrypoint=False, detail_toggle_path=None):
     # A process can be attached to ConPTY while inheriting the CI runner's
     # redirected standard streams. Open the attached console devices explicitly
     # for the TUI; keep its production is_terminal() checks intact.
@@ -800,6 +833,9 @@ def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=Fals
         if no_echo:
             expected = (original | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~ENABLE_ECHO_INPUT
             require(kernel.SetConsoleMode(handle, expected))
+        detail_stop = Event()
+        detail_errors = []
+        detail_worker = None
         try:
             if thai_control:
                 # Compare with the Win32 console API directly, without input
@@ -808,6 +844,23 @@ def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=Fals
                 capture_thai_input(kernel, handle, output_handle, expected)
             if input_mode(kernel, handle) != expected:
                 raise AssertionError("ConPTY input mode differs from the requested baseline")
+            if detail_toggle_path is not None:
+                request_path = Path(detail_toggle_path)
+
+                def wait_for_detail_toggle():
+                    while not detail_stop.wait(0.01):
+                        try:
+                            request_path.unlink()
+                        except (FileNotFoundError, PermissionError):
+                            continue
+                        try:
+                            write_detail_toggle(kernel, handle)
+                        except Exception as error:
+                            detail_errors.append(error)
+                        return
+
+                detail_worker = Thread(target=wait_for_detail_toggle, daemon=True)
+                detail_worker.start()
             result = subprocess.run(
                 [str(binary), *(() if default_entrypoint else ("--take-terminal",)), *child_args],
                 stdin=console_in,
@@ -829,11 +882,19 @@ def run_console_child(binary, *, child_args=(), no_echo=False, thai_control=Fals
                     )
             return result.returncode
         finally:
+            detail_stop.set()
+            if detail_worker is not None:
+                detail_worker.join(timeout=1)
             if no_echo:
                 require(kernel.SetConsoleMode(handle, original))
+            if detail_worker is not None and detail_worker.is_alive():
+                raise AssertionError("Win32 details-key watcher did not stop")
+            if detail_errors:
+                raise AssertionError(f"Win32 details-key injection failed: {detail_errors!r}")
 
 
-def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_control, opentui_preview, default_entrypoint):
+def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_control,
+                   opentui_preview, default_entrypoint, detail_toggle_path=None):
     size = C.c_size_t()
     k.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
     if not size.value:
@@ -859,6 +920,8 @@ def attach_process(k, binary, hpc, resources, *, child_args, no_echo, thai_contr
         launcher.append("--opentui-preview")
     if default_entrypoint:
         launcher.append("--default-entrypoint")
+    if detail_toggle_path is not None:
+        launcher.append(f"--console-detail-toggle={detail_toggle_path}")
     command = C.create_unicode_buffer(subprocess.list2cmdline(launcher))
     require(k.CreateProcessW(sys.executable, command, None, None, False,
                              EXTENDED_STARTUPINFO_PRESENT, None, None,
@@ -895,11 +958,17 @@ def drain_pipe(k, handle, output, draining):
             output.chunks.put_nowait(OSError("ConPTY output queue overflow at EOF"))
 
 
-def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False, default_entrypoint=False):
+def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_echo=False,
+        thai_control=False, opentui_preview=False, default_entrypoint=False, detail_toggle=False):
     kernel = configure_kernel()
     output = Output(cols, rows, replay_screen=opentui_preview)
     draining = Event()
     with ExitStack() as resources:
+        detail_toggle_path = None
+        if detail_toggle:
+            detail_dir = resources.enter_context(TemporaryDirectory(prefix="rejentt-tui-detail-input-"))
+            detail_toggle_path = Path(detail_dir) / "toggle"
+
         def pipe():
             read, write = W.HANDLE(), W.HANDLE()
             require(kernel.CreatePipe(C.byref(read), C.byref(write), None, 0))
@@ -922,8 +991,12 @@ def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_e
             for copy in (con_in, con_out):
                 kernel.CloseHandle(copy)
                 copy.value = None
-            process = attach_process(kernel, binary, hpc, resources, child_args=child_args, no_echo=no_echo, thai_control=thai_control, opentui_preview=opentui_preview, default_entrypoint=default_entrypoint)
-            console = Console(kernel, input_write, hpc, process, output)
+            process = attach_process(kernel, binary, hpc, resources, child_args=child_args,
+                                     no_echo=no_echo, thai_control=thai_control,
+                                     opentui_preview=opentui_preview,
+                                     default_entrypoint=default_entrypoint,
+                                     detail_toggle_path=detail_toggle_path)
+            console = Console(kernel, input_write, hpc, process, output, detail_toggle_path)
             if thai_control:
                 print(f"Windows ConPTY control: {sys.getwindowsversion()}", flush=True)
                 output.expect(THAI_OUTPUT_CONTROL.encode("utf-8"), allow_cursor_visibility=True, raw=True)
@@ -960,6 +1033,7 @@ def main():
     parser.add_argument("--keyboard-probe", type=Path)
     parser.add_argument("--opentui-preview", action="store_true", help="verify the isolated OpenTUI companion")
     parser.add_argument("--console-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--console-detail-toggle", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--default-entrypoint", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--child-arg", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--no-echo", action="store_true", help=argparse.SUPPRESS)
@@ -969,7 +1043,11 @@ def main():
         parser.error("this test requires a native Windows runner")
     binary = args.binary.resolve(strict=True)
     if args.console_child:
-        raise SystemExit(run_console_child(binary, child_args=args.child_arg, no_echo=args.no_echo, thai_control=args.thai_console_control, opentui_preview=args.opentui_preview, default_entrypoint=args.default_entrypoint))
+        raise SystemExit(run_console_child(binary, child_args=args.child_arg, no_echo=args.no_echo,
+                                           thai_control=args.thai_console_control,
+                                           opentui_preview=args.opentui_preview,
+                                           default_entrypoint=args.default_entrypoint,
+                                           detail_toggle_path=args.console_detail_toggle))
     if args.keyboard_probe is not None:
         def check_keyboard_probe(c):
             c.output.expect(b"Windows keyboard records verified")
@@ -1092,7 +1170,7 @@ def main():
                 worker = Thread(target=serve_process, daemon=True)
                 worker.start()
                 run(binary, lambda c: exercise_cancelled_process(c, started_pids),
-                    child_args=("--chat", workspace), **native)
+                    child_args=("--chat", workspace), detail_toggle=True, **native)
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:
                     raise AssertionError(f"Windows process cancellation fixture failed: {errors!r}")
