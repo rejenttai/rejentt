@@ -504,6 +504,35 @@ class PathPlanTests(unittest.TestCase):
         self.assertTrue(missing["fallback"])
         self.assertEqual(missing["scope"], "full")
 
+    def test_registered_non_verification_documentation_does_not_select_product_jobs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self.git(repository, "init", "-q")
+            self.git(repository, "config", "user.name", "CI planner test")
+            self.git(repository, "config", "user.email", "ci-planner@example.invalid")
+            shutil.copytree(ROOT / ".github", repository / ".github")
+            self.git(repository, "add", ".github")
+            self.git(repository, "commit", "-qm", "base")
+            base = self.git(repository, "rev-parse", "HEAD").strip()
+            guide = repository / ".github/workflows/README.md"
+            guide.write_text(guide.read_text(encoding="utf-8") + "\nClarify the registry contract.\n", encoding="utf-8")
+            self.git(repository, "add", ".github/workflows/README.md")
+            self.git(repository, "commit", "-qm", "document registry behavior")
+            head = self.git(repository, "rev-parse", "HEAD").strip()
+            merge = self.merge_checkout(repository, base, head)
+            self.git(repository, "checkout", "-q", "--detach", merge)
+
+            plan = PLANNER.build_plan(
+                event="pull_request", base=base, head=head, repo_root=repository,
+            )
+
+        self.assertEqual(plan["scope"], "docs")
+        self.assertEqual(plan["platforms"], [])
+        self.assertFalse(plan["run_tui"])
+        self.assertFalse(plan["run_release"])
+        self.assertEqual(plan["registered_affected_jobs"], [])
+        self.assertFalse(plan["fallback"])
+
     def test_real_diff_includes_renamed_old_and_new_paths_and_deletions(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary)
@@ -699,22 +728,10 @@ class InstallJobContractTests(unittest.TestCase):
         self.assertIn("scripts/smoke-linux-binary-bundle.sh", install)
         self.assertIn("needs: [build-install-candidate, test-install-candidate]", gate)
         self.assertIn("if: always()", gate)
-        commands = gate.split("        run: |\n", 1)[1]
-        for build_result, install_result in (
-            ("success", "success"), ("failure", "skipped"),
-            ("success", "failure"), ("success", "cancelled"),
-            ("success", "skipped"), ("", "success"),
-        ):
-            with self.subTest(build=build_result, install=install_result):
-                result = subprocess.run(
-                    ["bash", "-c", commands], capture_output=True,
-                    env={**os.environ, "BUILD_RESULT": build_result,
-                         "INSTALL_RESULT": install_result,
-                         "BUILD_STATE": "reused", "INSTALL_STATE": "executed",
-                         "GITHUB_STEP_SUMMARY": "/dev/null"},
-                )
-                self.assertEqual(result.returncode == 0,
-                                 build_result == install_result == "success")
+        self.assertIn("CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}", gate)
+        self.assertIn("run: python3 -B scripts/check_ci_aggregate.py", gate)
+        self.assertIn("BUILD_RESULT: ${{ needs.build-install-candidate.result }}", gate)
+        self.assertIn("INSTALL_RESULT: ${{ needs.test-install-candidate.result }}", gate)
 
     def test_actual_candidate_archive_restoration(self):
         import io

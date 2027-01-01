@@ -24,6 +24,13 @@ class WorkflowRegistryTests(unittest.TestCase):
             path.name for path in (ROOT / ".github/workflows").glob("*.yml")
         })
         verify_jobs = registry["workflows"]["verify.yml"]["jobs"]
+        self.assertEqual(registry["workflows"]["verify.yml"]["gate_job"], "verify")
+        self.assertEqual(registry["workflows"]["msrv.yml"]["gate_job"], "msrv")
+        self.assertEqual(registry["workflows"]["audit.yml"]["gate_job"], "audit")
+        self.assertEqual(
+            registry["workflows"]["ubuntu-local-install.yml"]["gate_job"],
+            "rehearse-local-install",
+        )
         self.assertEqual(set(verify_jobs), {
             "plan-platforms", "qualify-managed-connect", "verify-platforms", "verify-tui-release",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
@@ -134,6 +141,28 @@ class WorkflowRegistryTests(unittest.TestCase):
                 "runner": "ubuntu-latest",
                 "toolchain": "rust-stable",
                 "check_name": "future-coverage",
+            }
+            registry_path.write_text(json.dumps(registry), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "requires a registered aggregate gate"):
+                PLAN.load_registry(root)
+
+            workflow.write_text(
+                workflow.read_text(encoding="utf-8")
+                + "\n  coverage-gate:\n"
+                + "    needs: [coverage, future-coverage]\n"
+                + "    runs-on: ubuntu-latest\n"
+                + "    steps: []\n",
+                encoding="utf-8",
+            )
+            registry["workflows"]["coverage.yml"]["gate_job"] = "coverage-gate"
+            registry["workflows"]["coverage.yml"]["jobs"]["coverage-gate"] = {
+                "selection": "always",
+                "inputs": ["src/**"],
+                "depends_on": ["coverage", "future-coverage"],
+                "inputs_from": [],
+                "runner": "ubuntu-latest",
+                "toolchain": "python3",
+                "check_name": "coverage-gate",
             }
             registry_path.write_text(json.dumps(registry), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "lacks the shared evidence check"):

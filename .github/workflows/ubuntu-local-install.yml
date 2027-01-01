@@ -327,16 +327,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
       - name: Require build and actual installation verification
         env:
-          BUILD_RESULT: ${{ needs.build-install-candidate.result }}
-          INSTALL_RESULT: ${{ needs.test-install-candidate.result }}
+          CI_AGGREGATE_WORKFLOW: ubuntu-local-install.yml
+          CI_AGGREGATE_JOB: rehearse-local-install
+          CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B scripts/check_ci_aggregate.py
+      - name: Report build and installation evidence states
+        env:
           BUILD_STATE: ${{ needs.build-install-candidate.outputs.verification_state }}
+          BUILD_RESULT: ${{ needs.build-install-candidate.result }}
           INSTALL_STATE: ${{ needs.test-install-candidate.outputs.verification_state }}
+          INSTALL_RESULT: ${{ needs.test-install-candidate.result }}
         run: |
-          set -euo pipefail
-          test "$BUILD_RESULT" = success
-          test "$INSTALL_RESULT" = success
           printf 'Build: %s (%s)\nInstallation: %s (%s)\n' \
             "$BUILD_STATE" "$BUILD_RESULT" "$INSTALL_STATE" "$INSTALL_RESULT" \
             >> "$GITHUB_STEP_SUMMARY"

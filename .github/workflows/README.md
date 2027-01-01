@@ -11,9 +11,13 @@ existing `plan-draft-ci.py` planner and the evidence adapter validate this
 inventory. An unregistered workflow/job, missing input declaration, unresolved
 matrix check name, invalid dependency or cycle fails the planner contract.
 The contract also reads the Verify aggregate's explicit `needs` list and
-requires every registered Verify job to be represented there. Reusable impact
-jobs must use the shared evidence-check action, and manual Verify jobs must
-register their authorization input. Duplicate registry keys fail validation.
+requires every registered Verify job to be represented there. Every multi-job
+workflow declares one aggregate gate that preserves the workflow's trigger and
+depends on all registered sibling jobs; a new job cannot silently bypass a
+stable gate.
+Reusable impact jobs must use the shared evidence-check action, and manual
+Verify jobs must register their authorization input. Duplicate registry keys
+fail validation.
 
 For pull requests, Verify checks out the exact base/head merge. It reads both
 parents and the actual Git tree diff, including additions, deletions and both
@@ -62,8 +66,8 @@ recorded prior results cannot replace current host admission assertions.
 | Workflow | Incremental behavior | Authorization and stable checks |
 | --- | --- | --- |
 | Verify | Registry-driven core, TUI/release and native-job selection; each platform lane validates exact evidence before running product checks; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, all three platform evidence checks for non-doc code changes, and manual release qualification remain. |
-| MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
-| Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate requires both successful execution or validated reuse. |
+| MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. MSRV and Audit gates inspect every registered dependency result. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
+| Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate checks every registered dependency result. |
 | OpenTUI and native resource qualification | Registered with exact matrix/input contracts. OpenTUI records each explicitly admitted lane. Native resource suites keep their reviewed workflow inputs and candidate checks. | Manual and narrowly scoped qualification triggers remain explicit; they are not made automatic by the inventory. |
 | Runner recovery and completion signal | Recovery remains a one-time API-verified retry for a proven, unstarted runner failure. Completion reports only exact-head registered checks. | Recovery keeps its trusted default-branch code and write permission boundary; post-merge and PR signals stay separate. |
 

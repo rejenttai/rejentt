@@ -12,6 +12,7 @@ import subprocess
 
 
 WORKFLOW_ENTRY_KEYS = {"owner", "tier", "selection", "jobs"}
+OPTIONAL_WORKFLOW_ENTRY_KEYS = {"gate_job"}
 JOB_ENTRY_KEYS = {
     "selection", "inputs", "depends_on", "inputs_from", "runner", "toolchain", "check_name",
 }
@@ -184,7 +185,9 @@ def load_registry(repo_root: Path) -> dict:
         )
 
     for workflow_name, workflow in workflows.items():
-        if not isinstance(workflow, dict) or set(workflow) != WORKFLOW_ENTRY_KEYS:
+        if (not isinstance(workflow, dict)
+                or not WORKFLOW_ENTRY_KEYS.issubset(workflow)
+                or set(workflow) - (WORKFLOW_ENTRY_KEYS | OPTIONAL_WORKFLOW_ENTRY_KEYS)):
             raise ValueError(f"invalid contract entry for {workflow_name}")
         if not isinstance(workflow["owner"], str) or not workflow["owner"].strip():
             raise ValueError(f"missing workflow owner: {workflow_name}")
@@ -206,6 +209,14 @@ def load_registry(repo_root: Path) -> dict:
             raise ValueError(
                 f"unregistered/missing jobs in {workflow_name}: {sorted(actual_jobs ^ set(jobs))}"
             )
+        gate_job = workflow.get("gate_job")
+        if len(jobs) > 1 and gate_job is None:
+            raise ValueError(
+                f"multi-job workflow requires a registered aggregate gate: {workflow_name}"
+            )
+        if gate_job is not None:
+            if not isinstance(gate_job, str) or gate_job not in jobs:
+                raise ValueError(f"unknown aggregate gate job in {workflow_name}")
         for job_id, spec in jobs.items():
             full_id = f"{workflow_name}::{job_id}"
             if not isinstance(spec, dict) or not JOB_ENTRY_KEYS.issubset(spec):
@@ -281,8 +292,23 @@ def load_registry(repo_root: Path) -> dict:
                         if (not isinstance(patterns, list)
                                 or any(not _safe_input_glob(pattern) for pattern in patterns)):
                             raise ValueError(f"invalid {field} inputs for {full_id}[{key}]")
-
     _validate_dependency_graph(workflows)
+    for workflow_name, workflow in workflows.items():
+        gate_job = workflow.get("gate_job")
+        gate_selections = {
+            "verification": {"always"},
+            "operational": {"existing-trigger"},
+            "explicit": {"manual", "existing-trigger"},
+        }
+        if gate_job is not None and (
+            workflow["jobs"][gate_job]["selection"] not in gate_selections[workflow["tier"]]
+            or set(workflow["jobs"][gate_job]["depends_on"])
+            != set(workflow["jobs"]) - {gate_job}
+        ):
+            raise ValueError(
+                f"aggregate gate must preserve its workflow trigger and depend on every sibling job: "
+                f"{workflow_name}::{gate_job}"
+            )
     evidence_jobs_by_workflow = {
         workflow_name: _workflow_evidence_job_ids(workflow_directory / workflow_name)
         for workflow_name in workflows

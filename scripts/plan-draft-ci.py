@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ci_job_plan import load_registry, plan_jobs
+from ci_job_plan import input_matches, load_registry, plan_jobs
 
 
 DOCS = {"README.md", "CONTRIBUTING.md", "DEVELOPMENT.md"}
@@ -380,13 +380,44 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
         return full_plan("required Git history or diff is unavailable")
     if paths is None:
         return full_plan("Git reported an unsupported or malformed change status")
-    plan = classify_paths(paths)
+    classification_paths = paths
+    registry = None
+    if paths:
+        try:
+            registry = load_registry(repo_root)
+        except FileNotFoundError:
+            # Small standalone fixtures exercise only the path classifier.
+            registry = None
+        except (OSError, ValueError, TypeError, KeyError):
+            return full_plan("shared workflow registry is unavailable")
+    if registry is not None:
+        non_verification = registry.get("non_verification_inputs", [])
+        classification_paths = [
+            path for path in paths
+            if not any(input_matches(pattern, path) for pattern in non_verification)
+        ]
+    if paths and not classification_paths:
+        plan = {
+            "scope": "docs",
+            "components": [],
+            "platforms": [],
+            "native_mxc": False,
+            "scoped_network_required": False,
+            "run_tui": False,
+            "run_release": False,
+            "unverified_platforms": [],
+            "fallback": False,
+            "reason": "registered non-verification inputs changed",
+        }
+    else:
+        plan = classify_paths(classification_paths)
     plan["changed_paths"] = paths
     # Documentation and already comprehensive plans need no Cargo invocation.
     # The exact tested merge is used for metadata as well as Git evidence.
-    if not plan["fallback"] and plan["scope"] != "docs" and (repo_root / "Cargo.toml").is_file():
+    if (not plan["fallback"] and plan["scope"] != "docs"
+            and (repo_root / "Cargo.toml").is_file()):
         try:
-            plan["affected_cargo_packages"] = cargo_impact(repo_root, paths)
+            plan["affected_cargo_packages"] = cargo_impact(repo_root, classification_paths)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             plan = full_plan("Cargo metadata unavailable or ambiguous")
     return plan

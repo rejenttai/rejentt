@@ -112,13 +112,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
       - name: Require every selected MSRV suite
         env:
-          SUITES_RESULT: ${{ needs.msrv-suites.result }}
-        run: |
-          set -euo pipefail
-          if [[ "$SUITES_RESULT" != success ]]; then
-            echo "::error::One or more MSRV suite lanes did not pass ($SUITES_RESULT)."
-            exit 1
-          fi
-          echo "All independently planned MSRV suite lanes passed or reused valid evidence." >> "$GITHUB_STEP_SUMMARY"
+          CI_AGGREGATE_WORKFLOW: msrv.yml
+          CI_AGGREGATE_JOB: msrv
+          CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B scripts/check_ci_aggregate.py

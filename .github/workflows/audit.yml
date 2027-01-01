@@ -112,13 +112,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
       - name: Require every dependency and license audit suite
         env:
-          SUITES_RESULT: ${{ needs.audit-suites.result }}
-        run: |
-          set -euo pipefail
-          if [[ "$SUITES_RESULT" != success ]]; then
-            echo "::error::One or more dependency and license audit suites did not pass ($SUITES_RESULT)."
-            exit 1
-          fi
-          echo "Every independently planned audit suite passed or reused valid evidence." >> "$GITHUB_STEP_SUMMARY"
+          CI_AGGREGATE_WORKFLOW: audit.yml
+          CI_AGGREGATE_JOB: audit
+          CI_AGGREGATE_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B scripts/check_ci_aggregate.py
