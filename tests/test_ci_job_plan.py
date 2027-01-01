@@ -14,6 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("ci_job_plan", ROOT / "scripts/ci_job_plan.py")
 PLAN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PLAN)
+GATE_SPEC = importlib.util.spec_from_file_location(
+    "check_verify_gate", ROOT / "scripts/check_verify_gate.py"
+)
+GATE = importlib.util.module_from_spec(GATE_SPEC)
+GATE_SPEC.loader.exec_module(GATE)
 
 
 class WorkflowRegistryTests(unittest.TestCase):
@@ -33,9 +38,51 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(set(verify_jobs), {
             "plan-platforms", "qualify-managed-connect", "verify-platforms", "verify-tui-release",
+            "verify-platform-tests", "verify-app-server",
             "verify-platform-native", "verify-model-catalog", "verify-integrity",
             "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
         })
+
+    def test_core_platform_compilation_tests_and_app_server_are_separate_gated_jobs(self):
+        registry = PLAN.load_registry(ROOT)
+        jobs = registry["workflows"]["verify.yml"]["jobs"]
+        self.assertEqual(
+            jobs["verify-platform-tests"]["depends_on"], ["plan-platforms", "verify-platforms"]
+        )
+        self.assertEqual(
+            jobs["verify-app-server"]["depends_on"], ["plan-platforms", "verify-platforms"]
+        )
+        self.assertEqual(jobs["verify-platform-tests"]["inputs_from"], ["verify-platforms"])
+        self.assertEqual(jobs["verify-app-server"]["inputs_from"], ["verify-platforms"])
+        self.assertEqual(
+            [lane["os"] for lane in jobs["verify-platform-tests"]["matrix_lanes"]],
+            ["ubuntu-22.04", "macos-15"],
+        )
+        self.assertEqual(
+            [lane["os"] for lane in jobs["verify-app-server"]["matrix_lanes"]],
+            ["ubuntu-22.04", "macos-15", "windows-latest"],
+        )
+        workflow = (ROOT / ".github/workflows/verify.yml").read_text(encoding="utf-8")
+        compile_job = workflow.split("  verify-platforms:\n", 1)[1].split(
+            "  verify-platform-tests:\n", 1
+        )[0]
+        tests_job = workflow.split("  verify-platform-tests:\n", 1)[1].split(
+            "  verify-app-server:\n", 1
+        )[0]
+        app_server_job = workflow.split("  verify-app-server:\n", 1)[1].split(
+            "  verify-platform-native:\n", 1
+        )[0]
+        self.assertIn("cargo check --all-targets --locked", compile_job)
+        self.assertNotIn("cargo test", compile_job)
+        self.assertNotIn("app_server_probe", compile_job)
+        self.assertIn("cargo test --all-targets --locked", tests_job)
+        self.assertIn("cargo test --doc --locked", tests_job)
+        self.assertIn("app_server_snapshot_fixture", app_server_job)
+        self.assertIn("job: verify-platform-tests", tests_job)
+        self.assertIn("job: verify-app-server", app_server_job)
+        gate = workflow.split("  verify:\n", 1)[1]
+        self.assertIn("verify-platform-tests", gate)
+        self.assertIn("verify-app-server", gate)
 
     def test_tui_release_qualification_is_an_independent_platform_job(self):
         registry = PLAN.load_registry(ROOT)
@@ -279,6 +326,55 @@ class IncrementalSelectionTests(unittest.TestCase):
             selected_lanes=selected_lanes,
         )
 
+    def test_core_suite_matrix_selection_tracks_registered_source_inputs(self):
+        result = self.plan_after_changed_inputs(["src/bin/rejentt-app-server/main.rs"])
+        for job_id, platforms in (
+            ("verify-platform-tests", {"ubuntu-22.04", "macos-15"}),
+            ("verify-app-server", {"ubuntu-22.04", "macos-15", "windows-latest"}),
+        ):
+            selected = {
+                result["jobs"][full_id]["matrix"]["os"]
+                for full_id in result["affected_jobs"]
+                if full_id.startswith(f"verify.yml::{job_id}[")
+            }
+            self.assertEqual(selected, platforms)
+            for full_id in result["jobs"]:
+                if full_id.startswith(f"verify.yml::{job_id}["):
+                    self.assertEqual(result["jobs"][full_id]["state"], "execute")
+
+        snapshot = self.plan_after_changed_inputs(["snapshots/models-dev/api.json"])
+        self.assertEqual(
+            snapshot["jobs"]["verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"]["state"],
+            "reused",
+        )
+        self.assertEqual(
+            snapshot["jobs"]["verify.yml::verify-platform-tests[os=ubuntu-22.04,run_catalog=true]"]["state"],
+            "reused",
+        )
+        self.assertEqual(
+            snapshot["jobs"]["verify.yml::verify-app-server[os=windows-latest,run_catalog=false]"]["state"],
+            "reused",
+        )
+
+    def test_windows_only_source_change_selects_only_windows_core_and_app_server(self):
+        result = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
+        self.assertEqual(
+            result["jobs"]["verify.yml::verify-app-server[os=windows-latest,run_catalog=false]"]["state"],
+            "execute",
+        )
+        self.assertEqual(
+            result["jobs"]["verify.yml::verify-app-server[os=ubuntu-22.04,run_catalog=true]"]["state"],
+            "reused",
+        )
+        self.assertEqual(
+            result["jobs"]["verify.yml::verify-platform-tests[os=ubuntu-22.04,run_catalog=true]"]["state"],
+            "reused",
+        )
+        self.assertFalse(any(
+            full_id.startswith("verify.yml::verify-platform-tests[")
+            for full_id in result["affected_jobs"]
+        ))
+
     def test_selects_direct_and_transitive_dependents_and_reuses_compatible_prerequisites(self):
         build = "ubuntu-local-install.yml::build-install-candidate"
         install = "ubuntu-local-install.yml::test-install-candidate"
@@ -328,7 +424,7 @@ class IncrementalSelectionTests(unittest.TestCase):
         macos = "verify.yml::verify-platforms[os=macos-15,run_catalog=false]"
         catalog = "verify.yml::verify-model-catalog"
         integrity = "verify.yml::verify-integrity"
-        self.assertEqual(result["jobs"][linux]["state"], "execute")
+        self.assertEqual(result["jobs"][linux]["state"], "reused")
         self.assertEqual(result["jobs"][windows]["state"], "reused")
         self.assertEqual(result["jobs"][macos]["state"], "reused")
         self.assertEqual(result["jobs"][catalog]["state"], "execute")
@@ -422,10 +518,11 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (29, 17, 7, 5))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 41.4, places=1)
+                         (34, 13, 16, 5))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 61.8, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
+
 
     def test_unknown_paths_expand_all_verification_and_preserve_manual_boundaries(self):
         evidence, fingerprints = self.prior_evidence()
@@ -569,3 +666,29 @@ class IncrementalSelectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class VerifyAggregateGateTests(unittest.TestCase):
+    def test_catalog_only_change_requires_catalog_and_exactly_skips_unaffected_suites(self):
+        registry = PLAN.load_registry(ROOT)
+        plan = {"registered_affected_jobs": ["verify.yml::verify-model-catalog"]}
+        expected = GATE.expected_results(
+            registry, plan, event="pull_request",
+            manual_inputs={"qualify_managed_connect": False},
+        )
+        self.assertEqual(expected["verify-model-catalog"], "success")
+        self.assertEqual(expected["verify-platforms"], "skipped")
+        self.assertEqual(expected["verify-platform-tests"], "skipped")
+        self.assertEqual(expected["verify-app-server"], "skipped")
+        needs = {job: {"result": result} for job, result in expected.items()}
+        self.assertEqual(GATE.validate_needs(needs, expected), [])
+
+        needs["verify-model-catalog"]["result"] = "skipped"
+        self.assertTrue(any(
+            "verify-model-catalog" in issue
+            for issue in GATE.validate_needs(needs, expected)
+        ))
+        del needs["verify-app-server"]
+        self.assertTrue(any(
+            "verify-app-server" in issue
+            for issue in GATE.validate_needs(needs, expected)
+        ))

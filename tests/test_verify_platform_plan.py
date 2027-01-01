@@ -54,6 +54,10 @@ class AggregateGateTests(unittest.TestCase):
         unverified_platforms=None,
         selected_platforms=None,
         platform_matrix=None,
+        platform_tests_required=None,
+        platform_tests=None,
+        app_server_required=None,
+        app_server=None,
         connect_requested="false",
         connect="skipped",
         tui_release=None,
@@ -62,7 +66,7 @@ class AggregateGateTests(unittest.TestCase):
     ):
         shell = workflow_run("Require all selected platform checks to pass")
         if run_tui is None:
-            run_tui = "false" if scope == "docs" else "true"
+            run_tui = "false" if scope in {"docs", "model-catalog-only"} else "true"
         if run_release is None:
             run_release = "true" if scope in ("full", "linux-only", "windows-only", "macos-only", "app-server", "tui") else "false"
         if tui_release is None:
@@ -70,12 +74,13 @@ class AggregateGateTests(unittest.TestCase):
         if unverified_platforms is None:
             unverified_platforms = (
                 '[]' if release_qualification == "true" or event != "pull_request"
-                or scope in ("docs", "linux-only", "windows-only")
+                or scope in ("docs", "model-catalog-only", "linux-only", "windows-only")
                 else '["macos"]'
             )
         if selected_platforms is None:
             by_scope = {
                 "docs": [],
+                "model-catalog-only": [],
                 "linux-only": ["ubuntu-22.04"],
                 "windows-only": ["windows-latest"],
                 "macos-only": ["macos-15"],
@@ -108,6 +113,14 @@ class AggregateGateTests(unittest.TestCase):
             scoped_network_required = "true" if scope in {"linux-only", "full"} else "false"
         if scoped_network_native is None:
             scoped_network_native = "success" if scoped_network_required == "true" else "skipped"
+        if platform_tests_required is None:
+            platform_tests_required = "false" if scope in {"docs", "model-catalog-only"} else "true"
+        if platform_tests is None:
+            platform_tests = "success" if platform_tests_required == "true" else "skipped"
+        if app_server_required is None:
+            app_server_required = "false" if scope in {"docs", "model-catalog-only"} else "true"
+        if app_server is None:
+            app_server = "success" if app_server_required == "true" else "skipped"
         with tempfile.TemporaryDirectory() as temporary:
             summary = Path(temporary) / "summary"
             env = {
@@ -121,6 +134,10 @@ class AggregateGateTests(unittest.TestCase):
                 "PLATFORMS_REQUIRED": platforms_required,
                 "PLATFORM_RESULT": platform,
                 "TUI_RELEASE_RESULT": tui_release,
+                "PLATFORM_TESTS_REQUIRED": platform_tests_required,
+                "PLATFORM_TESTS_RESULT": platform_tests,
+                "APP_SERVER_REQUIRED": app_server_required,
+                "APP_SERVER_RESULT": app_server,
                 "NATIVE_MXC_REQUIRED": native_required,
                 "NATIVE_WINDOWS_RESULT": native_windows,
                 "SCOPED_NETWORK_NATIVE_RESULT": scoped_network_native,
@@ -157,6 +174,29 @@ class AggregateGateTests(unittest.TestCase):
             scoped_network_required="false", scoped_network_native="skipped",
         )[0], 0)
 
+    def test_selected_test_and_app_server_jobs_must_match_planner_requirements(self):
+        for field in ("platform_tests", "app_server"):
+            for result in ("failure", "cancelled", "skipped", "pending", ""):
+                with self.subTest(field=field, result=result):
+                    self.assertNotEqual(self.gate(**{field: result})[0], 0)
+            self.assertNotEqual(
+                self.gate(**{f"{field}_required": "false", field: "success"})[0], 0
+            )
+            self.assertEqual(
+                self.gate(**{
+                    f"{field}_required": "false",
+                    field: "skipped",
+                    "scope": "docs",
+                    "platform": "skipped",
+                    "platforms_required": "false",
+                    "native_windows": "skipped",
+                    "native_required": "false",
+                    "scoped_network_required": "false",
+                    "scoped_network_native": "skipped",
+                })[0],
+                0,
+            )
+
     def test_documentation_only_plan_accepts_only_expected_skips(self):
         code, summary = self.gate(
             scope="docs",
@@ -188,6 +228,17 @@ class AggregateGateTests(unittest.TestCase):
             )[0],
             0,
         )
+
+    def test_model_catalog_only_scope_skips_platforms_but_runs_catalog_gate(self):
+        self.assertEqual(self.gate(
+            scope="model-catalog-only",
+            platform="skipped",
+            platforms_required="false",
+            native_windows="skipped",
+            native_required="false",
+            scoped_network_required="false",
+            scoped_network_native="skipped",
+        )[0], 0)
 
     def test_planner_failure_never_passes_even_if_jobs_succeed(self):
         for state in ("failure", "cancelled", "skipped", ""):
@@ -669,6 +720,24 @@ class WorkflowPlannerTests(unittest.TestCase):
                         values["native_platforms_required"] == "true",
                         plan["native_platforms_required"],
                     )
+                    for job, plan_key in (
+                        ("platform_tests", "platform_tests"),
+                        ("app_server", "app_server"),
+                    ):
+                        selected_lanes = plan[plan_key]
+                        matrix = json.loads(values[f"{job}_matrix"])
+                        expected_lanes = selected_lanes or [{"os": "ubuntu-22.04"}]
+                        self.assertEqual(matrix, {"include": expected_lanes})
+                        self.assertEqual(
+                            values[f"{job}_required"] == "true", bool(selected_lanes)
+                        )
+                    for job, plan_key in (
+                        ("model_catalog", "model_catalog"),
+                        ("integrity", "integrity"),
+                    ):
+                        self.assertEqual(
+                            values[f"{job}_required"] == "true", bool(plan[plan_key])
+                        )
                     expected = {
                         "docs": (False, False, False, []),
                         "cli": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
@@ -690,6 +759,24 @@ class WorkflowPlannerTests(unittest.TestCase):
                     )
                     if name == "docs":
                         self.assertIn("NOT_RUN", summary)
+
+            repository = root / "model-snapshot"
+            repository.mkdir()
+            (repository / "scripts").mkdir()
+            base, head = self.synthetic_pr(repository, "snapshots/models-dev/api.json")
+            values, _ = self.run_planner_step(
+                repository, event="pull_request", base=base, head=head
+            )
+            plan = json.loads(values["plan"])
+            self.assertEqual(plan["platforms"], [])
+            self.assertEqual(plan["scope"], "model-catalog-only")
+            self.assertEqual(values["platforms_required"], "false")
+            self.assertEqual(values["model_catalog_required"], "true")
+            self.assertEqual(values["platform_tests_required"], "false")
+            self.assertEqual(values["app_server_required"], "false")
+            self.assertEqual(values["run_tui"], "false")
+            self.assertEqual(values["run_release"], "false")
+            self.assertEqual(values["native_mxc_required"], "false")
 
             for name, event, draft, full, expected_scope, expected_platforms in (
                 (
@@ -717,6 +804,12 @@ class WorkflowPlannerTests(unittest.TestCase):
                     plan = json.loads(values["plan"])
                     self.assertEqual(plan["scope"], expected_scope)
                     self.assertEqual(plan["platforms"], expected_platforms)
+                    for job in ("platform_tests", "app_server"):
+                        lanes = plan[job]
+                        self.assertTrue(all("run_catalog" in lane for lane in lanes))
+                        self.assertEqual(
+                            json.loads(values[f"{job}_matrix"])["include"], lanes
+                        )
                     self.assertEqual(
                         plan["release_qualification"], event == "workflow_dispatch"
                     )

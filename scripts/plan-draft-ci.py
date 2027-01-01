@@ -429,6 +429,7 @@ def build_plan(
     macos_paused: bool = False, repo_root: Path | None = None,
 ) -> dict:
     """Plan automatic PR and push verification without weakening Draft checks."""
+    registry = None
     if event == "pull_request":
         plan = plan_pull_request(base or "", head or "", repo_root=repo_root)
         changed_paths = plan.pop("changed_paths", [])
@@ -475,6 +476,25 @@ def build_plan(
                 plan["scoped_network_required"] = (
                     "verify.yml::verify-scoped-network-native" in affected
                 )
+                for output_key, job_id in (
+                    ("platform_tests", "verify-platform-tests"),
+                    ("app_server", "verify-app-server"),
+                    ("model_catalog", "verify-model-catalog"),
+                    ("integrity", "verify-integrity"),
+                ):
+                    job_prefix = f"verify.yml::{job_id}"
+                    job_selected = any(
+                        full_id == job_prefix or full_id.startswith(job_prefix + "[")
+                        for full_id in affected
+                    )
+                    job = registry["workflows"]["verify.yml"]["jobs"][job_id]
+                    plan[output_key] = (
+                        job["matrix_lanes"] if job_selected else []
+                    ) if "matrix_lanes" in job else job_selected
+                if plan["model_catalog"] and not plan["platforms"]:
+                    plan["scope"] = "model-catalog-only"
+                    plan["run_tui"] = False
+                    plan["run_release"] = False
             except (OSError, ValueError, KeyError, TypeError):
                 plan = full_plan("shared workflow registry or job impact plan is unavailable")
     else:
@@ -529,6 +549,31 @@ def build_plan(
         {"os": "ubuntu-22.04"}
     ]
     plan["native_platforms_required"] = bool(plan["native_platforms"])
+    if registry is None:
+        try:
+            registry = load_registry(repo_root or Path.cwd())
+        except (OSError, ValueError, KeyError, TypeError):
+            registry = None
+    for output_key, job_id in (
+        ("platform_tests", "verify-platform-tests"),
+        ("app_server", "verify-app-server"),
+    ):
+        if output_key not in plan:
+            if registry is not None:
+                lanes = registry["workflows"]["verify.yml"]["jobs"][job_id]["matrix_lanes"]
+            else:
+                lanes = [{"os": "ubuntu-22.04"}, {"os": "macos-15"}]
+                for lane in lanes:
+                    lane["run_catalog"] = lane["os"] == "ubuntu-22.04"
+                if job_id == "verify-app-server":
+                    lanes.append({"os": "windows-latest", "run_catalog": False})
+            plan[output_key] = lanes
+    plan["platform_tests_required"] = bool(plan["platform_tests"])
+    plan["app_server_required"] = bool(plan["app_server"])
+    plan.setdefault("model_catalog", True)
+    plan.setdefault("integrity", True)
+    plan["model_catalog_required"] = bool(plan["model_catalog"])
+    plan["integrity_required"] = bool(plan["integrity"])
     plan["release_qualification"] = event == "workflow_dispatch" and full_platforms
     return plan
 

@@ -44,6 +44,12 @@ jobs:
       native_mxc_required: ${{ steps.plan.outputs.native_mxc_required }}
       native_platforms_required: ${{ steps.plan.outputs.native_platforms_required }}
       native_platform_matrix: ${{ steps.plan.outputs.native_platform_matrix }}
+      platform_tests_required: ${{ steps.plan.outputs.platform_tests_required }}
+      platform_tests_matrix: ${{ steps.plan.outputs.platform_tests_matrix }}
+      app_server_required: ${{ steps.plan.outputs.app_server_required }}
+      app_server_matrix: ${{ steps.plan.outputs.app_server_matrix }}
+      model_catalog_required: ${{ steps.plan.outputs.model_catalog_required }}
+      integrity_required: ${{ steps.plan.outputs.integrity_required }}
       scoped_network_required: ${{ steps.plan.outputs.scoped_network_required }}
       run_tui: ${{ steps.plan.outputs.run_tui }}
       run_release: ${{ steps.plan.outputs.run_release }}
@@ -115,6 +121,18 @@ jobs:
               "native_platform_matrix": json.dumps(
                   {"include": plan["native_platform_matrix"]}, separators=(",", ":")
               ),
+              "platform_tests_required": str(plan["platform_tests_required"]).lower(),
+              "platform_tests_matrix": json.dumps(
+                  {"include": plan["platform_tests"] or [{"os": "ubuntu-22.04"}]},
+                  separators=(",", ":"),
+              ),
+              "app_server_required": str(plan["app_server_required"]).lower(),
+              "app_server_matrix": json.dumps(
+                  {"include": plan["app_server"] or [{"os": "ubuntu-22.04"}]},
+                  separators=(",", ":"),
+              ),
+              "model_catalog_required": str(plan["model_catalog_required"]).lower(),
+              "integrity_required": str(plan["integrity_required"]).lower(),
               "scoped_network_required": str(plan["scoped_network_required"]).lower(),
               "run_tui": str(plan["run_tui"]).lower(),
               "run_release": str(plan["run_release"]).lower(),
@@ -134,6 +152,10 @@ jobs:
           print("Affected areas: " + (", ".join(plan["components"]) or "none"))
           print("Selected platforms: " + (", ".join(plan["platforms"]) or "none"))
           print("Native platform lanes: " + (", ".join(lane["os"] for lane in plan["native_platforms"]) or "NOT_RUN"))
+          print("General test lanes: " + (", ".join(lane["os"] for lane in plan["platform_tests"]) or "NOT_RUN"))
+          print("App Server lanes: " + (", ".join(lane["os"] for lane in plan["app_server"]) or "NOT_RUN"))
+          print("Model catalog: " + ("required" if plan["model_catalog_required"] else "NOT_RUN"))
+          print("Repository integrity: " + ("required" if plan["integrity_required"] else "NOT_RUN"))
           print("Windows native MXC: " + ("required" if plan["native_mxc"] else "NOT_RUN"))
           print("Linux scoped-network native qualification: " + ("required" if plan["scoped_network_required"] else "NOT_RUN"))
           print("OpenTUI checks: " + ("required" if plan["run_tui"] else "NOT_RUN"))
@@ -215,7 +237,7 @@ jobs:
     needs: plan-platforms
     if: >-
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
-      (github.event_name != 'pull_request' || needs.plan-platforms.outputs.platforms_required == 'true')
+      needs.plan-platforms.outputs.integrity_required == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -274,7 +296,7 @@ jobs:
     needs: [plan-platforms, verify-platforms]
     if: >-
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
-      needs.plan-platforms.outputs.platforms_required == 'true'
+      needs.plan-platforms.outputs.model_catalog_required == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     steps:
@@ -414,32 +436,9 @@ jobs:
       - name: Lint Linux sandbox crate with Clippy
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
         run: cargo clippy -p rejentt-sandbox --all-targets --locked -- -D warnings
-      - name: Prepare Linux Bubblewrap test helpers
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os == 'Linux')
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
-          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
-          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
-      - name: Test Rust targets
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
-        run: cargo test --all-targets --locked
       - name: Check the non-Linux Bubblewrap package target
         if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Linux')
         run: cargo check --locked -p rejentt-bwrap --bin rejentt-bwrap
-      - name: Smoke-test optional App Server handshake
-        if: steps.ci-evidence.outputs.action != 'reused'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --no-default-features --features app-server-websocket --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
-          cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
-          cargo run --locked --no-default-features --features app-server --example app_server_probe
-      - name: Test Rust documentation examples
-        if: steps.ci-evidence.outputs.action != 'reused' && (runner.os != 'Windows')
-        run: cargo test --doc --locked
       - name: Record successful platform verification evidence
         if: steps.ci-evidence.outputs.action == 'execute'
         uses: ./.github/actions/ci-evidence-record
@@ -456,6 +455,182 @@ jobs:
           EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
         run: |
           echo "Platform verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  verify-platform-tests:
+    needs: [plan-platforms, verify-platforms]
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.platform_tests_required == 'true'
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-platforms.outputs.platform_tests_matrix) }}
+    runs-on: ${{ matrix.os }}
+    name: verify-platform-tests (${{ matrix.os }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+      - name: Validate reusable platform test evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-platform-tests
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Record platform test attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-platform-tests
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Install Linux test prerequisites
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Prepare Linux Bubblewrap test helper
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+      - name: Test Rust targets
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: cargo test --all-targets --locked
+      - name: Test Rust documentation examples
+        if: steps.ci-evidence.outputs.action != 'reused'
+        run: cargo test --doc --locked
+      - name: Record successful platform test evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-platform-tests
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report platform test state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "Platform tests: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
+
+  verify-app-server:
+    needs: [plan-platforms, verify-platforms]
+    if: >-
+      always() && !cancelled() && needs.plan-platforms.result == 'success' &&
+      needs.plan-platforms.outputs.app_server_required == 'true'
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-platforms.outputs.app_server_matrix) }}
+    runs-on: ${{ matrix.os }}
+    name: verify-app-server (${{ matrix.os }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
+      - name: Validate reusable App Server evidence
+        id: ci-evidence
+        uses: ./.github/actions/ci-evidence-check
+        with:
+          workflow: verify.yml
+          job: verify-app-server
+          matrix-json: ${{ toJSON(matrix) }}
+          token: ${{ github.token }}
+      - name: Record App Server verification attempt
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: attempt
+          workflow: verify.yml
+          job: verify-app-server
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Install Linux App Server prerequisites
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Prepare Linux Bubblewrap App Server helper
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
+      - name: Test the optional App Server WebSocket handshake
+        if: steps.ci-evidence.outputs.action != 'reused'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features --features app-server-websocket --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
+          cargo build --locked --no-default-features --features app-server --bin rejentt-app-server
+          cargo run --locked --no-default-features --features app-server --example app_server_probe
+      - name: Record successful App Server evidence
+        if: steps.ci-evidence.outputs.action == 'execute'
+        uses: ./.github/actions/ci-evidence-record
+        with:
+          kind: success
+          workflow: verify.yml
+          job: verify-app-server
+          matrix-json: ${{ toJSON(matrix) }}
+          input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Report App Server verification state
+        if: always()
+        env:
+          EVIDENCE_STATE: ${{ steps.ci-evidence.outputs.action }}
+          EVIDENCE_REASON: ${{ steps.ci-evidence.outputs.reason }}
+        run: |
+          echo "App Server verification: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
 
   verify-platform-native:
     needs: plan-platforms
@@ -1356,7 +1531,7 @@ jobs:
     # Keep one exact required check identity on Draft and ready PRs.
     name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
-    needs: [plan-platforms, verify-platforms, verify-platform-native, verify-tui-release, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
+    needs: [plan-platforms, verify-platforms, verify-platform-tests, verify-app-server, verify-platform-native, verify-tui-release, verify-model-catalog, verify-integrity, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1382,6 +1557,10 @@ jobs:
           PLATFORMS_REQUIRED: ${{ needs.plan-platforms.outputs.platforms_required }}
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
           TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}
+          PLATFORM_TESTS_REQUIRED: ${{ needs.plan-platforms.outputs.platform_tests_required }}
+          PLATFORM_TESTS_RESULT: ${{ needs.verify-platform-tests.result }}
+          APP_SERVER_REQUIRED: ${{ needs.plan-platforms.outputs.app_server_required }}
+          APP_SERVER_RESULT: ${{ needs.verify-app-server.result }}
           SCOPED_NETWORK_NATIVE_RESULT: ${{ needs.verify-scoped-network-native.result }}
           NATIVE_MXC_REQUIRED: ${{ needs.plan-platforms.outputs.native_mxc_required }}
           SCOPED_NETWORK_REQUIRED: ${{ needs.plan-platforms.outputs.scoped_network_required }}
@@ -1394,6 +1573,8 @@ jobs:
           MANAGED_CONNECT_RESULT: ${{ needs.qualify-managed-connect.result }}
         run: |
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
+          printf '### General Rust tests: %s\n' "$PLATFORM_TESTS_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf '### App Server tests: %s\n' "$APP_SERVER_RESULT" >> "$GITHUB_STEP_SUMMARY"
           printf '### Windows native MXC verification: %s\n' "$NATIVE_WINDOWS_RESULT" >> "$GITHUB_STEP_SUMMARY"
           if [ "$MANAGED_CONNECT_REQUESTED" = true ]; then
             printf '### First-party CONNECT qualification: %s\n' "$MANAGED_CONNECT_RESULT" >> "$GITHUB_STEP_SUMMARY"
@@ -1413,6 +1594,14 @@ jobs:
           case "$SCOPED_NETWORK_REQUIRED" in
             true|false) ;;
             *) echo '::error::The impact planner returned invalid scoped-network selection.'; exit 1 ;;
+          esac
+          case "$PLATFORM_TESTS_REQUIRED:$PLATFORM_TESTS_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "::error::General platform test result does not match the planner requirement ($PLATFORM_TESTS_REQUIRED:$PLATFORM_TESTS_RESULT)."; exit 1 ;;
+          esac
+          case "$APP_SERVER_REQUIRED:$APP_SERVER_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "::error::App Server result does not match the planner requirement ($APP_SERVER_REQUIRED:$APP_SERVER_RESULT)."; exit 1 ;;
           esac
           case "$RUN_TUI:$RUN_RELEASE:$RELEASE_QUALIFICATION" in
             true:true:true|true:true:false|true:false:false|false:true:false|false:false:false) ;;
@@ -1450,6 +1639,7 @@ jobs:
 
           rules = {
               "docs": ([], "false", "false", "false"),
+              "model-catalog-only": ([], "false", "false", "false"),
               "linux-only": ([linux, macos, windows], "false", "true", "true"),
               "windows-only": ([linux, macos, windows], "true", "true", "true"),
               "macos-only": ([linux, macos, windows], "false", "true", "true"),
