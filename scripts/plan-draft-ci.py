@@ -206,6 +206,8 @@ def classify_paths(paths):
         scope, selected_platforms = "linux-only", ["ubuntu-22.04"]
     elif platform_only and platforms == {"windows"}:
         scope, selected_platforms = "windows-only", ["windows-latest"]
+    elif platform_only and platforms == {"macos"}:
+        scope, selected_platforms = "macos-only", ["macos-15"]
     else:
         if len(code_components) == 1 and not code_components.intersection(
             {"dependencies", "ci", "sandbox"}
@@ -233,8 +235,6 @@ def classify_paths(paths):
         for path in paths
     )
     run_release = bool(components.intersection({"sandbox", "app-server", "dependencies", "tui", "ci"}))
-    if "macos" in platforms:
-        selected_platforms = ["ubuntu-22.04", "windows-latest"]
     # Full means full coverage, not an ambiguous label for partial flags.
     # The current macOS pause remains represented separately.
     if scope == "full":
@@ -417,10 +417,17 @@ def build_plan(
                     and job_id in job_plan["affected_jobs"]
                 }
                 affected = set(job_plan["affected_jobs"])
-                ordered = [platform for platform in
-                           ("ubuntu-22.04", "macos-15", "windows-latest")
-                           if platform in lane_platforms]
+                verify_job = registry["workflows"]["verify.yml"]["jobs"]["verify-platforms"]
+                platform_order = [
+                    lane["os"] for lane in verify_job["matrix_lanes"]
+                ]
+                ordered = [platform for platform in platform_order if platform in lane_platforms]
                 plan["platforms"] = ordered
+                if plan["scope"] != "docs" and ordered:
+                    # The per-lane evidence action must be allowed to discover
+                    # missing or incompatible prior receipts. Without that
+                    # check an unaffected platform could be silently omitted.
+                    plan["platforms"] = [lane["os"] for lane in verify_job["matrix_lanes"]]
                 plan["registered_affected_jobs"] = job_plan["affected_jobs"]
                 plan["native_mxc"] = (
                     "verify.yml::verify-windows-native-mxc" in affected
@@ -442,11 +449,14 @@ def build_plan(
             plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]
         plan["unverified_platforms"] = []
     elif macos_paused:
+        macos_was_selected = "macos-15" in plan["platforms"]
         plan["platforms"] = [
             platform for platform in plan["platforms"] if platform != "macos-15"
         ]
-        if plan["scope"] != "docs":
+        if macos_was_selected:
             plan["unverified_platforms"] = ["macos"]
+        else:
+            plan["unverified_platforms"] = []
     elif not has_registered_platform_plan:
         if plan["scope"] != "docs":
             plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]

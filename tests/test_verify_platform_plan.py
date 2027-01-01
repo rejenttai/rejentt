@@ -63,20 +63,29 @@ class AggregateGateTests(unittest.TestCase):
         if run_tui is None:
             run_tui = "false" if scope == "docs" else "true"
         if run_release is None:
-            run_release = "true" if scope in ("full", "linux-only", "windows-only", "app-server", "tui") else "false"
+            run_release = "true" if scope in ("full", "linux-only", "windows-only", "macos-only", "app-server", "tui") else "false"
         if unverified_platforms is None:
             unverified_platforms = (
-                '[]' if release_qualification == "true"
+                '[]' if release_qualification == "true" or event != "pull_request"
+                or scope in ("docs", "linux-only", "windows-only")
                 else '["macos"]'
             )
         if selected_platforms is None:
-            selected = (
-                ["ubuntu-22.04", "macos-15", "windows-latest"]
-                if release_qualification == "true" or unverified_platforms == "[]"
-                else ["ubuntu-22.04", "windows-latest"]
-                if platforms_required == "true"
-                else []
-            )
+            by_scope = {
+                "docs": [],
+                "linux-only": ["ubuntu-22.04"],
+                "windows-only": ["windows-latest"],
+                "macos-only": ["macos-15"],
+                "cli": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "providers": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "runtime": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "tui": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "app-server": ["ubuntu-22.04", "macos-15", "windows-latest"],
+                "full": ["ubuntu-22.04", "macos-15", "windows-latest"],
+            }
+            selected = by_scope.get(scope, [])
+            if unverified_platforms == '["macos"]':
+                selected = [platform for platform in selected if platform != "macos-15"]
         else:
             try:
                 selected = json.loads(selected_platforms)
@@ -92,18 +101,10 @@ class AggregateGateTests(unittest.TestCase):
                 else [{"os": "ubuntu-22.04", "run_catalog": False}]
             )
             platform_matrix = json.dumps({"include": entries})
-        if scoped_network_native is None:
-            scoped_network_native = (
-                "success"
-                if isinstance(selected, list) and "ubuntu-22.04" in selected
-                else "skipped"
-            )
         if scoped_network_required is None:
-            scoped_network_required = (
-                "true"
-                if isinstance(selected, list) and "ubuntu-22.04" in selected
-                else "false"
-            )
+            scoped_network_required = "true" if scope in {"linux-only", "full"} else "false"
+        if scoped_network_native is None:
+            scoped_network_native = "success" if scoped_network_required == "true" else "skipped"
         with tempfile.TemporaryDirectory() as temporary:
             summary = Path(temporary) / "summary"
             env = {
@@ -210,7 +211,7 @@ class AggregateGateTests(unittest.TestCase):
                     '["ubuntu-22.04","ubuntu-22.04"]', '["unknown"]', "not-json"):
             with self.subTest(raw=raw):
                 self.assertNotEqual(self.gate(**docs, selected_platforms=raw)[0], 0)
-        for scope in ("unknown", "full", "runtime", "providers", "cli", "tui", "app-server"):
+        for scope in ("unknown", "full", "runtime", "providers", "cli", "tui", "app-server", "macos-only"):
             with self.subTest(scope=scope):
                 self.assertNotEqual(self.gate(**{
                     **docs, "scope": scope, "run_tui": "false", "run_release": "false",
@@ -221,19 +222,23 @@ class AggregateGateTests(unittest.TestCase):
 
     def test_valid_scoped_gate_and_inconsistent_flags(self):
         cases = {
-            "linux-only": (["ubuntu-22.04"], False, True),
-            "windows-only": (["windows-latest"], True, True),
-            "cli": (["ubuntu-22.04", "windows-latest"], False, False),
-            "providers": (["ubuntu-22.04", "windows-latest"], False, False),
-            "runtime": (["ubuntu-22.04", "windows-latest"], False, False),
-            "tui": (["ubuntu-22.04", "windows-latest"], False, True),
-            "app-server": (["ubuntu-22.04", "windows-latest"], True, True),
-            "full": (["ubuntu-22.04", "windows-latest"], True, True),
+            "linux-only": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "true"),
+            "windows-only": (["ubuntu-22.04", "macos-15", "windows-latest"], True, True, [], "false"),
+            "macos-only": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "cli": (["ubuntu-22.04", "macos-15", "windows-latest"], False, False, [], "false"),
+            "providers": (["ubuntu-22.04", "macos-15", "windows-latest"], False, False, [], "false"),
+            "runtime": (["ubuntu-22.04", "macos-15", "windows-latest"], False, False, [], "false"),
+            "tui": (["ubuntu-22.04", "macos-15", "windows-latest"], False, True, [], "false"),
+            "app-server": (["ubuntu-22.04", "macos-15", "windows-latest"], True, True, [], "false"),
+            "full": (["ubuntu-22.04", "macos-15", "windows-latest"], True, True, [], "true"),
         }
-        for scope, (platforms, native, release) in cases.items():
+        for scope, (platforms, native, release, unverified, scoped_network) in cases.items():
             args = dict(scope=scope, selected_platforms=json.dumps(platforms),
                         native_required=str(native).lower(), native_windows="success" if native else "skipped",
-                        run_release=str(release).lower())
+                        run_release=str(release).lower(),
+                        unverified_platforms=json.dumps(unverified),
+                        scoped_network_required=scoped_network,
+                        scoped_network_native="success" if scoped_network == "true" else "skipped")
             with self.subTest(scope=scope):
                 self.assertEqual(self.gate(**args)[0], 0)
                 self.assertNotEqual(self.gate(**{**args, "run_release": str(not release).lower()})[0], 0)
@@ -242,7 +247,6 @@ class AggregateGateTests(unittest.TestCase):
                 self.assertNotEqual(self.gate(**{**args, "selected_platforms": '["unknown"]'})[0], 0)
                 self.assertEqual(self.gate(**{**args,
                     "selected_platforms": '["ubuntu-22.04","macos-15","windows-latest"]',
-                    "unverified_platforms": "[]",
                 })[0], 0)
 
     def test_requested_connect_requires_a_real_success(self):
@@ -353,17 +357,19 @@ class AggregateGateTests(unittest.TestCase):
                     self.gate(scoped_network_native=result)[0], 0
                 )
 
-    def test_scoped_network_native_linux_job_is_skipped_when_linux_is_not_selected(self):
+    def test_scoped_network_native_linux_job_is_skipped_when_its_inputs_are_unaffected(self):
         code, _ = self.gate(
             scope="windows-only",
-            selected_platforms='["windows-latest"]',
+            selected_platforms='["ubuntu-22.04","macos-15","windows-latest"]',
+            scoped_network_required="false",
             scoped_network_native="skipped",
         )
         self.assertEqual(code, 0)
         self.assertNotEqual(
             self.gate(
                 scope="windows-only",
-                selected_platforms='["windows-latest"]',
+                selected_platforms='["ubuntu-22.04","macos-15","windows-latest"]',
+                scoped_network_required="false",
                 scoped_network_native="success",
             )[0],
             0,
@@ -692,16 +698,16 @@ class WorkflowPlannerTests(unittest.TestCase):
                     )
                     self.assertNotIn("NOT_RUN", summary)
 
-    def test_registered_matrix_inputs_select_platforms_from_changed_paths(self):
+    def test_registered_matrix_inputs_preflight_evidence_on_every_platform(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cases = (
-                ("windows", "src/tools/process/host/windows.rs", ["windows-latest"], True, False),
-                ("macos", "crates/rejentt-sandbox/src/macos_exec.rs", ["macos-15"], False, False),
-                ("linux", "crates/rejentt-sandbox/src/linux_exec.rs", ["ubuntu-22.04"], False, True),
-                ("shared", "src/cli/task.rs", ["ubuntu-22.04", "macos-15", "windows-latest"], True, False),
+                ("windows", "src/tools/process/host/windows.rs", True, False),
+                ("macos", "crates/rejentt-sandbox/src/macos_exec.rs", False, False),
+                ("linux", "crates/rejentt-sandbox/src/linux_exec.rs", False, True),
+                ("shared", "src/cli/task.rs", True, False),
             )
-            for name, changed_path, expected_platforms, native_mxc, scoped_network in cases:
+            for name, changed_path, native_mxc, scoped_network in cases:
                 with self.subTest(path=changed_path):
                     repository = root / name
                     (repository / "scripts").mkdir(parents=True)
@@ -715,7 +721,14 @@ class WorkflowPlannerTests(unittest.TestCase):
                         head=head,
                     )
                     plan = json.loads(values["plan"])
-                    self.assertEqual(plan["platforms"], expected_platforms)
+                    self.assertEqual(
+                        plan["scope"],
+                        {"windows": "windows-only", "macos": "macos-only"}.get(name, plan["scope"]),
+                    )
+                    self.assertEqual(
+                        plan["platforms"],
+                        ["ubuntu-22.04", "macos-15", "windows-latest"],
+                    )
                     self.assertEqual(plan["native_mxc"], native_mxc)
                     self.assertEqual(plan["scoped_network_required"], scoped_network)
 

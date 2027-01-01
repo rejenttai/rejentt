@@ -220,10 +220,12 @@ changed registrations that are missing, malformed or cyclic. A changed input
 runs its direct and dependent checks; unchanged work needs trusted compatible
 evidence or it executes. Unknown paths or unavailable evidence widen execution.
 
-Source changes select the Verify runner and suite lanes whose registered
-inputs match, plus their dependent checks. Platform-specific native files
-select only their matching runner; shared source, contracts and build inputs
-still reach every consumer. Documentation changes have no product-platform
+Source changes select the Verify suite and native jobs whose registered inputs
+match, plus their dependent checks. Each platform lane checks exact evidence on
+non-documentation changes; a changed lane executes its checks, while unchanged
+lanes reuse compatible evidence or execute when evidence is unavailable.
+Shared source, contracts and build inputs still reach every consumer.
+Documentation changes have no product-platform
 impact; license files, workflows, fixtures, dependency manifests, configuration
 and build scripts retain their registered consumers. MSRV, Coverage, CodeQL,
 Audit and installation use the same evidence service. Audit and CodeQL evidence

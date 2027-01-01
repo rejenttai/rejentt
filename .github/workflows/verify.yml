@@ -237,11 +237,6 @@ jobs:
             target
             examples/opentui-shell/target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
-      - name: Install Linux native build prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Validate reusable platform verification evidence
         id: ci-evidence
         uses: ./.github/actions/ci-evidence-check
@@ -259,6 +254,11 @@ jobs:
           job: verify-platforms
           matrix-json: ${{ toJSON(matrix) }}
           input-fingerprint: ${{ steps.ci-evidence.outputs.input-fingerprint }}
+      - name: Install Linux native build prerequisites
+        if: steps.ci-evidence.outputs.action != 'reused' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
       - name: Check Rust formatting
         if: steps.ci-evidence.outputs.action != 'reused'
         run: cargo fmt --all -- --check
@@ -1164,14 +1164,15 @@ jobs:
 
           rules = {
               "docs": ([], "false", "false", "false"),
-              "linux-only": ([linux], "false", "true", "true"),
-              "windows-only": ([windows], "true", "true", "true"),
-              "cli": ([linux, windows], "false", "true", "false"),
-              "providers": ([linux, windows], "false", "true", "false"),
-              "runtime": ([linux, windows], "false", "true", "false"),
-              "tui": ([linux, windows], "false", "true", "true"),
-              "app-server": ([linux, windows], "true", "true", "true"),
-              "full": ([linux, windows], "true", "true", "true"),
+              "linux-only": ([linux, macos, windows], "false", "true", "true"),
+              "windows-only": ([linux, macos, windows], "true", "true", "true"),
+              "macos-only": ([linux, macos, windows], "false", "true", "true"),
+              "cli": ([linux, macos, windows], "false", "true", "false"),
+              "providers": ([linux, macos, windows], "false", "true", "false"),
+              "runtime": ([linux, macos, windows], "false", "true", "false"),
+              "tui": ([linux, macos, windows], "false", "true", "true"),
+              "app-server": ([linux, macos, windows], "true", "true", "true"),
+              "full": ([linux, macos, windows], "true", "true", "true"),
           }
           if scope not in rules or event not in {"pull_request", "push", "workflow_dispatch"}:
               raise SystemExit("unknown verification scope or event")
@@ -1184,8 +1185,10 @@ jobs:
               raise SystemExit("non-PR verification requires full scope")
           if qualification == "true" and (event != "workflow_dispatch" or unverified != []):
               raise SystemExit("invalid manual release qualification")
-          if platforms and unverified == []:
-              platforms = [linux, macos, windows]
+          if unverified == ["macos"]:
+              if macos not in platforms:
+                  raise SystemExit("macOS can only be unverified when this scope selects it")
+              platforms = [platform for platform in platforms if platform != macos]
           if selected != platforms:
               raise SystemExit("verification scope and selected platforms disagree")
           PYTHON

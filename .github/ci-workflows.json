@@ -84,11 +84,11 @@
               "run_catalog": true
             },
             {
-              "os": "windows-latest",
+              "os": "macos-15",
               "run_catalog": false
             },
             {
-              "os": "macos-15",
+              "os": "windows-latest",
               "run_catalog": false
             }
           ],

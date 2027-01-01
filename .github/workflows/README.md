@@ -14,11 +14,14 @@ matrix check name, invalid dependency or cycle fails the planner contract.
 For pull requests, Verify checks out the exact base/head merge. It reads both
 parents and the actual Git tree diff, including additions, deletions and both
 sides of renames. The inventory graph maps changes to job inputs and closes
-impact over declared dependencies. Verify uses that graph to select its
-platform matrix; each platform and MSRV/Audit suite lane can declare additional
-included or excluded input globs. Shared code and contracts still reach every
-consumer, while native platform and suite-only changes select the matching
-lanes. Its existing component planner still decides which TUI and
+impact over declared dependencies. Verify uses that graph to select required
+suite and native jobs. Each platform and MSRV/Audit suite lane can declare
+additional included or excluded input globs. For a code change, each registered
+platform lane checks its own exact evidence so missing or incompatible evidence
+cannot be hidden by a change-only matrix; a lane with compatible evidence skips
+its build and test steps. Shared code and contracts still reach every consumer,
+while platform-specific changes execute the matching runner lane when its input
+fingerprint changes. Its existing component planner decides which TUI and
 release-profile checks apply inside a selected platform job. The registry
 selects native qualification jobs from their declared inputs. The full Cargo
 manifests, lockfiles, feature configuration, source, fixtures,
@@ -54,7 +57,7 @@ recorded prior results cannot replace current host admission assertions.
 
 | Workflow | Incremental behavior | Authorization and stable checks |
 | --- | --- | --- |
-| Verify | Registry-driven changed-job and platform-lane selection; exact per-lane evidence reuse; native WFP and cgroup checks run fresh; aggregate `verify` remains authoritative. | Required `verify` identity, all three Linux/macOS/Windows lanes for non-draft code changes, and manual release qualification remain. |
+| Verify | Registry-driven suite and native-job selection; each platform lane validates exact evidence before running product checks; native WFP and cgroup checks run fresh when affected; aggregate `verify` remains authoritative. | Required `verify` identity, all three platform evidence checks for non-doc code changes, and manual release qualification remain. |
 | MSRV, Coverage, CodeQL, Audit | Each job validates the shared graph and reuses only compatible job evidence. Audit and CodeQL evidence expires after 24 hours. | Existing `msrv`, `coverage`, CodeQL and `audit` identities remain; scheduled security runs remain enabled. |
 | Ubuntu installation | Build and test are separate jobs. The test fingerprint includes the exact immutable candidate artifact from the build job. | The `rehearse-local-install` aggregate requires both successful execution or validated reuse. |
 | OpenTUI and native resource qualification | Registered with exact matrix/input contracts. OpenTUI records each explicitly admitted lane. Native resource suites keep their reviewed workflow inputs and candidate checks. | Manual and narrowly scoped qualification triggers remain explicit; they are not made automatic by the inventory. |
