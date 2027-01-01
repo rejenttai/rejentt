@@ -20,6 +20,7 @@ import termios
 from time import monotonic
 
 from tui_loopback_fixture import OllamaFixture
+from tui_terminal_screen import StatusScreen
 
 
 def cpu_rss():
@@ -65,7 +66,18 @@ def marker(i):
 
 
 def check(binary, mode, turns, size, helpers):
-    native_terminal, read_until = helpers
+    native_terminal, raw_read_until = helpers
+    screen = StatusScreen(140, 44)
+
+    def read_until(fd, data, marker, timeout=12):
+        start = len(data)
+        raw_read_until(fd, data, marker, timeout)
+        screen.feed(data[start:])
+
+    def visible(marker):
+        text = marker if isinstance(marker, str) else marker.decode("utf-8")
+        return any(text in screen.row_text(row) for row in range(1, screen.rows + 1))
+
     count = turns if mode in ("long", "scroll") else 1
     prefix = "native qualification line\n"
     payload = (prefix * (1 + size // len(prefix)))[:size] + "\n" if mode == "large" else ""
@@ -136,16 +148,18 @@ def check(binary, mode, turns, size, helpers):
                 end_usage = cpu_rss()
                 if mode == "scroll":
                     # Read historical rows via *ordinary* PageUp/PageDown. Each
-                    # match uses fresh PTY output, never a cached startup frame.
+                    # match checks the emulated terminal's current visible cells,
+                    # not a PTY byte delta that may omit cells moved by scrolling.
                     # Settle before scrolling, then shrink to force many seams.
                     termios.tcsetwinsize(fd, (20, 92))
+                    screen.resize(92, 20)
                     draft = b"unsent-scroll-draft"
                     os.write(fd, draft)
                     read_until(fd, bytearray(), draft)
                     for key, expected in ((b"\x1b[5~", marker(0)), (b"\x1b[6~", marker(count - 1))):
                         until = monotonic() + 20
                         frames = bytearray()
-                        while expected.encode() not in frames and monotonic() < until:
+                        while not visible(expected) and monotonic() < until:
                             os.write(fd, key)
                             # Render/flush one key at a time; no flood of key
                             # input while the terminal is applying new geometry.
@@ -154,10 +168,20 @@ def check(binary, mode, turns, size, helpers):
                                 if not chunk:
                                     raise RuntimeError("PTY closed during history traversal")
                                 frames.extend(chunk)
+                                screen.feed(chunk)
                                 if len(frames) > 2 * 1024 * 1024:
                                     raise RuntimeError("unexpected history traversal volume")
-                        if expected.encode() not in frames:
-                            raise RuntimeError("continuous scroll did not reach its expected row")
+                        if not visible(expected):
+                            observed = [
+                                index for index in range(count)
+                                if visible(marker(index))
+                            ]
+                            raise RuntimeError(
+                                "continuous scroll did not reach row "
+                                f"{expected} after key {key.hex()} "
+                                f"({len(frames)} terminal bytes captured; "
+                                f"observed rows {observed})"
+                            )
                 if provider.request_count != count:
                     raise AssertionError("provider request count differs from completed turns")
                 os.write(fd, b"\x03")

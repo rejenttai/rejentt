@@ -3759,6 +3759,11 @@ mod tests {
         assert_eq!(shell.draft.text(), "draftY");
         assert!(shell.draft.is_focused());
         assert!(app.render().text().contains("draftY"));
+        app.type_text("ก้");
+        assert_eq!(shell.draft.text(), "draftYก้");
+        app.press("backspace");
+        assert_eq!(shell.draft.text(), "draftY");
+        assert!(shell.draft.is_focused());
         home.dismiss();
     }
 
