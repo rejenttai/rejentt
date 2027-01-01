@@ -84,10 +84,11 @@ The pilot does not replace existing defaults or offer automatic routing. Each
 submission is a separate task: the displayed transcript is not sent as
 conversation memory. The shared chat uses native workspace reads where the
 platform supports them; Windows workspace file mutations remain unavailable.
-Process tools require selecting Build and the disclosed Full Access scope, which
-uses the existing host process authorization without Rejentt sandboxing. The
-Windows preview remains available alongside shared native chat. Read-only event
-viewers and the local-read pilot remain Unix-only modes.
+General process execution follows the selected native host-authorized scope.
+Read-only and workspace-write use the Windows sandbox when setup succeeds;
+Full Access runs without Rejentt sandboxing.
+The offline Windows preview remains available alongside shared native chat.
+Read-only event viewers and the local-read pilot remain Unix-only modes.
 
 The isolated loopback composer fixture is a separate path in the Rust test
 binary. It is not an installed command and does not contact hosted providers.
@@ -305,8 +306,9 @@ The viewer does not start,
 cancel, approve, replay or resume anything, or show tool/process payloads.
 The capture must be a complete regular file (up to 256 KiB and 1024 events,
 with up to 4 KiB of displayable reply text). Invalid captures are rejected
-before terminal takeover. Windows retains the existing interactive preview and
-uses the shared chat for workspace sessions.
+before terminal takeover. Windows uses the shared native workspace chat and
+keeps the existing offline preview available. Read-only event viewers and the
+local-read pilot remain Unix-only modes.
 
 ## Read-only live event pipe
 

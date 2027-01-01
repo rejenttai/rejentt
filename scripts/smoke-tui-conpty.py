@@ -103,6 +103,7 @@ def configure_kernel():
         "WriteConsoleW": (flag, handle, W.LPCWSTR, dword, pd, ptr),
         "WaitForSingleObject": (dword, handle, dword),
         "GetExitCodeProcess": (flag, handle, pd),
+        "GetProcessId": (dword, handle),
         "TerminateProcess": (flag, handle, W.UINT),
     }
     for name, (result, *args) in signatures.items():
@@ -396,6 +397,9 @@ class Console:
         self.input = input_handle
         self.handle = console
         self.process = process
+        self.pid = kernel.GetProcessId(process)
+        if not self.pid:
+            raise C.WinError(C.get_last_error())
         self.output = output
 
     def write(self, data):
@@ -643,7 +647,7 @@ def exercise_approval_denial(c):
         raise AssertionError("Windows approval denial did not restore its terminal")
 
 
-def ping_process_ids():
+def ping_process_ids(descendant_of=None):
     kernel = C.WinDLL("kernel32", use_last_error=True)
     kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
     kernel.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
@@ -659,24 +663,42 @@ def ping_process_ids():
     try:
         entry = ProcessEntry32()
         entry.size = C.sizeof(entry)
-        ids = set()
+        entries = {}
         if not kernel.Process32FirstW(snapshot, C.byref(entry)):
             if C.get_last_error() == 18:  # no process records
-                return ids
+                return set()
             raise C.WinError(C.get_last_error())
         while True:
-            if entry.exe.casefold() == "ping.exe":
-                ids.add(int(entry.pid))
+            entries[int(entry.pid)] = (int(entry.parent_pid), entry.exe.casefold())
             entry.size = C.sizeof(entry)
             if not kernel.Process32NextW(snapshot, C.byref(entry)):
                 if C.get_last_error() != 18:
                     raise C.WinError(C.get_last_error())
-                return ids
+                break
+
+        def is_descendant(pid):
+            seen = {pid}
+            parent = entries[pid][0]
+            while parent:
+                if parent == descendant_of:
+                    return True
+                if parent in seen or parent not in entries:
+                    return False
+                seen.add(parent)
+                parent = entries[parent][0]
+            return False
+
+        return {
+            pid for pid, (parent, name) in entries.items()
+            if name == "ping.exe" and (
+                descendant_of is None or is_descendant(pid)
+            )
+        }
     finally:
         require(kernel.CloseHandle(snapshot))
 
 
-def exercise_cancelled_process(c, baseline_pings, started_pids):
+def exercise_cancelled_process(c, started_pids):
     c.output.expect(b"fixture-model", allow_wrap=True)
     c.write(b"/mode\r")
     c.output.expect(b"Search modes", allow_wrap=True)
@@ -689,9 +711,11 @@ def exercise_cancelled_process(c, baseline_pings, started_pids):
     c.write(b"Cancel Windows process fixture\r")
     deadline = monotonic() + 8
     while monotonic() < deadline:
-        started = ping_process_ids() - baseline_pings
+        started = ping_process_ids(descendant_of=c.pid)
         if started:
-            started_pids.append(min(started))
+            if len(started) != 1:
+                raise AssertionError(f"Windows fixture found multiple descendant ping processes: {started}")
+            started_pids.append(next(iter(started)))
             break
         sleep(0.05)
     if not started_pids:
@@ -1051,7 +1075,6 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:
                     raise AssertionError(f"Windows cancellation fixture failed: {errors!r}")
-            baseline_pings = ping_process_ids()
             started_pids = []
             with OllamaFixture(
                 [("exec_command", {"executable": "ping.exe", "argv": ["-n", "30", "127.0.0.1"]})],
@@ -1068,7 +1091,7 @@ def main():
 
                 worker = Thread(target=serve_process, daemon=True)
                 worker.start()
-                run(binary, lambda c: exercise_cancelled_process(c, baseline_pings, started_pids),
+                run(binary, lambda c: exercise_cancelled_process(c, started_pids),
                     child_args=("--chat", workspace), **native)
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:

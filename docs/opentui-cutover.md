@@ -52,10 +52,16 @@ change which tasks may run. A viewport resize updates layout in place.
   recent validated chats. Use `Ctrl+P` → **Recent sessions** or `/sessions`
   to resume a saved chat; `/new` returns to the home screen. Resume revalidates
   the workspace and does not restore process handles or permission grants.
-- **Windows:** Run installed `rejentt-tui.exe --take-terminal` for the offline
-  preview. Native workspace chat, model picker and event viewers are not
-  available. Input uses the existing verified Win32 keyboard decoder; the
-  screen is rendered by OpenTUI.
+- **Windows:** Run installed `rejentt.exe` without arguments to open the shared
+  native workspace chat in the same console. The installed TUI also supports
+  `rejentt-tui.exe --take-terminal --chat WORKSPACE` and
+  `rejentt-tui.exe --take-terminal --pick-model`. Run
+  `rejentt-tui.exe --take-terminal` without a mode for the offline preview.
+  Workspace reads and process execution use the existing Windows TaskSession
+  and host authorization paths. Workspace file mutations, MCP stdio, and the
+  read-only event and local-read modes remain unavailable on Windows. Input
+  uses the existing verified Win32 keyboard decoder; the screen is rendered by
+  OpenTUI.
 
 On Linux and macOS, the companion also supports bounded read-only workflows:
 
