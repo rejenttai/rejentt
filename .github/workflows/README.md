@@ -96,11 +96,12 @@ Draft until those applicable requirements are closed.
 
 Draft and ready PRs use the same exact change-impact plan and stable required
 check identities. MSRV, Coverage, CodeQL and installation run automatically
-when their inputs change; Audit still runs on every PR. Missing revisions or
-unknown inputs select the conservative full plan. Moving a PR to Ready for
-Review and changing its base or head recomputes the exact diff. Release-profile
-and native resource qualification remain comprehensive and preserve their
-existing manual authorization.
+when their inputs change; Audit is considered on every PR, and its suites
+execute, reuse evidence or remain unaffected according to their registered
+inputs. Missing revisions or unknown inputs select the conservative full plan.
+Moving a PR to Ready for Review and changing its base or head recomputes the
+exact diff. Release-profile and native resource qualification remain
+comprehensive and preserve their existing manual authorization.
 
 The existing Cargo cache remains keyed by locked dependencies and platform.
 The installation build is split from installation testing, and failed jobs can

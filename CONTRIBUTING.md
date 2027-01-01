@@ -232,10 +232,12 @@ source revision.
 
 Draft and ready PRs run the same impact-selected automatic checks under the
 same stable required names. MSRV, Coverage, CodeQL and installation run when
-their inputs change; Audit runs on each PR. Ready-for-review, base changes and
-later head updates re-plan against the exact current merge. The
-`rehearse-local-install` aggregate and existing required checks keep their
-stable names. Main pushes retain all-platform, native, TUI and release checks.
+their inputs change; Audit is considered on each PR, and its suites execute,
+reuse evidence or remain unaffected according to their registered inputs.
+Ready-for-review, base changes and later head updates re-plan against the exact
+current merge. The `rehearse-local-install` aggregate and existing required
+checks keep their stable names. Main pushes retain all-platform, native, TUI
+and release checks.
 Comprehensive release and candidate-specific native resource workflows remain
 explicitly authorized.
 
