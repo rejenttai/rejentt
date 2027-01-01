@@ -1,6 +1,9 @@
 """Strict Ollama loopback protocol tests without a real provider."""
 import http.client
 import json
+import os
+import select
+import sys
 from pathlib import Path
 import runpy
 import threading
@@ -8,6 +11,51 @@ import unittest
 
 OllamaFixture = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                     "scripts" / "tui_loopback_fixture.py"))["OllamaFixture"]
+
+
+class PtyProviderAdmissionTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "native PTY is Unix-only")
+    def test_drains_terminal_before_provider_admission(self):
+        import pty
+        import socket
+        import tty
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        try:
+            wait_for_provider = runpy.run_path(
+                str(Path(sys.path[0]) / "smoke-opentui-entrypoint.py")
+            )["wait_for_provider"]
+        finally:
+            sys.path.pop(0)
+
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            listener, writer = socket.socketpair()
+            try:
+                # More than the PTY's kernel buffer: provider admission must
+                # wait until the transcript reader makes forward progress.
+                frame = b"x" * (256 * 1024)
+                def render_then_request():
+                    offset = 0
+                    while offset < len(frame):
+                        offset += os.write(slave, frame[offset:])
+                    writer.sendall(b"1")
+                worker = threading.Thread(target=render_then_request, daemon=True)
+                worker.start()
+                data = bytearray()
+                # Old socket-only admission wait cannot make progress.
+                self.assertFalse(select.select([listener], [], [], 0.15)[0])
+                self.assertTrue(wait_for_provider(master, data, listener, 5))
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(data)
+            finally:
+                listener.close()
+                writer.close()
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 class FixtureProtocolTests(unittest.TestCase):
