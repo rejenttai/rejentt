@@ -3053,8 +3053,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn forced_stop_pending_exit_never_reports_terminal_without_recovery_hold() {
+        use rejentt_sandbox::ProcessOutputStream;
         use std::os::unix::process::CommandExt;
 
+        // Other parallel tests temporarily change the process-wide cwd.
+        // A shell inheriting one of those directories may emit getcwd errors
+        // after it is removed, which consume our intentionally tiny budget.
+        let workspace = tempfile::tempdir().expect("create delayed-stop workspace");
         for (forced, one_shot, output_limit) in [
             (ProcessOutcome::TimedOut, false, 1_024),
             (ProcessOutcome::Cancelled, false, 1_024),
@@ -3066,6 +3071,7 @@ mod tests {
             // records the request; the fixture performs actual cleanup below.
             let child = std::process::Command::new("/bin/sh")
                 .args(["-c", "printf 'before-stop'; IFS= read -r line"])
+                .current_dir(workspace.path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -3125,11 +3131,19 @@ mod tests {
                 .expect("register delayed-stop fixture");
             let process = registry.sessions.lock().unwrap().get(&id).unwrap().clone();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while process.state.lock().unwrap().pending.retained_bytes() < b"before-stop".len() {
+            loop {
+                let state = process.state.lock().unwrap();
+                let stdout = state.pending.stream_bytes(ProcessOutputStream::Stdout);
+                let stderr = state.pending.stream_bytes(ProcessOutputStream::Stderr);
+                assert!(stderr.is_empty(), "unexpected child stderr: {stderr:?}");
+                if stdout.as_slice() == b"before-stop" {
+                    break;
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "child did not publish readiness"
+                    "child did not publish readiness: stdout={stdout:?}, stderr={stderr:?}"
                 );
+                drop(state);
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(registry.terminate(id, owner, forced));
@@ -3203,6 +3217,11 @@ mod tests {
             assert!(retained);
             assert!(guard_retained);
             assert_eq!(pending.stdout, "before-stop");
+            assert!(
+                pending.stderr.is_empty(),
+                "unexpected child stderr: {:?}",
+                pending.stderr
+            );
             assert_eq!(settled.outcome, forced);
             assert!(!settled.recovery_hold);
             if let Some((held, retained, guard_retained)) = one_shot_pending {
