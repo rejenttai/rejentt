@@ -307,7 +307,7 @@
       "selection": "existing-trigger",
       "owner": "dependency and license audit",
       "jobs": {
-        "audit": {
+        "audit-suites": {
           "selection": "impact",
           "inputs": [
             "Cargo.toml",
@@ -323,8 +323,26 @@
           "inputs_from": [],
           "runner": "ubuntu-latest",
           "toolchain": "rust-stable+python3.12+advisory-db",
-          "check_name": "audit",
-          "max_age_hours": 24
+          "check_name": "Audit suite ({matrix.suite})",
+          "max_age_hours": 24,
+          "matrix_lanes": [
+            { "suite": "root" },
+            { "suite": "opentui" }
+          ]
+        },
+        "audit": {
+          "selection": "always",
+          "inputs": [
+            ".github/workflows/audit.yml",
+            ".github/ci-workflows.json",
+            "scripts/ci_job_plan.py",
+            "scripts/ci_evidence.py"
+          ],
+          "depends_on": ["audit-suites"],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+bash",
+          "check_name": "audit"
         }
       }
     },

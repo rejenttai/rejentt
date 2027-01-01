@@ -59,7 +59,7 @@ recorded prior results cannot replace current host admission assertions.
 
 ## Inventory-to-implementation coverage
 
-The registry currently validates 10 workflow files, 18 declared jobs and 26
+The registry currently validates 10 workflow files, 19 declared jobs and 28
 expanded job instances. Its exact workflow/job inventory rejects unregistered
 jobs. The input globs and dependencies are the planner contract; changed paths
 that match no declared verification input trigger conservative full
@@ -77,7 +77,8 @@ verification.
 | `msrv.yml::msrv` | Always verifies that every MSRV suite passed or reused compatible evidence. |
 | `coverage.yml::coverage` | Shared evidence check and receipt cover the current whole coverage job. |
 | `codeql.yml::analyze` | Shared evidence check and receipt; security evidence expires after 24 hours. |
-| `audit.yml::audit` | Shared evidence check and receipt; audit evidence expires after 24 hours. |
+| `audit.yml::audit-suites` | Root and OpenTUI dependency/license suites run and retry independently; evidence expires after 24 hours. |
+| `audit.yml::audit` | Preserves the existing audit check identity and requires both registered audit suites. |
 | `ubuntu-local-install.yml::build-install-candidate` | Independently reusable build evidence carries the immutable archive ID, digest, source and environment identity. |
 | `ubuntu-local-install.yml::test-install-candidate` | Separate test evidence binds to the exact build artifact; test-only changes can retain a valid producer. |
 | `ubuntu-local-install.yml::rehearse-local-install` | Always checks both producer and consumer results under the existing stable gate. |
@@ -110,9 +111,9 @@ uses a 24-hour limit. Runner-image or toolchain changes invalidate reuse.
 ## Verification status and measurement
 
 The local planner fixture `docs/third-party-licenses.md` uses a full-run
-baseline of 19 automatic verification job instances. With compatible prior
-receipts, the registry plan executes 10 jobs, reuses 7, and marks 2 dynamic host
-checks unaffected (47.4% fewer job executions for that fixture). The planner
+baseline of 21 automatic verification job instances. With compatible prior
+receipts, the registry plan executes 12 jobs, reuses 7, and marks 2 dynamic host
+checks unaffected (42.9% fewer job executions for that fixture). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. This is a controlled local planning measurement, not a

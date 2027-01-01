@@ -48,6 +48,25 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(jobs["msrv"]["depends_on"], ["msrv-suites"])
         self.assertEqual(jobs["msrv"]["check_name"], "msrv")
+        workflow = (ROOT / ".github/workflows/msrv.yml").read_text()
+        for suite in ("all-targets", "app-server", "opentui", "sandbox", "docs"):
+            self.assertIn(f"matrix.suite == '{suite}'", workflow)
+        self.assertIn("needs: [msrv-suites]", workflow)
+
+    def test_audit_suites_keep_the_existing_required_gate(self):
+        registry = PLAN.load_registry(ROOT)
+        jobs = registry["workflows"]["audit.yml"]["jobs"]
+        self.assertEqual(set(jobs), {"audit-suites", "audit"})
+        self.assertEqual(
+            [lane["suite"] for lane in jobs["audit-suites"]["matrix_lanes"]],
+            ["root", "opentui"],
+        )
+        self.assertEqual(jobs["audit"]["depends_on"], ["audit-suites"])
+        self.assertEqual(jobs["audit"]["check_name"], "audit")
+        workflow = (ROOT / ".github/workflows/audit.yml").read_text()
+        for suite in ("root", "opentui"):
+            self.assertIn(f"matrix.suite == '{suite}'", workflow)
+        self.assertIn("needs: [audit-suites]", workflow)
 
     def test_incomplete_or_cyclic_job_inputs_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -176,7 +195,7 @@ class IncrementalSelectionTests(unittest.TestCase):
             self.registry, ["docs/third-party-licenses.md"],
             evidence=evidence, fingerprints=fingerprints,
         )
-        audit = "audit.yml::audit"
+        audit = "audit.yml::audit-suites[suite=root]"
         self.assertIn(audit, result["affected_jobs"])
         self.assertEqual(result["jobs"][audit]["state"], "reused")
 
@@ -223,8 +242,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (19, 10, 7, 2))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 47.4, places=1)
+                         (21, 12, 7, 2))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 42.9, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 
