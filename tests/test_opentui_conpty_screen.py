@@ -32,11 +32,21 @@ class StatusScreenTests(unittest.TestCase):
                     output.chunks.put_nowait(b'unavailable on this platform; use rejentt-tui" }\r\n')
                     output.chunks.put_nowait(None)
                     console = SimpleNamespace(output=output, wait=lambda timeout: status)
+
+                    def require_unsupported_chat_denial():
+                        console.output.expect(
+                            b"interactive workspace operations are unavailable on this platform",
+                            allow_wrap=True,
+                        )
+                        exit_code = console.wait(5000)
+                        if exit_code in (None, 0):
+                            raise AssertionError("accepted unsupported interactive workspace chat")
+
                     if status:
-                        conpty.exercise_session_chat(console)
+                        require_unsupported_chat_denial()
                     else:
                         with self.assertRaisesRegex(AssertionError, "accepted unsupported"):
-                            conpty.exercise_session_chat(console)
+                            require_unsupported_chat_denial()
 
     def test_wrapped_match_rejects_hard_boundaries_and_repainted_wraps(self):
         for boundary in (b"\r\n", b"\x1b[2;1H"):
