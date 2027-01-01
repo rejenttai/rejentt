@@ -501,6 +501,28 @@ mod agent_question_action_tests {
     }
 
     #[test]
+    fn agent_question_unicode_limits_match_schema_character_bounds_and_parser_byte_bounds() {
+        let question_at_limit = "😀".repeat(1024);
+        let option_at_limit = "😀".repeat(64);
+        assert!(parse(json!({
+            "question": question_at_limit,
+            "options": [option_at_limit]
+        }))
+        .is_ok());
+
+        let question_over_limit = "😀".repeat(1025);
+        let option_over_limit = "😀".repeat(65);
+        assert!(matches!(
+            parse(json!({"question": question_over_limit})),
+            Err(ModelError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            parse(json!({"question":"Choose", "options":[option_over_limit]})),
+            Err(ModelError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
     fn malformed_or_oversized_agent_questions_are_rejected_before_dispatch() {
         let over_question = "q".repeat(crate::contracts::goal_turn::MAX_AGENT_QUESTION_BYTES + 1);
         let over_option =

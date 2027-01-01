@@ -208,11 +208,12 @@ pub(super) fn run_goal_turn_with_budget_and_gate<D: BoundedDecisionSource + ?Siz
             if session.task_cancellation_requested(task_id) {
                 Ok(ActionExecution::Cancel)
             } else {
-                observe(Phase::AwaitingUser, None);
-                let response = question_prompt.as_deref_mut().map_or_else(
-                    || AgentQuestionResponse::Unavailable,
-                    |prompt| prompt(task_id, turn_id, request),
-                );
+                let response = if let Some(prompt) = question_prompt.as_deref_mut() {
+                    observe(Phase::AwaitingUser, None);
+                    prompt(task_id, turn_id, request)
+                } else {
+                    AgentQuestionResponse::Unavailable
+                };
                 if response == AgentQuestionResponse::Cancelled
                     || session.task_cancellation_requested(task_id)
                 {

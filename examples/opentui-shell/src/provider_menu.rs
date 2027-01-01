@@ -1255,13 +1255,18 @@ impl ProviderMenu {
             })
             .collect();
         self.question_browser.borrow_mut().selection.replace(rows);
-        Browser::filter(
-            &self.question_browser,
-            app,
-            "",
-            &self.question_list,
-            &self.question_options_content,
-        );
+        if self.question_options.is_empty() {
+            self.question_browser.borrow_mut().items.clear();
+            self.question_list.scroll_to(0.0, 0.0);
+        } else {
+            Browser::filter(
+                &self.question_browser,
+                app,
+                "",
+                &self.question_list,
+                &self.question_options_content,
+            );
+        }
         self.question_frame.prompt_with_list(
             "Agent question",
             "Type an answer or choose a suggestion",
@@ -2704,6 +2709,27 @@ mod tests {
         let panel = menu.question_frame.view().rect();
         assert!(panel.screen_x + f64::from(panel.width) <= 36.0);
         assert!(panel.screen_y + f64::from(panel.height) <= 14.0);
+        assert!(menu.close_question(&app));
+    }
+
+    #[test]
+    fn freeform_agent_question_hides_the_optional_suggestion_empty_state() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_question(
+            &app,
+            &AgentQuestionRequest {
+                question: "What should the label be?".into(),
+                options: Vec::new(),
+            },
+        ));
+
+        let frame = app.render().text();
+        assert!(frame.contains("What should the label be?"), "{frame}");
+        assert!(frame.contains("Type a reply"), "{frame}");
+        assert!(!frame.contains("No items available"), "{frame}");
+        assert!(menu.question_input_has_focus());
         assert!(menu.close_question(&app));
     }
 

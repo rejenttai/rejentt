@@ -1,6 +1,6 @@
 use super::{
     run_goal_turn_with_budget_and_extensions, run_goal_turn_with_budget_and_question_prompt,
-    ActionPermissionGate,
+    run_observed_permission_turn, ActionPermissionGate, ToolDispatchObservation,
 };
 use crate::contracts::goal_turn::{
     AgentQuestionRequest, AgentQuestionResponse, BoundedDecisionSource, DecisionSelection,
@@ -121,8 +121,10 @@ fn noninteractive_agent_question_has_an_explicit_unavailable_result() {
         },
     }]);
     let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
+    let mut phases = Vec::new();
+    let mut observe = |observation: ToolDispatchObservation<'_>| phases.push(observation.phase);
 
-    let result = run_goal_turn_with_budget_and_question_prompt(
+    let result = run_observed_permission_turn(
         &mut session,
         task_id,
         turn_id,
@@ -131,8 +133,11 @@ fn noninteractive_agent_question_has_an_explicit_unavailable_result() {
         &mut decisions,
         &mut gate,
         None,
+        &mut observe,
+        None,
     )
     .expect("noninteractive hosts settle question unavailability");
+    drop(observe);
 
     assert!(matches!(
         result.observations().first(),
@@ -141,6 +146,60 @@ fn noninteractive_agent_question_has_an_explicit_unavailable_result() {
             ..
         })
     ));
+    assert_eq!(
+        phases,
+        [
+            crate::streaming::ToolProgressPhase::Admitted,
+            crate::streaming::ToolProgressPhase::Completed,
+        ]
+    );
+}
+
+#[test]
+fn interactive_agent_question_reports_awaiting_user_between_admission_and_settlement() {
+    let workspace = crate::test_support::TempDir::with_prefix("agent-question-observed-");
+    let (mut session, task_id, turn_id) = running_turn(workspace.path());
+    let mut decisions = decisions([WorkspaceAction::AskUser {
+        request: AgentQuestionRequest {
+            question: "Continue?".into(),
+            options: Vec::new(),
+        },
+    }]);
+    let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
+    let mut prompt = |_, _, _: &AgentQuestionRequest| AgentQuestionResponse::Answered("yes".into());
+    let mut phases = Vec::new();
+    let mut observe = |observation: ToolDispatchObservation<'_>| phases.push(observation.phase);
+
+    let result = run_observed_permission_turn(
+        &mut session,
+        task_id,
+        turn_id,
+        "ask for confirmation",
+        1,
+        &mut decisions,
+        &mut gate,
+        Some(&mut prompt),
+        &mut observe,
+        None,
+    )
+    .expect("interactive owner response settles question");
+    drop(observe);
+
+    assert!(matches!(
+        result.observations().first(),
+        Some(WorkspaceObservation::AgentQuestion {
+            response: AgentQuestionResponse::Answered(answer),
+            ..
+        }) if answer == "yes"
+    ));
+    assert_eq!(
+        phases,
+        [
+            crate::streaming::ToolProgressPhase::Admitted,
+            crate::streaming::ToolProgressPhase::AwaitingUser,
+            crate::streaming::ToolProgressPhase::Completed,
+        ]
+    );
 }
 
 #[test]

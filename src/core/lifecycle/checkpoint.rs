@@ -1,5 +1,6 @@
 use super::*;
 use crate::tools::{encode_workspace_path, FileIdentity, WorkspaceRoot};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
@@ -86,6 +87,47 @@ struct CheckpointSession {
     version: u32,
     session_id: String,
     tasks: Vec<CheckpointTask>,
+}
+
+struct CheckpointVersion(u32);
+
+impl<'de> Deserialize<'de> for CheckpointVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CheckpointVersionVisitor;
+
+        impl<'de> Visitor<'de> for CheckpointVersionVisitor {
+            type Value = CheckpointVersion;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a checkpoint object with one version field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "version" {
+                        if version.is_some() {
+                            return Err(serde::de::Error::duplicate_field("version"));
+                        }
+                        version = Some(map.next_value::<u32>()?);
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                version
+                    .map(CheckpointVersion)
+                    .ok_or_else(|| serde::de::Error::missing_field("version"))
+            }
+        }
+
+        deserializer.deserialize_map(CheckpointVersionVisitor)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -976,20 +1018,18 @@ fn read_chat_record<T: serde::de::DeserializeOwned>(
 fn decode_portable_checkpoint(
     bytes: &[u8],
 ) -> Result<CheckpointSession, TaskSessionCheckpointError> {
-    let value: serde_json::Value =
+    // Inspect only the version first, then deserialize the original bytes so
+    // duplicate fields remain visible to the strict checkpoint structs.
+    let version: CheckpointVersion =
         serde_json::from_slice(bytes).map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
-    let version = value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|version| u32::try_from(version).ok())
-        .ok_or(TaskSessionCheckpointError::InvalidCheckpoint)?;
+    let version = version.0;
     if !(MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION..=TASK_SESSION_CHECKPOINT_VERSION)
         .contains(&version)
     {
         return Err(TaskSessionCheckpointError::UnsupportedVersion { version });
     }
     let checkpoint: CheckpointSession =
-        serde_json::from_value(value).map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
+        serde_json::from_slice(bytes).map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
     if checkpoint
         .tasks
         .iter()

@@ -3,6 +3,13 @@
 use crate::tools::registry::{workspace_operations, OperationDefinition};
 use serde_json::{json, Value};
 
+// JSON Schema maxLength counts Unicode scalar values while the action parser
+// enforces UTF-8 byte budgets. Four bytes is the largest scalar encoding.
+const MAX_AGENT_QUESTION_SCHEMA_CHARS: usize =
+    crate::contracts::goal_turn::MAX_AGENT_QUESTION_BYTES / 4;
+const MAX_AGENT_QUESTION_OPTION_SCHEMA_CHARS: usize =
+    crate::contracts::goal_turn::MAX_AGENT_QUESTION_OPTION_BYTES / 4;
+
 pub(crate) fn gemini_function_declarations() -> Vec<Value> {
     tool_definitions()
         .as_array()
@@ -150,10 +157,10 @@ pub(crate) fn tool_definitions() -> Value {
         json!({
             "type":"object",
             "properties":{
-                "question":{"type":"string","minLength":1,"maxLength":4096},
+                "question":{"type":"string","minLength":1,"maxLength":MAX_AGENT_QUESTION_SCHEMA_CHARS},
                 "options":{
                     "type":"array",
-                    "items":{"type":"string","minLength":1,"maxLength":256},
+                    "items":{"type":"string","minLength":1,"maxLength":MAX_AGENT_QUESTION_OPTION_SCHEMA_CHARS},
                     "maxItems":8
                 }
             },
@@ -232,7 +239,11 @@ mod tests {
             .expect("ask_user tool declaration");
         assert_eq!(
             ask_user.pointer("/function/parameters/properties/question/maxLength"),
-            Some(&serde_json::json!(4096))
+            Some(&serde_json::json!(1024))
+        );
+        assert_eq!(
+            ask_user.pointer("/function/parameters/properties/options/items/maxLength"),
+            Some(&serde_json::json!(64))
         );
         assert_eq!(
             ask_user.pointer("/function/parameters/properties/options/maxItems"),

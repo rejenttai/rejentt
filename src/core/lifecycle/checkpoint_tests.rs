@@ -394,6 +394,31 @@ fn checkpoint_rejects_unknown_version_before_decoding_new_activity() {
 }
 
 #[test]
+fn checkpoint_rejects_duplicate_json_fields_before_restoring() {
+    let workspace = TempWorkspace::new();
+    let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
+    session.create_task("duplicate checkpoint field");
+    let bytes = session.export_checkpoint().unwrap();
+    let json = String::from_utf8(bytes).unwrap();
+
+    for duplicate in [
+        json.replacen("\"version\":4", "\"version\":4,\"version\":4", 1),
+        json.replacen(
+            "\"description\":\"duplicate checkpoint field\"",
+            "\"description\":\"duplicate checkpoint field\",\"description\":\"second value\"",
+            1,
+        ),
+    ] {
+        assert_ne!(duplicate, json);
+        assert_eq!(
+            TaskSession::restore_checkpoint_in_workspace(duplicate.as_bytes(), workspace.0.path())
+                .unwrap_err(),
+            TaskSessionCheckpointError::InvalidCheckpoint,
+        );
+    }
+}
+
+#[test]
 fn private_chat_checkpoint_version_three_remains_supported() {
     let workspace = TempWorkspace::new();
     let root = crate::tools::capture_workspace_root_at(workspace.0.path()).unwrap();
