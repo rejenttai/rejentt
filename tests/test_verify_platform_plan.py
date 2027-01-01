@@ -646,6 +646,14 @@ class WorkflowPlannerTests(unittest.TestCase):
                     ]
                     self.assertEqual(json.loads(values["platforms"]), plan["platforms"])
                     self.assertEqual(matrix["include"], expected_matrix)
+                    native_matrix = json.loads(values["native_platform_matrix"])
+                    self.assertEqual(
+                        native_matrix["include"], plan["native_platform_matrix"]
+                    )
+                    self.assertEqual(
+                        values["native_platforms_required"] == "true",
+                        plan["native_platforms_required"],
+                    )
                     expected = {
                         "docs": (False, False, False, []),
                         "cli": (True, True, True, ["ubuntu-22.04", "macos-15", "windows-latest"]),
@@ -719,12 +727,12 @@ class WorkflowPlannerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cases = (
-                ("windows", "src/tools/process/host/windows.rs", True, False),
-                ("macos", "crates/rejentt-sandbox/src/macos_exec.rs", False, False),
-                ("linux", "crates/rejentt-sandbox/src/linux_exec.rs", False, True),
-                ("shared", "src/cli/task.rs", True, False),
+                ("windows", "src/tools/process/host/windows.rs", True, False, ["windows-latest"]),
+                ("macos", "crates/rejentt-sandbox/src/macos_exec.rs", False, False, ["macos-15"]),
+                ("linux", "crates/rejentt-sandbox/src/linux_exec.rs", False, True, ["ubuntu-22.04"]),
+                ("shared", "src/cli/task.rs", True, False, []),
             )
-            for name, changed_path, native_mxc, scoped_network in cases:
+            for name, changed_path, native_mxc, scoped_network, native_platforms in cases:
                 with self.subTest(path=changed_path):
                     repository = root / name
                     (repository / "scripts").mkdir(parents=True)
@@ -748,6 +756,14 @@ class WorkflowPlannerTests(unittest.TestCase):
                     )
                     self.assertEqual(plan["native_mxc"], native_mxc)
                     self.assertEqual(plan["scoped_network_required"], scoped_network)
+                    self.assertEqual(
+                        [lane["os"] for lane in plan["native_platforms"]],
+                        native_platforms,
+                    )
+                    self.assertEqual(
+                        values["native_platforms_required"] == "true",
+                        bool(native_platforms),
+                    )
 
 
     def test_workstream_measurement_is_manual_full_only_and_defaults_off(self):

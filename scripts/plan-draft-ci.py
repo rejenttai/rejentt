@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ci_job_plan import input_matches, load_registry, plan_jobs
+from ci_job_plan import _matrix_suffix, input_matches, load_registry, plan_jobs
 
 
 DOCS = {"README.md", "CONTRIBUTING.md", "DEVELOPMENT.md"}
@@ -451,6 +451,12 @@ def build_plan(
                     and job_id in job_plan["affected_jobs"]
                 }
                 affected = set(job_plan["affected_jobs"])
+                native_job = registry["workflows"]["verify.yml"]["jobs"]["verify-platform-native"]
+                native_prefix = "verify.yml::verify-platform-native"
+                plan["native_platforms"] = [
+                    lane for lane in native_job["matrix_lanes"]
+                    if native_prefix + _matrix_suffix(lane) in affected
+                ]
                 verify_job = registry["workflows"]["verify.yml"]["jobs"]["verify-platforms"]
                 platform_order = [
                     lane["os"] for lane in verify_job["matrix_lanes"]
@@ -473,6 +479,19 @@ def build_plan(
                 plan = full_plan("shared workflow registry or job impact plan is unavailable")
     else:
         plan = full_plan("main push or manual verification")
+
+    if "native_platforms" not in plan:
+        try:
+            registry = load_registry(repo_root or Path.cwd())
+            plan["native_platforms"] = registry["workflows"]["verify.yml"]["jobs"][
+                "verify-platform-native"
+            ]["matrix_lanes"]
+        except (OSError, ValueError, KeyError, TypeError):
+            plan["native_platforms"] = [
+                {"os": "ubuntu-22.04"},
+                {"os": "macos-15"},
+                {"os": "windows-latest"},
+            ]
 
     plan.setdefault("scoped_network_required", False)
 
@@ -506,6 +525,10 @@ def build_plan(
         {"os": platform, "run_catalog": platform == "ubuntu-22.04"}
         for platform in plan["platforms"]
     ]
+    plan["native_platform_matrix"] = plan["native_platforms"] or [
+        {"os": "ubuntu-22.04"}
+    ]
+    plan["native_platforms_required"] = bool(plan["native_platforms"])
     plan["release_qualification"] = event == "workflow_dispatch" and full_platforms
     return plan
 

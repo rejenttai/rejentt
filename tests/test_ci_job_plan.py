@@ -33,8 +33,8 @@ class WorkflowRegistryTests(unittest.TestCase):
         )
         self.assertEqual(set(verify_jobs), {
             "plan-platforms", "qualify-managed-connect", "verify-platforms", "verify-tui-release",
-            "verify-model-catalog", "verify-integrity", "verify-scoped-network-native",
-            "verify-windows-native-mxc", "verify",
+            "verify-platform-native", "verify-model-catalog", "verify-integrity",
+            "verify-scoped-network-native", "verify-windows-native-mxc", "verify",
         })
 
     def test_tui_release_qualification_is_an_independent_platform_job(self):
@@ -309,6 +309,18 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertEqual(result["jobs"][windows]["check_name"],
                          "verify-platforms (windows-latest, false)")
 
+    def test_platform_native_matrix_selects_only_the_affected_host(self):
+        result = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
+        windows = "verify.yml::verify-platform-native[os=windows-latest]"
+        linux = "verify.yml::verify-platform-native[os=ubuntu-22.04]"
+        macos = "verify.yml::verify-platform-native[os=macos-15]"
+        self.assertIn(windows, result["affected_jobs"])
+        self.assertNotIn(linux, result["affected_jobs"])
+        self.assertNotIn(macos, result["affected_jobs"])
+        self.assertEqual(result["jobs"][windows]["state"], "execute")
+        self.assertEqual(result["jobs"][linux]["state"], "unaffected")
+        self.assertEqual(result["jobs"][macos]["state"], "unaffected")
+
     def test_model_catalog_snapshot_selects_only_catalog_and_linux_lane(self):
         result = self.plan_after_changed_inputs(["snapshots/models-dev/api.json"])
         linux = "verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"
@@ -410,8 +422,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (26, 17, 7, 2))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 34.6, places=1)
+                         (29, 17, 7, 5))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 41.4, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 

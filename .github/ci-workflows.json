@@ -143,6 +143,107 @@
             }
           }
         },
+        "verify-platform-native": {
+          "selection": "impact",
+          "inputs": [
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo/**",
+            "rust-toolchain.toml",
+            "build.rs",
+            "**/Cargo.toml",
+            "**/Cargo.lock",
+            "**/build.rs",
+            "crates/rejentt-sandbox/src/**",
+            "crates/rejentt-sandbox/vendor/windows/**",
+            "src/tools/process/**",
+            "src/tools/workspace_safety/**"
+          ],
+          "depends_on": [
+            "plan-platforms"
+          ],
+          "inputs_from": [],
+          "runner": "matrix:ubuntu-22.04,windows-latest,macos-15",
+          "toolchain": "rust-stable+python3.12+native-host",
+          "check_name": "verify-platform-native ({matrix.os})",
+          "reusable": false,
+          "matrix_lanes": [
+            {
+              "os": "ubuntu-22.04"
+            },
+            {
+              "os": "macos-15"
+            },
+            {
+              "os": "windows-latest"
+            }
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04": {
+              "include": [
+                "crates/rejentt-bwrap/**",
+                "tests/native_explicit_proxy_fixture.rs",
+                "scripts/verify-native-test.sh",
+                "scripts/verify-external-sandbox-outer-boundary.sh"
+              ],
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "crates/rejentt-sandbox/vendor/windows/rejentt-windows-sandbox/**",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=macos-15": {
+              "include": [
+                "scripts/verify-native-test.sh"
+              ],
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "crates/rejentt-sandbox/vendor/windows/rejentt-windows-sandbox/**",
+                "tests/native_explicit_proxy_fixture.rs",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest": {
+              "include": [
+                "src/cli/setup/**",
+                "src/cli/setup.rs",
+                "src/cli/setup_tests.rs",
+                "tests/full_access_windows_cli.rs"
+              ],
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "tests/native_explicit_proxy_fixture.rs",
+                "scripts/verify-native-test.sh",
+                "scripts/verify-external-sandbox-outer-boundary.sh"
+              ]
+            }
+          }
+        },
         "verify-integrity": {
           "selection": "impact",
           "inputs": [
@@ -310,6 +411,7 @@
             "plan-platforms",
             "verify-platforms",
             "verify-tui-release",
+            "verify-platform-native",
             "verify-model-catalog",
             "verify-integrity",
             "verify-windows-native-mxc",
