@@ -144,8 +144,8 @@ token counts only when the selected provider returns them.
 
 ## Checkpoint and resume semantics
 
-TaskSession writes a version 3 checkpoint only at a safe boundary with no running turn and accepts
-versions 1 through 3 on restore. Its bounded record contains task descriptions/states, lifecycle
+TaskSession writes a version 4 checkpoint only at a safe boundary with no running turn and accepts
+versions 1 through 4 on restore. Its bounded record contains task descriptions/states, lifecycle
 events and history, turn outcomes, metadata-only activity summaries, and canonical workspace path
 plus device/inode identity. It excludes workspace action inputs and observations. Serialization
 stops at the 1 MiB encoded-output bound. Restore validates the workspace binding and reconstructs

@@ -513,6 +513,31 @@ impl DialogFrame {
         );
     }
 
+    /// Shows a text prompt alongside a caller-owned selectable list.
+    pub(crate) fn prompt_with_list(&self, title: &str, placeholder: &str, hint: &str) {
+        if let Some(header) = &self.slots.header {
+            header.column();
+        }
+        if let Some(heading) = &self.slots.heading {
+            heading.set_text(title).visible(true);
+        }
+        if let Some(input_row) = &self.slots.input_row {
+            input_row.visible(true);
+        }
+        if let Some(input) = &self.slots.input {
+            input.set_value("").placeholder(placeholder);
+        }
+        if let Some(list) = &self.slots.list {
+            list.visible(true).margin_edge(Edge::Top, 1);
+        }
+        if let Some(details) = &self.slots.details {
+            details.visible(false);
+        }
+        if let Some(hint_widget) = &self.slots.hint {
+            hint_widget.set_text(hint).visible(true);
+        }
+    }
+
     pub(crate) fn confirm(
         &self,
         title: &str,

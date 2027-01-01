@@ -354,6 +354,7 @@ enum Target {
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
     WorkspacePermission(TuiWorkspacePermission),
+    QuestionOption(usize),
     #[cfg(windows)]
     PreviewScroll(bool),
 }
@@ -381,6 +382,7 @@ impl Row {
             Target::Connect => "Find a provider to connect.",
             Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
+            Target::QuestionOption(_) => &self.description,
             Target::WorkMode(TuiWorkMode::Build) => "Use your Build permission.",
             Target::WorkMode(TuiWorkMode::Plan) => "Plan without editing files.",
             Target::WorkspacePermission(TuiWorkspacePermission::Ask) => "Ask before file edits.",
@@ -418,6 +420,7 @@ struct Browser {
     items: Vec<RowWidgets>,
     generation: u64,
     on_activate: Option<Activation>,
+    wrap_rows: bool,
     full_disclosure: bool,
     browse_layout: Weak<BrowseLayout>,
     full_fit: bool,
@@ -464,6 +467,7 @@ impl Browser {
         browser.items.clear();
         content.clear();
         let theme = app.theme();
+        let wrap_rows = browser.wrap_rows;
         let mut previous = String::new();
         let mut line = 0;
         let matches = browser.selection.visible_indices().to_vec();
@@ -490,11 +494,19 @@ impl Browser {
             let slash = browser.slash_popup;
             let setting = row.target == Target::FollowUpSettings;
             let label = Text::new(app, row.label.clone())
+                .wrap(if wrap_rows {
+                    WrapMode::Word
+                } else {
+                    WrapMode::None
+                })
                 .min_width(0)
+                .min_height(1)
                 .max_width(Length::percent(100.0))
-                .grow(if slash { 1.0 } else { 0.0 })
-                .shrink(if slash { 1.0 } else { 0.0 })
-                .truncate(true);
+                .grow(if slash || wrap_rows { 1.0 } else { 0.0 })
+                .shrink(if slash || wrap_rows { 1.0 } else { 0.0 });
+            if !wrap_rows {
+                label.truncate(true);
+            }
             let inline_detail = if slash || setting {
                 row.description.as_str()
             } else {
@@ -503,7 +515,7 @@ impl Browser {
             let detail = Text::new(app, inline_detail)
                 .fg(crate::RejenttDark::SECONDARY)
                 .min_width(0)
-                .grow(if slash { 0.0 } else { 1.0 })
+                .grow(if slash || wrap_rows { 0.0 } else { 1.0 })
                 .truncate(true);
             if slash {
                 detail
@@ -514,13 +526,16 @@ impl Browser {
             }
             let item = View::new(app)
                 .row()
-                .height(1)
+                .min_height(1)
                 .shrink(0.0)
                 .width(Length::percent(100.0))
                 .gap(1)
                 .padding_edge(Edge::Left, 2)
                 .child(&label)
                 .child(&detail);
+            if !wrap_rows {
+                item.height(1);
+            }
             let weak = Rc::downgrade(state);
             let scroll = list.clone();
             item.on_hover(move |cx, hovered| {
@@ -641,17 +656,7 @@ impl Browser {
         let Some(selected) = self.items.get(self.selection.selected_index()) else {
             return;
         };
-        let (_, offset) = list.scroll_position();
-        let height = f64::from(list.rect().height);
-        if height < 1.0 {
-            return;
-        }
-        let line = selected.line as f64;
-        if line < offset {
-            list.scroll_to(0.0, line);
-        } else if line + 1.0 > offset + height {
-            list.scroll_to(0.0, (line + 1.0 - height).max(0.0));
-        }
+        list.scroll_into_view(&selected.container);
     }
 
     fn selected_row(&self, index: usize) -> Option<&Row> {
@@ -924,12 +929,15 @@ pub(crate) struct ProviderMenu {
     panel: View,
     question_frame: DialogFrame,
     question_panel: View,
-    question_details: Text,
+    question_list: ScrollBox,
+    question_options_content: View,
+    question_browser: Rc<RefCell<Browser>>,
+    question_prompt: Text,
+    question_suggestions: Text,
     question_input: Input,
     question_open: bool,
     question_text: String,
     question_options: Vec<String>,
-    question_selected: usize,
     heading: Text,
     escape: Text,
     input: Input,
@@ -1070,11 +1078,42 @@ impl ProviderMenu {
             .shrink(0.0)
             .child(&question_heading)
             .child(&question_input_row);
-        let question_details = Text::new(app, "")
+        let question_prompt = Text::new(app, "")
             .fg(theme.foreground)
             .wrap(WrapMode::Word)
             .min_height(0)
+            .width(Length::percent(100.0));
+        let question_suggestions = Text::new(app, "Suggestions · ↑/↓ to choose · Enter to answer")
+            .fg(theme.muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .visible(false);
+        let question_options_content = View::new(app)
+            .column()
+            .width(Length::percent(100.0));
+        let question_content = View::new(app)
+            .column()
+            .width(Length::percent(100.0))
+            .gap(1)
+            .child(&question_prompt)
+            .child(&question_suggestions)
+            .child(&question_options_content);
+        let question_list = ScrollBox::new(app)
+            .axes(false, true)
+            .scrollbars(false)
+            .min_height(0)
             .grow(1.0);
+        question_list.add(&question_content);
+        let question_browser = Rc::new(RefCell::new(Browser {
+            wrap_rows: true,
+            ..Browser::default()
+        }));
+        let question_hint = Text::new(app, "Type a reply · Enter sends · Esc dismisses")
+            .fg(theme.muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true);
         let question_frame = DialogFrame::new(
             app,
             DialogSlots::default()
@@ -1082,7 +1121,8 @@ impl ProviderMenu {
                 .input_row(question_input_row)
                 .heading(question_heading)
                 .input(question_input.clone())
-                .details(question_details.clone()),
+                .list(question_list.clone())
+                .hint(question_hint),
             [],
         );
         let question_panel = question_frame.view().clone();
@@ -1110,12 +1150,15 @@ impl ProviderMenu {
             panel,
             question_frame,
             question_panel,
-            question_details,
+            question_list,
+            question_options_content,
+            question_browser,
+            question_prompt,
+            question_suggestions,
             question_input,
             question_open: false,
             question_text: String::new(),
             question_options: Vec::new(),
-            question_selected: 0,
             heading,
             escape,
             input,
@@ -1157,6 +1200,10 @@ impl ProviderMenu {
         assert!(self
             .question_frame
             .on_submit(move |app, result| question_submit_callback(app, result)));
+        let question_selection_callback = callback.clone();
+        self.question_browser.borrow_mut().on_activate = Some(Rc::new(move |app| {
+            question_selection_callback(app, DialogResult::ActivateSelection);
+        }));
         let selection_callback = callback.clone();
         self.browser.borrow_mut().on_activate = Some(Rc::new(move |app| {
             selection_callback(app, DialogResult::ActivateSelection)
@@ -1191,22 +1238,41 @@ impl ProviderMenu {
         }
         self.question_text.clone_from(&request.question);
         self.question_options.clone_from(&request.options);
-        self.question_selected = 0;
-        let body = self.question_body();
-        self.question_details.set_text(&body);
-        self.question_frame.prompt(
+        self.question_prompt
+            .set_text(safe_question_text(&self.question_text));
+        self.question_suggestions
+            .visible(!self.question_options.is_empty());
+        self.question_options_content.clear();
+        let rows = self
+            .question_options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| Row {
+                label: format!("{}. {}", index + 1, safe_question_text(option)),
+                description: String::new(),
+                category: String::new(),
+                target: Target::QuestionOption(index),
+            })
+            .collect();
+        self.question_browser.borrow_mut().selection.replace(rows);
+        Browser::filter(
+            &self.question_browser,
+            app,
+            "",
+            &self.question_list,
+            &self.question_options_content,
+        );
+        self.question_frame.prompt_with_list(
             "Agent question",
-            &body,
             "Type an answer or choose a suggestion",
+            "Type a reply · Enter sends · Esc dismisses",
         );
         if !self.host.push(
             "agent-question",
             &self.question_panel,
             self.question_frame.focus_target(),
         ) {
-            self.question_text.clear();
-            self.question_options.clear();
-            self.question_selected = 0;
+            self.clear_question_content();
             return false;
         }
         self.question_open = true;
@@ -1219,15 +1285,23 @@ impl ProviderMenu {
         if !self.question_open || self.question_options.is_empty() {
             return;
         }
-        let count = self.question_options.len();
-        self.question_selected = if forward {
-            (self.question_selected + 1) % count
-        } else {
-            (self.question_selected + count - 1) % count
-        };
-        self.question_details.set_text(self.question_body());
+        move_browser_selection(
+            &self.question_browser,
+            app,
+            &self.question_list,
+            forward,
+        );
         let (cols, rows) = app.size();
         self.resize(cols, rows);
+    }
+
+    pub(crate) fn scroll_question_page(&self, forward: bool) {
+        if !self.question_open {
+            return;
+        }
+        let page = (f64::from(self.question_list.rect().height) - 1.0).max(1.0);
+        self.question_list
+            .scroll_by(0.0, if forward { page } else { -page });
     }
 
     pub(crate) fn question_answer(&self, value: &str) -> Option<AgentQuestionResponse> {
@@ -1241,7 +1315,8 @@ impl ProviderMenu {
             return None;
         }
         let selected = if value.is_empty() {
-            self.question_options.get(self.question_selected)
+            self.question_options
+                .get(self.question_browser.borrow().selection.selected_index())
         } else {
             value
                 .parse::<usize>()
@@ -1266,17 +1341,34 @@ impl ProviderMenu {
             return false;
         }
         self.question_open = false;
-        self.question_text.clear();
-        self.question_options.clear();
-        self.question_selected = 0;
-        self.question_input.set_value("");
+        self.clear_question_content();
         let (cols, rows) = app.size();
         self.shell.resize(cols, rows);
         true
     }
 
+    fn clear_question_content(&mut self) {
+        self.question_text.clear();
+        self.question_options.clear();
+        {
+            let mut browser = self.question_browser.borrow_mut();
+            browser.generation = browser.generation.wrapping_add(1);
+            browser.selection.replace(Vec::new());
+            browser.items.clear();
+        }
+        self.question_options_content.clear();
+        self.question_prompt.set_text("");
+        self.question_suggestions.visible(false);
+        self.question_input.set_value("");
+    }
+
     pub(crate) fn input_has_focus(&self) -> bool {
         self.input.is_focused()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn question_input_has_focus(&self) -> bool {
+        self.question_open && self.question_input.is_focused()
     }
 
     pub(crate) fn acknowledge(&self, app: &App) {
@@ -1310,8 +1402,15 @@ impl ProviderMenu {
             let width = dialog_width(DIALOG_WIDTH, cols);
             let inset = DIALOG_INSET.min(width.saturating_sub(1) / 2);
             let inner = width.saturating_sub(2 + 2 * inset).max(1);
-            let body = wrapped_info_rows(&self.question_details.text(), inner);
-            let height = body.saturating_add(7).clamp(1, rows.max(1));
+            let mut body = wrapped_info_rows(&safe_question_text(&self.question_text), inner);
+            for (index, option) in self.question_options.iter().enumerate() {
+                let option = format!("{}. {}", index + 1, safe_question_text(option));
+                body = body.saturating_add(wrapped_info_rows(&option, inner));
+            }
+            body = body
+                .saturating_add(u16::from(!self.question_options.is_empty()))
+                .max(1);
+            let height = body.saturating_add(10).clamp(1, rows.max(1));
             self.question_frame.place(
                 cols.saturating_sub(width) / 2,
                 rows.saturating_sub(height) / 2,
@@ -1379,10 +1478,7 @@ impl ProviderMenu {
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
         self.question_open = false;
-        self.question_text.clear();
-        self.question_options.clear();
-        self.question_selected = 0;
-        self.question_input.set_value("");
+        self.clear_question_content();
         self.follow_up_submenu = false;
         self.history.clear();
         let restored = self.host.clear();
@@ -1397,23 +1493,6 @@ impl ProviderMenu {
         if !restored {
             self.shell.draft.focus();
         }
-    }
-
-    fn question_body(&self) -> String {
-        let mut body = safe_question_text(&self.question_text);
-        if !self.question_options.is_empty() {
-            body.push_str("\n\nSuggestions · ↑/↓ to choose · Enter to answer\n");
-            for (index, option) in self.question_options.iter().enumerate() {
-                let marker = if index == self.question_selected { "›" } else { " " };
-                body.push_str(&format!(
-                    "{marker} {}. {}\n",
-                    index + 1,
-                    safe_question_text(option)
-                ));
-            }
-        }
-        body.push_str("\nType a reply · Enter sends · Esc dismisses");
-        body
     }
 
     fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
@@ -2071,6 +2150,7 @@ impl ProviderMenu {
                         }
                     }
                     Some(Target::Session(id)) => return MenuAction::ResumeSession(id),
+                    Some(Target::QuestionOption(_)) => return MenuAction::Stay,
                     Some(Target::Reasoning(choice)) => {
                         if !self.busy {
                             return MenuAction::SetReasoning(choice);
@@ -2532,6 +2612,9 @@ mod tests {
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         shell.draft.set_text("保留した下書き");
         let mut menu = ProviderMenu::mount(&app, &shell);
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let observed = results.clone();
+        menu.on_result(move |_app, result| observed.borrow_mut().push(result));
         menu.open_commands(
             &app,
             FollowUpBehavior::default(),
@@ -2550,6 +2633,7 @@ mod tests {
         let frame = app.render().text();
         assert!(frame.contains("Agent question"), "{frame}");
         assert!(frame.contains("日本語"), "{frame}");
+        assert!(frame.contains("Short name"), "{frame}");
         assert!(frame.contains("Detailed name"), "{frame}");
         assert!(menu.question_input.is_focused());
         assert_eq!(
@@ -2557,10 +2641,20 @@ mod tests {
             Some(AgentQuestionResponse::Answered("Detailed name".into()))
         );
         menu.move_question_option(&app, true);
+        let next_option = app.render().text();
+        assert!(next_option.contains("Detailed name"), "{next_option}");
         assert_eq!(
             menu.question_answer(""),
             Some(AgentQuestionResponse::Answered("Detailed name".into())),
             "Enter with an empty reply accepts the selected suggestion"
+        );
+        let row = menu.question_browser.borrow().items[0].container.rect();
+        app.click(row.screen_x as u16 + 1, row.screen_y as u16);
+        assert_eq!(*results.borrow(), vec![DialogResult::ActivateSelection]);
+        assert_eq!(
+            menu.question_answer(""),
+            Some(AgentQuestionResponse::Answered("Short name".into())),
+            "clicking an option selects it through the neutral result contract"
         );
 
         app.resize(36, 14);
@@ -2576,6 +2670,41 @@ mod tests {
         assert!(!menu.question_is_open());
         assert!(menu.input.is_focused(), "focus returns to the parent menu");
         assert_eq!(shell.draft.text(), "保留した下書き");
+    }
+
+    #[test]
+    fn long_agent_question_keeps_selected_suggestions_visible_in_a_compact_terminal() {
+        let app = TestApp::new(36, 14);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let request = AgentQuestionRequest {
+            question: "Which label should be used? 日本語 ".repeat(35),
+            options: (0..8)
+                .map(|index| format!("Detailed option {index} {}", "説明".repeat(28)))
+                .collect(),
+        };
+        assert!(menu.open_question(&app, &request));
+        let initial = app.render().text();
+        assert!(initial.contains("Which label should be used?"), "{initial}");
+
+        for _ in 0..7 {
+            menu.move_question_option(&app, true);
+            app.render();
+        }
+        let viewport = menu.question_list.rect();
+        let selected = menu.question_browser.borrow().items[7].container.rect();
+        assert!(menu.question_list.scroll_position().1 > 0.0);
+        assert!(selected.screen_y >= viewport.screen_y);
+        assert!(
+            selected.screen_y + f64::from(selected.height)
+                <= viewport.screen_y + f64::from(viewport.height),
+            "selected option should remain inside the scroll viewport: {selected:?} / {viewport:?}"
+        );
+
+        let panel = menu.question_frame.view().rect();
+        assert!(panel.screen_x + f64::from(panel.width) <= 36.0);
+        assert!(panel.screen_y + f64::from(panel.height) <= 14.0);
+        assert!(menu.close_question(&app));
     }
 
     #[test]

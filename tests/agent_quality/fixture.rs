@@ -981,6 +981,7 @@ fn action_name(action: &WorkspaceAction) -> &'static str {
         WorkspaceAction::CreateFile { .. } => "create_file",
         WorkspaceAction::ReplaceText { .. } => "replace_text",
         WorkspaceAction::ApplyPatch { .. } => "apply_patch",
+        WorkspaceAction::AskUser { .. } => "ask_user",
         WorkspaceAction::Complete { .. } => "complete_task",
         WorkspaceAction::Continue => "continue",
         WorkspaceAction::Cancel => "cancel",

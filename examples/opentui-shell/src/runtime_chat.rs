@@ -822,10 +822,11 @@ impl Chat {
                 if chat.menu.question_is_open() {
                     let response = match result {
                         DialogResult::Submitted(answer) => chat.menu.question_answer(&answer),
+                        DialogResult::ActivateSelection => chat.menu.question_answer(""),
                         DialogResult::Cancelled | DialogResult::Dismissed => {
                             Some(AgentQuestionResponse::Dismissed)
                         }
-                        DialogResult::ActivateSelection | DialogResult::Acknowledged => None,
+                        DialogResult::Acknowledged => None,
                     };
                     if let Some(response) = response {
                         chat.complete_question(app, response);
@@ -960,6 +961,10 @@ impl Chat {
                         cx.prevent_default();
                         cx.stop_propagation();
                         chat.menu.move_question_option(cx.app(), key.matches("down"));
+                    } else if key.matches("pageup") || key.matches("pagedown") {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.menu.scroll_question_page(key.matches("pagedown"));
                     }
                     return;
                 }
@@ -2395,7 +2400,7 @@ impl Chat {
                         && running.projection.turn.as_ref() == Some(&turn_id)
                         && !running.cancellation.requested()
                         && self.question.is_none()
-                        && !self.menu.is_open();
+                        && self.approval.is_none();
                     if valid && self.menu.open_question(app, &request) {
                         self.slash.close(app);
                         self.question = Some(response);
@@ -3554,6 +3559,59 @@ mod tests {
         assert!(!chat.borrow().shell.draft.is_focused());
         app.press("esc");
         assert!(chat.borrow().shell.draft.is_focused());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn agent_question_stacks_over_an_open_menu_and_restores_it_after_answer() {
+        let (app, chat) = test_chat(24);
+        let _cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        let (updates, receiver) = mpsc::sync_channel(4);
+        {
+            let mut chat = chat.borrow_mut();
+            let running = chat.running.as_mut().unwrap();
+            running.rx = receiver;
+            running.projection.task = Some("task".into());
+            running.projection.turn = Some("turn".into());
+            chat.shell.draft.set_text("keep this draft");
+            chat.menu.open_commands(
+                &app,
+                FollowUpBehavior::default(),
+                FollowUpCapabilities::default(),
+                false,
+            );
+        }
+        app.render();
+        assert!(chat.borrow().menu.input_has_focus());
+
+        let (response, answer) = mpsc::sync_channel(1);
+        updates
+            .send(Update::Question {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                request: AgentQuestionRequest {
+                    question: "Which label?".into(),
+                    options: vec!["Short name".into(), "Detailed name".into()],
+                },
+                response,
+            })
+            .unwrap();
+        chat.borrow_mut().drain(&app);
+        app.render();
+
+        assert!(chat.borrow().menu.question_is_open());
+        assert!(chat.borrow().menu.question_input_has_focus());
+        app.type_text("A custom label");
+        app.press("enter");
+
+        assert_eq!(
+            answer.recv().unwrap(),
+            AgentQuestionResponse::Answered("A custom label".into())
+        );
+        assert!(!chat.borrow().menu.question_is_open());
+        assert!(chat.borrow().menu.is_open());
+        assert!(chat.borrow().menu.input_has_focus());
+        assert_eq!(chat.borrow().shell.draft.text(), "keep this draft");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
