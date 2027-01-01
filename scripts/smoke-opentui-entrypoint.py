@@ -36,6 +36,28 @@ def read_until(fd, data, marker, timeout=12):
     assert marker in data, f"missing {marker!r}: {bytes(data[-1000:])!r}"
 
 
+def wait_for_provider(fd, data, listener, timeout):
+    """Keep draining terminal frames while observing provider admission."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        ready, _, _ = select.select([listener, fd], [], [], remaining)
+        if listener in ready:
+            return True
+        if fd in ready:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                chunk = b""
+            assert chunk, f"PTY exited before provider admission: {bytes(data[-1000:])!r}"
+            data.extend(chunk)
+            assert len(data) <= 2 * 1024 * 1024, "unexpected PTY output volume"
+        if time.monotonic() >= deadline:
+            return False
+
+
 # Keep the session leader alive while checking termios after Rejentt exits:
 # macOS revokes the controlling terminal when the session leader exits.
 PTY_SUPERVISOR = """
@@ -281,12 +303,12 @@ def smoke_model_composer(binary, workspace, env):
                     os.write(fd, first.encode() + b"\x1b[13;2u" + second[:-1].encode()
                              + b"X\x7f" + second[-1:].encode())
                     read_until(fd, data, second.encode())
-                    assert not select.select([provider.socket], [], [], 0.15)[0], \
+                    assert not wait_for_provider(fd, data, provider.socket, 0.15), \
                         "editing contacted the provider"
                     data.clear()
                     os.write(fd, b"\r")
-                    assert select.select([provider.socket], [], [], 5)[0], \
-                        "submission did not contact the configured fixture"
+                    assert wait_for_provider(fd, data, provider.socket, 5), \
+                        f"submission did not contact the configured fixture: {bytes(data[-1000:])!r}"
 
                 draft_and_submit("fixture alpha", "fixture beta")
                 if case == "cancelled":
