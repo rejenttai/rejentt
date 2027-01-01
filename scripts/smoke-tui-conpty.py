@@ -591,7 +591,12 @@ def exercise_session_chat(c):
     c.write("ภาษาไทย".encode("utf-8"))
     c.output.expect("ภาษาไทย".encode("utf-8"), allow_cursor_visibility=True)
     c.resize(48, 14)
-    c.output.expect(b"Rejentt", allow_wrap=True)
+    # The compact transcript follows its tail, so branding and intro rows may
+    # scroll above the viewport. Keep the model readiness and recent-session
+    # section visible after resize instead.
+    c.output.expect(
+        b"No model selected", allow_wrap=True, also_visible=b"Recent sessions"
+    )
     c.write(b"\x03")
     if c.wait(5000) != 0:
         raise AssertionError("Windows interactive chat did not exit after Ctrl+C")
