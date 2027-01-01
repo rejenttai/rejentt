@@ -30,6 +30,11 @@ const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
 const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
 const FULL_NOTICE_ROWS: u16 = 5;
+// OpenTUI Input.max_length counts UTF-16 code units. A BMP scalar can use
+// three UTF-8 bytes for one unit, so this cap keeps every accepted answer
+// within the shared byte budget.
+const MAX_AGENT_QUESTION_INPUT_UNITS: usize =
+    rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES / 3;
 const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
 
 fn menu_hints_fit(cols: u16, rows: u16) -> bool {
@@ -1057,7 +1062,7 @@ impl ProviderMenu {
             .shrink(0.0)
             .grow(1.0)
             .min_width(0)
-            .max_length(rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES)
+            .max_length(MAX_AGENT_QUESTION_INPUT_UNITS)
             .colors(theme.foreground, theme.surface)
             .focused_colors(theme.foreground, theme.surface)
             .placeholder_color(crate::RejenttDark::SECONDARY);
@@ -2730,6 +2735,30 @@ mod tests {
         assert!(frame.contains("Type a reply"), "{frame}");
         assert!(!frame.contains("No items available"), "{frame}");
         assert!(menu.question_input_has_focus());
+        assert!(menu.close_question(&app));
+    }
+
+    #[test]
+    fn freeform_cjk_answer_stays_within_the_utf8_byte_budget() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        assert!(menu.open_question(
+            &app,
+            &AgentQuestionRequest {
+                question: "Which label should be used?".into(),
+                options: Vec::new(),
+            },
+        ));
+
+        menu.question_input.insert("界".repeat(2_000));
+        let answer = menu.question_input.value();
+        assert_eq!(answer.chars().count(), MAX_AGENT_QUESTION_INPUT_UNITS);
+        assert!(answer.len() <= rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES);
+        assert!(matches!(
+            menu.question_answer(&answer),
+            Some(AgentQuestionResponse::Answered(value)) if value == answer
+        ));
         assert!(menu.close_question(&app));
     }
 
