@@ -541,6 +541,21 @@ class AggregateGateTests(unittest.TestCase):
 
 
 class WorkflowPlannerTests(unittest.TestCase):
+    def test_platform_native_lane_builds_and_pins_bubblewrap_before_fixture_compile(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        native_job = source.split("  verify-platform-native:\n", 1)[1].split(
+            "\n  verify-tui-release:\n", 1
+        )[0]
+        build_helper = native_job.index(
+            "cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap"
+        )
+        pin_digest = native_job.index(
+            "printf 'REJENTT_BWRAP_SHA256=%s\\n' \"$bwrap_digest\" >> \"$GITHUB_ENV\""
+        )
+        compile_fixture = native_job.index("cargo test --locked --lib --no-run")
+        self.assertLess(build_helper, pin_digest)
+        self.assertLess(pin_digest, compile_fixture)
+
     def run_planner_step(
         self, repository, *, event, draft="false", full="false", base="", head="",
         measure_workstream=None, expected_error=None,

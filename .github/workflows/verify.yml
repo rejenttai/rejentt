@@ -513,6 +513,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap libcap-dev
+      - name: Prepare Linux Bubblewrap test helpers
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rejentt-bwrap --bin rejentt-bwrap
+          bwrap_digest=$(sha256sum target/debug/rejentt-bwrap | cut -d' ' -f1)
+          printf 'REJENTT_BWRAP_SHA256=%s\n' "$bwrap_digest" >> "$GITHUB_ENV"
       # Keep native platform assertions isolated so each runner can be retried independently.
       - name: Verify native macOS Seatbelt filesystem and network boundaries
         if: (runner.os == 'macOS')
