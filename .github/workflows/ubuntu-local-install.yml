@@ -44,9 +44,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rehearse-local-install:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'rehearse-local-install-draft' || 'rehearse-local-install' }}
+  build-install-candidate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      archive_sha: ${{ steps.archive.outputs.sha }}
+      source_sha: ${{ steps.archive.outputs.source }}
+      environment_sha: ${{ steps.archive.outputs.environment }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -75,15 +79,6 @@ jobs:
         run: |
           test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-bundle" release
-      - name: Rehearse verified local installation, prefix use, and uninstall
-        env:
-          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
-          REJENTT_SMOKE_INSTALL_LOCAL_PREFIX: '1'
-          REJENTT_MEASURE_PACKAGE: '1'
-        run: |
-          bundle="$RUNNER_TEMP/opentui-bundle"
-          export REJENTT_BWRAP_SHA256="$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)"
-          GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$bundle"
       - name: Check out the pinned stock OpenTUI baseline
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint' || (github.event_name == 'workflow_dispatch' && inputs.compare_stock_renderer)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -108,3 +103,112 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p test_bundle_comparison.py
           python3 -u scripts/compare-cargo-inventory.py opentui-stock-baseline . \
             --target x86_64-unknown-linux-gnu
+      - name: Archive exact candidate for installation tests
+        id: archive
+        env:
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
+          tar -czf "$RUNNER_TEMP/install-candidate.tar.gz" -C "$RUNNER_TEMP" opentui-bundle
+          echo "sha=$(sha256sum "$RUNNER_TEMP/install-candidate.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "source=$REHEARSAL_SOURCE" >> "$GITHUB_OUTPUT"
+          echo "environment=$({ uname -m; cat /etc/os-release; getconf GNU_LIBC_VERSION; rustc --version --verbose; } | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload same-run installation candidate
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-candidate.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  test-install-candidate:
+    needs: build-install-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Report the Ubuntu runtime baseline
+        run: |
+          grep -E '^(ID|VERSION_ID)=' /etc/os-release
+          uname -m
+          getconf GNU_LIBC_VERSION
+      - name: Install bundled Bubblewrap build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev
+      - name: Fetch locked dependencies for offline source and notice verification
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path examples/opentui-shell/Cargo.toml
+      - name: Download this run's exact build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-install-candidate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/install-candidate-transfer
+      - name: Verify candidate identity and restore executable permissions
+        env:
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          BUILT_SOURCE: ${{ needs.build-install-candidate.outputs.source_sha }}
+          ARCHIVE_SHA: ${{ needs.build-install-candidate.outputs.archive_sha }}
+          BUILT_ENVIRONMENT: ${{ needs.build-install-candidate.outputs.environment_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
+          test "$BUILT_SOURCE" = "$REHEARSAL_SOURCE"
+          test "$BUILT_ENVIRONMENT" = "$({ uname -m; cat /etc/os-release; getconf GNU_LIBC_VERSION; rustc --version --verbose; } | sha256sum | cut -d' ' -f1)"
+          archive="$RUNNER_TEMP/install-candidate-transfer/install-candidate.tar.gz"
+          [[ "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          test "$(sha256sum "$archive" | cut -d' ' -f1)" = "$ARCHIVE_SHA"
+          test ! -e "$RUNNER_TEMP/opentui-bundle"
+          python3 - "$archive" "$RUNNER_TEMP" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import PurePosixPath
+
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              seen = set()
+              for member in archive.getmembers():
+                  path = PurePosixPath(member.name)
+                  if (not path.parts or path.parts[0] != "opentui-bundle"
+                          or ".." in path.parts or member.name in seen
+                          or not (member.isfile() or member.isdir())):
+                      raise ValueError("unexpected candidate archive member")
+                  seen.add(member.name)
+              archive.extractall(sys.argv[2], filter="data")
+          PY
+      - name: Rehearse verified local installation, prefix use, and uninstall
+        env:
+          REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          REJENTT_SMOKE_INSTALL_LOCAL_PREFIX: '1'
+          REJENTT_MEASURE_PACKAGE: '1'
+        run: |
+          bundle="$RUNNER_TEMP/opentui-bundle"
+          export REJENTT_BWRAP_SHA256="$(sha256sum "$bundle/rejentt-bwrap" | cut -d' ' -f1)"
+          GITHUB_SHA="$REHEARSAL_SOURCE" bash scripts/smoke-linux-binary-bundle.sh "$bundle"
+
+  rehearse-local-install:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'rehearse-local-install-draft' || 'rehearse-local-install' }}
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [build-install-candidate, test-install-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require build and actual installation verification
+        env:
+          BUILD_RESULT: ${{ needs.build-install-candidate.result }}
+          INSTALL_RESULT: ${{ needs.test-install-candidate.result }}
+        run: |
+          set -euo pipefail
+          test "$BUILD_RESULT" = success
+          test "$INSTALL_RESULT" = success
