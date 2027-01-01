@@ -1,6 +1,7 @@
 //! Standalone compatibility modes; neither opens a model session.
 use super::Shell;
 use crate::provider_menu::{MenuAction, ProviderMenu};
+use crate::ui::DialogResult;
 use opentui::prelude::*;
 use rejentt::frontend::scripted_preview::Run;
 use std::{cell::RefCell, error::Error, rc::Rc, time::Duration};
@@ -99,6 +100,27 @@ pub(super) fn pick_model() -> Result {
     });
     let selected = Rc::new(RefCell::new(None));
     let result = selected.clone();
+    let result_picker = picker.clone();
+    picker.borrow().on_result(move |app, interaction| match interaction {
+        DialogResult::ActivateSelection
+        | DialogResult::Submitted(_)
+        | DialogResult::Acknowledged => {
+            match result_picker.borrow_mut().activate(app) {
+                MenuAction::Select(route) => {
+                    *result.borrow_mut() = Some(route);
+                    app.quit();
+                }
+                MenuAction::Close if !result_picker.borrow_mut().back(app) => app.quit(),
+                _ => {}
+            }
+        }
+        DialogResult::Cancelled => {
+            if !result_picker.borrow_mut().back(app) {
+                app.quit();
+            }
+        }
+        DialogResult::Dismissed => app.quit(),
+    });
     app.on_key_capture(move |cx, key| {
         let mut picker = picker.borrow_mut();
         let app = cx.app();
@@ -118,15 +140,6 @@ pub(super) fn pick_model() -> Result {
         {
             if !picker.navigate_list(app, action) {
                 return;
-            }
-        } else if key.matches("enter") {
-            match picker.activate(app) {
-                MenuAction::Select(route) => {
-                    *result.borrow_mut() = Some(route);
-                    app.quit();
-                }
-                MenuAction::Close if !picker.back(app) => app.quit(),
-                _ => {}
             }
         } else if !(key.matches("tab") || key.matches("shift+tab") || key.matches("backtab")) {
             return;
