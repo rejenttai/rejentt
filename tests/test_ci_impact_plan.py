@@ -654,5 +654,75 @@ class PathPlanTests(unittest.TestCase):
         return result.stdout.strip()
 
 
+
+class InstallJobContractTests(unittest.TestCase):
+    def test_install_workflow_keeps_independent_jobs_and_required_gate(self):
+        workflow = (ROOT / ".github/workflows/ubuntu-local-install.yml").read_text()
+        build, rest = workflow.split("  build-install-candidate:\n", 1)[1].split("  test-install-candidate:\n", 1)
+        install, gate = rest.split("  rehearse-local-install:\n", 1)
+        self.assertIn("scripts/build-opentui-bundle.sh", build)
+        self.assertIn("steps.upload.outputs.artifact-id", build)
+        self.assertNotIn("scripts/build-opentui-bundle.sh", install)
+        self.assertIn("needs.build-install-candidate.outputs.artifact_id", install)
+        self.assertIn("scripts/smoke-linux-binary-bundle.sh", install)
+        self.assertIn("needs: [build-install-candidate, test-install-candidate]", gate)
+        self.assertIn("if: always()", gate)
+        commands = gate.split("        run: |\n", 1)[1]
+        for build_result, install_result in (
+            ("success", "success"), ("failure", "skipped"),
+            ("success", "failure"), ("success", "cancelled"),
+            ("success", "skipped"), ("", "success"),
+        ):
+            with self.subTest(build=build_result, install=install_result):
+                result = subprocess.run(
+                    ["bash", "-c", commands], capture_output=True,
+                    env={**os.environ, "BUILD_RESULT": build_result,
+                         "INSTALL_RESULT": install_result},
+                )
+                self.assertEqual(result.returncode == 0,
+                                 build_result == install_result == "success")
+
+    def test_actual_candidate_archive_restoration(self):
+        import io
+        import tarfile
+        import textwrap
+
+        workflow = (ROOT / ".github/workflows/ubuntu-local-install.yml").read_text()
+        restore = workflow.split("      - name: Verify candidate identity", 1)[1]
+        code = restore.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        code = textwrap.dedent(code)
+        for kind in ("regular", "traversal", "symlink", "duplicate"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = root / "candidate.tar.gz"
+                with tarfile.open(archive, "w:gz") as output:
+                    item = tarfile.TarInfo("opentui-bundle/rejentt")
+                    item.mode = 0o755
+                    payload = b"synthetic fixture"
+                    item.size = len(payload)
+                    output.addfile(item, io.BytesIO(payload))
+                    if kind != "regular":
+                        invalid = tarfile.TarInfo(
+                            "opentui-bundle/../escape" if kind == "traversal"
+                            else "opentui-bundle/rejentt" if kind == "duplicate"
+                            else "opentui-bundle/link"
+                        )
+                        if kind == "symlink":
+                            invalid.type = tarfile.SYMTYPE
+                            invalid.linkname = "/etc/passwd"
+                        output.addfile(invalid)
+                result = subprocess.run(
+                    ["python3", "-c", code, str(archive), str(root)],
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode == 0, kind == "regular", result.stderr)
+                if kind == "regular":
+                    restored = root / "opentui-bundle/rejentt"
+                    self.assertEqual(restored.read_bytes(), payload)
+                    self.assertTrue(os.access(restored, os.X_OK))
+                else:
+                    self.assertFalse((root / "opentui-bundle").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
