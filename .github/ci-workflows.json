@@ -91,10 +91,63 @@
               "os": "macos-15",
               "run_catalog": false
             }
-          ]
+          ],
+          "matrix_lane_inputs": {
+            "os=ubuntu-22.04,run_catalog=true": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            },
+            "os=windows-latest,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "crates/rejentt-sandbox/src/macos/**",
+                "crates/rejentt-sandbox/src/macos_exec.rs",
+                "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+                "src/tools/process/host/macos*",
+                "src/tools/workspace_safety/platform/macos*"
+              ]
+            },
+            "os=macos-15,run_catalog=false": {
+              "exclude": [
+                "crates/rejentt-sandbox/src/linux.rs",
+                "crates/rejentt-sandbox/src/linux/**",
+                "crates/rejentt-sandbox/src/linux_exec.rs",
+                "crates/rejentt-sandbox/src/linux_metadata.rs",
+                "crates/rejentt-sandbox/src/linux_network_route.rs",
+                "src/tools/process/host/linux*",
+                "src/tools/workspace_safety/platform/linux/**",
+                "src/tools/process/host/windows*",
+                "src/tools/workspace_safety/platform/windows*",
+                "tests/full_access_windows_cli.rs"
+              ]
+            }
+          }
         },
         "verify-scoped-network-native": {
           "selection": "impact",
+          "exclude_inputs": [
+            "crates/rejentt-sandbox/src/macos/**",
+            "crates/rejentt-sandbox/src/macos_exec.rs",
+            "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+            "src/tools/process/host/macos*",
+            "src/tools/workspace_safety/platform/macos*",
+            "src/tools/process/host/windows*",
+            "src/tools/workspace_safety/platform/windows*"
+          ],
           "inputs": [
             "src/tools/process/**",
             "src/tools/permission_policy/**",
@@ -123,6 +176,20 @@
         },
         "verify-windows-native-mxc": {
           "selection": "impact",
+          "exclude_inputs": [
+            "crates/rejentt-sandbox/src/linux.rs",
+            "crates/rejentt-sandbox/src/linux/**",
+            "crates/rejentt-sandbox/src/linux_exec.rs",
+            "crates/rejentt-sandbox/src/linux_metadata.rs",
+            "crates/rejentt-sandbox/src/linux_network_route.rs",
+            "src/tools/process/host/linux*",
+            "src/tools/workspace_safety/platform/linux/**",
+            "crates/rejentt-sandbox/src/macos/**",
+            "crates/rejentt-sandbox/src/macos_exec.rs",
+            "crates/rejentt-sandbox/src/macos_exec_tests.rs",
+            "src/tools/process/host/macos*",
+            "src/tools/workspace_safety/platform/macos*"
+          ],
           "inputs": [
             "src/cli/**",
             "src/main.rs",
@@ -189,25 +256,15 @@
         "msrv-suites": {
           "selection": "impact",
           "inputs": [
-            "src/**",
-            "crates/**",
-            "tests/**",
-            "examples/**",
-            "scripts/**",
-            "vendor/**",
             "Cargo.toml",
             "Cargo.lock",
             ".cargo/**",
-            "deny.toml",
             "rust-toolchain.toml",
             "build.rs",
             ".rustfmt.toml",
             "rustfmt.toml",
             "clippy.toml",
-            "rust-toolchain",
-            "**/Cargo.toml",
-            "**/Cargo.lock",
-            "**/build.rs"
+            "rust-toolchain"
           ],
           "depends_on": [],
           "inputs_from": [],
@@ -220,7 +277,71 @@
             { "suite": "opentui" },
             { "suite": "sandbox" },
             { "suite": "docs" }
-          ]
+          ],
+          "matrix_lane_inputs": {
+            "suite=all-targets": {
+              "include": [
+                "src/**",
+                "crates/**",
+                "tests/*.rs",
+                "tests/**/*.rs"
+              ],
+              "exclude": [
+                "src/bin/rejentt-app-server/**",
+                "src/app_server/**",
+                "src/frontend/**",
+                "src/frontend.rs",
+                "src/cli/tui_*",
+                "tests/app_server*.rs",
+                "tests/app_server_support/**",
+                "tests/frontend_host.rs",
+                "tests/headless_frontend.rs",
+                "examples/app_server_probe.rs",
+                "examples/app_server_probe/**",
+                "examples/opentui-shell/**"
+              ]
+            },
+            "suite=app-server": {
+              "include": [
+                "src/bin/rejentt-app-server/**",
+                "src/app_server/**",
+                "tests/app_server*.rs",
+                "tests/app_server_support/**",
+                "examples/app_server_probe.rs",
+                "examples/app_server_probe/**"
+              ]
+            },
+            "suite=opentui": {
+              "include": [
+                "examples/opentui-shell/**",
+                "src/frontend/**",
+                "src/frontend.rs",
+                "src/cli/tui_*",
+                "tests/frontend_host.rs",
+                "tests/headless_frontend.rs",
+                "scripts/check-opentui-shell.sh",
+                "vendor/opentui-no-video-0.9.19/**"
+              ]
+            },
+            "suite=sandbox": {
+              "include": [
+                "crates/rejentt-sandbox/**",
+                "crates/rejentt-bwrap/**",
+                "src/tools/process/**",
+                "src/tools/workspace_safety/**",
+                "src/tools/permission_policy/**",
+                "tests/native_explicit_proxy_fixture.rs",
+                "tests/full_access_cli.rs",
+                "tests/full_access_windows_cli.rs",
+                "tests/test_installed_native_sandbox.py"
+              ]
+            },
+            "suite=docs": {
+              "include": [
+                "src/**"
+              ]
+            }
+          }
         },
         "msrv": {
           "selection": "always",
@@ -327,6 +448,7 @@
             "LICENSE*",
             "COPYING*",
             "NOTICE*",
+            "scripts/check-crossterm-backport.py",
             "scripts/check-opentui-registry-advisories.py",
             "scripts/opentui_no_video_notices.py",
             "docs/third-party-licenses.md"
@@ -340,7 +462,19 @@
           "matrix_lanes": [
             { "suite": "root" },
             { "suite": "opentui" }
-          ]
+          ],
+          "matrix_lane_inputs": {
+            "suite=root": {
+              "exclude": [
+                "examples/**/Cargo.toml",
+                "examples/**/Cargo.lock",
+                "vendor/opentui-no-video-0.9.19/**",
+                "scripts/check-crossterm-backport.py",
+                "scripts/check-opentui-registry-advisories.py",
+                "scripts/opentui_no_video_notices.py"
+              ]
+            }
+          }
         },
         "audit": {
           "selection": "always",

@@ -15,7 +15,9 @@ WORKFLOW_ENTRY_KEYS = {"owner", "tier", "selection", "jobs"}
 JOB_ENTRY_KEYS = {
     "selection", "inputs", "depends_on", "inputs_from", "runner", "toolchain", "check_name",
 }
-OPTIONAL_JOB_ENTRY_KEYS = {"max_age_hours", "matrix_lanes", "reusable"}
+OPTIONAL_JOB_ENTRY_KEYS = {
+    "exclude_inputs", "max_age_hours", "matrix_lanes", "matrix_lane_inputs", "reusable",
+}
 
 
 def _workflow_job_ids(path: Path) -> set[str]:
@@ -148,6 +150,10 @@ def load_registry(repo_root: Path) -> dict:
                 raise ValueError(f"missing input declaration for {full_id}")
             if any(not _safe_input_glob(pattern) for pattern in spec["inputs"]):
                 raise ValueError(f"invalid input declaration for {full_id}")
+            excluded_inputs = spec.get("exclude_inputs", [])
+            if (not isinstance(excluded_inputs, list)
+                    or any(not _safe_input_glob(pattern) for pattern in excluded_inputs)):
+                raise ValueError(f"invalid excluded input declaration for {full_id}")
             if spec["selection"] not in {"always", "impact", "manual", "existing-trigger"}:
                 raise ValueError(f"invalid job selection for {full_id}")
             if tier == "operational" and spec["selection"] != "existing-trigger":
@@ -183,6 +189,23 @@ def load_registry(repo_root: Path) -> dict:
                     raise ValueError(f"invalid matrix check identity for {full_id}") from exc
                 if len(set(lane_check_names)) != len(lane_check_names):
                     raise ValueError(f"matrix lanes collide on check identity for {full_id}")
+            if "matrix_lane_inputs" in spec:
+                overrides = spec["matrix_lane_inputs"]
+                if not isinstance(overrides, dict) or "matrix_lanes" not in spec:
+                    raise ValueError(f"matrix lane inputs require registered lanes for {full_id}")
+                lane_keys = {
+                    _matrix_suffix(lane)[1:-1] for lane in spec["matrix_lanes"]
+                }
+                if any(not isinstance(key, str) or key not in lane_keys for key in overrides):
+                    raise ValueError(f"unknown matrix lane input override for {full_id}")
+                for key, override in overrides.items():
+                    if not isinstance(override, dict) or set(override) - {"include", "exclude"}:
+                        raise ValueError(f"invalid matrix lane input override for {full_id}[{key}]")
+                    for field in ("include", "exclude"):
+                        patterns = override.get(field, [])
+                        if (not isinstance(patterns, list)
+                                or any(not _safe_input_glob(pattern) for pattern in patterns)):
+                            raise ValueError(f"invalid {field} inputs for {full_id}[{key}]")
 
     _validate_dependency_graph(workflows)
     if workflows.get("verify.yml", {}).get("selection") != "platforms":
@@ -330,9 +353,18 @@ def _job_instances(registry: dict) -> dict[str, dict]:
             instance_ids = []
             for lane in lanes:
                 full_id = base_id + _matrix_suffix(lane)
+                lane_key = _matrix_suffix(lane).strip("[]") if lane is not None else ""
+                lane_inputs = spec.get("matrix_lane_inputs", {}).get(lane_key, {})
                 instance_ids.append(full_id)
                 instances[full_id] = {**bases[base_id], "base_id": base_id,
-                                      "matrix": lane, "dependencies": set()}
+                                      "matrix": lane, "dependencies": set(),
+                                      "effective_inputs": [
+                                          *spec["inputs"], *lane_inputs.get("include", []),
+                                      ],
+                                      "excluded_inputs": [
+                                          *spec.get("exclude_inputs", []),
+                                          *lane_inputs.get("exclude", []),
+                                      ]}
             base_instances[base_id] = instance_ids
 
     for full_id, job in instances.items():
@@ -375,11 +407,15 @@ def fingerprint_jobs(repo_root: Path, registry: dict, *, revision: str = "HEAD",
         for full_id in ready:
             job = jobs[full_id]
             spec = job["spec"]
-            patterns = [*registry["shared_inputs"], *spec["inputs"]]
+            shared = registry["shared_inputs"]
+            specific = job["effective_inputs"]
+            excluded = job["excluded_inputs"]
             files = {
                 path: object_id
                 for path, object_id in tree.items()
-                if any(input_matches(pattern, path) for pattern in patterns)
+                if (any(input_matches(pattern, path) for pattern in shared)
+                    or (any(input_matches(pattern, path) for pattern in specific)
+                        and not any(input_matches(pattern, path) for pattern in excluded)))
             }
             dependency_fingerprints = {
                 dependency: fingerprints[dependency]
@@ -416,8 +452,15 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
     for full_id, job in jobs.items():
         if job["tier"] != "verification":
             continue
-        patterns = [*registry["shared_inputs"], *job["spec"]["inputs"]]
-        matches = {path for path in changed if any(input_matches(pattern, path) for pattern in patterns)}
+        shared = registry["shared_inputs"]
+        specific = job["effective_inputs"]
+        excluded = job["excluded_inputs"]
+        matches = {
+            path for path in changed
+            if (any(input_matches(pattern, path) for pattern in shared)
+                or (any(input_matches(pattern, path) for pattern in specific)
+                    and not any(input_matches(pattern, path) for pattern in excluded)))
+        }
         covered.update(matches)
         if matches and job["spec"]["selection"] in {"impact", "always"}:
             directly_affected.add(full_id)

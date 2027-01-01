@@ -692,6 +692,33 @@ class WorkflowPlannerTests(unittest.TestCase):
                     )
                     self.assertNotIn("NOT_RUN", summary)
 
+    def test_registered_matrix_inputs_select_platforms_from_changed_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases = (
+                ("windows", "src/tools/process/host/windows.rs", ["windows-latest"], True, False),
+                ("macos", "crates/rejentt-sandbox/src/macos_exec.rs", ["macos-15"], False, False),
+                ("linux", "crates/rejentt-sandbox/src/linux_exec.rs", ["ubuntu-22.04"], False, True),
+                ("shared", "src/cli/task.rs", ["ubuntu-22.04", "macos-15", "windows-latest"], True, False),
+            )
+            for name, changed_path, expected_platforms, native_mxc, scoped_network in cases:
+                with self.subTest(path=changed_path):
+                    repository = root / name
+                    (repository / "scripts").mkdir(parents=True)
+                    shutil.copytree(ROOT / ".github", repository / ".github")
+                    shutil.copy(ROOT / "scripts/ci_job_plan.py", repository / "scripts/ci_job_plan.py")
+                    base, head = self.synthetic_pr(repository, changed_path)
+                    values, _ = self.run_planner_step(
+                        repository,
+                        event="pull_request",
+                        base=base,
+                        head=head,
+                    )
+                    plan = json.loads(values["plan"])
+                    self.assertEqual(plan["platforms"], expected_platforms)
+                    self.assertEqual(plan["native_mxc"], native_mxc)
+                    self.assertEqual(plan["scoped_network_required"], scoped_network)
+
 
     def test_workstream_measurement_is_manual_full_only_and_defaults_off(self):
         with tempfile.TemporaryDirectory() as temporary:

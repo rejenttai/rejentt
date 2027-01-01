@@ -220,13 +220,16 @@ changed registrations that are missing, malformed or cyclic. A changed input
 runs its direct and dependent checks; unchanged work needs trusted compatible
 evidence or it executes. Unknown paths or unavailable evidence widen execution.
 
-Non-draft source changes select all three Verify platform lanes. Documentation
-changes have no product-platform impact; license files, workflows, source,
-fixtures, dependency manifests, configuration and build scripts retain their
-registered consumers. MSRV, Coverage, CodeQL, Audit and installation use the
-same evidence service. Audit and CodeQL evidence is limited to 24 hours. Native
-Windows MXC/WFP and Linux scoped-network checks run only when registered source
-inputs are affected. Every selected run reacquires host security state and
+Source changes select the Verify runner and suite lanes whose registered
+inputs match, plus their dependent checks. Platform-specific native files
+select only their matching runner; shared source, contracts and build inputs
+still reach every consumer. Documentation changes have no product-platform
+impact; license files, workflows, fixtures, dependency manifests, configuration
+and build scripts retain their registered consumers. MSRV, Coverage, CodeQL,
+Audit and installation use the same evidence service. Audit and CodeQL evidence
+is limited to 24 hours. Native Windows MXC/WFP and Linux scoped-network checks
+run only when registered source inputs are affected. Every selected run
+reacquires host security state and
 delegated cgroup capabilities because those inputs change independently of the
 source revision.
 

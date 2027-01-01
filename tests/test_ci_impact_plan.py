@@ -580,7 +580,9 @@ class PathPlanTests(unittest.TestCase):
 
         pushed = PLANNER.build_plan(event="push")
         self.assertEqual(pushed["scope"], "full")
-        self.assertEqual(pushed["platforms"], ["ubuntu-22.04", "windows-latest"])
+        self.assertEqual(
+            pushed["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"]
+        )
         self.assertTrue(pushed["run_release"])
 
         manual = PLANNER.build_plan(event="workflow_dispatch", full_platforms=True)

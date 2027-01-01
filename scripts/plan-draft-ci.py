@@ -395,7 +395,7 @@ def plan_pull_request(base: str, head: str, *, repo_root: Path | None = None) ->
 def build_plan(
     *, event: str, draft: bool = False, base: str | None = None,
     head: str | None = None, full_platforms: bool = False,
-    macos_paused: bool = True, repo_root: Path | None = None,
+    macos_paused: bool = False, repo_root: Path | None = None,
 ) -> dict:
     """Plan automatic PR and push verification without weakening Draft checks."""
     if event == "pull_request":
@@ -436,12 +436,23 @@ def build_plan(
     plan.setdefault("scoped_network_required", False)
 
     is_manual_full = event == "workflow_dispatch" and full_platforms
-    if not macos_paused or is_manual_full:
+    has_registered_platform_plan = "registered_affected_jobs" in plan
+    if is_manual_full:
         if plan["scope"] != "docs":
             plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]
         plan["unverified_platforms"] = []
-    elif "macos" not in plan["unverified_platforms"]:
-        plan["unverified_platforms"] = ["macos"]
+    elif macos_paused:
+        plan["platforms"] = [
+            platform for platform in plan["platforms"] if platform != "macos-15"
+        ]
+        if plan["scope"] != "docs":
+            plan["unverified_platforms"] = ["macos"]
+    elif not has_registered_platform_plan:
+        if plan["scope"] != "docs":
+            plan["platforms"] = ["ubuntu-22.04", "macos-15", "windows-latest"]
+        plan["unverified_platforms"] = []
+    else:
+        plan["unverified_platforms"] = []
     if event != "pull_request":
         plan["run_tui"] = True
         plan["run_release"] = True
@@ -468,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head")
     parser.add_argument("--draft", action="store_true")
     parser.add_argument("--full-platforms", action="store_true")
-    parser.add_argument("--macos-paused", choices=("true", "false"), default="true")
+    parser.add_argument("--macos-paused", choices=("true", "false"), default="false")
     arguments = parser.parse_args(argv)
     entries = None
     if arguments.validate_contract:

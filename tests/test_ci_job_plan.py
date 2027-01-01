@@ -81,6 +81,20 @@ class WorkflowRegistryTests(unittest.TestCase):
                 PLAN.load_registry(root)
 
             verify["verify-platforms"]["inputs"] = ["src/**"]
+            verify["verify-platforms"]["matrix_lane_inputs"] = {
+                "os=ubuntu-22.04,run_catalog=true": {"exclude": ["../escape"]},
+            }
+            registry_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "invalid exclude inputs"):
+                PLAN.load_registry(root)
+
+            verify["verify-platforms"].pop("matrix_lane_inputs")
+            verify["verify-scoped-network-native"]["exclude_inputs"] = ["../escape"]
+            registry_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "invalid excluded input declaration"):
+                PLAN.load_registry(root)
+
+            verify["verify-scoped-network-native"].pop("exclude_inputs")
             verify["verify-platforms"]["depends_on"] = ["verify"]
             verify["verify"]["depends_on"] = ["verify-platforms"]
             registry_path.write_text(json.dumps(manifest))
@@ -144,23 +158,23 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertEqual(result["jobs"][install]["state"], "execute")
 
     def test_matrix_lanes_have_independent_states_and_stable_check_names(self):
-        lanes = {
-            "verify.yml::verify-platforms": {
-                "os=ubuntu-22.04,run_catalog=true",
-                "os=windows-latest,run_catalog=false",
-            },
-        }
-        result = self.plan_after_changed_inputs(
-            ["src/tools/process/host/windows.rs"], selected_lanes=lanes,
-        )
+        result = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
         windows = "verify.yml::verify-platforms[os=windows-latest,run_catalog=false]"
         linux = "verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"
         macos = "verify.yml::verify-platforms[os=macos-15,run_catalog=false]"
         self.assertEqual(result["jobs"][windows]["state"], "execute")
-        self.assertEqual(result["jobs"][linux]["state"], "execute")
-        self.assertEqual(result["jobs"][macos]["state"], "not-applicable")
+        self.assertEqual(result["jobs"][linux]["state"], "reused")
+        self.assertEqual(result["jobs"][macos]["state"], "reused")
         self.assertEqual(result["jobs"][windows]["check_name"],
                          "verify-platforms (windows-latest, false)")
+
+    def test_msrv_matrix_inputs_select_only_the_affected_suite(self):
+        result = self.plan_after_changed_inputs(["examples/opentui-shell/src/main.rs"])
+        for suite in ("all-targets", "app-server", "sandbox", "docs"):
+            lane = f"msrv.yml::msrv-suites[suite={suite}]"
+            self.assertEqual(result["jobs"][lane]["state"], "reused")
+        opentui = "msrv.yml::msrv-suites[suite=opentui]"
+        self.assertEqual(result["jobs"][opentui]["state"], "execute")
 
     def test_missing_failed_untrusted_or_changed_evidence_is_never_reused(self):
         evidence, fingerprints = self.prior_evidence()
@@ -217,7 +231,7 @@ class IncrementalSelectionTests(unittest.TestCase):
         )
         self.assertEqual(
             changed["jobs"]["verify.yml::verify-scoped-network-native"]["state"],
-            "execute",
+            "unaffected",
         )
 
     def test_native_unaffected_action_is_reported_without_claiming_reuse(self):

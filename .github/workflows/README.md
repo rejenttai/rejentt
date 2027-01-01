@@ -15,10 +15,13 @@ For pull requests, Verify checks out the exact base/head merge. It reads both
 parents and the actual Git tree diff, including additions, deletions and both
 sides of renames. The inventory graph maps changes to job inputs and closes
 impact over declared dependencies. Verify uses that graph to select its
-platform matrix; its existing component planner still decides which TUI and
+platform matrix; each platform and MSRV/Audit suite lane can declare additional
+included or excluded input globs. Shared code and contracts still reach every
+consumer, while native platform and suite-only changes select the matching
+lanes. Its existing component planner still decides which TUI and
 release-profile checks apply inside a selected platform job. The registry
-selects native qualification jobs from their declared inputs. The
-full Cargo manifests, lockfiles, feature configuration, source, fixtures,
+selects native qualification jobs from their declared inputs. The full Cargo
+manifests, lockfiles, feature configuration, source, fixtures,
 scripts, vendored inputs and CI workflow/action files are registered as inputs.
 Unknown paths, malformed diffs or missing history widen the plan to full
 verification. Existing product documentation files are listed individually as

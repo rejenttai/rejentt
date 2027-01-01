@@ -1,4 +1,5 @@
 """Check the shared dependency audit inputs for shipped nested crate files."""
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -6,6 +7,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("ci_job_plan", ROOT / "scripts/ci_job_plan.py")
+PLAN = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PLAN)
 
 
 class AuditPathsTests(unittest.TestCase):
@@ -38,6 +42,21 @@ class AuditPathsTests(unittest.TestCase):
                         "crates/**/LICENSE*", "crates/**/COPYING*",
                         "crates/**/NOTICE*"):
             self.assertIn(pattern, paths)
+        self.assertIn("scripts/check-crossterm-backport.py", paths)
+        instances = PLAN._job_instances(registry)
+        root = instances["audit.yml::audit-suites[suite=root]"]
+        opentui = instances["audit.yml::audit-suites[suite=opentui]"]
+
+        def selects(instance, path):
+            return (
+                any(PLAN.input_matches(pattern, path) for pattern in instance["effective_inputs"])
+                and not any(PLAN.input_matches(pattern, path) for pattern in instance["excluded_inputs"])
+            )
+
+        self.assertFalse(selects(root, "examples/opentui-shell/Cargo.toml"))
+        self.assertTrue(selects(opentui, "examples/opentui-shell/Cargo.toml"))
+        self.assertFalse(selects(root, "scripts/check-crossterm-backport.py"))
+        self.assertTrue(selects(opentui, "scripts/check-crossterm-backport.py"))
         self.assertNotIn("src/main.rs", selected)
         self.assertNotIn("tests/fixtures/context_model_eval/bug_clock_minutes/Cargo.toml", selected)
 
