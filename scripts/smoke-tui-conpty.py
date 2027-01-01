@@ -1108,7 +1108,7 @@ def main():
                 errors = []
                 def serve():
                     try:
-                        provider.step(2, expected_metadata_requests=1)
+                        provider.step(2)
                     except Exception as error:
                         errors.append(error)
                 worker = Thread(target=serve, daemon=True)
@@ -1125,7 +1125,7 @@ def main():
                 errors = []
                 def serve_approval():
                     try:
-                        provider.step(1, expected_metadata_requests=1)
+                        provider.step(1)
                     except Exception as error:
                         errors.append(error)
                 worker = Thread(target=serve_approval, daemon=True)
@@ -1145,7 +1145,7 @@ def main():
                 errors = []
                 def serve_cancel():
                     try:
-                        provider.step(1, expected_metadata_requests=1)
+                        provider.step(1)
                     except Exception as error:
                         errors.append(error)
                 worker = Thread(target=serve_cancel, daemon=True)
@@ -1168,7 +1168,7 @@ def main():
 
                 def serve_process():
                     try:
-                        provider.step(1, expected_metadata_requests=1)
+                        provider.step(1)
                     except Exception as error:
                         errors.append(error)
 
