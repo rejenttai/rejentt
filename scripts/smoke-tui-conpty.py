@@ -14,7 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from unicodedata import combining, east_asian_width
 
 from tui_loopback_fixture import OllamaFixture
@@ -64,6 +64,15 @@ class InputRecord(C.Structure):
     # The 16-byte INPUT_RECORD union is read as KEY_EVENT_RECORD only for
     # the KEY_EVENT tag; the other member types are not inspected.
     _fields_ = [("kind", C.c_uint16), ("key", KeyRecord)]
+
+
+class ProcessEntry32(C.Structure):
+    _fields_ = [
+        ("size", W.DWORD), ("usage", W.DWORD), ("pid", W.DWORD),
+        ("heap", C.c_size_t), ("module", W.DWORD), ("threads", W.DWORD),
+        ("parent_pid", W.DWORD), ("priority", W.LONG), ("flags", W.DWORD),
+        ("exe", W.WCHAR * 260),
+    ]
 
 
 def configure_kernel():
@@ -634,7 +643,40 @@ def exercise_approval_denial(c):
         raise AssertionError("Windows approval denial did not restore its terminal")
 
 
-def exercise_cancelled_process(c):
+def ping_process_ids():
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
+    kernel.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+    for name in ("Process32FirstW", "Process32NextW"):
+        function = getattr(kernel, name)
+        function.restype = W.BOOL
+        function.argtypes = [W.HANDLE, C.POINTER(ProcessEntry32)]
+    kernel.CloseHandle.restype = W.BOOL
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    snapshot = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snapshot == W.HANDLE(-1).value:
+        raise C.WinError(C.get_last_error())
+    try:
+        entry = ProcessEntry32()
+        entry.size = C.sizeof(entry)
+        ids = set()
+        if not kernel.Process32FirstW(snapshot, C.byref(entry)):
+            if C.get_last_error() == 18:  # no process records
+                return ids
+            raise C.WinError(C.get_last_error())
+        while True:
+            if entry.exe.casefold() == "ping.exe":
+                ids.add(int(entry.pid))
+            entry.size = C.sizeof(entry)
+            if not kernel.Process32NextW(snapshot, C.byref(entry)):
+                if C.get_last_error() != 18:
+                    raise C.WinError(C.get_last_error())
+                return ids
+    finally:
+        require(kernel.CloseHandle(snapshot))
+
+
+def exercise_cancelled_process(c, baseline_pings, started_pids):
     c.output.expect(b"fixture-model", allow_wrap=True)
     c.write(b"/mode\r")
     c.output.expect(b"Search modes", allow_wrap=True)
@@ -645,9 +687,15 @@ def exercise_cancelled_process(c):
     c.output.expect(b"Full runs without a sandbox", allow_wrap=True)
     c.write(b"\r")
     c.write(b"Cancel Windows process fixture\r")
-    c.output.expect(b"Ctrl+Shift+D details", allow_wrap=True)
-    c.write(b"\x1b[100;6u")  # Open live process output details.
-    c.output.expect(b"Pinging 127.0.0.1", allow_wrap=True)
+    deadline = monotonic() + 8
+    while monotonic() < deadline:
+        started = ping_process_ids() - baseline_pings
+        if started:
+            started_pids.append(min(started))
+            break
+        sleep(0.05)
+    if not started_pids:
+        raise AssertionError("Windows TUI did not start the explicitly authorized ping process")
     c.write(b"\x1b")
     c.output.expect(b"Cancelling", allow_wrap=True)
     c.output.expect(b"Cancelled", allow_wrap=True)
@@ -1004,6 +1052,8 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:
                     raise AssertionError(f"Windows cancellation fixture failed: {errors!r}")
+            baseline_pings = ping_process_ids()
+            started_pids = []
             with OllamaFixture(
                 [("exec_command", {"executable": "ping.exe", "argv": ["-n", "30", "127.0.0.1"]})],
                 port=11434,
@@ -1019,11 +1069,17 @@ def main():
 
                 worker = Thread(target=serve_process, daemon=True)
                 worker.start()
-                run(binary, exercise_cancelled_process,
+                run(binary, lambda c: exercise_cancelled_process(c, baseline_pings, started_pids),
                     child_args=("--chat", workspace), **native)
                 worker.join(timeout=15)
                 if worker.is_alive() or errors:
                     raise AssertionError(f"Windows process cancellation fixture failed: {errors!r}")
+            process_id = started_pids[0]
+            deadline = monotonic() + 8
+            while process_id in ping_process_ids() and monotonic() < deadline:
+                sleep(0.05)
+            if process_id in ping_process_ids():
+                raise AssertionError("cancelled Windows TUI process remained alive after session cleanup")
             if document.read_text(encoding="utf-8") != "Windows native read fixture":
                 raise AssertionError("Windows read fixture changed")
         print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")

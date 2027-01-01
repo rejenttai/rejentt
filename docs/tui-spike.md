@@ -578,8 +578,8 @@ CLI's no-argument chat entry point, model selection, local workspace reads,
 saved-session restoration, approval denial and in-flight request cancellation.
 With the disclosed Full Access scope selected in the UI, a native process
 fixture starts a direct-argv command, cancels it through the shared chat, and
-checks the authoritative cleanup result in the expanded process details. A
-fresh 32-column, 9-row
+confirms the process ID disappears from the native Windows process list. A fresh
+32-column, 9-row
 pseudoconsole checks that idle, running, success and cancellation remain visible
 at compact width before exiting. A separate compact session shrinks from nine
 rows to five and back, inserting text at the existing caret after each resize
