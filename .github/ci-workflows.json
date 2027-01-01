@@ -2,11 +2,15 @@
   "version": 2,
   "shared_inputs": [
     ".github/ci-workflows.json",
-    ".github/workflows/**",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
     ".github/actions/**",
     "scripts/ci_job_plan.py",
     "scripts/ci_evidence.py",
     "scripts/plan-draft-ci.py"
+  ],
+  "non_verification_inputs": [
+    ".github/workflows/README.md"
   ],
   "workflows": {
     "verify.yml": {

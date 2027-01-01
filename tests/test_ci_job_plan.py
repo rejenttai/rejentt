@@ -38,6 +38,30 @@ class WorkflowRegistryTests(unittest.TestCase):
         self.assertIn("job: verify-tui-release", workflow)
         self.assertIn("TUI_RELEASE_RESULT: ${{ needs.verify-tui-release.result }}", workflow)
 
+    def test_strategy_readme_is_explicitly_non_verification_input(self):
+        registry = PLAN.load_registry(ROOT)
+        evidence = {}
+        fingerprints = {}
+        for full_id, instance in PLAN._job_instances(registry).items():
+            if (instance["tier"] != "verification"
+                    or instance["spec"]["selection"] not in {"impact", "always"}):
+                continue
+            fingerprints[full_id] = f"fingerprint-{full_id}"
+            evidence[full_id] = {
+                "state": "success", "trusted": True, "compatible": True,
+                "input_fingerprint": fingerprints[full_id],
+            }
+        result = PLAN.plan_jobs(
+            registry, [".github/workflows/README.md"],
+            evidence=evidence, fingerprints=fingerprints,
+        )
+        self.assertFalse(result["fallback"])
+        self.assertEqual(result["unknown_paths"], [])
+        self.assertEqual(
+            result["jobs"]["verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"]["state"],
+            "reused",
+        )
+
     def test_unregistered_future_job_blocks_the_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

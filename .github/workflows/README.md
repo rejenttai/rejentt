@@ -65,7 +65,7 @@ recorded prior results cannot replace current host admission assertions.
 
 ## Inventory-to-implementation coverage
 
-The registry currently validates 10 workflow files, 19 declared jobs and 28
+The registry currently validates 10 workflow files, 20 declared jobs and 31
 expanded job instances. Its exact workflow/job inventory rejects unregistered
 jobs. The input globs and dependencies are the planner contract; changed paths
 that match no declared verification input trigger conservative full
