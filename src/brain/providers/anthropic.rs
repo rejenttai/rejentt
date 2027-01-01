@@ -274,7 +274,7 @@ impl AnthropicDecisionSource {
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         mut on_text: F,
-        mut on_result: Option<&mut dyn FnMut(String)>,
+        mut on_result: Option<&mut dyn FnMut(FrontendDelta)>,
     ) -> Result<DecisionSelection, ModelError>
     where
         F: FnMut(String) -> Result<(), ModelError>,
@@ -319,12 +319,23 @@ impl AnthropicDecisionSource {
             cancellation,
             |frame| {
                 let text = match on_result.as_mut() {
-                    Some(deliver) if advertised_tools.contains("complete_task") => {
-                        assembly.push_observed(&frame, Some(*deliver))
-                    }
+                    Some(deliver) if advertised_tools.contains("complete_task") => assembly
+                        .push_observed(
+                            &frame,
+                            Some(&mut |text| deliver(FrontendDelta::Answer(text))),
+                        ),
                     _ => assembly.push(&frame),
                 }
                 .map_err(map_anthropic_assembly_error)?;
+                if matches!(
+                    frame.event.as_deref(),
+                    Some("message_start" | "message_delta")
+                ) && assembly.usage != ModelTokenUsage::default()
+                {
+                    if let Some(deliver) = on_result.as_mut() {
+                        deliver(FrontendDelta::Usage(assembly.usage));
+                    }
+                }
                 if let Some(text) = text {
                     on_text(text)?;
                 }

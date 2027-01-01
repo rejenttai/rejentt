@@ -1356,7 +1356,7 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_ANSWER_LOOPBACK", "1")
-            .env("REJENTT_ANTHROPIC_STREAM", "1")
+            .env_remove("REJENTT_ANTHROPIC_STREAM")
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
@@ -1389,6 +1389,7 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
             )
         };
         let before = [
+            event("message_start",json!({"message":{"usage":{"input_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}})),
             event("content_block_start",json!({"index":0,"content_block":{"type":"text","text":""}})),
             event("content_block_delta",json!({"index":0,"delta":{"type":"text_delta","text":"private-preamble"}})),
             event("content_block_stop",json!({"index":0})),
@@ -1437,6 +1438,8 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
     server.join().unwrap();
     let run = run.unwrap();
     let turn = run.turn_results.last().unwrap();
+    let wire = std::str::from_utf8(&output.bytes).unwrap();
+    assert!(wire.find("task_usage_progress").unwrap() < wire.find("assistant_text_delta").unwrap());
     assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
     assert!(
         matches!(turn.outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result=="สวัสดี\nworld")
@@ -1578,7 +1581,7 @@ fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK", "1")
-            .env("REJENTT_RESPONSES_STREAM", "1")
+            .env_remove("REJENTT_RESPONSES_STREAM")
             .env("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL", "fixture-model")
             .output()
             .unwrap();
@@ -1744,7 +1747,7 @@ fn frontend_responses_buffered_summary_requires_valid_completion() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_BUFFERED_PUBLIC_SUMMARY", "1")
-            .env_remove("REJENTT_RESPONSES_STREAM")
+            .env("REJENTT_RESPONSES_STREAM", "0")
             .env_remove("REJENTT_OPENAI_PUBLIC_SUMMARY_MODEL")
             .output()
             .unwrap();
@@ -1857,7 +1860,7 @@ fn structured_complete_results_preview_before_final_or_truncated_transport_only_
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env("REJENTT_TEST_STRUCTURED_PREVIEW", "1")
-            .env("REJENTT_GEMINI_STREAM", "1")
+            .env_remove("REJENTT_GEMINI_STREAM")
             .output()
             .unwrap();
         assert!(
@@ -1882,7 +1885,7 @@ fn structured_complete_results_preview_before_final_or_truncated_transport_only_
                 let _request = read_request(&mut socket);
                 let text = "สวัสดี";
                 let (before, after, mime) = if gemini {
-                    let interim = json!({"candidates":[{"content":{"role":"model","parts":[
+                    let interim = json!({"usageMetadata":{"promptTokenCount":9,"totalTokenCount":12},"candidates":[{"content":{"role":"model","parts":[
                         {"thought":true,"text":"private-preamble"},{"functionCall":{"id":"call-fixture","name":"complete_task","args":{"result":text}},"thoughtSignature":"private-signature"}]}}]});
                     let final_event = json!({"candidates":[{"finishReason": if success {"STOP"} else {"MAX_TOKENS"}}]});
                     (
@@ -1946,6 +1949,16 @@ fn structured_complete_results_preview_before_final_or_truncated_transport_only_
             );
             let wire = String::from_utf8(out.bytes).unwrap();
             assert_eq!(wire.matches("assistant_text_delta").count(), 1);
+            assert_eq!(
+                wire.matches("task_usage_progress").count(),
+                usize::from(gemini)
+            );
+            if gemini {
+                assert!(
+                    wire.find("task_usage_progress").unwrap()
+                        < wire.find("assistant_text_delta").unwrap()
+                );
+            }
             for hidden in ["private-preamble", "private-signature", "call-fixture"] {
                 assert!(!wire.contains(hidden));
             }

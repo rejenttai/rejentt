@@ -72,6 +72,15 @@ pub(super) fn stream_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     matches!(value.and_then(|value| value.to_str()), Some(value) if value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+/// A subscribed frontend requests live delivery on a native protocol route.
+/// A configured provider override can still disable it. Unobserved requests
+/// retain their previous transport; unsupported adapters never call this.
+pub(super) fn frontend_native_stream(flag: &str) -> bool {
+    std::env::var_os(flag)
+        .as_deref()
+        .is_none_or(|v| stream_flag_enabled(Some(v)))
+}
+
 #[cfg(test)]
 mod stream_flag_tests {
     use super::stream_flag_enabled;
@@ -195,6 +204,7 @@ impl ProviderProfileSource {
 
 /// Only public, typed provider presentation data crosses this observer.
 pub(crate) enum FrontendDelta {
+    Usage(ModelTokenUsage),
     Answer(String),
     PublicSummary {
         item_index: u64,
@@ -363,7 +373,7 @@ impl ProviderDecisionSource for GeminiDecisionSource {
             observations,
             guidance,
             cancellation,
-            stream_flag_enabled(std::env::var_os("REJENTT_GEMINI_STREAM").as_deref()),
+            frontend_native_stream("REJENTT_GEMINI_STREAM"),
             Some(on_result),
         )
     }
@@ -408,7 +418,7 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
         cancellation: Option<&AtomicBool>,
         on_result: &mut dyn FnMut(FrontendDelta),
     ) -> Result<DecisionSelection, ModelError> {
-        if self.supports_cli_text_deltas() && self.native_stream_enabled() {
+        if self.supports_cli_text_deltas() && frontend_native_stream("REJENTT_RESPONSES_STREAM") {
             self.stream_observed(
                 goal,
                 observations,
@@ -486,14 +496,14 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
         cancellation: Option<&AtomicBool>,
         on_result: &mut dyn FnMut(FrontendDelta),
     ) -> Result<DecisionSelection, ModelError> {
-        if self.supports_cli_text_deltas() && self.native_stream_enabled() {
+        if self.supports_cli_text_deltas() && frontend_native_stream("REJENTT_ANTHROPIC_STREAM") {
             self.stream_observed(
                 goal,
                 observations,
                 guidance,
                 cancellation,
                 |_| Ok(()),
-                Some(&mut |text| on_result(FrontendDelta::Answer(text))),
+                Some(on_result),
             )
         } else {
             Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))

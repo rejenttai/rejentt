@@ -491,6 +491,23 @@ class AggregateGateTests(unittest.TestCase):
                     source,
                 )
 
+    def test_workstream_benchmark_builds_only_the_audited_baseline(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("inputs.workstream_baseline", source)
+        self.assertNotIn("      workstream_baseline:", source)
+        self.assertIn(
+            "WORKSTREAM_BASELINE: 570693fdd7e887f69aed9c5f02af93ae21890bfd",
+            source,
+        )
+        shell = workflow_run("Measure paired native workstream submission cadence and resources")
+        self.assertIn('git merge-base --is-ancestor "$WORKSTREAM_BASELINE" "$GITHUB_SHA"', shell)
+        self.assertIn("https://github.com/rejenttai/rejentt.git", shell)
+        self.assertLess(shell.index("git merge-base --is-ancestor"), shell.index("git worktree add"))
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_workstream_performance",
+            source,
+        )
+
     def test_only_same_pr_runs_are_cancelled(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("github.event.pull_request.number", source)
@@ -499,7 +516,8 @@ class AggregateGateTests(unittest.TestCase):
 
 class WorkflowPlannerTests(unittest.TestCase):
     def run_planner_step(
-        self, repository, *, event, draft="false", full="false", base="", head=""
+        self, repository, *, event, draft="false", full="false", base="", head="",
+        measure_workstream=None, expected_error=None,
     ):
         shell = workflow_run("Select platform verification scope")
         if not (repository / ".github/ci-workflows.json").exists():
@@ -519,6 +537,9 @@ class WorkflowPlannerTests(unittest.TestCase):
             "BASE_SHA": base,
             "HEAD_SHA": head,
         }
+        environment.pop("MEASURE_WORKSTREAM_PERFORMANCE", None)
+        if measure_workstream is not None:
+            environment["MEASURE_WORKSTREAM_PERFORMANCE"] = measure_workstream
         result = subprocess.run(
             ["bash", "-c", shell],
             cwd=repository,
@@ -526,6 +547,10 @@ class WorkflowPlannerTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+        if expected_error is not None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected_error, result.stdout + result.stderr)
+            return None
         self.assertEqual(result.returncode, 0, result.stderr)
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
         return values, summary.read_text()
@@ -661,6 +686,50 @@ class WorkflowPlannerTests(unittest.TestCase):
                         self.assertNotIn("NOT_RUN", summary)
                     else:
                         self.assertIn("NOT_RUN", summary)
+
+
+    def test_workstream_measurement_is_manual_full_only_and_defaults_off(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            (repository / "scripts").mkdir()
+            base, head = self.synthetic_pr(repository, "src/brain/providers.rs")
+            cases = (
+                ("pull_request", "true", "false", "draft-fast"),
+                ("pull_request", "false", "false", "providers"),
+                ("push", "false", "false", "full"),
+                ("workflow_dispatch", "false", "true", "full"),
+            )
+            for event, draft, full, scope in cases:
+                arguments = dict(event=event, draft=draft, full=full, base=base, head=head)
+                with self.subTest(event=event, draft=draft):
+                    unset, _ = self.run_planner_step(repository, **arguments)
+                    explicit_default, _ = self.run_planner_step(
+                        repository, measure_workstream="false", **arguments
+                    )
+                    self.assertEqual(unset, explicit_default)
+                    self.assertEqual(json.loads(unset["plan"])["scope"], scope)
+                    if event == "workflow_dispatch":
+                        opted_in, _ = self.run_planner_step(
+                            repository, measure_workstream="true", **arguments
+                        )
+                        self.assertEqual(opted_in, unset)
+                        self.assertEqual(
+                            json.loads(opted_in["platforms"]),
+                            ["ubuntu-22.04", "macos-15", "windows-latest"],
+                        )
+                    else:
+                        self.run_planner_step(
+                            repository, measure_workstream="true",
+                            expected_error="requires manual full_platforms", **arguments
+                        )
+            self.run_planner_step(
+                repository, event="workflow_dispatch", full="false",
+                measure_workstream="true", expected_error="requires manual full_platforms",
+            )
+            self.run_planner_step(
+                repository, event="workflow_dispatch", full="true",
+                measure_workstream="invalid", expected_error="Invalid workstream performance selection",
+            )
 
 
 class RunnerRecoveryTests(unittest.TestCase):

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 from statistics import median
 import threading
 import sys
@@ -65,13 +66,13 @@ def marker(i):
 
 def check(binary, mode, turns, size, helpers):
     native_terminal, read_until = helpers
-    count = turns if mode == "long" else 1
+    count = turns if mode in ("long", "scroll") else 1
     prefix = "native qualification line\n"
     payload = (prefix * (1 + size // len(prefix)))[:size] + "\n" if mode == "large" else ""
     replies = [("complete_task", {"result": payload + marker(i)}) for i in range(count)]
     samples, rss, worst_latency = [], [], 0.0
     # Bind first: if another service owns the port, do not connect the product.
-    with OllamaFixture(replies, port=11434, terminal_usage=(150, 12)) as provider:
+    with OllamaFixture(replies, port=11434, terminal_usage=(150, 12), expected_streaming=True) as provider:
         with tempfile.TemporaryDirectory(prefix="rejentt-workstream-") as tmp:
             root = Path(tmp)
             workspace, home = root / "workspace", root / "home"
@@ -115,7 +116,11 @@ def check(binary, mode, turns, size, helpers):
                                 data.clear()
                             provider.after_stream_item = observe_before_settlement
                         provider.step(i + 1)
-                        read_until(fd, data, b"Worked for" if mode == "stream" else marker(i).encode())
+                        # Ordinary native turns can also display provisional output.
+                        # Require authoritative settlement before the next submission.
+                        read_until(fd, data, b"Worked for")
+                        if mode != "stream" and marker(i).encode() not in data:
+                            read_until(fd, data, marker(i).encode())
                     except (AssertionError, RuntimeError) as cause:
                         raise RuntimeError(
                             f"{mode}: public result tail not verified on turn {i + 1}; "
@@ -129,6 +134,30 @@ def check(binary, mode, turns, size, helpers):
                         rss.append(usage[1])
                 wall_ms = (monotonic() - started) * 1000
                 end_usage = cpu_rss()
+                if mode == "scroll":
+                    # Read historical rows via *ordinary* PageUp/PageDown. Each
+                    # match uses fresh PTY output, never a cached startup frame.
+                    # Settle before scrolling, then shrink to force many seams.
+                    termios.tcsetwinsize(fd, (20, 92))
+                    draft = b"unsent-scroll-draft"
+                    os.write(fd, draft)
+                    read_until(fd, bytearray(), draft)
+                    for key, expected in ((b"\x1b[5~", marker(0)), (b"\x1b[6~", marker(count - 1))):
+                        until = monotonic() + 20
+                        frames = bytearray()
+                        while expected.encode() not in frames and monotonic() < until:
+                            os.write(fd, key)
+                            # Render/flush one key at a time; no flood of key
+                            # input while the terminal is applying new geometry.
+                            if select.select([fd], [], [], 0.1)[0]:
+                                chunk = os.read(fd, 65536)
+                                if not chunk:
+                                    raise RuntimeError("PTY closed during history traversal")
+                                frames.extend(chunk)
+                                if len(frames) > 2 * 1024 * 1024:
+                                    raise RuntimeError("unexpected history traversal volume")
+                        if expected.encode() not in frames:
+                            raise RuntimeError("continuous scroll did not reach its expected row")
                 if provider.request_count != count:
                     raise AssertionError("provider request count differs from completed turns")
                 os.write(fd, b"\x03")
@@ -236,22 +265,25 @@ def follow(binary, helpers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="installed rejentt adjacent to its native TUI")
-    parser.add_argument("--case", choices=("all", "long", "large", "stream", "follow"), default="all")
+    parser.add_argument("--case", choices=("all", "long", "large", "stream", "follow", "scroll"), default="all")
     parser.add_argument("--turns", type=int, default=40)
     parser.add_argument("--size", type=int, default=18 * 1024, help="bytes before large-result sentinel")
     args = parser.parse_args()
     if not 1 <= args.turns <= 128 or not 1 <= args.size <= 256 * 1024:
         parser.error("choose 1–128 turns and a 1–262144 byte fixture")
+    if args.case == "scroll" and args.turns < 24:
+        parser.error("scroll qualification requires at least 24 turns")
     module = runpy.run_path(str(Path(__file__).with_name("smoke-opentui-entrypoint.py")))
     helpers = module["native_terminal"], module["read_until"]
-    cases = ("long", "large", "stream", "follow") if args.case == "all" else (args.case,)
+    cases = ("long", "large", "stream", "follow", "scroll") if args.case == "all" else (args.case,)
     results, passed = [], True
     for case in cases:
         try:
             with redirect_stdout(sys.stderr):
                 binary = args.binary.resolve(strict=True)
                 results.append(follow(binary, helpers) if case == "follow" else
-                               check(binary, case, args.turns, args.size, helpers))
+                               check(binary, case, max(24, args.turns) if case == "scroll" else args.turns,
+                                     args.size, helpers))
         except (AssertionError, RuntimeError, OSError) as error:
             results.append({"case": case, "error": str(error)})
             passed = False

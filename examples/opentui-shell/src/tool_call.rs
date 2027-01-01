@@ -22,6 +22,7 @@ pub(super) enum Outcome {
 
 type PageActivity = Rc<dyn Fn(&App, bool) -> bool>;
 
+#[derive(Clone)]
 pub(crate) struct ToolCall {
     row: View,
     origin: opentui::widget::WeakWidget,

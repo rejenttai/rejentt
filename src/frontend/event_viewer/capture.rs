@@ -177,10 +177,16 @@ impl EventCapture {
                 // A tab becomes one ASCII space for display. Keep its byte
                 // offset so that rendering does not mistake it for indentation
                 // written as spaces. Offsets are sorted and bounded by reply bytes.
-                self.normalized_tab_offsets
-                    .extend(text.match_indices('\t').map(|(offset, _)| start + offset));
-                self.text
-                    .extend(text.chars().map(|ch| if ch == '\t' { ' ' } else { ch }));
+                let mut offset = 0;
+                for (tab, _) in text.match_indices('\t') {
+                    self.text.push_str(&text[offset..tab]);
+                    self.normalized_tab_offsets.push(start + tab);
+                    self.text.push(' ');
+                    offset = tab + 1;
+                }
+                // Normal deltas have no tabs: copy the validated UTF-8 slice
+                // once rather than decoding and re-encoding every scalar.
+                self.text.push_str(&text[offset..]);
                 let end = self.text.len();
                 // One range per contiguous text item or visible boundary,
                 // bounded by the number of visible text bytes.
@@ -332,6 +338,7 @@ impl EventCapture {
             // or authoritative status to the read-only viewer. Still enforce
             // its single-task boundary, as for the other scoped records.
             StreamEvent::TaskToolProgress { task_id, .. }
+            | StreamEvent::TaskUsageProgress { task_id, .. }
             | StreamEvent::TaskUsageSnapshot { task_id, .. }
             | StreamEvent::TaskToolDetailPart { task_id, .. }
             | StreamEvent::TaskToolOutput { task_id, .. }

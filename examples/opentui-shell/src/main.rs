@@ -69,6 +69,12 @@ struct Shell {
     token_room: Rc<Cell<bool>>,
     transcript: ScrollBox,
     #[cfg(feature = "runtime-host")]
+    archive: ScrollBox,
+    #[cfg(feature = "runtime-host")]
+    archive_selected: Rc<Cell<bool>>,
+    #[cfg(feature = "runtime-host")]
+    transcript_room: Rc<Cell<bool>>,
+    #[cfg(feature = "runtime-host")]
     message_clock: message_clock::MessageClock,
     status: working_status::WorkingStatus,
     follow_up: Text,
@@ -124,6 +130,13 @@ impl Shell {
             .sticky(true)
             .min_height(0)
             .grow(1.0);
+        #[cfg(feature = "runtime-host")]
+        let archive = ScrollBox::new(app)
+            .axes(false, true)
+            .sticky(false)
+            .min_height(0)
+            .grow(1.0)
+            .visible(false);
         let status = working_status::WorkingStatus::new(app);
         let follow_up = Text::new(app, "")
             .fg(app.theme().muted)
@@ -175,11 +188,10 @@ impl Shell {
             .child(&model_footer);
 
         let root = app.root();
-        root.column()
-            .child(&workspace_header)
-            .child(&transcript)
-            .child(status.widget())
-            .child(&follow_up);
+        root.column().child(&workspace_header).child(&transcript);
+        #[cfg(feature = "runtime-host")]
+        root.child(&archive);
+        root.child(status.widget()).child(&follow_up);
         #[cfg(feature = "runtime-host")]
         root.child(&slash_slot);
         root.child(&composer).child(&footer_row);
@@ -192,6 +204,12 @@ impl Shell {
             tokens,
             token_room: Rc::new(Cell::new(false)),
             transcript,
+            #[cfg(feature = "runtime-host")]
+            archive,
+            #[cfg(feature = "runtime-host")]
+            archive_selected: Rc::new(Cell::new(false)),
+            #[cfg(feature = "runtime-host")]
+            transcript_room: Rc::new(Cell::new(true)),
             #[cfg(feature = "runtime-host")]
             message_clock: message_clock::MessageClock::default(),
             status,
@@ -353,10 +371,29 @@ impl Shell {
             .visible(self.model_footer_room.get() && !self.model_footer.text().is_empty());
     }
 
+    #[cfg(feature = "runtime-host")]
+    fn show_archive(&self, selected: bool) {
+        self.archive_selected.set(selected);
+        self.transcript
+            .visible(self.transcript_room.get() && !selected);
+        self.archive.visible(self.transcript_room.get() && selected);
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn visible_transcript(&self) -> &ScrollBox {
+        if self.archive_selected.get() {
+            &self.archive
+        } else {
+            &self.transcript
+        }
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let (horizontal, vertical) = RejenttDark::outer_insets(cols, rows);
         self.root.padding_x(horizontal).padding_y(vertical);
         transcript_layout::resize(&self.transcript, cols, horizontal);
+        #[cfg(feature = "runtime-host")]
+        transcript_layout::resize(&self.archive, cols, horizontal);
         #[cfg(feature = "runtime-host")]
         self.message_clock.resize(cols);
         let cols = cols.saturating_sub(horizontal * 2);
@@ -416,7 +453,13 @@ impl Shell {
                 .saturating_sub(history_rows)
                 .clamp(1, MAX_DRAFT_ROWS),
         );
+        #[cfg(not(feature = "runtime-host"))]
         self.transcript.visible(history_rows != 0);
+        #[cfg(feature = "runtime-host")]
+        {
+            self.transcript_room.set(history_rows != 0);
+            self.show_archive(self.archive_selected.get());
+        }
     }
 }
 

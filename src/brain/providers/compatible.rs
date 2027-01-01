@@ -640,6 +640,7 @@ pub struct OpenAiCompatibleDecisionSource {
     provider: Option<OpenAiCompatibleProvider>,
     extra_headers: Vec<(String, String)>,
     native_streaming_enabled: bool,
+    frontend_streaming_enabled: bool,
     last_token_usage: Option<ModelTokenUsage>,
     repository_context: Option<Value>,
 }
@@ -758,6 +759,11 @@ impl OpenAiCompatibleDecisionSource {
             &[],
             &extra_headers,
         );
+        // Only host-configured built-ins with a dedicated decoder negotiate
+        // automatically. NVIDIA transport is part of its probe revision: a
+        // buffered probe must never authorize a streaming claim.
+        source.frontend_streaming_enabled = pinned_nvidia_transport.is_none()
+            && stream_flag.is_some_and(super::frontend_native_stream);
         source.native_streaming_enabled = native_streaming_enabled;
         Ok(source)
     }
@@ -773,6 +779,7 @@ impl OpenAiCompatibleDecisionSource {
             provider: None,
             extra_headers: Vec::new(),
             native_streaming_enabled: false,
+            frontend_streaming_enabled: false,
             last_token_usage: None,
             repository_context: None,
         }
@@ -880,6 +887,7 @@ impl OpenAiCompatibleDecisionSource {
             provider: Some(provider),
             extra_headers: extra_headers.to_vec(),
             native_streaming_enabled: false,
+            frontend_streaming_enabled: false,
             last_token_usage: None,
             repository_context: None,
         }
@@ -903,6 +911,15 @@ impl OpenAiCompatibleDecisionSource {
         self.choose_observed(goal, observations, project_guidance, cancellation, None)
     }
 
+    fn stream_provider(&self, observed: bool) -> Option<OpenAiCompatibleProvider> {
+        self.provider.filter(|&provider| {
+            (self.native_streaming_enabled || (observed && self.frontend_streaming_enabled))
+                && provider_descriptor(ModelProvider::OpenAiCompatible(provider))
+                    .native_decision_streaming_for_model(&self.core.model)
+                    == Some(true)
+        })
+    }
+
     pub(super) fn choose_observed(
         &mut self,
         goal: &str,
@@ -919,12 +936,7 @@ impl OpenAiCompatibleDecisionSource {
             });
         }
         let remaining = self.core.consume_decision_budget()?;
-        let stream_provider = self.provider.filter(|&provider| {
-            self.native_streaming_enabled
-                && provider_descriptor(ModelProvider::OpenAiCompatible(provider))
-                    .native_decision_streaming_for_model(&self.core.model)
-                    == Some(true)
-        });
+        let stream_provider = self.stream_provider(on_result.is_some());
         let request_context = CompatibleRequestContext {
             project_guidance,
             extension_declarations: &self.core.extension_declarations,
@@ -1062,6 +1074,38 @@ mod usage_tests {
     use super::*;
 
     #[test]
+    fn subscribed_transport_requires_both_builtin_route_and_qualified_model() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        let _guard = lock_environment();
+        let _clear = RestoreEnvironmentVariable::remove("REJENTT_GROQ_STREAM");
+        let source = |model| {
+            OpenAiCompatibleDecisionSource::new(
+                model,
+                OpenAiCompatibleCredentials::Groq {
+                    api_key: "fixture-key".into(),
+                },
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            source("openai/gpt-oss-120b").stream_provider(true),
+            Some(OpenAiCompatibleProvider::Groq)
+        );
+        assert_eq!(source("openai/gpt-oss-120b").stream_provider(false), None);
+        assert_eq!(source("unknown-alias").stream_provider(true), None);
+        let profile = OpenAiCompatibleDecisionSource::with_profile_endpoint(
+            "openai/gpt-oss-120b",
+            "fixture-key".into(),
+            1,
+            "http://localhost:1234".into(),
+        );
+        assert_eq!(profile.stream_provider(true), None);
+        let _disable = RestoreEnvironmentVariable::set("REJENTT_GROQ_STREAM", "0");
+        assert_eq!(source("openai/gpt-oss-120b").stream_provider(true), None);
+    }
+
+    #[test]
     fn pinned_nvidia_probe_uses_snapshot_instead_of_current_transport_flag() {
         use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
         let _environment = lock_environment();
@@ -1080,6 +1124,7 @@ mod usage_tests {
             )
             .unwrap();
             assert_eq!(source.native_streaming_enabled, streaming);
+            assert_eq!(source.stream_provider(true).is_some(), streaming);
             assert!(source.core.api_key == "synthetic-captured-key");
             assert_eq!(source.core.remaining_decisions, 1);
             assert_eq!(

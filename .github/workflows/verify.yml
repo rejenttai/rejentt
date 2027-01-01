@@ -15,6 +15,10 @@ on:
         description: 'Opt-in Unix release-profile native wrapper timing (requires full platforms)'
         type: boolean
         default: false
+      measure_workstream_performance:
+        description: 'Opt-in paired Linux native frame/resource measurement (requires full platforms)'
+        type: boolean
+        default: false
       qualify_managed_connect:
         description: 'Attempt strict fixed Linux CONNECT qualification (requires a provisioned host)'
         type: boolean
@@ -55,6 +59,7 @@ jobs:
           MACOS_CI_PAUSED: 'true'
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
+          MEASURE_WORKSTREAM_PERFORMANCE: ${{ inputs.measure_workstream_performance && 'true' || 'false' }}
           DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
@@ -69,6 +74,18 @@ jobs:
             echo "::error::release-profile performance measurement requires full_platforms."
             exit 1
           fi
+          # Optional input is absent outside workflow_dispatch, including
+          # the standalone planner contract fixtures.
+          case "${MEASURE_WORKSTREAM_PERFORMANCE:-false}" in
+            false) ;;
+            true)
+              if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$FULL_PLATFORMS" != true ]]; then
+                echo "::error::workstream performance measurement requires manual full_platforms."
+                exit 1
+              fi
+              ;;
+            *) echo "::error::Invalid workstream performance selection."; exit 1 ;;
+          esac
           arguments=(--event "$GITHUB_EVENT_NAME" --macos-paused "$MACOS_CI_PAUSED" --validate-contract)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             arguments+=(--base "$BASE_SHA" --head "$HEAD_SHA")
@@ -201,7 +218,7 @@ jobs:
       always() && !cancelled() && needs.plan-platforms.result == 'success' &&
       needs.plan-platforms.outputs.platforms_required == 'true'
     # Full macOS runs the native Seatbelt fixtures on the exact PR head.
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15') && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && ((inputs.measure_performance || matrix.os == 'macos-15' || (inputs.measure_workstream_performance && matrix.os == 'ubuntu-22.04')) && 240 || matrix.os == 'ubuntu-22.04' && 180) || 65 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
@@ -598,6 +615,39 @@ jobs:
           REJENTT_MEASURE_PACKAGE: '1'
           REJENTT_MEASURE_NATIVE_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_performance && '30' || '0' }}
         run: bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-release-bundle"
+      - name: Measure paired native workstream submission cadence and resources
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms && inputs.measure_workstream_performance
+        timeout-minutes: 45
+        shell: bash
+        env:
+          WORKSTREAM_BASELINE: 570693fdd7e887f69aed9c5f02af93ae21890bfd
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ ! "$WORKSTREAM_BASELINE" =~ ^[0-9a-f]{40}$ || "$WORKSTREAM_BASELINE" == "$GITHUB_SHA" ]]; then
+            echo "::error::Expected a distinct full baseline commit SHA."
+            exit 1
+          fi
+          # The checkout is shallow. Fetch a bounded ancestor graph of the
+          # exact candidate from the public repository, without checkout auth.
+          # Only build the audited, fixed Product baseline above. An arbitrary
+          # candidate ancestor is not sufficient authority to run its code.
+          git -c http.extraheader= fetch --no-tags --depth=128 https://github.com/rejenttai/rejentt.git "$GITHUB_SHA"
+          if ! git merge-base --is-ancestor "$WORKSTREAM_BASELINE" "$GITHUB_SHA"; then
+            echo "::error::Baseline is not a verified ancestor within the fetched history."
+            exit 1
+          fi
+          base_dir="$RUNNER_TEMP/workstream-baseline-source"
+          base_bundle="$RUNNER_TEMP/workstream-baseline-bundle"
+          git worktree add --detach "$base_dir" "$WORKSTREAM_BASELINE"
+          test "$(git -C "$base_dir" rev-parse HEAD)" = "$WORKSTREAM_BASELINE"
+          # Preserve the exact candidate build/target for subsequent native
+          # tests. Both bundles use the same qualified release entry point
+          # and the job-selected Rust toolchain; no provider credentials.
+          CARGO_TARGET_DIR="$RUNNER_TEMP/workstream-baseline-target" \
+            bash "$base_dir/scripts/build-opentui-bundle.sh" "$base_bundle" release
+          candidate="$RUNNER_TEMP/opentui-release-bundle"
+          bash scripts/measure-workstream-pair.sh "$base_bundle/rejentt-tui" "$candidate/rejentt-tui" "$WORKSTREAM_BASELINE" "$GITHUB_SHA"
       - name: Verify installed sandbox with distribution Bubblewrap
         id: linux_system_bwrap
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.full_platforms

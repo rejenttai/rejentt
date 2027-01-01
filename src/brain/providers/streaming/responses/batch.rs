@@ -49,9 +49,16 @@ impl ResponsesCallBatch {
         if self.completed.contains(&index) {
             return Err(ArgumentsError::InvalidEvent);
         }
+        let limit = crate::brain::limits::streamed_argument_limit(
+            self.function_names
+                .get(&index)
+                .map(String::as_str)
+                .unwrap_or_default(),
+            self.max_bytes_per_call,
+        );
         self.calls
             .entry(index)
-            .or_insert_with(|| ResponsesArguments::new(self.max_bytes_per_call))
+            .or_insert_with(|| ResponsesArguments::new(limit))
             .push(frame)
     }
 

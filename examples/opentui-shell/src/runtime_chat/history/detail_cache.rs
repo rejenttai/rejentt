@@ -79,7 +79,7 @@ impl DetailCache {
     pub(super) fn mount(
         &self,
         owner: &str,
-        task: &Task,
+        task: &TaskHistoryRecord,
         turn: &Turn,
         index: usize,
         app: &App,
@@ -193,7 +193,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = "00000000-0000-4000-8000-000000000001";
         let session = saved(dir.path(), id);
-        let task = &session.list_tasks()[0];
+        let view = session.committed_history_view();
+        let task = &view.list_tasks()[0];
         let turn = &task.turns()[0];
         let (owner, t, u) = (
             session.id().to_string(),
@@ -278,7 +279,8 @@ mod tests {
             .mount("another-owner", task, turn, 0, &app, &shell.transcript)
             .is_none());
         let other = saved(dir.path(), id);
-        let foreign = &other.list_tasks()[0];
+        let other_view = other.committed_history_view();
+        let foreign = &other_view.list_tasks()[0];
         assert!(history
             .details
             .mount(
@@ -341,7 +343,8 @@ mod tests {
                 ),
             ],
         );
-        let task = &session.list_tasks()[0];
+        let view = session.committed_history_view();
+        let task = &view.list_tasks()[0];
         let turn = &task.turns()[0];
         let (owner, t, u) = (
             session.id().to_string(),
@@ -370,7 +373,7 @@ mod tests {
             start: Cursor::default(),
             end: Cursor::at_task(1),
         }
-        .render(&app, &shell.transcript, &mut calls, &session, &cache);
+        .render(&app, &shell.transcript, &mut calls, &view, &cache);
         assert_eq!(
             calls.len(),
             3,

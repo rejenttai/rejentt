@@ -22,7 +22,10 @@ pub use errors::{
     WorkspaceSearchError, WorkspaceSearchLocation, WorkspaceWriteError,
 };
 pub(crate) use session::TaskCancellationBinding;
-pub use session::{TaskSession, TaskSessionSnapshot, TaskSnapshot, TurnSnapshot};
+pub use session::{
+    TaskHistoryRecord, TaskHistoryView, TaskSession, TaskSessionSnapshot, TaskSnapshot,
+    TurnSnapshot,
+};
 
 pub use super::task::{
     Task, TaskActivityEvent, TaskActivityKind, TaskEvent, TaskHistoryEvent, TaskHistoryTransition,

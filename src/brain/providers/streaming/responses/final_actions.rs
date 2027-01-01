@@ -208,6 +208,42 @@ mod tests {
     }
 
     #[test]
+    fn large_completion_budget_is_bound_to_registered_name() {
+        use crate::brain::limits::MAX_STREAMED_TOOL_ARGUMENT_BYTES;
+
+        for name in ["complete_task", "read_file"] {
+            let mut assembly = ResponsesFinalActions::new(1, MAX_STREAMED_TOOL_ARGUMENT_BYTES);
+            let start = frame(
+                "response.output_item.added",
+                json!({"output_index":0,"item":{"type":"function_call","call_id":"call_fixture","name":name}}),
+            );
+            assembly.consume_with_metadata(&start).unwrap();
+            let arguments =
+                json!({"result":"x".repeat(MAX_STREAMED_TOOL_ARGUMENT_BYTES)}).to_string();
+            let delta = frame(
+                "response.function_call_arguments.delta",
+                json!({"output_index":0,"delta":arguments}),
+            );
+            assert_eq!(
+                assembly.consume_with_metadata(&delta).is_ok(),
+                name == "complete_task"
+            );
+            if name == "complete_task" {
+                assembly
+                    .consume_with_metadata(&frame(
+                        "response.function_call_arguments.done",
+                        json!({"output_index":0}),
+                    ))
+                    .unwrap();
+                assert!(assembly.consume_with_metadata(&frame(
+                    "response.output_item.done",
+                    json!({"output_index":0,"item":{"type":"function_call","call_id":"call_fixture","name":"read_file"}}),
+                )).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn canonical_completion_requires_an_unambiguous_result_object() {
         use super::ArgumentsError;
 

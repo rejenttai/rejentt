@@ -648,7 +648,12 @@ impl OllamaDecisionSource {
         let remaining = self.remaining_decisions;
         self.remaining_decisions -= 1;
 
-        let streaming = self.profile_endpoint.is_none() && self.streaming_enabled;
+        let streaming = self.profile_endpoint.is_none()
+            && if on_result.is_some() {
+                super::providers::frontend_native_stream("REJENTT_OLLAMA_STREAM")
+            } else {
+                self.streaming_enabled
+            };
         let request = if streaming {
             build_streaming_chat_request_with_extensions(
                 &self.model,
@@ -708,10 +713,23 @@ impl OllamaDecisionSource {
                     }
                     for call in calls {
                         if let Some(arguments) = call.pointer("/function/arguments") {
+                            // A complete_task result is a final response, not an
+                            // executable argument. Keep the same whole-response
+                            // budget as a buffered response, never a wider one.
+                            // All other calls retain their stricter argument cap.
+                            let final_result = call
+                                .pointer("/function/name")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("complete_task")
+                                && advertised_tools.contains("complete_task");
+                            let limit = streamed_argument_limit(
+                                if final_result { "complete_task" } else { "" },
+                                MAX_STREAMED_TOOL_ARGUMENT_BYTES,
+                            );
                             if serde_json::to_vec(arguments)
                                 .map_err(|_| ModelError::InvalidJson)?
                                 .len()
-                                > MAX_STREAMED_TOOL_ARGUMENT_BYTES
+                                > limit
                             {
                                 return Err(ModelError::ResponseTooLarge);
                             }

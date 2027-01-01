@@ -339,8 +339,8 @@ fn ollama_streaming_enforces_response_and_tool_argument_limits() {
             "role": "assistant",
             "tool_calls": [{
                 "function": {
-                    "name": "complete_task",
-                    "arguments": {"result": oversized_result}
+                    "name": "write_file",
+                    "arguments": {"path": "fixture.txt", "content": oversized_result}
                 }
             }]
         },
@@ -348,6 +348,24 @@ fn ollama_streaming_enforces_response_and_tool_argument_limits() {
         "done": true
     })]);
     assert_stream_fails_closed(oversized_tool_call);
+}
+
+#[test]
+fn ollama_streaming_retains_large_final_result_within_response_budget() {
+    let result = "🦀\"\n".repeat(40_000);
+    let body = ndjson(&[json!({
+        "message": {"role":"assistant","tool_calls":[{"function":{"name":"complete_task","arguments":{"result":result}}}]},
+        "done_reason":"stop", "done":true
+    })]);
+    assert!(body.len() > crate::brain::limits::MAX_STREAMED_TOOL_ARGUMENT_BYTES);
+    let (address, server) = mock_server(vec![ok(body)]);
+    let mut source = OllamaDecisionSource::with_streaming_endpoint("test-model", 1, address);
+    assert_eq!(
+        source.choose_action("Finish the requested task", &[]),
+        WorkspaceAction::Complete { result }
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
 }
 
 #[test]

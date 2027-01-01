@@ -163,6 +163,16 @@ pub enum StreamEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_completion_tokens: Option<u64>,
     },
+    /// Transient cumulative counts explicitly reported while a provider request is open.
+    /// Not a final charge, stored aggregate, or successful completion.
+    TaskUsageProgress {
+        session_id: String,
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        reported: crate::core::usage::ReportedTokens,
+        estimated_remaining_tokens: Option<u64>,
+    },
     /// Host-scoped decision usage. Missing provider reports are unknown, not zero.
     /// Session counters cover model decisions, not auxiliary calls (e.g. titles).
     TaskUsageSnapshot {

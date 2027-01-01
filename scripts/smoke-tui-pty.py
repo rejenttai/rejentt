@@ -2389,6 +2389,7 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
             [] if choose else [("complete_task", {"result": "fixture completed"})],
             port=11434,
             literal_goal=None if choose else "abXcd",
+            expected_streaming=True,
         ) as fixture:
             root = Path(directory)
             config = root / "config.toml"
@@ -2766,6 +2767,7 @@ def smoke_chat_reuses_core_conversation(binary):
                 ("complete_task", {"result": "second synthetic answer"}),
             ],
             port=11434,
+            expected_streaming=True,
             expected_messages=[
                 [first],
                 [first, "first synthetic answer", second],
@@ -2845,6 +2847,7 @@ def exercise_saved_session(binary, root, config, work, *, override, bare=False):
         [("complete_task", {"result": "fixture completed"})],
         port=11434,
         literal_goal=goal,
+        expected_streaming=True,
     ) as provider:
         master, slave = pty.openpty()
         original = termios.tcgetattr(slave)

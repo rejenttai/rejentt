@@ -330,7 +330,10 @@ impl CompatibleStream {
                     .as_str()
                     .ok_or_else(|| framing.invalid_call("invalid streamed function arguments"))?;
                 if self.arguments.len().saturating_add(arguments.len())
-                    > MAX_STREAMED_TOOL_ARGUMENT_BYTES
+                    > crate::brain::limits::streamed_argument_limit(
+                        &self.name,
+                        MAX_STREAMED_TOOL_ARGUMENT_BYTES,
+                    )
                 {
                     return Err(ModelError::ProviderResponseTooLarge(framing.provider()));
                 }
@@ -1038,13 +1041,28 @@ mod tests {
     }
 
     #[test]
+    fn final_result_uses_whole_response_budget_and_cannot_change_identity() {
+        let mut stream = CompatibleStream::default();
+        let result = "x".repeat(MAX_STREAMED_TOOL_ARGUMENT_BYTES + 1);
+        let arguments = json!({"result":result}).to_string();
+        stream
+            .push(frame(call_delta(Some("call_fixture"), json!(arguments))))
+            .unwrap();
+        let mut changed = call_delta(None, json!(""));
+        changed["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = json!("write_file");
+        assert!(stream.push(frame(changed)).is_err());
+    }
+
+    #[test]
     fn oversized_arguments_map_to_response_too_large() {
         let mut stream = CompatibleStream::default();
+        let mut call = call_delta(
+            None,
+            Value::String("x".repeat(MAX_STREAMED_TOOL_ARGUMENT_BYTES + 1)),
+        );
+        call["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = json!("write_file");
         let error = stream
-            .push(frame(call_delta(
-                None,
-                Value::String("x".repeat(MAX_STREAMED_TOOL_ARGUMENT_BYTES + 1)),
-            )))
+            .push(frame(call))
             .expect_err("oversized arguments rejected");
         assert_eq!(failure_code(error), DecisionFailureCode::ResponseTooLarge);
     }

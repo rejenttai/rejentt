@@ -404,6 +404,8 @@ pub(super) fn run_task_turns(
                                     crate::streaming::MAX_FRONTEND_RESULT_BYTES;
                                 let mut summary_remaining =
                                     crate::streaming::MAX_FRONTEND_RESULT_BYTES;
+                                let mut last_usage_progress = None;
+                                let mut usage_progress_budget = 32;
                                 source.choose_frontend_action(
                                     decision_goal,
                                     model_observations,
@@ -412,6 +414,45 @@ pub(super) fn run_task_turns(
                                     &mut |delta| {
                                         use crate::brain::FrontendDelta;
                                         let (delta, remaining, summary) = match delta {
+                                            FrontendDelta::Usage(usage) => {
+                                                if !usage_snapshots
+                                                    || !usage_turn_announced
+                                                    || **damaged
+                                                    || usage_progress_budget == 0
+                                                    || task_cancellation_requested(cancellation)
+                                                {
+                                                    return;
+                                                }
+                                                let reported = crate::core::usage::ReportedTokens {
+                                                    input: usage.prompt_tokens,
+                                                    output: usage.completion_tokens,
+                                                    total: usage.total_tokens,
+                                                };
+                                                if reported == Default::default()
+                                                    || last_usage_progress == Some(reported)
+                                                {
+                                                    return;
+                                                }
+                                                last_usage_progress = Some(reported);
+                                                usage_progress_budget -= 1;
+                                                let event = StreamEvent::TaskUsageProgress {
+                                                    session_id: session_identity.to_string(),
+                                                    task_id: task_id.to_string(),
+                                                    turn_id: turn_id.to_string(),
+                                                    decision: decisions as u64,
+                                                    reported,
+                                                    estimated_remaining_tokens: declared_window
+                                                        .zip(reported.total)
+                                                        .and_then(|(w, n)| w.checked_sub(n)),
+                                                };
+                                                if let Err(cause) =
+                                                    write_stream_event(writers, seq, event)
+                                                {
+                                                    **damaged = true;
+                                                    delivery_error.get_or_insert(cause);
+                                                }
+                                                return;
+                                            }
                                             FrontendDelta::Answer(text) => {
                                                 (text, &mut answer_remaining, None)
                                             }

@@ -269,7 +269,7 @@ def smoke_model_composer(binary, workspace, env):
         ("denied", [write, read, complete]),
         ("cancelled", [read, read, complete]),
     ):
-        with OllamaFixture(replies, port=11434) as provider:
+        with OllamaFixture(replies, port=11434, expected_streaming=True) as provider:
             with native_terminal(binary, [], str(workspace), env, (provider.fileno(),)) as fd:
                 data = bytearray()
                 read_until(fd, data, b"fixture-model")
