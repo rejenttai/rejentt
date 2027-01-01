@@ -423,7 +423,7 @@ def exercise_command_dialog(c):
     c.write(b"x")
     c.output.expect(b"no-such-command-zqx", allow_cursor_visibility=True)
     c.write(b"\x1b")
-    c.output.expect(b"Write a draft", allow_wrap=True)
+    c.output.expect(b"Manual model required", allow_wrap=True)
     c.write(b"Y")
     c.output.expect(b"draftY", allow_cursor_visibility=True)
     c.write("ก้".encode("utf-8"))
