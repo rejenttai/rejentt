@@ -61,19 +61,18 @@ class AggregateGateTests(unittest.TestCase):
     ):
         shell = workflow_run("Require all selected platform checks to pass")
         if run_tui is None:
-            run_tui = "false" if scope in ("docs", "draft-fast") else "true"
+            run_tui = "false" if scope == "docs" else "true"
         if run_release is None:
             run_release = "true" if scope in ("full", "linux-only", "windows-only", "app-server", "tui") else "false"
         if unverified_platforms is None:
             unverified_platforms = (
-                '["linux","macos","windows"]' if scope == "draft-fast"
-                else '[]' if release_qualification == "true"
+                '[]' if release_qualification == "true"
                 else '["macos"]'
             )
         if selected_platforms is None:
             selected = (
                 ["ubuntu-22.04", "macos-15", "windows-latest"]
-                if release_qualification == "true"
+                if release_qualification == "true" or unverified_platforms == "[]"
                 else ["ubuntu-22.04", "windows-latest"]
                 if platforms_required == "true"
                 else []
@@ -397,39 +396,21 @@ class AggregateGateTests(unittest.TestCase):
         self.assertIn("macos-15", source)
         self.assertIn("github.event_name == 'pull_request' && 2 || 1", source)
 
-    def test_draft_gate_is_advisory_and_cannot_claim_full_checks(self):
+    def test_draft_runs_the_same_required_aggregate_check_as_ready_prs(self):
         code, summary = self.gate(
-            scope="draft-fast",
-            platform="skipped",
-            platforms_required="false",
-            native_windows="skipped",
-            native_required="false",
+            scope="full",
             event="pull_request",
             draft="true",
+            unverified_platforms="[]",
         )
         self.assertEqual(code, 0)
-        self.assertIn("NOT_RUN", summary)
-        for field, invalid in (
-            ("draft", "false"),
-            ("event", "workflow_dispatch"),
-            ("plan", "failure"),
-            ("platform", "success"),
-            ("native_windows", "success"),
-            ("platforms_required", "true"),
-            ("native_required", "true"),
-        ):
-            with self.subTest(field=field):
-                arguments = {
-                    "scope": "draft-fast",
-                    "platform": "skipped",
-                    "platforms_required": "false",
-                    "native_windows": "skipped",
-                    "native_required": "false",
-                    "event": "pull_request",
-                    "draft": "true",
-                }
-                arguments[field] = invalid
-                self.assertNotEqual(self.gate(**arguments)[0], 0)
+        self.assertNotIn("NOT_RUN", summary)
+        for state in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(state=state):
+                self.assertNotEqual(self.gate(
+                    scope="full", event="pull_request", draft="true",
+                    unverified_platforms="[]", platform=state,
+                )[0], 0)
 
     def test_expensive_steps_use_planner_outputs_and_fail_on_unexpected_skips(self):
         source = WORKFLOW.read_text(encoding="utf-8")
@@ -497,24 +478,21 @@ class AggregateGateTests(unittest.TestCase):
                 )
                 self.assertCountEqual(failures, expected)
 
-    def test_deferred_workflows_keep_draft_names_and_ready_for_review_triggers(self):
+    def test_draft_runs_keep_required_check_names_and_automatic_triggers(self):
         workflows = WORKFLOW.parent
-        for filename, draft_name, required in (
-            ("msrv.yml", "msrv-draft", "msrv"),
-            ("coverage.yml", "coverage-draft", "coverage"),
-            ("codeql.yml", "codeql-draft", "Analyze (rust)"),
-            ("ubuntu-local-install.yml", "rehearse-local-install-draft", "rehearse-local-install"),
+        for filename, required in (
+            ("msrv.yml", "msrv"),
+            ("coverage.yml", "coverage"),
+            ("codeql.yml", "Analyze (rust)"),
+            ("ubuntu-local-install.yml", "rehearse-local-install"),
         ):
             with self.subTest(filename=filename):
                 source = (workflows / filename).read_text(encoding="utf-8")
                 self.assertIn(
                     "types: [opened, synchronize, reopened, ready_for_review, edited]", source,
                 )
-                self.assertIn(f"'{draft_name}' || '{required}'", source)
-                self.assertIn(
-                    "if: github.event_name != 'pull_request' || !github.event.pull_request.draft",
-                    source,
-                )
+                self.assertIn(f"name: {required}", source)
+                self.assertNotIn("!github.event.pull_request.draft", source)
 
     def test_workstream_benchmark_builds_only_the_audited_baseline(self):
         source = WORKFLOW.read_text(encoding="utf-8")
@@ -668,7 +646,10 @@ class WorkflowPlannerTests(unittest.TestCase):
                         self.assertIn("NOT_RUN", summary)
 
             for name, event, draft, full, expected_scope, expected_platforms in (
-                ("draft", "pull_request", "true", "false", "draft-fast", []),
+                (
+                    "draft", "pull_request", "true", "false", "full",
+                    ["ubuntu-22.04", "macos-15", "windows-latest"],
+                ),
                 (
                     "main", "push", "false", "false", "full",
                     ["ubuntu-22.04", "macos-15", "windows-latest"],
@@ -696,9 +677,9 @@ class WorkflowPlannerTests(unittest.TestCase):
                     self.assertEqual(
                         (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
                         (
-                            event != "pull_request",
-                            event != "pull_request",
-                            event != "pull_request",
+                            event != "pull_request" or draft == "true",
+                            event != "pull_request" or draft == "true",
+                            event != "pull_request" or draft == "true",
                         ),
                     )
                     self.assertEqual(
@@ -709,10 +690,7 @@ class WorkflowPlannerTests(unittest.TestCase):
                         ),
                         (plan["native_mxc"], plan["run_tui"], plan["run_release"]),
                     )
-                    if name in {"manual", "main"}:
-                        self.assertNotIn("NOT_RUN", summary)
-                    else:
-                        self.assertIn("NOT_RUN", summary)
+                    self.assertNotIn("NOT_RUN", summary)
 
 
     def test_workstream_measurement_is_manual_full_only_and_defaults_off(self):
@@ -721,7 +699,7 @@ class WorkflowPlannerTests(unittest.TestCase):
             (repository / "scripts").mkdir()
             base, head = self.synthetic_pr(repository, "src/brain/providers.rs")
             cases = (
-                ("pull_request", "true", "false", "draft-fast"),
+                ("pull_request", "true", "false", "providers"),
                 ("pull_request", "false", "false", "providers"),
                 ("push", "false", "false", "full"),
                 ("workflow_dispatch", "false", "true", "full"),

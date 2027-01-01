@@ -38,6 +38,17 @@ class WorkflowRegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unregistered/missing jobs"):
                 PLAN.load_registry(root)
 
+    def test_msrv_suites_are_independently_registered_with_one_required_gate(self):
+        registry = PLAN.load_registry(ROOT)
+        jobs = registry["workflows"]["msrv.yml"]["jobs"]
+        self.assertEqual(set(jobs), {"msrv-suites", "msrv"})
+        self.assertEqual(
+            [lane["suite"] for lane in jobs["msrv-suites"]["matrix_lanes"]],
+            ["all-targets", "app-server", "opentui", "sandbox", "docs"],
+        )
+        self.assertEqual(jobs["msrv"]["depends_on"], ["msrv-suites"])
+        self.assertEqual(jobs["msrv"]["check_name"], "msrv")
+
     def test_incomplete_or_cyclic_job_inputs_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -212,8 +223,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         }
         self.assertEqual(result["fallback"], False)
         self.assertEqual((baseline, counts["execute"], counts["reused"], counts["unaffected"]),
-                         (14, 9, 3, 2))
-        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 35.7, places=1)
+                         (19, 10, 7, 2))
+        self.assertAlmostEqual((baseline - counts["execute"]) / baseline * 100, 47.4, places=1)
         self.assertEqual(result["jobs"]["audit.yml::audit"]["state"], "execute")
         self.assertEqual(result["jobs"]["coverage.yml::coverage"]["state"], "reused")
 

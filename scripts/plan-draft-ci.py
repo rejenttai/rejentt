@@ -397,22 +397,7 @@ def build_plan(
     head: str | None = None, full_platforms: bool = False,
     macos_paused: bool = True, repo_root: Path | None = None,
 ) -> dict:
-    """Apply draft, blocking, post-merge and manual qualification policy."""
-    if event == "pull_request" and draft:
-        return {
-            "scope": "draft-fast",
-            "components": [],
-            "platforms": [],
-            "matrix": [],
-            "native_mxc": False,
-            "scoped_network_required": False,
-            "run_tui": False,
-            "run_release": False,
-            "unverified_platforms": ["linux", "macos", "windows"],
-            "fallback": False,
-            "reason": "draft advisory checks only",
-            "release_qualification": False,
-        }
+    """Plan automatic PR and push verification without weakening Draft checks."""
     if event == "pull_request":
         plan = plan_pull_request(base or "", head or "", repo_root=repo_root)
         changed_paths = plan.pop("changed_paths", [])

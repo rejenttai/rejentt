@@ -70,9 +70,9 @@ widens verification. Non-draft source changes select Linux, macOS and Windows;
 explicit documentation-only changes skip product runners. Audit, release
 packaging and installation still run for third-party license changes. The
 complete mapping, evidence rules and current validation limits are in the
-[CI verification strategy](.github/workflows/README.md). Draft jobs remain
-advisory. Release and native resource qualification retain their explicit
-authorization boundaries.
+[CI verification strategy](.github/workflows/README.md). Draft PRs use the
+same impact-selected automatic checks as ready PRs. Release and native resource
+qualification retain their explicit authorization boundaries.
 At exact PR head
 `bea75104ea69a89504c91810554ad4cdad0ddd33`, full-platform run
 [`50746850868`](https://github.com/rejenttai/rejentt/actions/runs/50746850868)

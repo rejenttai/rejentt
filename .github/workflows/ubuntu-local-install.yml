@@ -23,7 +23,6 @@ concurrency:
 
 jobs:
   build-install-candidate:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     outputs:
       artifact_id: ${{ steps.resolve.outputs.artifact_id }}
       archive_sha: ${{ steps.resolve.outputs.archive_sha }}
@@ -322,8 +321,8 @@ jobs:
           echo "Installation test: ${EVIDENCE_STATE:-unavailable} (${EVIDENCE_REASON:-planner did not complete})" >> "$GITHUB_STEP_SUMMARY"
 
   rehearse-local-install:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'rehearse-local-install-draft' || 'rehearse-local-install' }}
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    name: rehearse-local-install
+    if: always()
     needs: [build-install-candidate, test-install-candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

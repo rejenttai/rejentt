@@ -38,7 +38,7 @@ concurrency:
 jobs:
   native-candidate:
     # Evidence only. Do not publish a distribution or replace existing CI gates.
-    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/opentui-entrypoint'
     strategy:
       fail-fast: false
       matrix:

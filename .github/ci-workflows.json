@@ -186,7 +186,7 @@
       "selection": "always",
       "owner": "Rust compatibility",
       "jobs": {
-        "msrv": {
+        "msrv-suites": {
           "selection": "impact",
           "inputs": [
             "src/**",
@@ -213,6 +213,27 @@
           "inputs_from": [],
           "runner": "ubuntu-latest",
           "toolchain": "rust-1.94.1",
+          "check_name": "MSRV suite ({matrix.suite})",
+          "matrix_lanes": [
+            { "suite": "all-targets" },
+            { "suite": "app-server" },
+            { "suite": "opentui" },
+            { "suite": "sandbox" },
+            { "suite": "docs" }
+          ]
+        },
+        "msrv": {
+          "selection": "always",
+          "inputs": [
+            ".github/workflows/msrv.yml",
+            ".github/ci-workflows.json",
+            "scripts/ci_job_plan.py",
+            "scripts/ci_evidence.py"
+          ],
+          "depends_on": ["msrv-suites"],
+          "inputs_from": [],
+          "runner": "ubuntu-latest",
+          "toolchain": "python3+bash",
           "check_name": "msrv"
         }
       }

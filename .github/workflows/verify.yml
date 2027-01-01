@@ -61,7 +61,6 @@ jobs:
           FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
           MEASURE_PERFORMANCE: ${{ inputs.measure_performance && 'true' || 'false' }}
           MEASURE_WORKSTREAM_PERFORMANCE: ${{ inputs.measure_workstream_performance && 'true' || 'false' }}
-          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
         shell: bash
@@ -91,7 +90,6 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             arguments+=(--base "$BASE_SHA" --head "$HEAD_SHA")
           fi
-          if [[ "$DRAFT_PR" == true ]]; then arguments+=(--draft); fi
           if [[ "$FULL_PLATFORMS" == true ]]; then arguments+=(--full-platforms); fi
           plan_json=$(python3 -B scripts/plan-draft-ci.py "${arguments[@]}")
           PLAN_JSON="$plan_json" python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
@@ -119,16 +117,14 @@ jobs:
               print(f"{name}={value}")
           print("plan=" + json.dumps(plan, sort_keys=True, separators=(",", ":")))
           PYTHON
-          scope_label=impact-aware
-          if [[ "$DRAFT_PR" == true ]]; then scope_label='draft advisory'; fi
-          echo "### Verification scope: $scope_label" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Verification scope: impact-aware" >> "$GITHUB_STEP_SUMMARY"
           PLAN_JSON="$plan_json" python3 - <<'PYTHON' >> "$GITHUB_STEP_SUMMARY"
           import json
           import os
 
           plan = json.loads(os.environ["PLAN_JSON"])
           print(f"Scope: `{plan['scope']}`")
-          print("Affected areas: " + (", ".join(plan["components"]) or "none (draft advisory)"))
+          print("Affected areas: " + (", ".join(plan["components"]) or "none"))
           print("Selected platforms: " + (", ".join(plan["platforms"]) or "none"))
           print("Windows native MXC: " + ("required" if plan["native_mxc"] else "NOT_RUN"))
           print("Linux scoped-network native qualification: " + ("required" if plan["scoped_network_required"] else "NOT_RUN"))
@@ -152,14 +148,6 @@ jobs:
             '5bc8fb2c8f757e34a0d8f4644f589d57609e213f'
           git show --check --format=oneline HEAD -- . \
             ':(exclude)crates/rejentt-bwrap/vendor/bubblewrap/COPYING'
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft
-        with:
-          toolchain: stable
-          components: rustfmt
-      - name: Fast draft formatting
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft
-        run: cargo fmt --all -- --check
   qualify-managed-connect:
     name: First-party CONNECT / native Linux
     if: github.event_name == 'workflow_dispatch' && inputs.qualify_managed_connect
@@ -1092,8 +1080,8 @@ jobs:
         timeout-minutes: 20
         run: pwsh -File scripts/check-windows-native-mxc-host-state.ps1 -Action Verify
   verify:
-    # Manual and focused draft runs do not publish the PR's required check.
-    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || (github.event_name == 'pull_request' && github.event.pull_request.draft && 'verify-draft' || 'verify') }}
+    # Keep one exact required check identity on Draft and ready PRs.
+    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
     needs: [plan-platforms, verify-platforms, verify-windows-native-mxc, verify-scoped-network-native, qualify-managed-connect]
     runs-on: ubuntu-latest
@@ -1103,7 +1091,6 @@ jobs:
         env:
           PLAN_RESULT: ${{ needs.plan-platforms.result }}
           RUN_EVENT: ${{ github.event_name }}
-          DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
           PLATFORM_SCOPE: ${{ needs.plan-platforms.outputs.scope }}
           SELECTED_PLATFORMS: ${{ needs.plan-platforms.outputs.platforms }}
           PLATFORM_MATRIX: ${{ needs.plan-platforms.outputs.matrix }}
@@ -1149,13 +1136,13 @@ jobs:
             echo "::error::The impact planner did not succeed (plan=$PLAN_RESULT)."
             exit 1
           fi
-          if ! python3 - "$SELECTED_PLATFORMS" "$PLATFORM_MATRIX" "$PLATFORMS_REQUIRED" "$PLATFORM_SCOPE" "$NATIVE_MXC_REQUIRED" "$RUN_TUI" "$RUN_RELEASE" "$UNVERIFIED_PLATFORMS" "$RUN_EVENT" "$DRAFT_PR" "$RELEASE_QUALIFICATION" <<'PYTHON'
+          if ! python3 - "$SELECTED_PLATFORMS" "$PLATFORM_MATRIX" "$PLATFORMS_REQUIRED" "$PLATFORM_SCOPE" "$NATIVE_MXC_REQUIRED" "$RUN_TUI" "$RUN_RELEASE" "$UNVERIFIED_PLATFORMS" "$RUN_EVENT" "$RELEASE_QUALIFICATION" <<'PYTHON'
           import json
           import sys
 
           selected = json.loads(sys.argv[1])
           matrix = json.loads(sys.argv[2])
-          required, scope, native, tui, release, unverified, event, draft, qualification = sys.argv[3:]
+          required, scope, native, tui, release, unverified, event, qualification = sys.argv[3:]
           unverified = json.loads(unverified)
           linux, macos, windows = "ubuntu-22.04", "macos-15", "windows-latest"
           known = {linux, macos, windows}
@@ -1177,7 +1164,6 @@ jobs:
 
           rules = {
               "docs": ([], "false", "false", "false"),
-              "draft-fast": ([], "false", "false", "false"),
               "linux-only": ([linux], "false", "true", "true"),
               "windows-only": ([windows], "true", "true", "true"),
               "cli": ([linux, windows], "false", "true", "false"),
@@ -1187,32 +1173,25 @@ jobs:
               "app-server": ([linux, windows], "true", "true", "true"),
               "full": ([linux, windows], "true", "true", "true"),
           }
-          if scope not in rules or event not in {"pull_request", "push", "workflow_dispatch"} or draft not in {"true", "false"}:
+          if scope not in rules or event not in {"pull_request", "push", "workflow_dispatch"}:
               raise SystemExit("unknown verification scope or event")
           platforms, *flags = rules[scope]
           if [native, tui, release] != flags:
               raise SystemExit("verification scope and required checks disagree")
-          if scope == "draft-fast":
-              if event != "pull_request" or draft != "true" or qualification != "false" or unverified != ["linux", "macos", "windows"]:
-                  raise SystemExit("invalid draft advisory scope")
-          else:
-              if draft != "false" or unverified not in ([], ["macos"]):
-                  raise SystemExit("invalid non-draft platform evidence")
-              if event != "pull_request" and scope != "full":
-                  raise SystemExit("non-PR verification requires full scope")
-              if qualification == "true" and (event != "workflow_dispatch" or unverified != []):
-                  raise SystemExit("invalid manual release qualification")
-              if platforms and unverified == []:
-                  platforms = [linux, macos, windows]
+          if unverified not in ([], ["macos"]):
+              raise SystemExit("invalid platform evidence")
+          if event != "pull_request" and scope != "full":
+              raise SystemExit("non-PR verification requires full scope")
+          if qualification == "true" and (event != "workflow_dispatch" or unverified != []):
+              raise SystemExit("invalid manual release qualification")
+          if platforms and unverified == []:
+              platforms = [linux, macos, windows]
           if selected != platforms:
               raise SystemExit("verification scope and selected platforms disagree")
           PYTHON
           then
             echo '::error::Invalid verification scope, platform matrix or required-check evidence.'
             exit 1
-          fi
-          if [ "$PLATFORM_SCOPE" = draft-fast ]; then
-            echo 'Draft advisory only; native verification NOT_RUN. This is not merge evidence.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$RUN_EVENT" != pull_request ]; then
             if [ "$PLATFORMS_REQUIRED" != true ] || [ "$NATIVE_MXC_REQUIRED" != true ] ||

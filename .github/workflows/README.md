@@ -59,7 +59,7 @@ recorded prior results cannot replace current host admission assertions.
 
 ## Inventory-to-implementation coverage
 
-The registry currently validates 10 workflow files, 17 declared jobs and 21
+The registry currently validates 10 workflow files, 18 declared jobs and 26
 expanded job instances. Its exact workflow/job inventory rejects unregistered
 jobs. The input globs and dependencies are the planner contract; changed paths
 that match no declared verification input trigger conservative full
@@ -73,7 +73,8 @@ verification.
 | `verify.yml::verify-windows-native-mxc` | Runs when registered Windows/native inputs are affected; preserves the existing exact WFP and cleanup assertions and always performs fresh host qualification. |
 | `verify.yml::qualify-managed-connect` | Explicit manual qualification remains outside automatic PR selection. |
 | `verify.yml::verify` | Always evaluates selected job results and remains the required aggregate check. |
-| `msrv.yml::msrv` | Shared evidence check and receipt cover the current whole MSRV job. |
+| `msrv.yml::msrv-suites` | Five independently retryable MSRV suite lanes record exact runner and input evidence. |
+| `msrv.yml::msrv` | Always verifies that every MSRV suite passed or reused compatible evidence. |
 | `coverage.yml::coverage` | Shared evidence check and receipt cover the current whole coverage job. |
 | `codeql.yml::analyze` | Shared evidence check and receipt; security evidence expires after 24 hours. |
 | `audit.yml::audit` | Shared evidence check and receipt; audit evidence expires after 24 hours. |
@@ -85,20 +86,20 @@ verification.
 | `verify-runner-recovery.yml::recover` | Operational, authenticated single-retry policy; not reused as product verification evidence. |
 | `ci-completion-signal.yml::signal` | Operational completion reporting over exact registered check identities. |
 
-This checkpoint does not yet satisfy every Issue #183 acceptance item. The
-Verify platform job and MSRV job still contain multiple suites inside one
-retryable job, so their internal compile/test units are not independently
-reused. Exact-head non-draft behavior across hosted runners, a matched wall-time
-and runner-minute comparison, and independent exact-head review remain
-unverified. The PR stays Draft until those applicable requirements are closed.
+This checkpoint does not yet satisfy every acceptance item. MSRV
+has five independently evidenced suite lanes, but Verify platform lanes still
+group multiple suites inside one retryable job. Exact-head hosted behavior
+across all automatic workflows, a matched wall-time and runner-minute
+comparison, and independent exact-head review remain unverified. The PR stays
+Draft until those applicable requirements are closed.
 
-Non-draft code changes and main pushes include Linux, macOS and Windows in the
-platform plan. Documentation-only changes can skip product platform jobs.
-Draft PRs retain the separate advisory `verify-draft` identity and do not claim
-platform, MSRV, Coverage, CodeQL or installation evidence. Audit still runs on
-every PR. Moving a PR to Ready for Review and changing its base or head
-recomputes the exact diff. Release-profile and native resource qualification
-remain comprehensive and preserve their existing manual authorization.
+Draft and ready PRs use the same exact change-impact plan and stable required
+check identities. MSRV, Coverage, CodeQL and installation run automatically
+when their inputs change; Audit still runs on every PR. Missing revisions or
+unknown inputs select the conservative full plan. Moving a PR to Ready for
+Review and changing its base or head recomputes the exact diff. Release-profile
+and native resource qualification remain comprehensive and preserve their
+existing manual authorization.
 
 The existing Cargo cache remains keyed by locked dependencies and platform.
 The installation build is split from installation testing, and failed jobs can
@@ -109,18 +110,19 @@ uses a 24-hour limit. Runner-image or toolchain changes invalidate reuse.
 ## Verification status and measurement
 
 The local planner fixture `docs/third-party-licenses.md` uses a full-run
-baseline of 14 automatic verification job instances. With compatible prior
-receipts, the registry plan executes 9 jobs, reuses 3, and marks 2 dynamic host
-checks unaffected (35.7% fewer job executions for that fixture). The planner
+baseline of 19 automatic verification job instances. With compatible prior
+receipts, the registry plan executes 10 jobs, reuses 7, and marks 2 dynamic host
+checks unaffected (47.4% fewer job executions for that fixture). The planner
 test covers changed source, deletion, rename, missing evidence, dependency
 propagation, failed attempts, artifact expiry/tampering, matrix selection and
 unknown-input fallback. This is a controlled local planning measurement, not a
 hosted CI timing or a measured runner-minute reduction.
 
-The exact-head GitHub Actions behavior, cross-platform artifact reuse,
-runner-minute reduction and independent review remain pending. A review-ready
-pull request run is required to record those results. Draft-only and local
-results are not claimed as completed product CI qualification.
+Exact-head GitHub Actions behavior across all automatic jobs, cross-platform
+artifact reuse, runner-minute reduction and independent review remain pending.
+Draft runs execute automatic verification but do not grant release or manual
+native qualification authorization. These pending results are not claimed as
+completed product CI qualification.
 
 ## Explicit Linux resource qualification
 

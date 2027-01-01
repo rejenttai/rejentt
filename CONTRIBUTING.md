@@ -230,14 +230,14 @@ inputs are affected. Every selected run reacquires host security state and
 delegated cgroup capabilities because those inputs change independently of the
 source revision.
 
-Draft PRs keep the advisory `verify-draft` aggregate. They run formatting,
-patch and planner/gate regressions; MSRV, Coverage, CodeQL and installation
-jobs keep distinct draft names and do not claim merge evidence. Audit still
-runs on each PR. Ready-for-review, base changes and later head updates trigger
-planning against the exact current merge. The `rehearse-local-install`
-aggregate and existing required checks keep their stable names. Main pushes
-retain all-platform, native, TUI and release checks. Comprehensive release and
-candidate-specific native resource workflows remain explicitly authorized.
+Draft and ready PRs run the same impact-selected automatic checks under the
+same stable required names. MSRV, Coverage, CodeQL and installation run when
+their inputs change; Audit runs on each PR. Ready-for-review, base changes and
+later head updates re-plan against the exact current merge. The
+`rehearse-local-install` aggregate and existing required checks keep their
+stable names. Main pushes retain all-platform, native, TUI and release checks.
+Comprehensive release and candidate-specific native resource workflows remain
+explicitly authorized.
 
 The `Verify runner recovery` workflow requests one targeted retry only for a
 proven, isolated runner admission failure on the current same-repository head.

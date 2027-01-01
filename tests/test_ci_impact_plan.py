@@ -569,11 +569,14 @@ class PathPlanTests(unittest.TestCase):
         self.assertEqual(plan["components"], ["sandbox"])
         self.assertTrue(plan["run_release"])
 
-    def test_draft_ready_push_and_manual_events_keep_distinct_evidence_scopes(self):
+    def test_draft_fails_closed_to_full_verification_without_revision_evidence(self):
         draft = PLANNER.build_plan(event="pull_request", draft=True)
-        self.assertEqual(draft["scope"], "draft-fast")
-        self.assertEqual(draft["platforms"], [])
-        self.assertFalse(draft["native_mxc"])
+        self.assertEqual(draft["scope"], "full")
+        self.assertEqual(
+            draft["platforms"], ["ubuntu-22.04", "macos-15", "windows-latest"]
+        )
+        self.assertTrue(draft["fallback"])
+        self.assertTrue(draft["native_mxc"])
 
         pushed = PLANNER.build_plan(event="push")
         self.assertEqual(pushed["scope"], "full")
@@ -641,6 +644,10 @@ class PathPlanTests(unittest.TestCase):
             ready = PLANNER.build_plan(
                 event="pull_request", base=base, head=first_head, repo_root=repository
             )
+            draft = PLANNER.build_plan(
+                event="pull_request", draft=True, base=base, head=first_head,
+                repo_root=repository,
+            )
 
             self.git(repository, "checkout", "-q", first_head)
             (repository / "src/cli.rs").write_text("second head\n", encoding="utf-8")
@@ -656,6 +663,9 @@ class PathPlanTests(unittest.TestCase):
         self.assertEqual(ready["scope"], "full")
         self.assertEqual(subsequent["scope"], "full")
         self.assertEqual(ready["matrix"], subsequent["matrix"])
+        for field in ("scope", "platforms", "matrix", "native_mxc", "run_tui", "run_release"):
+            with self.subTest(field=field):
+                self.assertEqual(draft[field], ready[field])
 
     @classmethod
     def merge_checkout(cls, repository, base, head):

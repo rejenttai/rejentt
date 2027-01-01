@@ -21,8 +21,7 @@ permissions:
 
 jobs:
   analyze:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'codeql-draft' || 'Analyze (rust)' }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: Analyze (rust)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
