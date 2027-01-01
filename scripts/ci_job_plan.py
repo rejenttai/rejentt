@@ -44,6 +44,26 @@ def _workflow_job_ids(path: Path) -> set[str]:
     return jobs
 
 
+def _workflow_trigger_events(path: Path) -> set[str]:
+    """Read top-level GitHub event names and reject an unreadable `on` block."""
+    found_on = False
+    events: set[str] = set()
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not found_on:
+            if line == "on:":
+                found_on = True
+            continue
+        if line and not line[0].isspace():
+            break
+        if line.startswith("  ") and not line.startswith("   "):
+            match = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)
+            if match:
+                events.add(match.group(1))
+    if not found_on or not events:
+        raise ValueError(f"workflow event inventory is unreadable: {Path(path).name}")
+    return events
+
+
 def _workflow_job_needs(path: Path, job_id: str) -> set[str]:
     """Read a simple scalar or inline-list `needs` field without guessing YAML."""
     lines = Path(path).read_text(encoding="utf-8").splitlines()
@@ -209,6 +229,14 @@ def load_registry(repo_root: Path) -> dict:
             raise ValueError(
                 f"unregistered/missing jobs in {workflow_name}: {sorted(actual_jobs ^ set(jobs))}"
             )
+        if tier == "verification":
+            required_events = {"pull_request", "push"}
+            actual_events = _workflow_trigger_events(workflow_directory / workflow_name)
+            if not required_events.issubset(actual_events):
+                raise ValueError(
+                    f"automatic verification workflow must trigger on PRs and pushes: "
+                    f"{workflow_name} missing {sorted(required_events - actual_events)}"
+                )
         gate_job = workflow.get("gate_job")
         if len(jobs) > 1 and gate_job is None:
             raise ValueError(

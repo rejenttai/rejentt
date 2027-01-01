@@ -88,6 +88,16 @@ class WorkflowRegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate CI registry key"):
                 PLAN.load_registry(root)
 
+    def test_automatic_verification_workflows_keep_pr_and_push_triggers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / ".github", root / ".github")
+            workflow = root / ".github/workflows/coverage.yml"
+            source = workflow.read_text(encoding="utf-8")
+            workflow.write_text(source.replace("  push:\n    branches: [main]\n", "", 1))
+            with self.assertRaisesRegex(ValueError, "must trigger on PRs and pushes"):
+                PLAN.load_registry(root)
+
     def test_verify_registration_requires_aggregate_and_reusable_evidence_coverage(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
