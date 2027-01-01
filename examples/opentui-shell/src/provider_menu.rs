@@ -3,6 +3,7 @@
 
 use crate::{
     home_screen::{safe_session_title, RecentSession},
+    ui::{DialogFrame, DialogHost, DialogKind, DialogResult, DialogSlots, SelectState},
     Shell,
 };
 use opentui::prelude::*;
@@ -131,7 +132,7 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
 }
 
 struct BrowseLayout {
-    panel: View,
+    frame: DialogFrame,
     heading: Text,
     list: ScrollBox,
     full_notice: Text,
@@ -142,14 +143,12 @@ impl BrowseLayout {
         let geometry = browse_geometry(&self.heading, browser, cols, rows);
         self.full_notice
             .visible(browser.show_full_notice(cols, rows));
-        self.panel
-            .position(Edge::Left, geometry.left)
-            .position(Edge::Top, geometry.top)
-            .width(geometry.width)
-            .height(geometry.height);
-        crate::RejenttDark::menu_insets(
-            &self.panel,
-            DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
+        self.frame.place(
+            geometry.left,
+            geometry.top,
+            geometry.width,
+            geometry.height,
+            DIALOG_INSET,
             u16::from(!geometry.tight),
         );
         self.list
@@ -389,15 +388,12 @@ struct RowWidgets {
 }
 
 type Activation = Rc<dyn Fn(&App)>;
+type DialogResultHandler = Rc<dyn Fn(&App, DialogResult)>;
 
 #[derive(Default)]
 struct Browser {
-    rows: Vec<Row>,
-    matches: Vec<usize>,
+    selection: SelectState<Row>,
     items: Vec<RowWidgets>,
-    selected_index: usize,
-    selected_target: Option<Target>,
-    query: String,
     generation: u64,
     on_activate: Option<Activation>,
     full_disclosure: bool,
@@ -409,16 +405,15 @@ struct Browser {
 impl Browser {
     fn show_full_notice(&self, cols: u16, rows: u16) -> bool {
         self.full_disclosure
-            && self.selected_target
-                == Some(Target::WorkspacePermission(
-                    TuiWorkspacePermission::FullAccess,
-                ))
+            && self.selection.selected().is_some_and(|row| {
+                row.target == Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+            })
             && full_notice_fits(cols, rows)
     }
 
     fn refresh_browse_layout(&self, app: &App) {
         if let Some(layout) = self.browse_layout.upgrade() {
-            if layout.panel.is_visible() && layout.list.is_visible() {
+            if layout.frame.view().is_visible() && layout.list.is_visible() {
                 let (cols, rows) = app.size();
                 layout.refresh(self, cols, rows);
             }
@@ -430,48 +425,28 @@ impl Browser {
     fn filter(state: &Rc<RefCell<Self>>, app: &App, query: &str, list: &ScrollBox, content: &View) {
         let needle = query.trim().to_ascii_lowercase();
         let mut browser = state.borrow_mut();
-        let previous = if browser.query == needle {
-            browser.selected_target.clone()
-        } else {
-            None
-        };
-        browser.query = needle.clone();
         browser.generation = browser.generation.wrapping_add(1);
         let generation = browser.generation;
         browser.full_fit = full_notice_fits(app.size().0, app.size().1);
         let full_fit = browser.full_fit;
-        let mut ranked: Vec<_> = browser
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
+        browser.selection.filter(
+            &needle,
+            |row, needle| {
                 full_fit
                     || row.target != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
-            })
-            .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
-            .collect();
-        if !needle.is_empty() {
-            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        }
-        browser.matches = ranked.into_iter().map(|(index, _)| index).collect();
-        let selected = previous
-            .and_then(|target| {
-                browser
-                    .matches
-                    .iter()
-                    .position(|&index| browser.rows[index].target == target)
-            })
-            .unwrap_or(0);
+            }
+            .then(|| row_score(row, needle))
+            .flatten(),
+            |row| row.target.clone(),
+        );
         browser.items.clear();
-        browser.selected_index = 0;
-        browser.selected_target = None;
         content.clear();
         let theme = app.theme();
         let mut previous = String::new();
         let mut line = 0;
-        let matches = browser.matches.clone();
+        let matches = browser.selection.visible_indices().to_vec();
         for (index, row_index) in matches.into_iter().enumerate() {
-            let row = &browser.rows[row_index];
+            let row = &browser.selection.options()[row_index];
             if needle.is_empty() && row.category != previous {
                 if !row.category.is_empty() {
                     if line != 0 {
@@ -566,7 +541,8 @@ impl Browser {
                     cx.app().defer(move |cx| {
                         if weak.upgrade().is_some_and(|state| {
                             let browser = state.borrow();
-                            browser.generation == generation && browser.selected_index == index
+                            browser.generation == generation
+                                && browser.selection.selected_index() == index
                         }) {
                             activate(cx.app());
                         }
@@ -592,17 +568,16 @@ impl Browser {
             content.add(&Text::new(app, empty).fg(theme.muted).height(1).shrink(0.0));
         }
         list.scroll_to(0.0, 0.0);
+        let selected = browser.selection.selected_index();
         browser.select(app, list, selected);
     }
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
-        if index >= self.items.len() {
+        if !self.selection.select(index) || index >= self.items.len() {
             self.refresh_browse_layout(app);
             return;
         }
         let theme = app.theme();
-        self.selected_index = index;
-        self.selected_target = self.selected(index);
         for (position, item) in self.items.iter().enumerate() {
             let active = position == index;
             let background = if active {
@@ -641,7 +616,7 @@ impl Browser {
     }
 
     fn keep_selection_visible(&self, list: &ScrollBox) {
-        let Some(selected) = self.items.get(self.selected_index) else {
+        let Some(selected) = self.items.get(self.selection.selected_index()) else {
             return;
         };
         let (_, offset) = list.scroll_position();
@@ -658,9 +633,7 @@ impl Browser {
     }
 
     fn selected_row(&self, index: usize) -> Option<&Row> {
-        self.matches
-            .get(index)
-            .and_then(|&index| self.rows.get(index))
+        self.selection.selected_at(index)
     }
 
     fn selected(&self, index: usize) -> Option<Target> {
@@ -786,10 +759,19 @@ impl SlashMenu {
             self.close(app);
             return;
         };
-        self.browser.borrow_mut().rows = command_rows(busy, true);
+        self.browser
+            .borrow_mut()
+            .selection
+            .replace_preserving(command_rows(busy, true), |row| row.target.clone());
         let query = format!("/{query}");
         Browser::filter(&self.browser, app, &query, &self.list, &self.content);
-        let count = self.browser.borrow().matches.len().clamp(1, 10) as u16;
+        let count = self
+            .browser
+            .borrow()
+            .selection
+            .visible_indices()
+            .len()
+            .clamp(1, 10) as u16;
         self.open = true;
         self.shell.set_slash_rows(app, count);
     }
@@ -821,7 +803,6 @@ impl SlashMenu {
             self.open = false;
             let mut browser = self.browser.borrow_mut();
             browser.generation = browser.generation.wrapping_add(1);
-            browser.selected_target = None;
             self.shell.set_slash_rows(app, 0);
         }
     }
@@ -836,7 +817,7 @@ impl SlashMenu {
 
     pub(crate) fn selected(&self) -> Option<Command> {
         let browser = self.browser.borrow();
-        match browser.selected(browser.selected_index) {
+        match browser.selected(browser.selection.selected_index()) {
             Some(Target::Command(command)) => Some(command),
             _ => None,
         }
@@ -845,17 +826,11 @@ impl SlashMenu {
 
 fn move_browser_selection(browser: &Rc<RefCell<Browser>>, app: &App, list: &ScrollBox, down: bool) {
     let mut browser = browser.borrow_mut();
-    let count = browser.matches.len();
-    if count == 0 {
+    if !browser.selection.move_selection(down) {
         return;
     }
-    let selected = browser.selected_index;
-    let next = if down {
-        (selected + 1) % count
-    } else {
-        (selected + count - 1) % count
-    };
-    browser.select(app, list, next);
+    let selected = browser.selection.selected_index();
+    browser.select(app, list, selected);
 }
 
 enum Page {
@@ -922,9 +897,9 @@ struct BrowseSnapshot {
 
 pub(crate) struct ProviderMenu {
     shell: Shell,
-    backdrop: View,
+    host: DialogHost,
+    frame: DialogFrame,
     panel: View,
-    header: View,
     heading: Text,
     escape: Text,
     input: Input,
@@ -935,6 +910,7 @@ pub(crate) struct ProviderMenu {
     browse_layout: Rc<BrowseLayout>,
     key_hints: Text,
     browser: Rc<RefCell<Browser>>,
+    result: RefCell<Option<DialogResultHandler>>,
     page: Page,
     browse_view: BrowseView,
     active_model: Option<SessionModelRoute>,
@@ -979,6 +955,7 @@ impl ProviderMenu {
             .gap(1)
             .child(&input)
             .child(&escape);
+        let input_row = search.clone();
         let header = View::new(app)
             .column()
             .shrink(0.0)
@@ -997,6 +974,13 @@ impl ProviderMenu {
             .min_height(0)
             .grow(1.0)
             .visible(false);
+        let hint = Text::new(app, "")
+            .fg(theme.muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .align(Alignment::Right)
+            .visible(false);
         let full_disclosure = Text::new(app, FULL_NOTICE)
             .fg(theme.foreground)
             .wrap(WrapMode::Word)
@@ -1009,30 +993,25 @@ impl ProviderMenu {
             .truncate(true)
             .align(Alignment::Right)
             .visible(false);
-        let backdrop = View::new(app)
-            .absolute()
-            .position(Edge::Top, 0)
-            .position(Edge::Left, 0)
-            .z_index(2999)
-            .bg(crate::RejenttDark::MENU_OVERLAY)
-            .visible(false);
-        let panel = View::new(app)
-            .column()
-            .absolute()
-            .z_index(3000)
-            .bg(theme.surface)
-            .border(crate::RejenttDark::BORDER)
-            .border_color(theme.border)
-            .min_height(0)
-            .child(&header)
-            .child(&list)
-            .child(&full_disclosure)
-            .child(&key_hints)
-            .child(&details)
-            .visible(false);
-        shell.root.child(&backdrop).child(&panel);
+        let frame = DialogFrame::new(
+            app,
+            DialogSlots::default()
+                .header(header.clone())
+                .input_row(input_row)
+                .heading(heading.clone())
+                .input(input.clone())
+                .list(list.clone())
+                .details(details.clone())
+                .hint(hint),
+            [
+                full_disclosure.as_any(),
+                key_hints.as_any(),
+            ],
+        );
+        let panel = frame.view().clone();
+        let host = DialogHost::new(app, &shell.root);
         let browse_layout = Rc::new(BrowseLayout {
-            panel: panel.clone(),
+            frame: frame.clone(),
             heading: heading.clone(),
             list: list.clone(),
             full_notice: full_disclosure.clone(),
@@ -1049,9 +1028,9 @@ impl ProviderMenu {
         });
         Self {
             shell: shell.clone(),
-            backdrop,
+            host,
+            frame,
             panel,
-            header,
             heading,
             escape,
             input,
@@ -1062,6 +1041,7 @@ impl ProviderMenu {
             browse_layout,
             key_hints,
             browser,
+            result: RefCell::new(None),
             page: Page::Closed,
             browse_view: BrowseView::Commands,
             active_model: None,
@@ -1078,25 +1058,24 @@ impl ProviderMenu {
         }
     }
 
-    pub(crate) fn on_activate(&self, callback: impl Fn(&App) + 'static) {
-        self.browser.borrow_mut().on_activate = Some(Rc::new(callback));
-    }
-
-    pub(crate) fn on_dismiss(&self, callback: impl Fn(&App) + 'static) {
-        let callback: Activation = Rc::new(callback);
-        self.backdrop.on_click(move |cx, _event| {
-            cx.stop_propagation();
-            let dismiss = callback.clone();
-            cx.app().defer(move |cx| dismiss(cx.app()));
-        });
-    }
-
-    pub(crate) fn on_escape(&self, callback: impl Fn(&App) + 'static) {
-        let callback: Activation = Rc::new(callback);
+    pub(crate) fn on_result(&self, callback: impl Fn(&App, DialogResult) + 'static) {
+        let callback = Rc::new(callback);
+        *self.result.borrow_mut() = Some(callback.clone());
+        let host_callback = callback.clone();
+        self.host
+            .on_result(move |app, result| host_callback(app, result));
+        let submit_callback = callback.clone();
+        assert!(self
+            .frame
+            .on_submit(move |app, result| submit_callback(app, result)));
+        let selection_callback = callback.clone();
+        self.browser.borrow_mut().on_activate = Some(Rc::new(move |app| {
+            selection_callback(app, DialogResult::ActivateSelection)
+        }));
         self.escape.on_click(move |cx, _event| {
             cx.stop_propagation();
-            let escape = callback.clone();
-            cx.app().defer(move |cx| escape(cx.app()));
+            let callback = callback.clone();
+            cx.app().defer(move |cx| callback(cx.app(), DialogResult::Cancelled));
         });
     }
 
@@ -1107,7 +1086,17 @@ impl ProviderMenu {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        !matches!(self.page, Page::Closed)
+        self.host.is_open() && !matches!(self.page, Page::Closed)
+    }
+
+    pub(crate) fn input_has_focus(&self) -> bool {
+        self.input.is_focused()
+    }
+
+    pub(crate) fn acknowledge(&self, app: &App) {
+        if let Some(callback) = self.result.borrow().clone() {
+            callback(app, DialogResult::Acknowledged);
+        }
     }
 
     pub(crate) fn resize_with_app(&self, app: &App, cols: u16, rows: u16) {
@@ -1131,7 +1120,6 @@ impl ProviderMenu {
         if !self.is_open() {
             return;
         }
-        self.backdrop.width(cols).height(rows);
         let show_keys = matches!(self.page, Page::Browse) && menu_hints_fit(cols, rows);
         self.key_hints.visible(show_keys);
         if show_keys {
@@ -1156,14 +1144,12 @@ impl ProviderMenu {
             let height = body.saturating_add(6).clamp(1, rows.max(1));
             ((rows / 4).min(rows.saturating_sub(height)), height)
         };
-        self.panel
-            .position(Edge::Left, cols.saturating_sub(width) / 2)
-            .position(Edge::Top, top)
-            .width(width)
-            .height(height);
-        crate::RejenttDark::menu_insets(
-            &self.panel,
-            DIALOG_INSET.min(width.saturating_sub(1) / 2),
+        self.frame.place(
+            cols.saturating_sub(width) / 2,
+            top,
+            width,
+            height,
+            DIALOG_INSET,
             u16::from(height >= 3),
         );
         if let Page::Review(pending) = &self.page {
@@ -1172,63 +1158,93 @@ impl ProviderMenu {
     }
 
     fn show(&mut self, app: &App) {
-        self.backdrop.visible(true);
-        self.panel.visible(true);
+        let focus = self.frame.focus_target();
+        if !self.host.is_open() {
+            self.host
+                .push("provider-menu", &self.panel, focus.clone());
+        } else {
+            self.host.set_focus_order(&self.panel, focus.clone());
+        }
         let (cols, rows) = app.size();
         self.resize(cols, rows);
-        self.input.focus();
+        if let Some(focus) = focus {
+            focus.focus();
+        } else {
+            app.blur();
+        }
     }
 
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
         self.follow_up_submenu = false;
         self.history.clear();
-        self.panel.visible(false);
-        self.backdrop.visible(false);
+        let restored = self.host.clear();
         self.input.set_value("");
-        self.browser.borrow_mut().rows.clear();
+        self.browser
+            .borrow_mut()
+            .selection
+            .replace(Vec::new());
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         let (cols, rows) = app.size();
         self.shell.resize(cols, rows);
-        self.shell.draft.focus();
+        if !restored {
+            self.shell.draft.focus();
+        }
     }
 
     fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
         self.page = Page::Browse;
         self.browse_view = view;
-        self.header.direction(FlexDirection::ColumnReverse);
+        self.frame.select(view.search_prompt());
         self.follow_up_submenu = false;
-        self.heading.set_text("").visible(false);
-        self.input.set_value("").placeholder(view.search_prompt());
-        self.list.visible(true).margin_edge(Edge::Top, 1);
-        self.details.visible(false);
         {
             let mut browser = self.browser.borrow_mut();
-            browser.rows = rows;
+            browser.selection.replace(rows);
             browser.full_disclosure = false;
-            browser.selected_target = None;
-            browser.query.clear();
         }
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
+        let kind = match &page {
+            Page::BuildApproval | Page::Review(_) => DialogKind::Confirm,
+            Page::ReasoningWait => DialogKind::Loading,
+            Page::Endpoint(_) | Page::AzureMapping(_) => DialogKind::Prompt,
+            Page::Closed | Page::Browse | Page::Info => DialogKind::Alert,
+        };
+        self.show_dialog(app, page, kind, title, hint, placeholder);
+    }
+
+    fn show_dialog(
+        &mut self,
+        app: &App,
+        page: Page,
+        kind: DialogKind,
+        title: &str,
+        body: &str,
+        placeholder: &str,
+    ) {
         self.page = page;
-        self.header.column();
         self.follow_up_submenu = false;
-        self.heading.set_text(title).visible(true);
-        self.input.set_value("").placeholder(placeholder);
-        self.list.visible(false);
-        self.details
-            .wrap(if matches!(self.page, Page::BuildApproval) {
-                WrapMode::Char
-            } else {
-                WrapMode::Word
-            });
-        self.details.set_text(hint);
-        self.details.visible(true);
-        self.browser.borrow_mut().rows.clear();
+        match kind {
+            DialogKind::Prompt => self.frame.prompt(title, body, placeholder),
+            DialogKind::Confirm => self.frame.confirm(
+                title,
+                body,
+                placeholder,
+                if matches!(self.page, Page::BuildApproval) {
+                    WrapMode::Char
+                } else {
+                    WrapMode::Word
+                },
+            ),
+            DialogKind::Alert => self.frame.alert(title, body, placeholder),
+            DialogKind::Loading => self.frame.loading(title, body),
+            DialogKind::Empty => self.frame.empty(title, body, placeholder),
+            DialogKind::Error => self.frame.error(title, body, placeholder),
+        }
+        self.browser.borrow_mut().selection.replace(Vec::new());
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
@@ -1286,7 +1302,10 @@ impl ProviderMenu {
             }
         }
         if matches!(self.page, Page::Browse) && self.browse_view == BrowseView::Commands {
-            self.browser.borrow_mut().rows = command_rows(busy, false);
+            self.browser
+                .borrow_mut()
+                .selection
+                .replace_preserving(command_rows(busy, false), |row| row.target.clone());
             Browser::filter(
                 &self.browser,
                 app,
@@ -1338,9 +1357,10 @@ impl ProviderMenu {
     fn open_sessions(&mut self, app: &App) {
         self.history.clear();
         if !self.session_list_available {
-            self.show_form(
+            self.show_dialog(
                 app,
                 Page::Info,
+                DialogKind::Error,
                 "Recent sessions",
                 "Saved sessions could not be loaded for this workspace.",
                 "Enter / Esc to close",
@@ -1348,9 +1368,10 @@ impl ProviderMenu {
             return;
         }
         if self.recent_sessions.is_empty() {
-            self.show_form(
+            self.show_dialog(
                 app,
                 Page::Info,
+                DialogKind::Empty,
                 "Recent sessions",
                 "No saved sessions are available in this workspace. Send a message to start a new chat.",
                 "Enter / Esc to close",
@@ -1415,9 +1436,12 @@ impl ProviderMenu {
         self.browser.borrow_mut().full_disclosure = show_full;
         self.resize(cols, height);
         let mut browser = self.browser.borrow_mut();
-        if let Some(chosen) = browser.matches.iter().position(|&index| {
-            browser.rows[index].target == Target::WorkspacePermission(self.build_permission)
-        }) {
+        let wanted = Target::WorkspacePermission(self.build_permission);
+        if browser
+            .selection
+            .select_key(&wanted, |row| row.target.clone())
+        {
+            let chosen = browser.selection.selected_index();
             browser.select(app, &self.list, chosen);
         }
     }
@@ -1570,8 +1594,8 @@ impl ProviderMenu {
         self.history.push(BrowseSnapshot {
             view: self.browse_view,
             query: self.input.value(),
-            rows: browser.rows.clone(),
-            selected: browser.selected_target.clone(),
+            rows: browser.selection.options().to_vec(),
+            selected: browser.selection.selected().map(|row| row.target.clone()),
             follow_up_submenu: self.follow_up_submenu,
         });
     }
@@ -1592,11 +1616,11 @@ impl ProviderMenu {
         );
         let mut browser = self.browser.borrow_mut();
         if let Some(target) = snapshot.selected {
-            if let Some(index) = browser
-                .matches
-                .iter()
-                .position(|&index| browser.rows[index].target == target)
+            if browser
+                .selection
+                .select_key(&target, |row| row.target.clone())
             {
+                let index = browser.selection.selected_index();
                 browser.select(app, &self.list, index);
             }
         }
@@ -1683,11 +1707,12 @@ impl ProviderMenu {
         }
         self.show_rows(app, BrowseView::Models, rows);
         let mut browser = self.browser.borrow_mut();
-        if let Some(chosen) = browser
-            .matches
-            .iter()
-            .position(|&i| current.as_ref() == Some(&browser.rows[i].target))
-        {
+        if current.as_ref().is_some_and(|target| {
+            browser
+                .selection
+                .select_key(target, |row| row.target.clone())
+        }) {
+            let chosen = browser.selection.selected_index();
             browser.select(app, &self.list, chosen);
         }
     }
@@ -1717,13 +1742,14 @@ impl ProviderMenu {
             return true;
         }
         let mut browser = self.browser.borrow_mut();
-        let count = browser.matches.len();
+        let count = browser.selection.visible_indices().len();
         if count == 0 {
             return true;
         }
+        let selected = browser.selection.selected_index();
         let index = match action {
-            "pageup" => (browser.selected_index + count - 10 % count) % count,
-            "pagedown" => (browser.selected_index + 10) % count,
+            "pageup" => (selected + count - 10 % count) % count,
+            "pagedown" => (selected + 10) % count,
             "home" => 0,
             "end" => count - 1,
             _ => return false,
@@ -1748,12 +1774,13 @@ impl ProviderMenu {
             return true;
         }
         let mut browser = self.browser.borrow_mut();
-        let count = browser.matches.len();
+        let count = browser.selection.visible_indices().len();
+        let selected = browser.selection.selected_index();
         for step in 1..=count {
             let index = if forward {
-                (browser.selected_index + step) % count
+                (selected + step) % count
             } else {
-                (browser.selected_index + count - step) % count
+                (selected + count - step) % count
             };
             if matches!(
                 browser.selected(index),
@@ -1783,7 +1810,7 @@ impl ProviderMenu {
                 }
                 let target = {
                     let browser = self.browser.borrow();
-                    browser.selected(browser.selected_index)
+                    browser.selected(browser.selection.selected_index())
                 };
                 match target {
                     #[cfg(windows)]
@@ -1966,9 +1993,13 @@ impl ProviderMenu {
     }
 
     fn credential_settings_error(&mut self, app: &App) {
-        self.info(
+        self.show_dialog(
             app,
+            Page::Info,
+            DialogKind::Error,
+            "Connection information",
             "Cannot read provider credentials or model settings. Run rejentt setup --status.",
+            "Enter / Esc to close",
         );
     }
 
@@ -2021,7 +2052,14 @@ impl ProviderMenu {
                 "",
                 "Type YES and Enter to save",
             ),
-            Err(_) => self.info(app, "Invalid profile or endpoint. No profile was saved."),
+            Err(_) => self.show_dialog(
+                app,
+                Page::Info,
+                DialogKind::Error,
+                "Connection information",
+                "Invalid profile or endpoint. No profile was saved.",
+                "Enter / Esc to close",
+            ),
         }
     }
 }
@@ -2244,6 +2282,50 @@ mod tests {
     }
 
     #[test]
+    fn no_input_dialog_acknowledgement_reports_a_neutral_result() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let observed = results.clone();
+        menu.on_result(move |_app, result| observed.borrow_mut().push(result));
+        menu.open_command(
+            &app,
+            Command::Sessions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+
+        menu.acknowledge(&app);
+
+        assert_eq!(*results.borrow(), vec![DialogResult::Acknowledged]);
+    }
+
+    #[test]
+    fn mouse_selection_reports_a_neutral_result_before_owner_activation() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let observed = results.clone();
+        menu.on_result(move |_app, result| observed.borrow_mut().push(result));
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        let row = menu.browser.borrow().items[0].label.rect();
+
+        app.click(row.screen_x as u16, row.screen_y as u16);
+
+        assert_eq!(*results.borrow(), vec![DialogResult::ActivateSelection]);
+        assert!(menu.is_open());
+    }
+
+    #[test]
     fn recent_session_picker_does_not_confuse_load_failure_with_empty_state() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -2291,10 +2373,10 @@ mod tests {
         assert!(shell.composer.is_visible());
         assert_eq!(menu.panel.rect().width, 60.0);
         menu.move_selection(&app, true);
-        assert_eq!(menu.browser.borrow().selected_index, 1);
+        assert_eq!(menu.browser.borrow().selection.selected_index(), 1);
         app.paste("az");
         app.render();
-        assert_eq!(menu.browser.borrow().matches.len(), 1);
+        assert_eq!(menu.browser.borrow().selection.visible_indices().len(), 1);
         assert!(matches!(
             menu.browser.borrow().selected(0),
             Some(Target::Provider(id)) if id == "azure"
@@ -2321,14 +2403,14 @@ mod tests {
         );
         {
             let browser = menu.browser.borrow();
-            assert_eq!(browser.rows.len(), 1);
-            assert_eq!(browser.rows[0].label, "Follow-up behavior");
-            assert_eq!(browser.rows[0].description, "Queue ↵");
+            assert_eq!(browser.selection.options().len(), 1);
+            assert_eq!(browser.selection.options()[0].label, "Follow-up behavior");
+            assert_eq!(browser.selection.options()[0].description, "Queue ↵");
         }
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 1);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 1);
         assert!(!menu.back(&app));
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -2358,7 +2440,11 @@ mod tests {
         assert!(!frame.text().contains("/connect"));
         Browser::filter(&menu.browser, &app, "/models", &menu.list, &menu.content);
         assert_eq!(
-            menu.browser.borrow().selected_target,
+            menu.browser
+                .borrow()
+                .selection
+                .selected()
+                .map(|row| row.target.clone()),
             Some(Target::Command(Command::Models))
         );
         assert!(!app.render().text().contains("/models"));
@@ -2383,21 +2469,21 @@ mod tests {
             FollowUpCapabilities::default(),
             false,
         );
-        assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 8);
+        assert!(menu.host.is_open());
+        assert_eq!(menu.browser.borrow().selection.options().len(), 8);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert_eq!(menu.browser.borrow().selection.options()[0].label, "Follow-up behavior");
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
-        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert_eq!(menu.browser.borrow().selection.options()[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 8);
-        assert_eq!(menu.browser.borrow().selected_index, 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 8);
+        assert_eq!(menu.browser.borrow().selection.selected_index(), 2);
         menu.close(&app);
-        assert!(!menu.backdrop.is_visible());
+        assert!(!menu.host.is_open());
         assert_eq!(shell.draft.text(), "retained draft");
     }
 
@@ -2466,7 +2552,7 @@ mod tests {
             TuiReasoning::Thinking,
         );
         app.render();
-        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert_eq!(menu.browser.borrow().selection.options().len(), 2);
         assert!(matches!(
             menu.activate(&app),
             MenuAction::SetReasoning(TuiReasoning::Thinking)
@@ -2701,11 +2787,22 @@ mod tests {
         app.render();
         assert!(matches!(menu.activate(&app), MenuAction::OpenReasoning));
         menu.open_reasoning_wait(&app, "Checking model options…");
+        let loading = app.render().text();
+        assert!(loading.contains("Checking model options…"));
+        assert!(!menu.input.is_shown());
+        assert!(!menu.input.is_focused());
+        app.paste("must not be discarded");
+        assert_eq!(menu.input.value(), "");
+        assert_eq!(shell.draft.text(), "");
+
         menu.show_reasoning(
             &app,
             vec![TuiReasoning::Default, TuiReasoning::Thinking],
             TuiReasoning::Default,
         );
+        assert!(menu.input.is_focused());
+        app.press("tab");
+        assert!(menu.input.is_focused());
         assert!(menu.back(&app));
         assert_eq!(menu.browse_view, BrowseView::Commands);
         assert_eq!(menu.input.value(), "reasoning");
@@ -2745,8 +2842,8 @@ mod tests {
         app.resize(44, 15);
         menu.resize_with_app(&app, 44, 15);
         assert!(!app.render().text().contains("Full runs without a sandbox."));
-        assert!(menu.browser.borrow().matches.iter().all(|&index| {
-            menu.browser.borrow().rows[index].target
+        assert!(menu.browser.borrow().selection.visible_indices().iter().all(|&index| {
+            menu.browser.borrow().selection.options()[index].target
                 != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
         }));
         app.resize(44, 16);
@@ -2817,7 +2914,10 @@ mod tests {
         );
         menu.borrow_mut().activate(&app);
         let weak = Rc::downgrade(&menu);
-        menu.borrow().on_escape(move |app| {
+        menu.borrow().on_result(move |app, result| {
+            if result != DialogResult::Cancelled {
+                return;
+            }
             let menu = weak.upgrade().unwrap();
             assert!(menu.borrow_mut().back(app));
         });
@@ -3030,7 +3130,13 @@ mod tests {
         slash.refresh(&app, "/", false);
         slash.move_selection(&app, true);
         assert_eq!(slash.selected(), Some(Command::Models));
-        slash.browser.borrow_mut().rows.reverse();
+        let mut rows = slash.browser.borrow().selection.options().to_vec();
+        rows.reverse();
+        slash
+            .browser
+            .borrow_mut()
+            .selection
+            .replace_preserving(rows, |row| row.target.clone());
         Browser::filter(&slash.browser, &app, "/", &slash.list, &slash.content);
         assert_eq!(slash.selected(), Some(Command::Models));
     }
@@ -3086,5 +3192,47 @@ mod tests {
         assert_eq!(provider_category("azure"), "Services");
         assert!(matches_query("OpenRouter", "opr"));
         assert!(!matches_query("Azure", "op"));
+    }
+
+    #[test]
+    fn closing_a_dialog_restores_the_widget_that_opened_it() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.transcript.focus();
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        assert!(menu.input.is_focused());
+
+        menu.close(&app);
+
+        assert!(shell.transcript.is_focused());
+    }
+
+    #[test]
+    fn first_tab_after_open_keeps_focus_in_provider_menu_search_input() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        assert!(menu.input.is_focused());
+
+        app.press("tab");
+        app.paste("commands");
+
+        assert!(menu.input.is_focused());
+        assert_eq!(menu.input.value(), "commands");
+        assert_eq!(shell.draft.text(), "");
     }
 }

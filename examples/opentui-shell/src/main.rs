@@ -45,6 +45,8 @@ mod home_screen;
 #[cfg(feature = "runtime-host")]
 mod message_clock;
 mod transcript_layout;
+#[cfg(feature = "runtime-host")]
+mod ui;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;

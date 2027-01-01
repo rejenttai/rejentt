@@ -8,6 +8,7 @@ use history::{ActiveArchive, ArchiveScroll, HistoryWindow};
 use live_rows::LiveRows;
 
 use crate::motion::title::{TitleMode, TitleStatus};
+use crate::ui::DialogResult;
 use crate::{
     home_screen::{HomeScreen, RecentSession},
     provider_menu::{
@@ -803,27 +804,22 @@ impl Chat {
             chat.refresh_access_display();
         }
         let weak = Rc::downgrade(&state);
-        state.borrow().menu.on_activate(move |app| {
+        state.borrow().menu.on_result(move |app, result| {
             if let Some(state) = weak.upgrade() {
                 let mut chat = state.borrow_mut();
-                if chat.menu.is_open() {
-                    chat.activate_menu(app);
+                if !chat.menu.is_open() {
+                    return;
                 }
-            }
-        });
-        let weak = Rc::downgrade(&state);
-        state.borrow().menu.on_dismiss(move |app| {
-            if let Some(state) = weak.upgrade() {
-                let mut chat = state.borrow_mut();
-                if chat.menu.is_open() {
-                    chat.close_menu(app);
+                match result {
+                    DialogResult::ActivateSelection
+                    | DialogResult::Submitted(_)
+                    | DialogResult::Acknowledged =>
+                    {
+                        chat.activate_menu(app)
+                    }
+                    DialogResult::Cancelled => chat.back_or_close_menu(app),
+                    DialogResult::Dismissed => chat.close_menu(app),
                 }
-            }
-        });
-        let weak = Rc::downgrade(&state);
-        state.borrow().menu.on_escape(move |app| {
-            if let Some(state) = weak.upgrade() {
-                state.borrow_mut().back_or_close_menu(app);
             }
         });
         let weak = Rc::downgrade(&state);
@@ -939,13 +935,6 @@ impl Chat {
                     if !chat.menu.clear_filter_or_input(cx.app()) {
                         chat.back_or_close_menu(cx.app());
                     }
-                } else if key.matches("esc") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
-                    chat.back_or_close_menu(cx.app());
-                } else if key.matches("tab") || key.matches("shift+tab") || key.matches("backtab") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
                 } else if key.matches("up") || key.matches("down") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -963,10 +952,10 @@ impl Chat {
                 {
                     cx.prevent_default();
                     cx.stop_propagation();
-                } else if key.matches("enter") {
+                } else if key.matches("enter") && !chat.menu.input_has_focus() {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.activate_menu(cx.app());
+                    chat.menu.acknowledge(cx.app());
                 }
                 return;
             }
@@ -3481,11 +3470,43 @@ mod tests {
     fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
         let (app, chat) = test_chat(24);
         let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        let (events_tx, events_rx) = mpsc::sync_channel(8);
+        chat.borrow_mut().running.as_mut().unwrap().rx = events_rx;
         app.type_text("retained draft");
         app.press("ctrl+p");
         app.type_text("xxxx");
+        events_tx
+            .send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence: 1,
+                    event: StreamEvent::TurnStarted {
+                        task_id: "task".into(),
+                        turn_id: "turn".into(),
+                    },
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        events_tx
+            .send(Update::event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence: 2,
+                    event: StreamEvent::TaskPhaseChanged {
+                        task_id: "task".into(),
+                        turn_id: "turn".into(),
+                        decision: 1,
+                        phase: TaskPhase::ContextCompacted,
+                    },
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        chat.borrow_mut().drain(&app);
         app.render();
         assert!(app.text().contains("xxxx"));
+        assert!(app.text().contains("Observation context compacted"));
         app.press("ctrl+c");
         app.render();
         assert!(chat.borrow().menu.is_open());
