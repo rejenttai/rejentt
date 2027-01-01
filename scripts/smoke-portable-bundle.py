@@ -391,10 +391,10 @@ def main():
                     [str(tui), *option], cwd=work, stdin=subprocess.DEVNULL,
                     capture_output=True, timeout=10, check=False, text=True,
                 )
-                if result.returncode == 0 or result.stdout or "Unsupported" not in result.stderr:
-                    raise RuntimeError(f"installed Windows companion did not deny {option[0]}")
+                if result.returncode == 0 or result.stdout or "interactive terminal" not in result.stderr:
+                    raise RuntimeError(f"installed Windows companion did not require a terminal for {option[0]}")
             command = [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
-                       "--opentui-preview"]
+                       "--opentui-preview", "--cli", str(cli)]
             if args.windows_keyboard_probe:
                 command.extend(("--keyboard-probe", str(args.windows_keyboard_probe.resolve(strict=True))))
             subprocess.run(command, cwd=work, check=True, timeout=150)

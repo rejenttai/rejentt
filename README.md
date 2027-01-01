@@ -111,13 +111,15 @@ in the guides above:
 | --- | --- |
 | Linux | `"$HOME/rejentt-local/bin/rejentt"` |
 | macOS | `"$HOME/rejentt-tests/local/bin/rejentt"` |
+| Windows PowerShell | `.\bin\rejentt.exe` |
 
 If the installed executable is already on your `PATH`, type `rejentt` from
 your workspace instead. Keep the executable and its `rejentt-tui` companion
 in the same directory. The default source build above is CLI-only.
-On native Windows x64, run `.\bin\rejentt-tui.exe --take-terminal`
-for the OpenTUI offline preview. Interactive workspace chat is not available on
-Windows. Use an explicit CLI command for redirected or scripted runs.
+On native Windows x64, the installed CLI launches its sibling OpenTUI
+executable in the same console. `.\bin\rejentt-tui.exe --take-terminal`
+continues to open the offline preview. Use an explicit CLI command for
+redirected or scripted runs.
 
 ### 3. Run your first task without an API key
 
@@ -183,7 +185,7 @@ which platforms have a published installer or full feature parity.
 | --- | --- | --- |
 | **Linux** | Workspace operations are available. Atomic file creation requires a workspace filesystem with `O_TMPFILE` and accessible `/proc/self/fd`; it fails closed without a visible fallback when either is unavailable. The Linux-only [sandbox profiles](docs/offline-cargo-profile.md) include fixed offline Cargo testing and bounded direct-argv read-only execution; required confinement controls fail closed. General `exec_command` uses the requested read-only or workspace-write Bubblewrap policy. Strict native filesystem/workspace and restricted-network fixtures passed on Ubuntu in earlier runs. Optional scoped TCP (CONNECT, explicitly selected HTTP forward and SOCKS5 TCP) and isolated loopback have separate [native qualification](docs/real-sandbox-fixtures.md#generic-optional-tcp-scope-qualification-linux). The scoped broker currently needs delegated cgroup v2/user systemd for lifecycle containment and supported Landlock; ordinary execution and private loopback alone do not require those broker-specific controls. The explicit full-platform [Verify workflow](.github/workflows/verify.yml) also runs the Full Access public HTTPS canary; judge its result against the exact head and actual job outcome. [`danger-full-access`](docs/process-execution-safety.md#danger-full-access-command-execution) runs direct argv and `exec_command` shell actions as the current OS user without Rejentt sandboxing, workspace boundaries, or egress restrictions. | The [Verify workflow](.github/workflows/verify.yml) runs all-target tests and documentation examples and smoke-tests an extracted CLI/TUI tarball. The [local bundle guide](docs/local-cli-binary-smoke.md) describes the disposable install check; neither establishes compatibility across Linux distributions. |
 | **macOS** | Workspace operations are available. The Linux-only Cargo sandbox profile is unavailable. General `exec_command` uses the requested read-only or workspace-write Seatbelt policy. The strict native filesystem/network fixture passed on macOS 15 at implementation head `1aca2f3`, including environment and temporary-directory isolation checks. Separately confirmed [`danger-full-access`](docs/process-execution-safety.md#danger-full-access-command-execution) CLI and TUI direct-argv/`exec_command` actions run without Rejentt sandboxing. The TUI preview and read-only event viewers have macOS 15 ARM64 native pseudo-terminal tests. Normal macOS PR CI is temporarily paused; explicit full-platform qualification runs the native job. | The [Verify workflow](.github/workflows/verify.yml) retains the extracted CLI/TUI ZIP smoke test in its explicitly selected native macOS job. This is a disposable test bundle, not a published installer. |
-| **Native Windows** | General `exec_command` can select read-only or workspace-write through the native Windows sandbox when setup succeeds. The workspace file tools and Linux-specific Cargo profile remain unavailable. Managed MXC and direct restricted-token execution support optional aggregate committed-memory and active-process ceilings; aggregate CPU and elevated-path hard resource controls remain unsupported. Separately selected Full Access uses a Job Object for process cleanup. | [Verify](.github/workflows/verify.yml) tests native filesystem and network enforcement and teardown on disposable Windows runners, and smoke-tests the local bundle. The [parity matrix](docs/codex-parity-matrix.md) records the current limits of that evidence. |
+| **Native Windows** | The installed CLI/TUI bundle opens the shared native workspace chat in a Windows console or ConPTY. General `exec_command` can select read-only or workspace-write through the native Windows sandbox when setup succeeds. File mutations and the Linux-specific Cargo profile remain unavailable. Managed MXC and direct restricted-token execution support optional aggregate committed-memory and active-process ceilings; aggregate CPU and elevated-path hard resource controls remain unsupported. Separately selected Full Access uses a Job Object for process cleanup. | [Verify](.github/workflows/verify.yml) tests native filesystem and network enforcement and teardown on disposable Windows runners, and exercises the installed bundle in ConPTY. The [parity matrix](docs/codex-parity-matrix.md) records the current limits of that evidence. |
 
 On native Windows, `TaskSession::new_in_workspace` captures the selected
 directory for process authorization. Independent file tools still report

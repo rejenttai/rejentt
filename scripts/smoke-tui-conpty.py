@@ -17,6 +17,8 @@ from threading import Event, Thread
 from time import monotonic
 from unicodedata import combining, east_asian_width
 
+from tui_loopback_fixture import OllamaFixture
+
 TIMEOUT = 12
 CHUNK = 4096
 PSEUDOCONSOLE = 0x00020016
@@ -561,10 +563,24 @@ def exercise_compact_resize(c):
 
 
 def exercise_session_chat(c):
-    c.output.expect(b"interactive workspace operations are unavailable on this platform", allow_wrap=True)
-    exit_code = c.wait(5000)
-    if exit_code in (None, 0):
-        raise AssertionError("Windows OpenTUI accepted unsupported interactive workspace chat")
+    c.output.expect(b"Workspace captured", allow_wrap=True)
+    c.output.expect(b"Recent sessions", allow_wrap=True)
+    c.write("ภาษาไทย".encode("utf-8"))
+    c.output.expect("ภาษาไทย".encode("utf-8"), allow_cursor_visibility=True)
+    c.resize(48, 14)
+    c.output.expect(b"Rejentt", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows interactive chat did not exit after Ctrl+C")
+
+
+def exercise_live_chat(c):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"Windows native fixture\r")
+    c.output.expect(b"Windows fixture succeeded", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows streaming chat did not exit after Ctrl+C")
 
 
 def exit_with_escape(c):
@@ -793,6 +809,7 @@ def run(binary, exercise_case=exercise, *, child_args=(), cols=80, rows=24, no_e
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--cli", type=Path, help="installed CLI beside the TUI")
     parser.add_argument("--keyboard-probe", type=Path)
     parser.add_argument("--opentui-preview", action="store_true", help="verify the isolated OpenTUI companion")
     parser.add_argument("--console-child", action="store_true", help=argparse.SUPPRESS)
@@ -835,7 +852,35 @@ def main():
         os.environ["LOCALAPPDATA"] = app_data
         with TemporaryDirectory(prefix="rejentt-tui-chat-workspace-") as workspace:
             run(binary, exercise_session_chat, child_args=("--chat", workspace), **native)
-    print("Windows ConPTY: unsupported interactive workspace chat is rejected without opening a session")
+            if args.cli is not None:
+                run(args.cli.resolve(strict=True), exercise_session_chat,
+                    child_args=("--chat", workspace), **native)
+    print("Windows ConPTY: installed interactive chat accepts Unicode, resize and Ctrl+C")
+    if args.opentui_preview:
+        with TemporaryDirectory(prefix="rejentt-tui-live-workspace-") as workspace:
+            config = Path(workspace) / "model-config.toml"
+            document = Path(workspace) / "fixture.txt"
+            config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+            document.write_text("Windows native read fixture", encoding="utf-8")
+            os.environ["REJENTT_CONFIG"] = str(config)
+            replies = [("read_file", {"path": document.name}),
+                       ("complete_task", {"result": "Windows fixture succeeded"})]
+            with OllamaFixture(replies, port=11434, expected_streaming=True) as provider:
+                errors = []
+                def serve():
+                    try:
+                        provider.step(2)
+                    except Exception as error:
+                        errors.append(error)
+                worker = Thread(target=serve, daemon=True)
+                worker.start()
+                run(binary, exercise_live_chat, child_args=("--chat", workspace), **native)
+                worker.join(timeout=15)
+                if worker.is_alive() or errors or provider.request_count != 2:
+                    raise AssertionError(f"Windows streaming fixture failed: {errors!r}")
+            if document.read_text(encoding="utf-8") != "Windows native read fixture":
+                raise AssertionError("Windows read fixture changed")
+        print("Windows ConPTY: installed chat streamed a provider read and completion")
 
 
 if __name__ == "__main__":

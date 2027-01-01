@@ -14,10 +14,10 @@ without taking over the terminal.
 | --- | --- | --- |
 | Try the interface | `--take-terminal` | Linux, macOS, Windows. Scripted replies only; no model or workspace tool. |
 | Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux, macOS, and Windows. Uses the saved manual built-in model; Enter submits with the `on-request` approval policy and workspace reads only through the shared task host. |
-| Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
+| Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS open the standalone local picker. Windows opens the shared chat with its centered model menu. |
 | Read a saved CLI event stream | `--take-terminal --view-events-fd FD` | Linux and macOS. Uses a caller-supplied read-only descriptor for a regular file. |
 | Follow a running CLI task | `--take-terminal --follow-events-fd FD` | Linux and macOS. Read-only; uses a caller-supplied nonblocking pipe. Exiting the viewer sends no cancellation request to the CLI task. |
-| Inspect a saved task | `--inspect-checkpoint FILE` | Linux and macOS. Prints saved IDs and state without taking over the terminal or resuming. [Resume separately through the CLI](#saved-task-boundary). |
+| Inspect a saved task | `--inspect-checkpoint FILE` | Linux, macOS and Windows. Prints saved IDs and state without taking over the terminal or resuming. [Resume separately through the CLI](#saved-task-boundary). |
 | Try a real local read | `--take-terminal --read-local WORKSPACE` | Linux and macOS. [The local pilot](#local-read-pilot) reads one workspace-relative path per submission without displaying file contents. It does not start a model or save a checkpoint. |
 The standalone picker lists known, configured built-in routes without contacting a provider or modifying settings. It returns an identity for a caller to use separately; it does not set the default model, grant entitlement, or start a task. Widen a narrow terminal if the selected identity would be clipped.
 
@@ -83,8 +83,8 @@ the native picker does not accept endpoint URLs or edit profiles.
 The pilot does not replace existing defaults, offer automatic routing, or enable write or
 process tools. Each submission is a separate task: the displayed transcript
 is not sent as conversation memory. The Windows preview has automated ConPTY
-coverage; it does not provide native chat, read-only event viewers, checkpoint
-inspection, or the local-read pilot.
+coverage and remains separate from the shared native chat. The read-only event
+viewers and local-read pilot remain Unix-only modes.
 
 The isolated loopback composer fixture is a separate path in the Rust test
 binary. It is not an installed command and does not contact hosted providers.
@@ -302,7 +302,8 @@ The viewer does not start,
 cancel, approve, replay or resume anything, or show tool/process payloads.
 The capture must be a complete regular file (up to 256 KiB and 1024 events,
 with up to 4 KiB of displayable reply text). Invalid captures are rejected
-before terminal takeover. Windows retains the existing interactive preview.
+before terminal takeover. Windows retains the existing interactive preview and
+uses the shared chat for workspace sessions.
 
 ## Read-only live event pipe
 
@@ -487,8 +488,8 @@ created on Escape. Keep the checkpoint file: a displayed ID is for reference,
 not an argument to resume. To continue a saved, resumable task explicitly,
 follow the [CLI checkpoint and resume guide](CLI_REFERENCE.md#pause-and-resume-a-task)
 using `rejentt task --resume <checkpoint-file> --max-actions N`. The CLI starts
-a new turn without replaying earlier workspace actions. This checkpoint mode
-is unavailable on Windows; the interactive scripted preview is separate.
+a new turn without replaying earlier workspace actions. The scripted preview
+is separate.
 
 ## Return to the CLI without the TUI
 

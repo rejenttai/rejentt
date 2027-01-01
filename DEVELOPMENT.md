@@ -52,9 +52,10 @@ Seatbelt. macOS does not provide the Linux-only Cargo sandbox and returns
 `ProcessOutcome::SandboxUnavailable` for that profile; MCP stdio remains
 available through its POSIX process-group and nonblocking-pipe implementation.
 
-Windows captures workspace directory identity for task binding and native
-sandboxed process execution. The descriptor-relative workspace file tools
-and MCP stdio still return typed unavailable outcomes on Windows. The native
+Windows captures workspace directory identity for the shared native chat,
+task binding and native sandboxed process execution. Relative regular-file
+reads use native no-reparse handles; workspace mutations and MCP stdio still
+return typed unavailable outcomes on Windows. The native
 Windows sandbox has separate provisioning and teardown requirements from the
 Linux sandbox. See the [parity matrix](docs/codex-parity-matrix.md) for observed
 runner results and remaining coverage.

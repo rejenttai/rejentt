@@ -1138,6 +1138,11 @@ impl Chat {
         self.menu.keep_selection_visible();
     }
 
+    #[cfg(windows)]
+    pub(crate) fn open_model_picker(&mut self, app: &App) {
+        self.menu.open_models(app, None);
+    }
+
     fn activate_menu(&mut self, app: &App) {
         match self.menu.activate(app) {
             MenuAction::Stay => {}
@@ -2883,12 +2888,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_runtime_workspace_is_explicitly_unsupported() {
+    fn windows_runtime_workspace_uses_captured_identity() {
         let workspace = tempfile::tempdir().unwrap();
-        let err = LocalReadWorkspace::capture(workspace.path())
-            .err()
-            .expect("Windows must not silently substitute a workspace backend");
-        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        LocalReadWorkspace::capture(workspace.path()).unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
