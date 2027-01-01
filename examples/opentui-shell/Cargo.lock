@@ -1733,6 +1733,7 @@ name = "rejentt-opentui-shell"
 version = "0.0.0"
 dependencies = [
  "crossterm",
+ "libc",
  "rejentt",
  "rejentt-opentui-no-video",
  "serde_json",

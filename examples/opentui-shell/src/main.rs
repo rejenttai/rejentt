@@ -579,7 +579,19 @@ fn short_directory(name: &str) -> &str {
     }
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    let result = run_main();
+    #[cfg(unix)]
+    if let Some(signal) = opentui::term::take_termination_signal() {
+        std::process::exit(128 + signal);
+    }
+    if let Err(error) = result {
+        write_startup_error(error.as_ref());
+        std::process::exit(1);
+    }
+}
+
+fn run_main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "runtime-host")]
     if let [option] = args.as_slice() {
@@ -663,6 +675,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    #[cfg(unix)]
+    if args.first().is_some_and(|arg| arg == "--take-terminal") {
+        ensure_shutdown_signals_unblocked()?;
+    }
     #[cfg(all(
         feature = "runtime-host",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -688,13 +704,19 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if let [_, mode, workspace] = args.as_slice() {
             if mode == "--read-local" {
                 #[cfg(windows)]
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "local read requires descriptor-relative workspace tools").into());
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "local read requires descriptor-relative workspace tools",
+                )
+                .into());
                 #[cfg(not(windows))]
                 return local_read_view::run(std::path::Path::new(workspace));
             }
         }
         #[cfg(windows)]
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows TUI mode").into());
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows TUI mode").into(),
+        );
         #[cfg(not(windows))]
         return event_viewer::run(&args);
     }
@@ -709,7 +731,73 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .into())
         }
     };
+    #[cfg(unix)]
+    ensure_shutdown_signals_unblocked()?;
     open_shell(std::env::current_dir()?, runtime_requested, false)
+}
+
+fn write_startup_error(error: &dyn std::error::Error) {
+    let message = format!("Error: {error}\n");
+    #[cfg(unix)]
+    {
+        use std::os::fd::RawFd;
+        let fd: RawFd = libc::STDERR_FILENO;
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return;
+        }
+        let bytes = message.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            let result =
+                unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+            if result > 0 {
+                written += result as usize;
+            } else if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {
+                continue;
+            } else {
+                break;
+            }
+        }
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let _ = io::stderr().lock().write_all(message.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+fn ensure_shutdown_signals_unblocked() -> io::Result<()> {
+    let required = [
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGTSTP,
+        libc::SIGTTIN,
+        libc::SIGTTOU,
+    ];
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    for signal in required {
+        let blocked = unsafe { libc::sigismember(&mask, signal) };
+        if blocked < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if blocked == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("launcher blocks required shutdown signal {signal}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn open_shell(

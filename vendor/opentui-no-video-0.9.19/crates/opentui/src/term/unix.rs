@@ -324,21 +324,28 @@ fn drain(fd: RawFd, mut each: impl FnMut(u8)) {
     }
 }
 
-const SIGNALS: [(libc::c_int, Signal); 6] = [
+const SIGNALS: [(libc::c_int, Signal); 9] = [
     (libc::SIGWINCH, Signal::Resize),
     (libc::SIGINT, Signal::Interrupt),
+    (libc::SIGQUIT, Signal::Terminate),
     (libc::SIGTERM, Signal::Terminate),
     (libc::SIGHUP, Signal::Hangup),
-    (libc::SIGTSTP, Signal::Suspend),
+    (libc::SIGTSTP, Signal::Terminate),
+    (libc::SIGTTIN, Signal::Terminate),
+    (libc::SIGTTOU, Signal::Terminate),
     (libc::SIGCONT, Signal::Continue),
 ];
 
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+static LAST_TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_signal(signal: libc::c_int) {
-    // Only async-signal-safe work here: one write, preserving errno.
+    // Only async-signal-safe work here: a lock-free atomic store and one write, preserving errno.
     unsafe {
         let errno = *errno_location();
+        if signal != libc::SIGWINCH && signal != libc::SIGCONT {
+            LAST_TERMINATION_SIGNAL.store(signal, Ordering::Relaxed);
+        }
         let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
         if fd >= 0 {
             let byte = signal as u8;
@@ -372,6 +379,7 @@ impl Signals {
         if SIGNAL_PIPE.compare_exchange(-1, write.as_raw_fd(), Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "terminal signal handlers are already installed"));
         }
+        LAST_TERMINATION_SIGNAL.store(0, Ordering::Release);
         let mut signals = Self { read, write, previous: Vec::new() };
         for (signal, _) in SIGNALS {
             let previous = install(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t)?;
@@ -391,6 +399,13 @@ impl Signals {
                 out.push(*signal);
             }
         });
+    }
+}
+
+pub fn take_termination_signal() -> Option<i32> {
+    match LAST_TERMINATION_SIGNAL.swap(0, Ordering::AcqRel) {
+        0 => None,
+        signal => Some(signal),
     }
 }
 
