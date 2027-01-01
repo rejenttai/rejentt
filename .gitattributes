@@ -3,6 +3,7 @@ vendor/crossterm-0.29.0/** -text whitespace=cr-at-eol
 
 # Unified diff context includes intentional whitespace.
 vendor/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof
+vendor/patches/opentui-no-video-0.9.19-rejentt.patch -text
 
 # The pinned Windows reference overlay is a byte-exact unified diff.
 tests/fixtures/codex_reference/windows-managed-proxy.patch -text whitespace=-blank-at-eol
