@@ -11,8 +11,8 @@ use uuid::Uuid;
 /// owner can release its session borrow before calling the consumer.
 #[derive(Debug)]
 pub struct LiveTaskHistoryPage {
-    events: Vec<(StreamEvent, TaskHistoryCursor)>,
-    filtered_after: TaskHistoryCursor,
+    events: Vec<(Option<StreamEvent>, TaskHistoryCursor)>,
+    base_cursor: TaskHistoryCursor,
     has_more: bool,
 }
 
@@ -56,15 +56,15 @@ pub fn prepare_live_task_history_page(
     let mut events = Vec::with_capacity(page.lifecycle.len() + page.activity.len());
     for event in page.lifecycle {
         position.lifecycle_position = event.sequence();
-        events.push((project_task_lifecycle_event(event), position));
+        events.push((Some(project_task_lifecycle_event(event)), position));
     }
     for event in page.activity {
         position.activity_position = event.sequence();
-        events.push((project_task_activity_event(event), position));
+        events.push((Some(project_task_activity_event(event)), position));
     }
     Ok(LiveTaskHistoryPage {
         events,
-        filtered_after: after,
+        base_cursor: after,
         has_more: page.has_more,
     })
 }
@@ -75,21 +75,17 @@ impl LiveTaskHistoryPage {
     pub(crate) fn without_agent_question_records(mut self) -> Self {
         use crate::task_lifecycle::TaskActivityKind;
 
-        let mut kept = Vec::with_capacity(self.events.len());
-        for (event, position) in self.events {
+        for (event, _) in &mut self.events {
             if matches!(
-                &event,
-                StreamEvent::TaskActivityRecorded {
+                event,
+                Some(StreamEvent::TaskActivityRecorded {
                     kind: TaskActivityKind::AgentQuestion,
                     ..
-                }
+                })
             ) {
-                self.filtered_after.activity_position = position.activity_position;
-            } else {
-                kept.push((event, position));
+                *event = None;
             }
         }
-        self.events = kept;
         self
     }
 
@@ -111,29 +107,28 @@ impl LiveTaskHistoryPage {
         self,
         mut emit: impl FnMut(StreamEvent) -> Result<(), EmitError<E>>,
     ) -> Result<LiveTaskHistoryProgress, LiveTaskHistoryDeliveryError<E>> {
-        let mut acknowledged = self.filtered_after;
+        let mut acknowledged = self.base_cursor;
         for (event, position) in self.events {
-            let lifecycle_position = match &event {
-                StreamEvent::TaskLifecycleChanged { .. } => Some(position.lifecycle_position),
-                StreamEvent::TaskActivityRecorded { .. } => None,
-                _ => unreachable!("task history pages contain only history events"),
-            };
-            let activity_position = match &event {
-                StreamEvent::TaskActivityRecorded { .. } => Some(position.activity_position),
-                StreamEvent::TaskLifecycleChanged { .. } => None,
-                _ => unreachable!("task history pages contain only history events"),
-            };
-            if let Err(cause) = emit(event) {
-                return Err(LiveTaskHistoryDeliveryError {
-                    acknowledged,
-                    cause,
-                });
-            }
-            if let Some(position) = lifecycle_position {
-                acknowledged.lifecycle_position = position;
-            }
-            if let Some(position) = activity_position {
-                acknowledged.activity_position = position;
+            match event {
+                Some(event) => {
+                    let is_lifecycle = matches!(&event, StreamEvent::TaskLifecycleChanged { .. });
+                    if let Err(cause) = emit(event) {
+                        return Err(LiveTaskHistoryDeliveryError {
+                            acknowledged,
+                            cause,
+                        });
+                    }
+                    if is_lifecycle {
+                        acknowledged.lifecycle_position = position.lifecycle_position;
+                    } else {
+                        acknowledged.activity_position = position.activity_position;
+                    }
+                }
+                None => {
+                    // This is a v1-hidden question activity marker. Advance its
+                    // independent history position only when delivery reaches it.
+                    acknowledged.activity_position = position.activity_position;
+                }
             }
         }
         Ok(LiveTaskHistoryProgress {

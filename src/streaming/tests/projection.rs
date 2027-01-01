@@ -619,6 +619,54 @@ fn live_reconnect_preserves_the_other_log_position_on_activity_failure() {
 }
 
 #[test]
+fn live_v1_filter_acknowledges_question_only_after_earlier_activity_delivery() {
+    use crate::streaming::prepare_live_task_history_page;
+
+    let mut session = crate::task_lifecycle::TaskSession::new();
+    let task_id = session.create_task("not part of the stream").id();
+    session
+        .get_task_mut(task_id)
+        .unwrap()
+        .transition(TaskState::Running)
+        .unwrap();
+    let turn_id = {
+        let task = session.get_task_mut(task_id).unwrap();
+        let turn_id = task.create_turn().unwrap();
+        task.transition_turn(turn_id, TurnState::Running).unwrap();
+        turn_id
+    };
+    session
+        .complete_turn_with_activity(
+            task_id,
+            turn_id,
+            TurnOutcome::Success {
+                result: "completed".into(),
+            },
+            &[
+                TurnActivitySummary::FileRead { bytes_read: 37 },
+                TurnActivitySummary::AgentQuestion,
+            ],
+        )
+        .unwrap();
+
+    let failed = prepare_live_task_history_page(&session, task_id, None, 128)
+        .unwrap()
+        .without_agent_question_records()
+        .deliver_with(|event| {
+            if matches!(event, StreamEvent::TaskActivityRecorded { .. }) {
+                Err(EmitError::Sink("disconnected"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+    assert_eq!(failed.cause, EmitError::Sink("disconnected"));
+    assert_eq!(failed.acknowledged.lifecycle_position(), 4);
+    assert_eq!(failed.acknowledged.activity_position(), 0);
+}
+
+#[test]
 fn headless_clients_reconcile_lost_history_acknowledgement_without_replaying_effects() {
     use crate::streaming::prepare_live_task_history_page;
     use std::collections::BTreeMap;

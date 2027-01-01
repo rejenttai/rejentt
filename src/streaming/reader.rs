@@ -290,6 +290,28 @@ mod tests {
             Err(JsonlEventReadError::InvalidEnvelope)
         ));
 
+        for field in ["agent_question", "agent_answer"] {
+            let detail_part = serde_json::json!({
+                "version": 1,
+                "sequence": 1,
+                "type": "task_tool_detail_part",
+                "session_id": "session",
+                "task_id": "task",
+                "turn_id": "turn",
+                "invocation_id": "invocation",
+                "field": field,
+                "part": 0,
+                "last": true,
+                "text": "question or answer content"
+            });
+            let mut line = serde_json::to_vec(&detail_part).unwrap();
+            line.push(b'\n');
+            assert!(matches!(
+                JsonlEventReader::new(line.as_slice(), budget).next_event(),
+                Err(JsonlEventReadError::InvalidEnvelope)
+            ));
+        }
+
         let activity = serde_json::json!({
             "version": 1,
             "sequence": 1,

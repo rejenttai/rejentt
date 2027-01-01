@@ -30,6 +30,40 @@ class NativeQualificationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Q.verify(archive, digest)
 
+    def test_rust_source_patch_qualification_pins_upstream_and_patched_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            upstream = Path(directory) / "upstream"
+            patch_file = root / "vendor/patches/opentui-no-video-0.9.19-rejentt.patch"
+            patch_file.parent.mkdir(parents=True)
+            patch_file.write_bytes(b"reviewed local patch")
+
+            for name in ("opentui", "opentui-sys"):
+                original = upstream / "packages/rust/crates" / name
+                copied = root / "vendor/opentui-no-video-0.9.19/crates" / name
+                (original / "src").mkdir(parents=True)
+                (copied / "src").mkdir(parents=True)
+                (original / "LICENSE").write_bytes(b"MIT terms")
+                (copied / "LICENSE").write_bytes(b"MIT terms")
+                (original / "src/lib.rs").write_bytes(b"pub fn source() {}\n")
+                (copied / "src/lib.rs").write_bytes(b"pub fn source() {}\n")
+
+            source = upstream / "packages/rust/crates/opentui/src/host.rs"
+            copied = root / "vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs"
+            source.write_bytes(b"upstream host\n")
+            copied.write_bytes(b"reviewed host patch\n")
+            upstream_digest = Q.digest(source)
+            patched_digest = Q.digest(copied)
+            approved = {"opentui/src/host.rs": (upstream_digest, patched_digest)}
+
+            with patch.object(Q, "PATCHED_RUST_SOURCES", approved), patch.object(
+                Q, "REJENTT_PATCH_SHA256", Q.digest(patch_file)
+            ):
+                Q.verify_rust_sources(root, upstream)
+                copied.write_bytes(b"unreviewed host patch\n")
+                with self.assertRaises(ValueError):
+                    Q.verify_rust_sources(root, upstream)
+
 
     def test_windows_uses_git_bash_not_path(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(

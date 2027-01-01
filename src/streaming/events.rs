@@ -31,6 +31,9 @@ impl StreamEnvelope {
             } | StreamEvent::TaskActivityRecorded {
                 kind: TaskActivityKind::AgentQuestion,
                 ..
+            } | StreamEvent::TaskToolDetailPart {
+                field: super::ToolDetailField::AgentQuestion | super::ToolDetailField::AgentAnswer,
+                ..
             }
         )
     }

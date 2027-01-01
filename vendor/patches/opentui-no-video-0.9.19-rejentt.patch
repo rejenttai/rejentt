@@ -1,0 +1,91 @@
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs
+index e2a9080e..f198aa82 100644
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/host.rs
+@@ -384,8 +384,8 @@ impl Host {
+             ["TMUX", "STY", "ZELLIJ"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+         let size = fit(term::size()?, options.context.render_cells_max);
+         fit_renderer(&session, size, &options)?;
+-        let terminal = Terminal::open()?;
+         let signals = Signals::install()?;
++        let terminal = Terminal::open()?;
+         let restore =
+             Rc::new(Restore { session: session.clone(), terminal: RefCell::new(terminal), done: Cell::new(false) });
+         install_panic_hook();
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs
+index 53daf575..d3686083 100644
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/mod.rs
+@@ -22,6 +22,14 @@ use windows as os;
+ pub use os::{Signals, Terminal, Waker, read, size, stop_process};
+ pub(crate) use os::{WakePipe, restore_stderr, wait, wait_wakes, wait_writable};
+ 
++/// Returns and clears the Unix signal that ended the most recent local terminal session.
++///
++/// Applications that need conventional signal exit statuses can call this after `App::run` has restored the terminal.
++#[cfg(unix)]
++pub fn take_termination_signal() -> Option<i32> {
++    unix::take_termination_signal()
++}
++
+ /// A process signal the host reacts to. Windows reports console control events and window size changes as these;
+ /// it has no job control, so it never reports [`Signal::Suspend`] or [`Signal::Continue`].
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs
+index bada846e..eea16fb9 100644
+--- a/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs
++++ b/vendor/opentui-no-video-0.9.19/crates/opentui/src/term/unix.rs
+@@ -324,21 +324,28 @@ fn drain(fd: RawFd, mut each: impl FnMut(u8)) {
+     }
+ }
+ 
+-const SIGNALS: [(libc::c_int, Signal); 6] = [
++const SIGNALS: [(libc::c_int, Signal); 9] = [
+     (libc::SIGWINCH, Signal::Resize),
+     (libc::SIGINT, Signal::Interrupt),
++    (libc::SIGQUIT, Signal::Terminate),
+     (libc::SIGTERM, Signal::Terminate),
+     (libc::SIGHUP, Signal::Hangup),
+-    (libc::SIGTSTP, Signal::Suspend),
++    (libc::SIGTSTP, Signal::Terminate),
++    (libc::SIGTTIN, Signal::Terminate),
++    (libc::SIGTTOU, Signal::Terminate),
+     (libc::SIGCONT, Signal::Continue),
+ ];
+ 
+ static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
++static LAST_TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
+ 
+ extern "C" fn on_signal(signal: libc::c_int) {
+-    // Only async-signal-safe work here: one write, preserving errno.
++    // Only async-signal-safe work here: a lock-free atomic store and one write, preserving errno.
+     unsafe {
+         let errno = *errno_location();
++        if signal != libc::SIGWINCH && signal != libc::SIGCONT {
++            LAST_TERMINATION_SIGNAL.store(signal, Ordering::Relaxed);
++        }
+         let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+         if fd >= 0 {
+             let byte = signal as u8;
+@@ -372,6 +379,7 @@ impl Signals {
+         if SIGNAL_PIPE.compare_exchange(-1, write.as_raw_fd(), Ordering::AcqRel, Ordering::Acquire).is_err() {
+             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "terminal signal handlers are already installed"));
+         }
++        LAST_TERMINATION_SIGNAL.store(0, Ordering::Release);
+         let mut signals = Self { read, write, previous: Vec::new() };
+         for (signal, _) in SIGNALS {
+             let previous = install(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t)?;
+@@ -394,6 +402,13 @@ impl Signals {
+     }
+ }
+ 
++pub fn take_termination_signal() -> Option<i32> {
++    match LAST_TERMINATION_SIGNAL.swap(0, Ordering::AcqRel) {
++        0 => None,
++        signal => Some(signal),
++    }
++}
++
+ impl Drop for Signals {
+     fn drop(&mut self) {
+         for (signal, previous) in self.previous.drain(..).rev() {

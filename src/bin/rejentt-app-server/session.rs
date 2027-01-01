@@ -142,7 +142,9 @@ struct ReplayEvent {
 fn legacy_event(
     event: &rejentt::streaming::StreamEnvelope,
 ) -> Option<rejentt::streaming::StreamEnvelope> {
-    use rejentt::streaming::{StreamEvent, ToolPresentationDetail, ToolProgressPhase};
+    use rejentt::streaming::{
+        StreamEvent, ToolDetailField, ToolPresentationDetail, ToolProgressPhase,
+    };
 
     let mut event = event.clone();
     if matches!(
@@ -152,6 +154,9 @@ fn legacy_event(
             ..
         } | StreamEvent::TaskActivityRecorded {
             kind: rejentt::task_lifecycle::TaskActivityKind::AgentQuestion,
+            ..
+        } | StreamEvent::TaskToolDetailPart {
+            field: ToolDetailField::AgentQuestion | ToolDetailField::AgentAnswer,
             ..
         }
     ) {
@@ -1073,11 +1078,45 @@ mod tests {
         assert_eq!(v2["event"]["version"], 2);
         assert_eq!(v2["event"]["detail"]["kind"], "agent_question");
 
+        for field in [
+            rejentt::streaming::ToolDetailField::AgentQuestion,
+            rejentt::streaming::ToolDetailField::AgentAnswer,
+        ] {
+            let detail_part = replay
+                .push(
+                    thread,
+                    invocation,
+                    StreamEnvelope {
+                        version: 2,
+                        sequence: 3,
+                        event: StreamEvent::TaskToolDetailPart {
+                            session_id: "session".into(),
+                            task_id: "task".into(),
+                            turn_id: "turn".into(),
+                            invocation_id: "invoke".into(),
+                            run_id: None,
+                            field,
+                            part: 0,
+                            last: true,
+                            text: "private question data ".repeat(256),
+                        },
+                    },
+                )
+                .unwrap();
+            assert!(replay.value(detail_part, 1).is_none());
+            let current = replay.value(detail_part, 2).unwrap();
+            assert_eq!(current["event"]["version"], 2);
+            assert_eq!(
+                current["event"]["field"],
+                serde_json::to_value(field).unwrap()
+            );
+        }
+
         let legacy_page = replay.page(replay.epoch, 0, 8, 1).ok().unwrap();
-        assert_eq!(legacy_page["next"], 2);
+        assert_eq!(legacy_page["next"], 4);
         assert_eq!(legacy_page["events"].as_array().unwrap().len(), 1);
         assert_eq!(legacy_page["events"][0]["event"]["sequence"], 1);
         let current_page = replay.page(replay.epoch, 0, 8, 2).ok().unwrap();
-        assert_eq!(current_page["events"].as_array().unwrap().len(), 2);
+        assert_eq!(current_page["events"].as_array().unwrap().len(), 4);
     }
 }

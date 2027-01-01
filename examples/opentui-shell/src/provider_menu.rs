@@ -1349,7 +1349,7 @@ impl ProviderMenu {
         self.question_open = false;
         self.clear_question_content();
         let (cols, rows) = app.size();
-        self.shell.resize(cols, rows);
+        self.resize(cols, rows);
         true
     }
 
@@ -2674,6 +2674,10 @@ mod tests {
         );
         assert!(!menu.question_is_open());
         assert!(menu.input.is_focused(), "focus returns to the parent menu");
+        app.render();
+        let menu_rect = menu.frame.view().rect();
+        assert!(menu_rect.screen_x + f64::from(menu_rect.width) <= 36.0);
+        assert!(menu_rect.screen_y + f64::from(menu_rect.height) <= 14.0);
         assert_eq!(shell.draft.text(), "保留した下書き");
     }
 
