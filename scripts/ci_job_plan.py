@@ -491,16 +491,26 @@ def plan_jobs(registry: dict, changed_paths: list[str], *,
                 state, reason = "execute", "registered planner or aggregate gate"
             elif conservative:
                 state, reason = "execute", "unknown or incomplete inputs require full verification"
-            elif full_id in affected:
-                state, reason = "execute", "direct or transitive input impact"
             elif spec.get("reusable", True) is False:
-                state, reason = "unaffected", "dynamic native host evidence is reacquired only when its inputs are in scope"
+                if full_id in affected or not dependencies_ready:
+                    state, reason = "execute", "dynamic native host evidence is reacquired for affected inputs or unavailable prerequisites"
+                else:
+                    state, reason = "unaffected", "dynamic native host evidence is reacquired only when its inputs are in scope"
             elif not dependencies_ready:
-                state, reason = "execute", "required dependency evidence is not reusable"
+                state, reason = "execute", (
+                    "required dependency evidence is not reusable after input impact"
+                    if full_id in affected else "required dependency evidence is not reusable"
+                )
             elif not old:
-                state, reason = "execute", "previous valid evidence unavailable"
+                state, reason = "execute", (
+                    "direct or transitive input impact; previous evidence unavailable"
+                    if full_id in affected else "previous valid evidence unavailable"
+                )
             elif not fingerprint or old.get("input_fingerprint") != fingerprint:
-                state, reason = "execute", "evidence fingerprint is missing or stale"
+                state, reason = "execute", (
+                    "direct or transitive input impact; evidence fingerprint is missing or stale"
+                    if full_id in affected else "evidence fingerprint is missing or stale"
+                )
             elif old.get("state") != "success" or old.get("trusted") is not True:
                 state, reason = "execute", "evidence is incomplete or untrusted"
             elif old.get("compatible") is not True:

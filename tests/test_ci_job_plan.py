@@ -80,17 +80,25 @@ class IncrementalSelectionTests(unittest.TestCase):
             }
         return evidence, fingerprints
 
-    def test_selects_direct_and_transitive_dependents_and_reuses_compatible_prerequisites(self):
+    def plan_after_changed_inputs(self, paths, selected_lanes=None):
         evidence, fingerprints = self.prior_evidence()
+        initial = PLAN.plan_jobs(
+            self.registry, paths, evidence=evidence, fingerprints=fingerprints,
+            selected_lanes=selected_lanes,
+        )
+        for job in initial["affected_jobs"]:
+            if job in fingerprints:
+                fingerprints[job] += "-after-change"
+        return PLAN.plan_jobs(
+            self.registry, paths, evidence=evidence, fingerprints=fingerprints,
+            selected_lanes=selected_lanes,
+        )
+
+    def test_selects_direct_and_transitive_dependents_and_reuses_compatible_prerequisites(self):
         build = "ubuntu-local-install.yml::build-install-candidate"
         install = "ubuntu-local-install.yml::test-install-candidate"
         gate = "ubuntu-local-install.yml::rehearse-local-install"
-        result = PLAN.plan_jobs(
-            self.registry,
-            ["scripts/build-opentui-bundle.sh"],
-            evidence=evidence,
-            fingerprints=fingerprints,
-        )
+        result = self.plan_after_changed_inputs(["scripts/build-opentui-bundle.sh"])
         self.assertEqual(result["jobs"][build]["state"], "execute")
         self.assertEqual(result["jobs"][install]["state"], "execute")
         self.assertEqual(result["jobs"][gate]["state"], "execute")
@@ -99,31 +107,21 @@ class IncrementalSelectionTests(unittest.TestCase):
         )
 
     def test_a_downstream_change_does_not_rebuild_a_valid_producer(self):
-        evidence, fingerprints = self.prior_evidence()
         build = "ubuntu-local-install.yml::build-install-candidate"
         install = "ubuntu-local-install.yml::test-install-candidate"
-        result = PLAN.plan_jobs(
-            self.registry,
-            ["scripts/smoke-linux-binary-bundle.sh"],
-            evidence=evidence,
-            fingerprints=fingerprints,
-        )
+        result = self.plan_after_changed_inputs(["scripts/smoke-linux-binary-bundle.sh"])
         self.assertEqual(result["jobs"][build]["state"], "reused")
         self.assertEqual(result["jobs"][install]["state"], "execute")
 
     def test_matrix_lanes_have_independent_states_and_stable_check_names(self):
-        evidence, fingerprints = self.prior_evidence()
-        result = PLAN.plan_jobs(
-            self.registry,
-            ["src/tools/process/host/windows.rs"],
-            evidence=evidence,
-            fingerprints=fingerprints,
-            selected_lanes={
-                "verify.yml::verify-platforms": {
-                        "os=ubuntu-22.04,run_catalog=true",
-                        "os=windows-latest,run_catalog=false",
-                },
+        lanes = {
+            "verify.yml::verify-platforms": {
+                "os=ubuntu-22.04,run_catalog=true",
+                "os=windows-latest,run_catalog=false",
             },
+        }
+        result = self.plan_after_changed_inputs(
+            ["src/tools/process/host/windows.rs"], selected_lanes=lanes,
         )
         windows = "verify.yml::verify-platforms[os=windows-latest,run_catalog=false]"
         linux = "verify.yml::verify-platforms[os=ubuntu-22.04,run_catalog=true]"
@@ -161,6 +159,16 @@ class IncrementalSelectionTests(unittest.TestCase):
         result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
         self.assertEqual(result["jobs"][coverage]["state"], "execute")
 
+    def test_exact_compatible_evidence_can_be_reused_for_an_affected_job(self):
+        evidence, fingerprints = self.prior_evidence()
+        result = PLAN.plan_jobs(
+            self.registry, ["docs/third-party-licenses.md"],
+            evidence=evidence, fingerprints=fingerprints,
+        )
+        audit = "audit.yml::audit"
+        self.assertIn(audit, result["affected_jobs"])
+        self.assertEqual(result["jobs"][audit]["state"], "reused")
+
     def test_dynamic_native_host_assertions_are_fresh_only_when_inputs_are_affected(self):
         evidence, fingerprints = self.prior_evidence()
         result = PLAN.plan_jobs(self.registry, [], evidence=evidence, fingerprints=fingerprints)
@@ -172,10 +180,7 @@ class IncrementalSelectionTests(unittest.TestCase):
             "dynamic native host evidence",
             result["jobs"]["verify.yml::verify-windows-native-mxc"]["reason"],
         )
-        changed = PLAN.plan_jobs(
-            self.registry, ["src/tools/process/host/windows.rs"],
-            evidence=evidence, fingerprints=fingerprints,
-        )
+        changed = self.plan_after_changed_inputs(["src/tools/process/host/windows.rs"])
         self.assertEqual(
             changed["jobs"]["verify.yml::verify-windows-native-mxc"]["state"],
             "execute",
@@ -191,11 +196,8 @@ class IncrementalSelectionTests(unittest.TestCase):
         self.assertIn('echo "action=$ACTION" >> "$GITHUB_OUTPUT"', action)
 
     def test_fixture_measures_execution_reduction_against_full_run_baseline(self):
-        evidence, fingerprints = self.prior_evidence()
         changed = "docs/third-party-licenses.md"
-        result = PLAN.plan_jobs(
-            self.registry, [changed], evidence=evidence, fingerprints=fingerprints,
-        )
+        result = self.plan_after_changed_inputs([changed])
         automatic = [
             (full_id, instance)
             for full_id, instance in PLAN._job_instances(self.registry).items()
