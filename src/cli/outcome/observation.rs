@@ -307,6 +307,25 @@ pub(in crate::cli) fn write_observation(
                 output.write_all(b"\n")?;
             }
         }
+        WorkspaceObservation::AgentQuestion { request, response } => {
+            writeln!(output, "Observation {number}: agent question")?;
+            output.write_all(request.question.as_bytes())?;
+            output.write_all(b"\n")?;
+            match response {
+                crate::contracts::goal_turn::AgentQuestionResponse::Answered(answer) => {
+                    writeln!(output, "  answer: {answer}")?;
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Dismissed => {
+                    writeln!(output, "  response: dismissed")?;
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Unavailable => {
+                    writeln!(output, "  response: unavailable in this host")?;
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Cancelled => {
+                    writeln!(output, "  response: cancelled")?;
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -18,11 +18,12 @@ use crate::{
     Shell,
 };
 use opentui::prelude::*;
+use rejentt::agent_loop::{AgentQuestionRequest, AgentQuestionResponse};
 use rejentt::cli::{
-    run_retained_tui_streaming_message_events, session_model_default, tui_full_access_supported,
-    tui_reasoning_options, ChatProcessCleanupPending, ChatSession, LocalReadCancellation,
-    LocalReadWorkspace, TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState,
-    TuiWorkModeState, TuiWorkspacePermission,
+    run_retained_tui_streaming_message_events_with_question, session_model_default,
+    tui_full_access_supported, tui_reasoning_options, ChatProcessCleanupPending, ChatSession,
+    LocalReadCancellation, LocalReadWorkspace, TuiAgentQuestionPrompt, TuiFullAccessSession,
+    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -104,6 +105,12 @@ enum Update {
         preview: String,
         expires_at: Instant,
         response: SyncSender<bool>,
+    },
+    Question {
+        task_id: String,
+        turn_id: String,
+        request: AgentQuestionRequest,
+        response: SyncSender<AgentQuestionResponse>,
     },
 }
 
@@ -705,6 +712,7 @@ pub(crate) struct Chat {
     reasoning_pending: Option<ReasoningPending>,
     weak_self: Weak<RefCell<Self>>,
     approval: Option<(Instant, SyncSender<bool>)>,
+    question: Option<SyncSender<AgentQuestionResponse>>,
     full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
@@ -782,6 +790,7 @@ impl Chat {
             reasoning_pending: None,
             weak_self: Weak::new(),
             approval: None,
+            question: None,
             full_access_session: TuiFullAccessSession::default(),
             running: None,
             timer: None,
@@ -808,6 +817,19 @@ impl Chat {
             if let Some(state) = weak.upgrade() {
                 let mut chat = state.borrow_mut();
                 if !chat.menu.is_open() {
+                    return;
+                }
+                if chat.menu.question_is_open() {
+                    let response = match result {
+                        DialogResult::Submitted(answer) => chat.menu.question_answer(&answer),
+                        DialogResult::Cancelled | DialogResult::Dismissed => {
+                            Some(AgentQuestionResponse::Dismissed)
+                        }
+                        DialogResult::ActivateSelection | DialogResult::Acknowledged => None,
+                    };
+                    if let Some(response) = response {
+                        chat.complete_question(app, response);
+                    }
                     return;
                 }
                 match result {
@@ -929,6 +951,18 @@ impl Chat {
         app.on_key_capture(move |cx, key| {
             if keys.borrow().menu.is_open() {
                 let mut chat = keys.borrow_mut();
+                if chat.menu.question_is_open() {
+                    if key.matches("ctrl+c") {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.cancel(cx.app());
+                    } else if key.matches("up") || key.matches("down") {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.menu.move_question_option(cx.app(), key.matches("down"));
+                    }
+                    return;
+                }
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -1227,8 +1261,18 @@ impl Chat {
         }
     }
 
+    fn complete_question(&mut self, app: &App, response: AgentQuestionResponse) {
+        if let Some(sender) = self.question.take() {
+            let _ = sender.try_send(response);
+        }
+        self.menu.close_question(app);
+    }
+
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
+        if self.question.is_some() {
+            self.complete_question(app, AgentQuestionResponse::Dismissed);
+        }
         self.menu.close(app);
         if let Some((_, response)) = self.approval.take() {
             let _ = response.try_send(false);
@@ -1910,11 +1954,41 @@ impl Chat {
                             }
                         }
                     };
+                let ask_user: &mut TuiAgentQuestionPrompt<'_> =
+                    &mut |task_id, turn_id, request| {
+                        if worker_control.requested() {
+                            return AgentQuestionResponse::Cancelled;
+                        }
+                        let (response, reply) = mpsc::sync_channel(1);
+                        if tx
+                            .send(Update::Question {
+                                task_id: task_id.to_string(),
+                                turn_id: turn_id.to_string(),
+                                request: request.clone(),
+                                response,
+                            })
+                            .is_err()
+                        {
+                            return AgentQuestionResponse::Cancelled;
+                        }
+                        loop {
+                            if worker_control.requested() {
+                                return AgentQuestionResponse::Cancelled;
+                            }
+                            match reply.recv_timeout(TICK) {
+                                Ok(answer) => return answer,
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    return AgentQuestionResponse::Cancelled
+                                }
+                            }
+                        }
+                    };
                 let result = worker_thread_chat
                     .lock()
                     .map_err(|_| io::Error::other("chat session lock unavailable"))
                     .and_then(|mut session| {
-                        run_retained_tui_streaming_message_events(
+                        run_retained_tui_streaming_message_events_with_question(
                             &worker_workspace,
                             &mut session,
                             &worker_route,
@@ -1923,6 +1997,7 @@ impl Chat {
                             reasoning,
                             &worker_control,
                             Some(approve),
+                            Some(ask_user),
                             confirmation,
                             &mut |event| {
                                 tx.send(Update::event(event, Instant::now()))
@@ -1990,14 +2065,21 @@ impl Chat {
     fn cancel(&mut self, app: &App) {
         self.host.follow_ups.hold();
         self.refresh_follow_up(app);
-        if let Some(running) = &self.running {
+        let before_start = if let Some(running) = &self.running {
             if running.projection.terminal.is_some() || running.pending_finish.is_some() {
                 return;
             }
             running.cancellation.request();
+            running.started.is_none()
+        } else {
+            return;
+        };
+        if self.question.is_some() {
+            self.complete_question(app, AgentQuestionResponse::Cancelled);
+        }
             self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
-            let prefix = if running.started.is_none() {
+            let prefix = if before_start {
                 "Cancellation requested… · "
             } else {
                 ""
@@ -2007,7 +2089,6 @@ impl Chat {
                 crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
             );
             self.shell.resize(app.size().0, app.size().1);
-        }
     }
 
     fn drain(&mut self, app: &App) {
@@ -2304,6 +2385,29 @@ impl Chat {
                         let _ = response.try_send(false);
                     }
                 }
+                Ok(Update::Question {
+                    task_id,
+                    turn_id,
+                    request,
+                    response,
+                }) => {
+                    let valid = running.projection.task.as_ref() == Some(&task_id)
+                        && running.projection.turn.as_ref() == Some(&turn_id)
+                        && !running.cancellation.requested()
+                        && self.question.is_none()
+                        && !self.menu.is_open();
+                    if valid && self.menu.open_question(app, &request) {
+                        self.slash.close(app);
+                        self.question = Some(response);
+                    } else {
+                        let result = if running.cancellation.requested() {
+                            AgentQuestionResponse::Cancelled
+                        } else {
+                            AgentQuestionResponse::Unavailable
+                        };
+                        let _ = response.try_send(result);
+                    }
+                }
                 Ok(Update::Finished(result)) => {
                     // Keep an already accepted burst on the same native
                     // pacing path instead of jumping immediately to the final
@@ -2354,6 +2458,9 @@ impl Chat {
     }
 
     fn finish(&mut self, app: &App, result: Option<io::Result<TuiTurnResult>>) {
+        if self.question.is_some() {
+            self.complete_question(app, AgentQuestionResponse::Cancelled);
+        }
         if self.approval.is_some() {
             self.close_menu(app);
         }

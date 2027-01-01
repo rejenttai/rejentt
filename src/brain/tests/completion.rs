@@ -158,6 +158,7 @@ fn mocked_model_performs_multiple_actions_and_completes_the_task() {
             "managed_connect_read_only_exec",
             "exec_command",
             "write_stdin",
+            "ask_user",
             "complete_task"
         ]
     );

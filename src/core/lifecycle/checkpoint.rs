@@ -387,6 +387,7 @@ enum CheckpointActivitySummary {
     },
     Completed,
     ExtensionCompleted,
+    AgentQuestion,
     Continued,
     BudgetExhausted {
         actions: usize,
@@ -451,6 +452,7 @@ impl From<TurnActivitySummary> for CheckpointActivitySummary {
             }
             TurnActivitySummary::Completed => Self::Completed,
             TurnActivitySummary::ExtensionCompleted => Self::ExtensionCompleted,
+            TurnActivitySummary::AgentQuestion => Self::AgentQuestion,
             TurnActivitySummary::Continued => Self::Continued,
             TurnActivitySummary::BudgetExhausted { actions } => Self::BudgetExhausted { actions },
             TurnActivitySummary::Cancelled => Self::Cancelled,
@@ -515,6 +517,7 @@ impl From<CheckpointActivitySummary> for TurnActivitySummary {
             }
             CheckpointActivitySummary::Completed => Self::Completed,
             CheckpointActivitySummary::ExtensionCompleted => Self::ExtensionCompleted,
+            CheckpointActivitySummary::AgentQuestion => Self::AgentQuestion,
             CheckpointActivitySummary::Continued => Self::Continued,
             CheckpointActivitySummary::BudgetExhausted { actions } => {
                 Self::BudgetExhausted { actions }

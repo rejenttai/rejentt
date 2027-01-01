@@ -11,6 +11,7 @@ use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
     TuiWorkMode, TuiWorkspacePermission,
 };
+use rejentt::agent_loop::{AgentQuestionRequest, AgentQuestionResponse};
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
     provider_directory::{
@@ -37,6 +38,27 @@ fn menu_hints_fit(cols: u16, rows: u16) -> bool {
 
 fn full_notice_fits(cols: u16, rows: u16) -> bool {
     cols >= 44 && rows >= 16
+}
+
+fn safe_question_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|character| match character {
+            '\n' => Some(character),
+            '\t' => Some(' '),
+            character
+                if character.is_control()
+                    || matches!(
+                        character,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{feff}'
+                    ) => None,
+            character => Some(character),
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -900,6 +922,14 @@ pub(crate) struct ProviderMenu {
     host: DialogHost,
     frame: DialogFrame,
     panel: View,
+    question_frame: DialogFrame,
+    question_panel: View,
+    question_details: Text,
+    question_input: Input,
+    question_open: bool,
+    question_text: String,
+    question_options: Vec<String>,
+    question_selected: usize,
     heading: Text,
     escape: Text,
     input: Input,
@@ -1009,6 +1039,53 @@ impl ProviderMenu {
             ],
         );
         let panel = frame.view().clone();
+        let question_heading = Text::new(app, "Agent question")
+            .bold()
+            .height(1)
+            .shrink(0.0)
+            .truncate(true);
+        let question_input = Input::new(app)
+            .height(1)
+            .shrink(0.0)
+            .grow(1.0)
+            .min_width(0)
+            .max_length(rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES)
+            .colors(theme.foreground, theme.surface)
+            .focused_colors(theme.foreground, theme.surface)
+            .placeholder_color(crate::RejenttDark::SECONDARY);
+        let question_escape = Text::new(app, "esc")
+            .fg(crate::RejenttDark::SHORTCUT_KEY)
+            .bold()
+            .width(3)
+            .shrink(0.0);
+        let question_input_row = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&question_input)
+            .child(&question_escape);
+        let question_header = View::new(app)
+            .column()
+            .shrink(0.0)
+            .child(&question_heading)
+            .child(&question_input_row);
+        let question_details = Text::new(app, "")
+            .fg(theme.foreground)
+            .wrap(WrapMode::Word)
+            .min_height(0)
+            .grow(1.0);
+        let question_frame = DialogFrame::new(
+            app,
+            DialogSlots::default()
+                .header(question_header)
+                .input_row(question_input_row)
+                .heading(question_heading)
+                .input(question_input.clone())
+                .details(question_details.clone()),
+            [],
+        );
+        let question_panel = question_frame.view().clone();
         let host = DialogHost::new(app, &shell.root);
         let browse_layout = Rc::new(BrowseLayout {
             frame: frame.clone(),
@@ -1031,6 +1108,14 @@ impl ProviderMenu {
             host,
             frame,
             panel,
+            question_frame,
+            question_panel,
+            question_details,
+            question_input,
+            question_open: false,
+            question_text: String::new(),
+            question_options: Vec::new(),
+            question_selected: 0,
             heading,
             escape,
             input,
@@ -1068,6 +1153,10 @@ impl ProviderMenu {
         assert!(self
             .frame
             .on_submit(move |app, result| submit_callback(app, result)));
+        let question_submit_callback = callback.clone();
+        assert!(self
+            .question_frame
+            .on_submit(move |app, result| question_submit_callback(app, result)));
         let selection_callback = callback.clone();
         self.browser.borrow_mut().on_activate = Some(Rc::new(move |app| {
             selection_callback(app, DialogResult::ActivateSelection)
@@ -1086,7 +1175,104 @@ impl ProviderMenu {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.host.is_open() && !matches!(self.page, Page::Closed)
+        self.host.is_open() && (self.question_open || !matches!(self.page, Page::Closed))
+    }
+
+    pub(crate) fn question_is_open(&self) -> bool {
+        self.question_open
+    }
+
+    pub(crate) fn open_question(&mut self, app: &App, request: &AgentQuestionRequest) -> bool {
+        if self.question_open
+            || request.question.trim().is_empty()
+            || request.options.len() > rejentt::agent_loop::MAX_AGENT_QUESTION_OPTIONS
+        {
+            return false;
+        }
+        self.question_text.clone_from(&request.question);
+        self.question_options.clone_from(&request.options);
+        self.question_selected = 0;
+        let body = self.question_body();
+        self.question_details.set_text(&body);
+        self.question_frame.prompt(
+            "Agent question",
+            &body,
+            "Type an answer or choose a suggestion",
+        );
+        if !self.host.push(
+            "agent-question",
+            &self.question_panel,
+            self.question_frame.focus_target(),
+        ) {
+            self.question_text.clear();
+            self.question_options.clear();
+            self.question_selected = 0;
+            return false;
+        }
+        self.question_open = true;
+        let (cols, rows) = app.size();
+        self.resize(cols, rows);
+        true
+    }
+
+    pub(crate) fn move_question_option(&mut self, app: &App, forward: bool) {
+        if !self.question_open || self.question_options.is_empty() {
+            return;
+        }
+        let count = self.question_options.len();
+        self.question_selected = if forward {
+            (self.question_selected + 1) % count
+        } else {
+            (self.question_selected + count - 1) % count
+        };
+        self.question_details.set_text(self.question_body());
+        let (cols, rows) = app.size();
+        self.resize(cols, rows);
+    }
+
+    pub(crate) fn question_answer(&self, value: &str) -> Option<AgentQuestionResponse> {
+        if !self.question_open {
+            return None;
+        }
+        let value = value.trim();
+        if value.len() > rejentt::agent_loop::MAX_AGENT_QUESTION_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let selected = if value.is_empty() {
+            self.question_options.get(self.question_selected)
+        } else {
+            value
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| self.question_options.get(index))
+                .or_else(|| {
+                self.question_options
+                    .iter()
+                    .find(|option| option.eq_ignore_ascii_case(value))
+                })
+        };
+        let answer = selected.map_or_else(|| value.to_owned(), Clone::clone);
+        if answer.is_empty() {
+            return None;
+        }
+        Some(AgentQuestionResponse::Answered(answer))
+    }
+
+    pub(crate) fn close_question(&mut self, app: &App) -> bool {
+        if !self.question_open || !self.host.pop_if_top("agent-question") {
+            return false;
+        }
+        self.question_open = false;
+        self.question_text.clear();
+        self.question_options.clear();
+        self.question_selected = 0;
+        self.question_input.set_value("");
+        let (cols, rows) = app.size();
+        self.shell.resize(cols, rows);
+        true
     }
 
     pub(crate) fn input_has_focus(&self) -> bool {
@@ -1118,6 +1304,22 @@ impl ProviderMenu {
 
     pub(crate) fn resize(&self, cols: u16, rows: u16) {
         if !self.is_open() {
+            return;
+        }
+        if self.question_open {
+            let width = dialog_width(DIALOG_WIDTH, cols);
+            let inset = DIALOG_INSET.min(width.saturating_sub(1) / 2);
+            let inner = width.saturating_sub(2 + 2 * inset).max(1);
+            let body = wrapped_info_rows(&self.question_details.text(), inner);
+            let height = body.saturating_add(7).clamp(1, rows.max(1));
+            self.question_frame.place(
+                cols.saturating_sub(width) / 2,
+                rows.saturating_sub(height) / 2,
+                width,
+                height,
+                DIALOG_INSET,
+                u16::from(height >= 3),
+            );
             return;
         }
         let show_keys = matches!(self.page, Page::Browse) && menu_hints_fit(cols, rows);
@@ -1176,6 +1378,11 @@ impl ProviderMenu {
 
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
+        self.question_open = false;
+        self.question_text.clear();
+        self.question_options.clear();
+        self.question_selected = 0;
+        self.question_input.set_value("");
         self.follow_up_submenu = false;
         self.history.clear();
         let restored = self.host.clear();
@@ -1190,6 +1397,23 @@ impl ProviderMenu {
         if !restored {
             self.shell.draft.focus();
         }
+    }
+
+    fn question_body(&self) -> String {
+        let mut body = safe_question_text(&self.question_text);
+        if !self.question_options.is_empty() {
+            body.push_str("\n\nSuggestions · ↑/↓ to choose · Enter to answer\n");
+            for (index, option) in self.question_options.iter().enumerate() {
+                let marker = if index == self.question_selected { "›" } else { " " };
+                body.push_str(&format!(
+                    "{marker} {}. {}\n",
+                    index + 1,
+                    safe_question_text(option)
+                ));
+            }
+        }
+        body.push_str("\nType a reply · Enter sends · Esc dismisses");
+        body
     }
 
     fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
@@ -2300,6 +2524,58 @@ mod tests {
         menu.acknowledge(&app);
 
         assert_eq!(*results.borrow(), vec![DialogResult::Acknowledged]);
+    }
+
+    #[test]
+    fn agent_question_stacks_over_menu_and_restores_its_search_focus() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("保留した下書き");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.render();
+        assert!(menu.input.is_focused());
+
+        let request = AgentQuestionRequest {
+            question: "Which label should be used? 日本語".into(),
+            options: vec!["Short name".into(), "Detailed name".into()],
+        };
+        assert!(menu.open_question(&app, &request));
+        app.render();
+        let frame = app.render().text();
+        assert!(frame.contains("Agent question"), "{frame}");
+        assert!(frame.contains("日本語"), "{frame}");
+        assert!(frame.contains("Detailed name"), "{frame}");
+        assert!(menu.question_input.is_focused());
+        assert_eq!(
+            menu.question_answer("2"),
+            Some(AgentQuestionResponse::Answered("Detailed name".into()))
+        );
+        menu.move_question_option(&app, true);
+        assert_eq!(
+            menu.question_answer(""),
+            Some(AgentQuestionResponse::Answered("Detailed name".into())),
+            "Enter with an empty reply accepts the selected suggestion"
+        );
+
+        app.resize(36, 14);
+        menu.resize(36, 14);
+        let compact = app.render().text();
+        let question_rect = menu.question_frame.view().rect();
+        assert!(compact.contains("Agent question"), "{compact}");
+        assert!(question_rect.screen_x + f64::from(question_rect.width) <= 36.0);
+        assert!(question_rect.screen_y + f64::from(question_rect.height) <= 14.0);
+        assert!(menu.close_question(&app));
+
+        assert!(menu.is_open(), "the parent provider menu remains on the stack");
+        assert!(!menu.question_is_open());
+        assert!(menu.input.is_focused(), "focus returns to the parent menu");
+        assert_eq!(shell.draft.text(), "保留した下書き");
     }
 
     #[test]

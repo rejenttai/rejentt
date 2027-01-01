@@ -163,6 +163,12 @@ pub enum ToolPresentationDetail {
     Extension {
         result: Excerpt,
     },
+    /// The actual question and typed owner response, shown only on the owner detail channel.
+    AgentQuestion {
+        question: Excerpt,
+        status: AgentQuestionStatus,
+        answer: Option<Excerpt>,
+    },
     Failure {
         category: FailureKind,
     },
@@ -183,6 +189,15 @@ pub enum ToolPresentationDetail {
     Written {
         bytes: usize,
     },
+}
+
+/// Whether an agent question received an answer or ended without one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentQuestionStatus {
+    Answered,
+    Dismissed,
+    Unavailable,
 }
 
 impl ToolPresentationDetail {
@@ -218,6 +233,32 @@ impl ToolPresentationDetail {
             },
             O::ExtensionCompleted { result, .. } => Self::Extension {
                 result: Excerpt::new(result),
+            },
+            O::AgentQuestion { request, response } => match response {
+                crate::contracts::goal_turn::AgentQuestionResponse::Answered(answer) => {
+                    Self::AgentQuestion {
+                        question: Excerpt::new(&request.question),
+                        status: AgentQuestionStatus::Answered,
+                        answer: Some(Excerpt::new(answer)),
+                    }
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Dismissed => {
+                    Self::AgentQuestion {
+                        question: Excerpt::new(&request.question),
+                        status: AgentQuestionStatus::Dismissed,
+                        answer: None,
+                    }
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Unavailable => {
+                    Self::AgentQuestion {
+                        question: Excerpt::new(&request.question),
+                        status: AgentQuestionStatus::Unavailable,
+                        answer: None,
+                    }
+                }
+                crate::contracts::goal_turn::AgentQuestionResponse::Cancelled => {
+                    return None;
+                }
             },
             O::ActionFailed { error, .. }
             | O::FileCreationFailed { error, .. }
@@ -306,6 +347,9 @@ impl ToolPresentationDetail {
                 format!("Verified patch: {bytes_written} bytes written")
             }
             Self::Extension { .. } if !include_excerpts => "Tool result".into(),
+            Self::AgentQuestion { status, .. } if !include_excerpts => {
+                format!("Agent question · {status:?}")
+            }
             Self::Patch {
                 before,
                 after,
@@ -316,6 +360,18 @@ impl ToolPresentationDetail {
                 after.section("after")
             ),
             Self::Extension { result } => result.section("tool result"),
+            Self::AgentQuestion {
+                question,
+                status,
+                answer,
+            } => {
+                let mut sections = vec![format!("Agent question · {status:?}")];
+                sections.push(question.section("question"));
+                if let Some(answer) = answer {
+                    sections.push(answer.section("answer"));
+                }
+                sections.join("\n")
+            }
             Self::Failure { category } => format!("Action failed: {category:?}"),
             Self::FileRead { bytes } => format!("{bytes} bytes read"),
             Self::RangeRead { start, end, bytes } => {

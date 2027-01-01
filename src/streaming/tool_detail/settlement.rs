@@ -13,6 +13,8 @@ pub enum ToolDetailField {
     DiffBefore,
     DiffAfter,
     ExtensionResult,
+    AgentQuestion,
+    AgentAnswer,
 }
 
 impl ToolDetailField {
@@ -24,6 +26,8 @@ impl ToolDetailField {
             Self::DiffBefore => "before",
             Self::DiffAfter => "after",
             Self::ExtensionResult => "tool result",
+            Self::AgentQuestion => "agent question",
+            Self::AgentAnswer => "your answer",
         }
     }
 }
@@ -87,6 +91,19 @@ impl ToolPresentationDetail {
                 if result.clipped =>
             {
                 project(F::ExtensionResult, value)?
+            }
+            (
+                Self::AgentQuestion {
+                    question, answer, ..
+                },
+                O::AgentQuestion { request, response },
+            ) if question.clipped || answer.as_ref().is_some_and(|value| value.clipped) => {
+                project(F::AgentQuestion, &request.question)?;
+                if let crate::contracts::goal_turn::AgentQuestionResponse::Answered(value) =
+                    response
+                {
+                    project(F::AgentAnswer, value)?;
+                }
             }
             _ => {}
         }

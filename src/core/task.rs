@@ -298,6 +298,8 @@ pub enum TurnActivitySummary {
     Completed,
     /// A registered extension completed; its workspace effects are not known to the harness.
     ExtensionCompleted,
+    /// An agent asked for owner input and received an explicit answer state.
+    AgentQuestion,
     /// The caller requested another turn for the same task.
     Continued,
     /// The loop exhausted its action budget.
@@ -325,6 +327,7 @@ pub enum TaskActivityKind {
     TreeTextSearched,
     Completed,
     ExtensionCompleted,
+    AgentQuestion,
     Continued,
     BudgetExhausted,
     Cancelled,
@@ -348,6 +351,7 @@ impl TaskActivityKind {
             Self::TreeTextSearched => "tree_text_searched",
             Self::Completed => "completed",
             Self::ExtensionCompleted => "extension_completed",
+            Self::AgentQuestion => "agent_question",
             Self::Continued => "continued",
             Self::BudgetExhausted => "budget_exhausted",
             Self::Cancelled => "cancelled",
@@ -375,6 +379,7 @@ impl TurnActivitySummary {
             Self::TreeTextSearched { .. } => TaskActivityKind::TreeTextSearched,
             Self::Completed => TaskActivityKind::Completed,
             Self::ExtensionCompleted => TaskActivityKind::ExtensionCompleted,
+            Self::AgentQuestion => TaskActivityKind::AgentQuestion,
             Self::Continued => TaskActivityKind::Continued,
             Self::BudgetExhausted { .. } => TaskActivityKind::BudgetExhausted,
             Self::Cancelled => TaskActivityKind::Cancelled,

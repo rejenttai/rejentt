@@ -186,6 +186,12 @@ pub(super) fn execute_action_with_revision_and_output(
                 error,
             })
         }
+        WorkspaceAction::AskUser { request } => Ok(ActionExecution::Observation(
+            WorkspaceObservation::AgentQuestion {
+                request: request.clone(),
+                response: crate::contracts::goal_turn::AgentQuestionResponse::Unavailable,
+            },
+        )),
         WorkspaceAction::Unsupported { action: name } => {
             // Registered extensions use the argument-aware variant before this
             // dispatcher. Plain unsupported actions must never gain authority.

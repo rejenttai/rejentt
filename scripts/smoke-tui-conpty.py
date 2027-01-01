@@ -423,10 +423,9 @@ def exercise_command_dialog(c):
     c.write(b"x")
     c.output.expect(b"no-such-command-zqx", allow_cursor_visibility=True)
     c.write(b"\x1b")
-    # The model-readiness footer remains visible behind the modal, so it does
-    # not prove that Escape has finished closing it. Wait for the composer and
-    # its retained draft to be repainted before sending the next keystroke.
-    c.output.expect("❯ draft".encode("utf-8"), allow_cursor_visibility=True)
+    # HomeScreen's intro is covered by the centered modal. Its full text being
+    # freshly visible proves that Escape restored the underlying surface.
+    c.output.expect(b"A native workspace for agent tasks", allow_wrap=True)
     c.write(b"Y")
     c.output.expect(b"draftY", allow_cursor_visibility=True)
     c.write("ก้".encode("utf-8"))
@@ -454,6 +453,32 @@ def exercise_live_chat(c):
     c.write(b"\x03")
     if c.wait(5000) != 0:
         raise AssertionError("Windows streaming chat did not exit after Ctrl+C")
+
+
+def exercise_agent_question(c):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"Windows agent question fixture\r")
+    c.output.expect(b"Agent question", allow_wrap=True)
+    c.output.expect("日本語".encode(), allow_wrap=True)
+    c.output.expect(b"Detailed name", allow_wrap=True)
+    c.write(b"\x1b[B\r")
+    c.output.expect(b"Windows question answered with Detailed name", allow_wrap=True)
+    c.output.expect(b"succeeded", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows answered question did not restore the terminal")
+
+
+def exercise_cancelled_question(c):
+    c.output.expect(b"fixture-model", allow_wrap=True)
+    c.write(b"Cancel Windows question fixture\r")
+    c.output.expect(b"Agent question", allow_wrap=True)
+    c.write(b"\x03")
+    c.output.expect(b"Cancelling", allow_wrap=True)
+    c.output.expect(b"Cancelled", allow_wrap=True)
+    c.write(b"\x03")
+    if c.wait(5000) != 0:
+        raise AssertionError("Windows cancelled question did not restore the terminal")
 
 
 def exercise_model_picker(c):
@@ -965,6 +990,62 @@ def main():
                 worker.join(timeout=15)
                 if worker.is_alive() or errors or provider.request_count != 2:
                     raise AssertionError(f"Windows streaming fixture failed: {errors!r}")
+            question_workspace = Path(workspace) / "question-answer"
+            question_workspace.mkdir()
+            with OllamaFixture(
+                [
+                    ("ask_user", {
+                        "question": "Which label should be used? 日本語",
+                        "options": ["Short name", "Detailed name"],
+                    }),
+                    ("complete_task", {"result": "Windows question answered with Detailed name"}),
+                ],
+                port=11434,
+                literal_goal="Windows agent question fixture",
+                expected_streaming=True,
+                expected_messages=[(), ("Detailed name",)],
+            ) as provider:
+                errors = []
+
+                def serve_question_answer():
+                    try:
+                        provider.step(2)
+                    except Exception as error:
+                        errors.append(error)
+
+                worker = Thread(target=serve_question_answer, daemon=True)
+                worker.start()
+                run(binary, exercise_agent_question,
+                    child_args=("--chat", str(question_workspace)), **native)
+                worker.join(timeout=15)
+                if worker.is_alive() or errors:
+                    raise AssertionError(f"Windows agent question answer failed: {errors!r}")
+            cancelled_workspace = Path(workspace) / "question-cancel"
+            cancelled_workspace.mkdir()
+            with OllamaFixture(
+                [("ask_user", {
+                    "question": "Cancel this question?",
+                    "options": ["Continue", "Stop"],
+                })],
+                port=11434,
+                literal_goal="Cancel Windows question fixture",
+                expected_streaming=True,
+            ) as provider:
+                errors = []
+
+                def serve_cancelled_question():
+                    try:
+                        provider.step(1)
+                    except Exception as error:
+                        errors.append(error)
+
+                worker = Thread(target=serve_cancelled_question, daemon=True)
+                worker.start()
+                run(binary, exercise_cancelled_question,
+                    child_args=("--chat", str(cancelled_workspace)), **native)
+                worker.join(timeout=15)
+                if worker.is_alive() or errors:
+                    raise AssertionError(f"Windows agent question cancellation failed: {errors!r}")
             run(binary, exercise_restored_chat, child_args=("--chat", workspace), **native)
             denied = Path(workspace) / "denied.txt"
             with OllamaFixture([("create_file", {"path": denied.name,
@@ -1035,7 +1116,7 @@ def main():
                 raise AssertionError("cancelled Windows TUI process remained alive after session cleanup")
             if document.read_text(encoding="utf-8") != "Windows native read fixture":
                 raise AssertionError("Windows read fixture changed")
-        print("Windows ConPTY: installed chat streamed a read, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")
+        print("Windows ConPTY: installed chat streamed a read, answered and cancelled agent questions, restored history, denied an approval, cancelled a turn and cleaned up an authorized process")
 
 
 if __name__ == "__main__":

@@ -471,6 +471,65 @@ mod offline_read_only_exec_action_tests {
 }
 
 #[cfg(test)]
+mod agent_question_action_tests {
+    use super::{action_from_call, ModelError, WorkspaceAction};
+    use crate::brain::tool_set::AdvertisedToolNames;
+    use crate::contracts::goal_turn::AgentQuestionRequest;
+    use serde_json::json;
+
+    fn parse(arguments: serde_json::Value) -> Result<WorkspaceAction, ModelError> {
+        action_from_call("ask_user", &arguments, &AdvertisedToolNames::all_builtins())
+    }
+
+    #[test]
+    fn agent_question_preserves_unicode_prompt_and_bounded_suggestions() {
+        let action = parse(json!({
+            "question":"Which workspace name should I use?",
+            "options":["開発", "Research"]
+        }))
+        .expect("valid owner question should parse");
+
+        assert_eq!(
+            action,
+            WorkspaceAction::AskUser {
+                request: AgentQuestionRequest {
+                    question: "Which workspace name should I use?".into(),
+                    options: vec!["開発".into(), "Research".into()],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_or_oversized_agent_questions_are_rejected_before_dispatch() {
+        let over_question = "q".repeat(crate::contracts::goal_turn::MAX_AGENT_QUESTION_BYTES + 1);
+        let over_option =
+            "o".repeat(crate::contracts::goal_turn::MAX_AGENT_QUESTION_OPTION_BYTES + 1);
+        let too_many = (0..=crate::contracts::goal_turn::MAX_AGENT_QUESTION_OPTIONS)
+            .map(|index| format!("option-{index}"))
+            .collect::<Vec<_>>();
+        for arguments in [
+            json!({"question":"  "}),
+            json!({"question":over_question}),
+            json!({"question":"Choose", "options":[""]}),
+            json!({"question":"Choose", "options":[over_option]}),
+            json!({"question":"Choose", "options":too_many}),
+            json!({"question":"Choose", "options":"first"}),
+            json!({"question":"Choose", "extra":"ignored fields are not accepted"}),
+            json!({"question":"bad\u{0007}prompt"}),
+        ] {
+            assert!(
+                matches!(
+                    parse(arguments.clone()),
+                    Err(ModelError::InvalidArguments(_))
+                ),
+                "malformed question should be rejected: {arguments}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod full_access_exec_command_contract_tests {
     use super::{action_from_call, ModelError, WorkspaceAction};
     use crate::brain::tool_set::AdvertisedToolNames;

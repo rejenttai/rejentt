@@ -1,7 +1,10 @@
-use super::run_goal_turn_with_budget_and_extensions;
+use super::{
+    run_goal_turn_with_budget_and_extensions, run_goal_turn_with_budget_and_question_prompt,
+    ActionPermissionGate,
+};
 use crate::contracts::goal_turn::{
-    BoundedDecisionSource, DecisionSelection, GoalTurnError, GoalTurnStopReason, WorkspaceAction,
-    WorkspaceObservation,
+    AgentQuestionRequest, AgentQuestionResponse, BoundedDecisionSource, DecisionSelection,
+    GoalTurnError, GoalTurnStopReason, WorkspaceAction, WorkspaceObservation,
 };
 use crate::task_lifecycle::{
     TaskSession, TaskState, TurnActivitySummary, TurnOutcome, TurnState, WorkspaceReadError,
@@ -58,6 +61,115 @@ fn decisions(actions: impl IntoIterator<Item = WorkspaceAction>) -> ScriptedDeci
         actions: actions.into_iter().collect(),
         expected_revision: None,
     }
+}
+
+#[test]
+fn agent_question_uses_its_owner_callback_without_permission_authority() {
+    let workspace = crate::test_support::TempDir::with_prefix("agent-question-workspace-");
+    let (mut session, task_id, turn_id) = running_turn(workspace.path());
+    let request = AgentQuestionRequest {
+        question: "Which name should I use?".into(),
+        options: vec!["Short".into(), "Detailed".into()],
+    };
+    let action = WorkspaceAction::AskUser {
+        request: request.clone(),
+    };
+    let mut decisions = decisions([action]);
+    // No action permission callback is installed. The owner interaction has a
+    // separate callback and still settles normally in the Ask permission mode.
+    let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
+    let mut prompt = |seen_task, seen_turn, seen_request: &AgentQuestionRequest| {
+        assert_eq!(seen_task, task_id);
+        assert_eq!(seen_turn, turn_id);
+        assert_eq!(seen_request, &request);
+        AgentQuestionResponse::Answered("Detailed".into())
+    };
+
+    let result = run_goal_turn_with_budget_and_question_prompt(
+        &mut session,
+        task_id,
+        turn_id,
+        "ask for a preference",
+        1,
+        &mut decisions,
+        &mut gate,
+        Some(&mut prompt),
+    )
+    .expect("owner response should settle the turn");
+
+    assert!(matches!(
+        result.observations().first(),
+        Some(WorkspaceObservation::AgentQuestion {
+            request: observed,
+            response: AgentQuestionResponse::Answered(answer),
+        }) if observed == &request && answer == "Detailed"
+    ));
+    assert_eq!(
+        result.stop_reason(),
+        GoalTurnStopReason::ActionBudgetExhausted
+    );
+}
+
+#[test]
+fn noninteractive_agent_question_has_an_explicit_unavailable_result() {
+    let workspace = crate::test_support::TempDir::with_prefix("agent-question-unavailable-");
+    let (mut session, task_id, turn_id) = running_turn(workspace.path());
+    let mut decisions = decisions([WorkspaceAction::AskUser {
+        request: AgentQuestionRequest {
+            question: "Continue?".into(),
+            options: Vec::new(),
+        },
+    }]);
+    let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
+
+    let result = run_goal_turn_with_budget_and_question_prompt(
+        &mut session,
+        task_id,
+        turn_id,
+        "ask for confirmation",
+        1,
+        &mut decisions,
+        &mut gate,
+        None,
+    )
+    .expect("noninteractive hosts settle question unavailability");
+
+    assert!(matches!(
+        result.observations().first(),
+        Some(WorkspaceObservation::AgentQuestion {
+            response: AgentQuestionResponse::Unavailable,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cancelled_agent_question_cancels_the_turn_without_fabricating_an_answer() {
+    let workspace = crate::test_support::TempDir::with_prefix("agent-question-cancelled-");
+    let (mut session, task_id, turn_id) = running_turn(workspace.path());
+    let mut decisions = decisions([WorkspaceAction::AskUser {
+        request: AgentQuestionRequest {
+            question: "Continue?".into(),
+            options: Vec::new(),
+        },
+    }]);
+    let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
+    let mut prompt = |_, _, _: &AgentQuestionRequest| AgentQuestionResponse::Cancelled;
+
+    let result = run_goal_turn_with_budget_and_question_prompt(
+        &mut session,
+        task_id,
+        turn_id,
+        "ask for confirmation",
+        1,
+        &mut decisions,
+        &mut gate,
+        Some(&mut prompt),
+    )
+    .expect("question cancellation settles the turn");
+
+    assert_eq!(result.stop_reason(), GoalTurnStopReason::Cancelled);
+    assert!(result.observations().is_empty());
 }
 
 struct CancellationAwareDecision {

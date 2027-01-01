@@ -292,6 +292,18 @@ impl DialogHost {
         Some(entry.key)
     }
 
+    /// Pop one named surface only when it is currently on top of the stack.
+    /// This keeps one owner from closing another modal that was pushed later.
+    pub(crate) fn pop_if_top(&self, key: &'static str) -> bool {
+        let is_top = self
+            .0
+            .entries
+            .borrow()
+            .last()
+            .is_some_and(|entry| entry.key == key);
+        is_top && self.pop().is_some()
+    }
+
     /// Closes every surface. Returns whether the opening focus was restored.
     pub(crate) fn clear(&self) -> bool {
         let entries = std::mem::take(&mut *self.0.entries.borrow_mut());

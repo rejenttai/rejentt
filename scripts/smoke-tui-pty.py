@@ -2240,6 +2240,7 @@ def smoke_command_palette(binary):
         screen.feed(wait_for(master, b"\x1b[?2026l"))
         if "Search commands" in screen.row_text(8):
             raise RuntimeError("Escape did not close the command dialog")
+        wait_for_screen_text(master, screen, "A native workspace for agent tasks")
         os.write(master, b"Y")
         wait_for_screen(master, screen, 20, "draftY")
         if "draftxY" in screen.row_text(20):
@@ -2808,6 +2809,142 @@ def smoke_chat_reuses_core_conversation(binary):
     print("Unix PTY: second TUI turn reuses the saved Core conversation history")
 
 
+def smoke_agent_question(binary):
+    """Drive a provider question through the installed native chat and back to Core."""
+    with tempfile.TemporaryDirectory(prefix="rejentt-agent-question-") as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        goal = "Ask which workspace label to use"
+        with OllamaFixture(
+            [
+                ("ask_user", {
+                    "question": "Which label should be used? 日本語",
+                    "options": ["Short name", "Detailed name"],
+                }),
+                ("complete_task", {"result": "Question answered with Detailed name"}),
+            ],
+            port=11434,
+            literal_goal=goal,
+            expected_streaming=True,
+            expected_messages=[(), ("Detailed name",)],
+        ) as provider:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(work)],
+                    cwd=work,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    start_new_session=True,
+                    env={
+                        "HOME": str(root),
+                        "XDG_CONFIG_HOME": str(root),
+                        "REJENTT_CONFIG": str(config),
+                        "PATH": os.defpath,
+                        "TERM": "xterm-256color",
+                    },
+                )
+                screen = StatusScreen(80, 24)
+                wait_for_screen_text(master, screen, "ollama / fixture-model")
+                os.write(master, goal.encode())
+                wait_for_screen_text(master, screen, goal)
+                os.write(master, b"\r")
+                provider.step(1)
+                wait_for_screen_text(master, screen, "Agent question")
+                wait_for_screen_text(master, screen, "Detailed name")
+                os.write(master, b"\x1b[B\r")
+                provider.step(2)
+                wait_for_screen_text(master, screen, "Question answered with Detailed name")
+                os.write(master, b"\x03")
+                wait_for(master, b"\x1b[?1049l")
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
+                    raise RuntimeError("agent question did not restore the native terminal")
+                if any(work.iterdir()):
+                    raise RuntimeError("agent question changed the workspace without an action")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: provider question accepts a suggestion, returns it to Core and restores the terminal")
+
+
+def smoke_agent_question_cancel(binary):
+    """Ctrl+C cancels the owning task while its native question form is open."""
+    with tempfile.TemporaryDirectory(prefix="rejentt-agent-question-cancel-") as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        goal = "Cancel this owner question"
+        with OllamaFixture(
+            [("ask_user", {"question": "Continue?", "options": ["Yes", "No"]})],
+            port=11434,
+            literal_goal=goal,
+            expected_streaming=True,
+        ) as provider:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(work)],
+                    cwd=work,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    start_new_session=True,
+                    env={
+                        "HOME": str(root),
+                        "XDG_CONFIG_HOME": str(root),
+                        "REJENTT_CONFIG": str(config),
+                        "PATH": os.defpath,
+                        "TERM": "xterm-256color",
+                    },
+                )
+                screen = StatusScreen(80, 24)
+                wait_for_screen_text(master, screen, "ollama / fixture-model")
+                os.write(master, goal.encode())
+                wait_for_screen_text(master, screen, goal)
+                os.write(master, b"\r")
+                provider.step(1)
+                wait_for_screen_text(master, screen, "Agent question")
+                os.write(master, b"\x03")
+                wait_for_screen_text(master, screen, "Cancelling")
+                wait_for_screen_text(master, screen, "Cancelled")
+                os.write(master, b"\x03")
+                wait_for(master, b"\x1b[?1049l")
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
+                    raise RuntimeError("question cancellation did not restore the native terminal")
+                if any(work.iterdir()):
+                    raise RuntimeError("cancelled question changed the workspace")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: Ctrl+C cancels a pending agent question and restores the terminal")
+
+
 def exercise_saved_session(binary, root, config, work, *, override, bare=False):
     """Exercise the production composer and task host against owned loopback."""
     goal = "Verify the native chat submission"
@@ -3148,6 +3285,8 @@ def main():
         smoke_chat_uses_saved_session_model(binary)
         smoke_chat_uses_saved_session_model(args.cli_binary.resolve(strict=True), bare=True)
         smoke_chat_reuses_core_conversation(binary)
+        smoke_agent_question(binary)
+        smoke_agent_question_cancel(binary)
         smoke_bare_nested_connect(args.cli_binary.resolve(strict=True))
         smoke_missing_chat_sibling(args.cli_binary.resolve(strict=True))
         smoke_chat_model_modal(binary)

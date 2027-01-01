@@ -294,6 +294,7 @@ fn observed_generic_ask_settles_denied_failed_and_cancelled_prompts_without_effe
             1,
             &mut choose,
             &mut gate,
+            None,
             &mut observe,
             None,
         )

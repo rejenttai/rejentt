@@ -220,7 +220,7 @@ fn ollama_plan_source_uses_a_local_fixture_and_keeps_control_on_the_existing_pat
         .contains("at most 3 ordered workspace operations"));
     let task_request = request_json(&requests[1]);
     let tools = task_request["tools"].as_array().expect("runtime tools");
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     assert!(tools
         .iter()
         .any(|tool| tool["function"]["name"] == "managed_connect_read_only_exec"));

@@ -110,7 +110,8 @@ pub(super) fn observation_phase(obs: &WorkspaceObservation) -> ToolProgressPhase
         | WorkspaceObservation::FileCreated { .. }
         | WorkspaceObservation::TextReplaced { .. }
         | WorkspaceObservation::PatchApplied { .. }
-        | WorkspaceObservation::ExtensionCompleted { .. } => S::Completed,
+        | WorkspaceObservation::ExtensionCompleted { .. }
+        | WorkspaceObservation::AgentQuestion { .. } => S::Completed,
     }
 }
 
